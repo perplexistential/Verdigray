@@ -36,9 +36,13 @@ begin_frame
         ambient .3 .4 .5
         phong 5
         reflectivity .7 .7 .7
+		gloss 0.1
       end_material
+	  time_xform 1 0 0 0.5
+		   		 0 1 0 0
+				 0 0 1 0
+				 0 0 0 1 
     end_sphere
-
     # left green sphere
     begin_sphere
       position .9 0 .5
@@ -48,6 +52,7 @@ begin_frame
         ambient .3 .4 .5
         phong 5
         reflectivity .7 .7 .7
+		gloss 0.4
       end_material
     end_sphere
 
@@ -60,7 +65,12 @@ begin_frame
         ambient .3 .4 .5
         phong 5
         reflectivity .7 .7 .7
+		gloss 0.2
       end_material
+	  time_xform 1 0 0 -0.7
+		   		 0 1 0 0
+				 0 0 1 0
+				 0 0 0 1 
     end_sphere
 
     # center red sphere
@@ -97,9 +107,10 @@ begin_frame
                  0     0   0      1 
       begin_material
         ambient .3 .4 .5
-        color 0 0 1
+        color 0 0 0
         phong 15
-		reflectivity .7 .7 .7
+		reflectivity 1 1 1
+		gloss 0.2
       end_material
     end_poly
 
@@ -107,16 +118,17 @@ begin_frame
 
   begin_view
     coi    0 0 0
-    eye    0 0 10
-	#eye    0 5 15  # assign2_eye_0-5-15
-	#eye    0 0 5   # assign2_eye_0-0-5
+    eye    0 0 7
+	eye    0 5 15  # assign2_eye_0-5-15
+	eye    0 0 5   # assign2_eye_0-0-5
     vwidth 1
     aspect 1.0
-    xres   800
+    xres   600
     focal  2
     focal  3
     focal  1
     up     0 1 0
+	n	   4
   end_view
 
 end_frame
