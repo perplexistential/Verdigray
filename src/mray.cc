@@ -13,8 +13,13 @@
 #include <math.h>
 #include <gm.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace std;
@@ -34,28 +39,41 @@ bool testPixel = false;
 view_t view;       // Hold the view
 Scene scene;
 
-// The image is split into BLOCK_COLS x BLOCK_ROWS blocks. Worker threads take the
-// next unrendered block from an atomic counter until none are left; each thread
-// writes only to its own pixels of finalImage, so no lock is needed.
-static const int BLOCK_COLS = 2;
-static const int BLOCK_ROWS = 10;
+// ---------------------------------------------------------------------------
+// Rendering is split into TILE x TILE pixel tiles. Worker threads take the next
+// tile from an atomic counter until none are left, so every core stays busy even
+// when some tiles (reflections, hatching) cost far more than others. Each thread
+// writes only to the pixels of its own tile, so no lock is needed.
+// ---------------------------------------------------------------------------
+static const int TILE = 16;
+static const int MAX_N = 32;			// n x n samples per pixel, n <= MAX_N
 
-static gmVector3*          finalImage;
-static std::atomic<int>    nextBlock(0);
-static int                 n = 4;
+static std::vector<gmVector3> finalImage;
+static int                 n = 4;			// the scene's n: n x n samples per pixel (the cap)
 static int                 nSqrd = 16;
 static double              sampling_size = 0.25;
 static uint64_t            seed = 1;		// --seed: same seed, same image, any thread count
 
-// the block of pixels a thread renders
-class thread_data{
-	public:
-		unsigned xi, yi, xf, yf;
-		int n;
-		int nSqrd;
-		double sampling_size;
+// the camera, worked out once instead of for every sample
+struct Camera {
+	unsigned  numX, numY;
+	double    ru, rv, llu, llv, wr;
+	gmVector3 eye, U, V, W;
 };
+static Camera cam;
 
+static void cameraInit( void ){
+	cam.numX = view.getNumXPixels();   cam.numY = view.getNumYPixels();
+	cam.ru  = view.getVPu() / cam.numX;
+	cam.rv  = view.getVPv() / cam.numY;
+	cam.llu = -(double)0.5 * view.getVPu() + (double)0.5 * cam.ru;
+	cam.llv = -(double)0.5 * view.getVPv() + (double)0.5 * cam.rv;
+	cam.wr  = -view.getFocalLength();
+	cam.eye = view.getEye();
+	cam.U = view.getVectorU();   cam.V = view.getVectorV();   cam.W = view.getVectorW();
+}
+
+/*****************************************************************************/
 /*****************************************************************************/
 static void frame_read( istream& ins )
 {
@@ -80,117 +98,91 @@ static void frame_read( istream& ins )
 	}
 }
 
-// Render the pixels of block number `block` into finalImage.
-static void renderBlock( int block ){
 
-	const int numX = view.getNumXPixels(), numY = view.getNumYPixels();
-	const int col = block % BLOCK_COLS, row = block / BLOCK_COLS;
-	const int xIncr = numX / BLOCK_COLS, yIncr = numY / BLOCK_ROWS;
+// Each pixel takes nSqrd samples: one in each cell of an n x n grid (jittered
+// inside the cell), and each at its own slice of the shutter time. The slices are
+// a random permutation of 0..nSqrd-1 per pixel (Fisher-Yates), so that the samples
+// together cover the whole shutter interval.
+static void pixelPermutation( unsigned px, unsigned py, uint16_t* perm ){
+	rngSeed( seed, (uint64_t)py * cam.numX + px, 0 );
+	for( int i = 0; i < nSqrd; i++ )
+		perm[i] = i;
+	for( int i = nSqrd - 1; i > 0; i-- )
+		std::swap( perm[i], perm[ randInt( 0, i + 1 ) ] );
+}
 
-	// the last column/row also takes the remainder of the division
-	thread_data d;
-	d.xi = col*xIncr;   d.xf = (col == BLOCK_COLS-1) ? numX : (col+1)*xIncr;
-	d.yi = row*yIncr;   d.yf = (row == BLOCK_ROWS-1) ? numY : (row+1)*yIncr;
-	d.n = n;   d.nSqrd = nSqrd;   d.sampling_size = sampling_size;
-	thread_data* data = &d;
+// Sample number k of a pixel: cell `cell` of the n x n grid, shutter slice `slice`.
+static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int k ){
+	// every sample draws from its own stream, so the image does not depend on
+	// which thread rendered it, or in what order
+	rngSeed( seed, (uint64_t)py * cam.numX + px, (uint64_t)k + 1 );
 
-	/* Loop over the pixels */
-		for(unsigned pixelY = data->yi; pixelY < data->yf; pixelY++){
+	int ui = cell / n, vi = cell % n;
+	double x = (double)px + ui * sampling_size + randDouble() * sampling_size,
+		   y = (double)py + vi * sampling_size + randDouble() * sampling_size;
 
-			// if two backgrounds were specified, 
-			//  calculate the new BG color at this row
-			//if( scene.getHasTwoColors() )	
-			//	scene.calcNextBGColor( pixelY, numYPixels );
+	double ur = cam.llu + x * cam.ru,
+		   vr = cam.llv + y * cam.rv;
 
-			for(unsigned pixelX = data->xi; pixelX < data->xf; pixelX++){
+	ray_t thisRay;
+	thisRay.set_origin( cam.eye );
+	thisRay.set_dir( ur*cam.U + vr*cam.V + cam.wr*cam.W );
 
-				/*if(pixelX == 86 && pixelY == 143)
-					testPixel = true;
-				else
-					testPixel = false;
-				*/
+	// the time at which to render a surface hit by this ray
+	double time = ( randDouble() + slice ) / nSqrd;
 
-				// every pixel draws from its own stream, so the image does not
-				// depend on which thread rendered it, or in what order
-				rngSeed( seed, pixelX, pixelY );
+	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
+}
 
-				gmVector3 pixelColor;
-				bool permuteNumUsed[data->nSqrd];
+static void renderTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 
-				for( int b=0; b<(data->nSqrd); b++ )
-					permuteNumUsed[b] = false;
+	uint16_t perm[MAX_N*MAX_N];
 
+	for( unsigned py = y0; py < y1; py++ ){
+		for( unsigned px = x0; px < x1; px++ ){
+			pixelPermutation( px, py, perm );
 
-				for(int ui = 0; ui < data->n; ui++){
-					double u = ui * data->sampling_size;
-					for(int vi = 0; vi < data->n; vi++){
-						double v = vi * data->sampling_size;
-					
-						double x = (double)pixelX + u + (randDouble() * data->sampling_size),
-							   y = (double)pixelY + v + (randDouble() * data->sampling_size);
+			gmVector3 sum;
+			for( int k = 0; k < nSqrd; k++ )
+				sum += samplePixel( px, py, k, perm[k], k );
 
-						// declare the ray sent into the scene, 
-						//  nearest t, and nearest surface.
-						ray_t thisRay;
-
-						//the hit object
-						hit_t hit;
-
-						// calc more parameters to satisfy the ray equation
-						double ru = view.getVPu() / view.getNumXPixels(),
-							   rv = view.getVPv() / view.getNumYPixels(),
-							   llu = -(double)0.5 * view.getVPu() + (double)0.5 * ru,
-							   llv = -(double)0.5 * view.getVPv() + (double)0.5 * rv, 
-							   ur = llu + x * ru,
-							   vr = llv + y * rv,
-							   wr = -view.getFocalLength();
-
-						// setup the ray
-						thisRay.set_origin(view.getEye());
-						thisRay.set_dir(ur*view.getVectorU() + vr*view.getVectorV() + wr*view.getVectorW());
-						// set the refractive index to that of air
-						//thisRay.set_refr_index(1.0);
-
-						// randomly generate a time for this ray
-						int permNum = -1;
-					
-						do{
-							permNum = randInt(0, data->nSqrd);
-
-							if( !permuteNumUsed[permNum] ){
-								permuteNumUsed[permNum] = true;
-								break;
-							}
-						}while(1);
-
-						// calculate the time at which to render a surface hit
-						//  by this ray(if it hits a surface)
-						double time = (randDouble() + permNum) / (data->nSqrd);
-
-						// cast the ray to get the color at this 
-						//  (super-sampled) location
-						gmVector3 finalColor = castRay(thisRay, 
-								0, std::numeric_limits<double>::infinity(),
-								time, 0);	
-
-						// add the color to the running total
-						pixelColor[0] += finalColor[0]/data->nSqrd;
-						pixelColor[1] += finalColor[1]/data->nSqrd;
-						pixelColor[2] += finalColor[2]/data->nSqrd;
-					}
-				}
-
-				// set the color in the image array
-				finalImage[ pixelX + (pixelY*numX) ] = pixelColor;
+			finalImage[ px + (size_t)py*cam.numX ] = sum / (double)nSqrd;
 		}
-		cerr << pixelY << " ";
 	}
 }
 
-// a worker thread: render blocks until there are none left
-static void renderWorker( void ){
-	for( int block = nextBlock++; block < BLOCK_COLS*BLOCK_ROWS; block = nextBlock++ )
-		renderBlock( block );
+// Run work(tile) for every tile on numThreads threads; the calling thread reports
+// progress meanwhile.
+static void runTiles( int numThreads, int numTiles, const char* what ){
+	std::atomic<int> nextTile(0), tilesDone(0);
+
+	auto worker = [&]( void ){
+		for( int t = nextTile++; t < numTiles; t = nextTile++ ){
+			renderTile( t );
+			tilesDone++;
+		}
+	};
+
+	std::vector<std::thread> workers;
+	for( int t = 0; t < numThreads; t++ )
+		workers.emplace_back( worker );
+
+	const bool tty = isatty( 2 );
+	int lastShown = -1;
+	while( tilesDone < numTiles ){
+		int pct = 100 * tilesDone / numTiles;
+		if( tty ? pct != lastShown : ( pct / 25 != lastShown / 25 ) ){
+			cerr << ( tty ? "\r" : "" ) << what << ": " << pct << "%" << ( tty ? "  " : "\n" ) << flush;
+			lastShown = pct;
+		}
+		std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+	}
+	for( auto& w : workers )
+		w.join();
+	cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
 }
 
 /*****************************************************************************/
@@ -212,47 +204,41 @@ int main( int argc, char* argv[] )
 
 	// Read in the data
 	frame_read( cin );
-
-	const unsigned numXPixels = view.getNumXPixels(),
-	               numYPixels = view.getNumYPixels();
+	cameraInit();
 
 	if( numThreads < 1 )
 		numThreads = 1;
-	if( numThreads > BLOCK_COLS*BLOCK_ROWS )	// more threads than blocks would idle
-		numThreads = BLOCK_COLS*BLOCK_ROWS;
-
-	// the image; every thread writes only to its own pixels
-	finalImage = new gmVector3[numXPixels*numYPixels];
 
 	// set some globals
 	n = view.getSamplingSize();
 	if( n < 1 )
 		n = 1;
+	if( n > MAX_N )
+		n = MAX_N;
 	nSqrd = n*n;
 	sampling_size = 1.0/n;
 
-	cerr << "Rendering " << numXPixels << "x" << numYPixels << " with " << n*n
-		<< " samples per pixel on " << numThreads << " threads." << endl
-		<< "Progress: the rows completed so far (each row is rendered in two halves)." << endl;
+	const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
+	if( numThreads > numTiles )		// more threads than tiles would idle
+		numThreads = numTiles;
 
-	std::vector<std::thread> workers;
-	for( int t=0; t < numThreads; t++ )
-		workers.emplace_back( renderWorker );
-	for( auto& w : workers )
-		w.join();
+	finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 
-	cerr << endl;
+	cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd
+		<< " samples per pixel on " << numThreads << " threads (" << numTiles << " tiles)." << endl;
+
+	runTiles( numThreads, numTiles, "render" );
 
 	// .ppm header, then the pixels in order
-	cout << "P3" << endl;
-	cout << numXPixels << " " << numYPixels << endl;
-	cout << "255" << endl;
-	for( unsigned i=0; i < numXPixels*numYPixels; i++ ){
-		cout << (int)( 255 * finalImage[i][0] ) << " "
-			<< (int)( 255 * finalImage[i][1] ) << " "
-			<< (int)( 255 * finalImage[i][2] ) << " ";
-	}
+	std::string out;
+	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
+	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
+	for( const gmVector3& c : finalImage )
+		for( int ch = 0; ch < 3; ch++ ){
+			out += std::to_string( (int)( 255 * c[ch] ) );
+			out += ' ';
+		}
+	fwrite( out.data(), 1, out.size(), stdout );
 
-	delete [] finalImage;
 	return( 0 );
 }
