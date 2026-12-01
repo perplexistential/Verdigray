@@ -6,7 +6,7 @@
 CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -flto
 LDFLAGS  ?= -O3 -march=native -flto
-CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc
+override CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc
 LDLIBS   := -lm -pthread
 
 SRCS := $(wildcard src/*.cc) $(wildcard src/libgm/*.cc)

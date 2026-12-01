@@ -63,7 +63,6 @@ static double              thrSample = 0.06;	// samples of one pixel differ by m
 static double              thrNeighbour = 0.06;	// pixel differs from a neighbour by more than this
 static const int           BASE_SAMPLES = 4;
 static int                 baseCount = 16;		// samples in the first pass (= nSqrd when not adaptive)
-static std::vector<int>    cellOrder;			// grid cells, the spread-out base cells first
 static std::vector<gmVector3> baseMean;			// first-pass colours, read in the second pass
 static std::vector<uint8_t>   refineFlag;		// the pixel's own samples disagreed
 static std::atomic<long>   refinedPixels(0);
@@ -117,12 +116,34 @@ static void frame_read( istream& ins )
 // inside the cell), and each at its own slice of the shutter time. The slices are
 // a random permutation of 0..nSqrd-1 per pixel (Fisher-Yates), so that the samples
 // together cover the whole shutter interval.
-static void pixelPermutation( unsigned px, unsigned py, uint16_t* perm ){
+//
+// The cells are visited in a per-pixel order whose first baseCount entries (when
+// adaptive) are one random cell from each quadrant of the grid, so the early samples
+// are spread over the pixel, unbiased on average, and differ from pixel to pixel
+// (neighbours must not all miss the same thin feature). The rest follow row by row.
+// All of it comes from the pixel's own stream, so both passes see the same order.
+static void pixelPlan( unsigned px, unsigned py, uint16_t* perm, uint16_t* order ){
 	rngSeed( seed, (uint64_t)py * cam.numX + px, 0 );
 	for( int i = 0; i < nSqrd; i++ )
 		perm[i] = i;
 	for( int i = nSqrd - 1; i > 0; i-- )
 		std::swap( perm[i], perm[ randInt( 0, i + 1 ) ] );
+
+	bool used[MAX_N*MAX_N] = {};
+	int count = 0;
+	if( adaptive ){
+		for( int qy = 0; qy < 2; qy++ )
+			for( int qx = 0; qx < 2; qx++ ){
+				int x0 = qx * n / 2,  x1 = ( qx + 1 ) * n / 2,
+					y0 = qy * n / 2,  y1 = ( qy + 1 ) * n / 2;
+				int c = randInt( x0, x1 ) * n + randInt( y0, y1 );
+				used[c] = true;
+				order[count++] = c;
+			}
+	}
+	for( int c = 0; c < nSqrd; c++ )
+		if( !used[c] )
+			order[count++] = c;
 }
 
 // Sample number k of a pixel: cell `cell` of the n x n grid, shutter slice `slice`.
@@ -148,22 +169,10 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
 
-// A grid cell order whose first BASE_SAMPLES cells are spread evenly (cells at 1/4
-// and 3/4 of the grid in each direction), followed by all the others.
-static void initCellOrder( void ){
-	cellOrder.clear();
-	std::vector<bool> used( nSqrd, false );
-	if( adaptive && nSqrd > BASE_SAMPLES ){
-		int a = n / 4, b = ( 3 * n ) / 4;
-		int picks[4] = { a*n + a, a*n + b, b*n + a, b*n + b };
-		for( int c : picks )
-			if( !used[c] ){ used[c] = true; cellOrder.push_back( c ); }
-	}
-	for( int c = 0; c < nSqrd; c++ )
-		if( !used[c] )
-			cellOrder.push_back( c );
-	baseCount = ( adaptive && nSqrd > BASE_SAMPLES ) ? (int)std::min<size_t>( BASE_SAMPLES, cellOrder.size() ) : nSqrd;
-	adaptive = adaptive && baseCount < nSqrd;
+// Adaptive needs n >= 3 (for n <= 2 there are no more than BASE_SAMPLES samples to save).
+static void initBaseCount( void ){
+	adaptive = adaptive && nSqrd > BASE_SAMPLES;
+	baseCount = adaptive ? BASE_SAMPLES : nSqrd;
 }
 
 static inline double maxDiff( const gmVector3& a, const gmVector3& b ){
@@ -177,15 +186,15 @@ static void renderTile( int tile ){
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 
-	uint16_t perm[MAX_N*MAX_N];
+	uint16_t perm[MAX_N*MAX_N], order[MAX_N*MAX_N];
 
 	for( unsigned py = y0; py < y1; py++ ){
 		for( unsigned px = x0; px < x1; px++ ){
-			pixelPermutation( px, py, perm );
+			pixelPlan( px, py, perm, order );
 
 			gmVector3 sum, lo, hi;
 			for( int k = 0; k < baseCount; k++ ){
-				gmVector3 c = samplePixel( px, py, cellOrder[k], perm[k], k );
+				gmVector3 c = samplePixel( px, py, order[k], perm[k], k );
 				sum += c;
 				if( k == 0 ){ lo = c; hi = c; }
 				else for( int ch = 0; ch < 3; ch++ ){
@@ -213,7 +222,7 @@ static void refineTile( int tile ){
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 
-	uint16_t perm[MAX_N*MAX_N];
+	uint16_t perm[MAX_N*MAX_N], order[MAX_N*MAX_N];
 	long refined = 0;
 
 	for( unsigned py = y0; py < y1; py++ ){
@@ -232,10 +241,10 @@ static void refineTile( int tile ){
 
 			// the remaining samples, with the same cells and time slices they would
 			// have had in a fixed run
-			pixelPermutation( px, py, perm );
+			pixelPlan( px, py, perm, order );
 			gmVector3 sum = baseMean[i] * (double)baseCount;
 			for( int k = baseCount; k < nSqrd; k++ )
-				sum += samplePixel( px, py, cellOrder[k], perm[k], k );
+				sum += samplePixel( px, py, order[k], perm[k], k );
 			finalImage[i] = sum / (double)nSqrd;
 			refined++;
 		}
@@ -331,7 +340,7 @@ int main( int argc, char* argv[] )
 	if( numThreads > numTiles )		// more threads than tiles would idle
 		numThreads = numTiles;
 
-	initCellOrder();
+	initBaseCount();
 	finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 	if( adaptive ){
 		baseMean.assign( finalImage.size(), gmVector3() );
