@@ -29,7 +29,7 @@ class Light{
 		int getIdentity( void ){ return identity; }
 
 		void read( std::istream& ins );
-		char* end_tag( void ){ return "end_light"; }
+		const char* end_tag( void ){ return "end_light"; }
 
 	protected:
 		gmVector3 position;
@@ -50,23 +50,54 @@ class Scene{
 		// ray parser function
 		void read( std::istream& ins );
 		//friend std::ostream& operator << ( std::ostream& os, const view_t& );
-		char* begin_tag() { return "begin_scene"; }
-		char* end_tag()   { return "end_scene"; }
+		const char* begin_tag() { return "begin_scene"; }
+		const char* end_tag()   { return "end_scene"; }
 		gmVector3 getBGColor( void ){ return currentBG; }
 		//gmVector3 getBGColor1( void ){ return background1; }
 		//gmVector3 getBGColor2( void ){ return background2; }
 		void calcNextBGColor( int y, int numYPixels );
 		bool getHasTwoColors( void ){ return hasTwoBGColors; }
 
-		//
-		material* checkIntersections(ray_t& ray, double t0, double t1, 
+		// checks each object for a collision with 'ray' and returns
+		//  the nearest one.
+		surface_t* checkIntersections(ray_t& ray, double t0, double t1, 
 				hit_t& hit, double time, bool checkOne=false);
 
-		//
-		gmVector3 calcPointColor(material* surfaceMat, ray_t& ray, 
+		// CalcColAtPoint functions ////////////////
+		bool calcEdge(surface_t* surface, ray_t& ray, hit_t& hit);
+		
+		// copperplate engraving simulation - hatching lines
+		gmVector3 calcHatching(surface_t* surface, ray_t& ray, hit_t& hit, 
+				gmVector3 finalColor);
+
+		// texture mapping
+		gmVector3 calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit);
+
+		// Phong
+		gmVector3 calcPhongColor(material* surfaceMat, ray_t& ray,
+				hit_t& hit, gmVector3 matColor, double time, 
+				gmVector3 eye);
+
+		gmVector3 calcReflectColor(material* surfaceMat, ray_t& ray,
+				hit_t& hit, int recDepth, int numRaysToCast, double time);
+
+		gmVector3 calcRefractColor(material* surfaceMat, ray_t& ray,
+				hit_t& hit, gmVector3 currentCol, int recDepth,
+				int numRaysToCast, double time);
+		////////////////////////////////////////////////////////////////////
+
+		// Calculates the overall color at a point.
+		// This includes the above functions beginning with "calc"
+		gmVector3 calcPointColor(surface_t* surface, ray_t& ray, 
 				hit_t& hit, gmVector3 eye, int recDepth, double time);
 
-		//
+		// bends a ray's direction according to the refractive
+		//  index
+		bool refractRay(gmVector3 d, gmVector3 n, 
+				double prevIndex, double nextIndex, 
+				ray_t& t, double dDOTn);
+
+		// returns the list of surfaces/lights in the scene
 		surfaceList* getSurfaceList() { return &surfacesInScene; }
 		lightList* getLightList() { return &lightsInScene; }
 

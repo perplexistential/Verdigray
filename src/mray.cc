@@ -13,14 +13,9 @@
 #include <math.h>
 #include <gm.h>
 
-// uh oh.... you know what dis means...
-//
-#include <pthread.h>			// for pthread_create, pthread_t, etc...
-#include <fcntl.h>   	 	// for open
-#include <errno.h>
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 using namespace std;
 
@@ -36,18 +31,25 @@ bool testPixel = false;
 #define FRAME_TAG1 "begin_frame"
 #define FRAME_TAG2 "end_frame"
 
-static view_t view;       // Hold the view
-static Scene scene;
-static gmVector3* finalImage;
+view_t view;       // Hold the view
+Scene scene;
 
-// a structure to define the thread arguments
+// The image is split into BLOCK_COLS x BLOCK_ROWS blocks. Worker threads take the
+// next unrendered block from an atomic counter until none are left; each thread
+// writes only to its own pixels of finalImage, so no lock is needed.
+static const int BLOCK_COLS = 2;
+static const int BLOCK_ROWS = 10;
+
+static gmVector3*          finalImage;
+static std::atomic<int>    nextBlock(0);
+static int                 n = 4;
+static int                 nSqrd = 16;
+static double              sampling_size = 0.25;
+
+// the block of pixels a thread renders
 class thread_data{
 	public:
-		unsigned xi;
-		unsigned yi;
-		unsigned xf;
-		unsigned yf;
-		
+		unsigned xi, yi, xf, yf;
 		int n;
 		int nSqrd;
 		double sampling_size;
@@ -77,294 +79,164 @@ static void frame_read( istream& ins )
 	}
 }
 
-// thread pointer function
-void *renderScene(void* threadArg){
+// Render the pixels of block number `block` into finalImage.
+static void renderBlock( int block ){
 
-	thread_data *data = (thread_data *) threadArg;
-	
+	const int numX = view.getNumXPixels(), numY = view.getNumYPixels();
+	const int col = block % BLOCK_COLS, row = block / BLOCK_COLS;
+	const int xIncr = numX / BLOCK_COLS, yIncr = numY / BLOCK_ROWS;
+
+	// the last column/row also takes the remainder of the division
+	thread_data d;
+	d.xi = col*xIncr;   d.xf = (col == BLOCK_COLS-1) ? numX : (col+1)*xIncr;
+	d.yi = row*yIncr;   d.yf = (row == BLOCK_ROWS-1) ? numY : (row+1)*yIncr;
+	d.n = n;   d.nSqrd = nSqrd;   d.sampling_size = sampling_size;
+	thread_data* data = &d;
+
 	/* Loop over the pixels */
-	for(unsigned pixelY = data->yi; pixelY < data->yf; pixelY++){
+		for(unsigned pixelY = data->yi; pixelY < data->yf; pixelY++){
 
-		// if two backgrounds were specified, 
-		//  calculate the new BG color at this row
-		//if( scene.getHasTwoColors() )	
-		//	scene.calcNextBGColor( pixelY, numYPixels );
+			// if two backgrounds were specified, 
+			//  calculate the new BG color at this row
+			//if( scene.getHasTwoColors() )	
+			//	scene.calcNextBGColor( pixelY, numYPixels );
 
-		cerr << pixelY << "  ";
+			for(unsigned pixelX = data->xi; pixelX < data->xf; pixelX++){
 
-		for(unsigned pixelX = data->xi; pixelX < data->xf; pixelX++){
+				/*if(pixelX == 86 && pixelY == 143)
+					testPixel = true;
+				else
+					testPixel = false;
+				*/
 
-			//if(x == 47 && y == 73)
-			//	testPixel = true;
-			//else
-			//	testPixel = false;
+				gmVector3 pixelColor;
+				bool permuteNumUsed[data->nSqrd];
 
-			gmVector3 pixelColor;
-			bool permuteNumUsed[data->nSqrd];
-
-			for( int b=0; b<(data->nSqrd); b++ )
-				permuteNumUsed[b] = false;
+				for( int b=0; b<(data->nSqrd); b++ )
+					permuteNumUsed[b] = false;
 
 
-			for(double u = 0; u < 1; u += data->sampling_size ){
-				for(double v = 0; v < 1; v += data->sampling_size ){
+				for(int ui = 0; ui < data->n; ui++){
+					double u = ui * data->sampling_size;
+					for(int vi = 0; vi < data->n; vi++){
+						double v = vi * data->sampling_size;
 					
-					double x = (double)pixelX + u + (randDouble() * data->sampling_size),
-						   y = (double)pixelY + v + (randDouble() * data->sampling_size);
+						double x = (double)pixelX + u + (randDouble() * data->sampling_size),
+							   y = (double)pixelY + v + (randDouble() * data->sampling_size);
 
-					// declare the ray sent into the scene, 
-					//  nearest t, and nearest surface.
-					ray_t thisRay;
+						// declare the ray sent into the scene, 
+						//  nearest t, and nearest surface.
+						ray_t thisRay;
 
-					//the hit object
-					hit_t hit;
+						//the hit object
+						hit_t hit;
 
-					// calc more parameters to satisfy the ray equation
-					double ru = view.getVPu() / view.getNumXPixels(),
-						   rv = view.getVPv() / view.getNumYPixels(),
-						   llu = -(double)0.5 * view.getVPu() + (double)0.5 * ru,
-						   llv = -(double)0.5 * view.getVPv() + (double)0.5 * rv, 
-						   ur = llu + x * ru,
-						   vr = llv + y * rv,
-						   wr = -view.getFocalLength();
+						// calc more parameters to satisfy the ray equation
+						double ru = view.getVPu() / view.getNumXPixels(),
+							   rv = view.getVPv() / view.getNumYPixels(),
+							   llu = -(double)0.5 * view.getVPu() + (double)0.5 * ru,
+							   llv = -(double)0.5 * view.getVPv() + (double)0.5 * rv, 
+							   ur = llu + x * ru,
+							   vr = llv + y * rv,
+							   wr = -view.getFocalLength();
 
-					double t0 = 0, 	// always 0 (or so it seems)
-						   t1 = std::numeric_limits<double>::infinity();  // the farthest point away
+						// setup the ray
+						thisRay.set_origin(view.getEye());
+						thisRay.set_dir(ur*view.getVectorU() + vr*view.getVectorV() + wr*view.getVectorW());
+						// set the refractive index to that of air
+						//thisRay.set_refr_index(1.0);
 
-					gmVector3 finalColor;
-
-					// setup the ray
-					thisRay.set_origin(view.getEye());
-					thisRay.set_dir(ur*view.getVectorU() + vr*view.getVectorV() + wr*view.getVectorW());
-
-					// the closest surface mat
-					material* hitSurfaceMat = NULL;
-
-					// randomly generate a time for this ray
-					int permNum=-1;
+						// randomly generate a time for this ray
+						int permNum = -1;
 					
-					do{
-						permNum = randInt(0, data->nSqrd);
+						do{
+							permNum = randInt(0, data->nSqrd);
 
-						if( !permuteNumUsed[permNum] ){
-							permuteNumUsed[permNum] = true;
-							break;
-						}
-					}while(1);
+							if( !permuteNumUsed[permNum] ){
+								permuteNumUsed[permNum] = true;
+								break;
+							}
+						}while(1);
 
-					double time = (randDouble() + permNum) / (data->nSqrd);
-					/* loop over the object list of the scene */
-					hitSurfaceMat = scene.checkIntersections(thisRay, t0, t1, hit, time);
+						// calculate the time at which to render a surface hit
+						//  by this ray(if it hits a surface)
+						double time = (randDouble() + permNum) / (data->nSqrd);
 
-					// if we didn't hit anything
-					if( hitSurfaceMat == NULL ){
-						finalColor = scene.getBGColor();
+						// cast the ray to get the color at this 
+						//  (super-sampled) location
+						gmVector3 finalColor = castRay(thisRay, 
+								0, std::numeric_limits<double>::infinity(),
+								time, 0);	
+
+						// add the color to the running total
+						pixelColor[0] += finalColor[0]/data->nSqrd;
+						pixelColor[1] += finalColor[1]/data->nSqrd;
+						pixelColor[2] += finalColor[2]/data->nSqrd;
 					}
-					// let the fun begin!
-					else{
-						gmVector3 tempCol,	// this is what returns from the reflection recursion
-								  dirNorm = thisRay.get_dir_norm(),
-								  r = dirNorm - 2 * ( dot(dirNorm, hit.getNormal()) ) * hit.getNormal();
-						
-						// the ray to be cast for reflection/refraction
-						ray_t reflRay;
-						reflRay.set_origin( thisRay.get_p() );
-						reflRay.set_dir( r );
-
-						//
-						finalColor = scene.calcPointColor(hitSurfaceMat, thisRay, hit, 
-								view.getEye(), 0, time);
-						
-						// clamp'em
-						finalColor.clamp(0.0, 1.0);
-					}
-
-					// add the color to the running total
-					pixelColor[0] += finalColor[0]/data->nSqrd;
-					pixelColor[1] += finalColor[1]/data->nSqrd;
-					pixelColor[2] += finalColor[2]/data->nSqrd;
 				}
-			}
 
-			// set the color in the image array
-			finalImage[ pixelX + (pixelY*view.getNumXPixels()) ] = pixelColor;
+				// set the color in the image array
+				finalImage[ pixelX + (pixelY*numX) ] = pixelColor;
 		}
+		cerr << pixelY << " ";
 	}
+}
 
-	return (void *)1;
+// a worker thread: render blocks until there are none left
+static void renderWorker( void ){
+	for( int block = nextBlock++; block < BLOCK_COLS*BLOCK_ROWS; block = nextBlock++ )
+		renderBlock( block );
 }
 
 /*****************************************************************************/
+// usage:  mray [threads] < scene.ray > image.ppm
 int main( int argc, char* argv[] )
 {
 	// Read in the data
-    frame_read( cin );
+	frame_read( cin );
 
-	// .ppm header info
-	cout << "P3" << endl;
-	cout << view.getNumXPixels() << " " 
-		<< view.getNumYPixels() << endl;
-	cout << "255" << endl;
+	const unsigned numXPixels = view.getNumXPixels(),
+	               numYPixels = view.getNumYPixels();
 
-	unsigned numYPixels = view.getNumYPixels(),
-			 numXPixels = view.getNumXPixels();
+	// number of render threads: first argument, else one per hardware thread
+	int numThreads = argc > 1 ? atoi( argv[1] ) : (int)std::thread::hardware_concurrency();
+	if( numThreads < 1 )
+		numThreads = 1;
+	if( numThreads > BLOCK_COLS*BLOCK_ROWS )	// more threads than blocks would idle
+		numThreads = BLOCK_COLS*BLOCK_ROWS;
 
-	// This, an array representing the final image.
-	//	The threads will not output their colors, directly.  Instead,
-	//	they will save their pixels' colors in the 2d array passed
-	//	to them.  This is MutEx safe as they will never access the
-	//	same memory.
+	// the image; every thread writes only to its own pixels
 	finalImage = new gmVector3[numXPixels*numYPixels];
 
-	int n = view.getSamplingSize();
-	int nSqrd = n*n;
-	double sampling_size = 1.0/n;
+	// set some globals
+	n = view.getSamplingSize();
+	if( n < 1 )
+		n = 1;
+	nSqrd = n*n;
+	sampling_size = 1.0/n;
 
-	// the initial number of threads is 1
-	int numThreads = 4;			//no multi-threading
-	double numThreadsSqrt = 2.0;
-	//double ARx, ARy;
-	   
-	// get the user's thread count. spec.
-/*	if( argc > 2 ){
+	cerr << "Rendering " << numXPixels << "x" << numYPixels << " with " << n*n
+		<< " samples per pixel on " << numThreads << " threads." << endl
+		<< "Progress: the rows completed so far (each row is rendered in two halves)." << endl;
 
-		// store the user's thread spec
-/		numThreads = (int)argv[1];	//should be 1 or 4
+	std::vector<std::thread> workers;
+	for( int t=0; t < numThreads; t++ )
+		workers.emplace_back( renderWorker );
+	for( auto& w : workers )
+		w.join();
 
-		// if numThreads is 4
-		if( numThreads == 4 ){
-			numThreadsSqrt = 2.0;
-		}
-		// if numThreads is not 1 or 4
-		else if( numThreads != 1){
-			numThreads = 4;
-			numThreadsSqrt = 2.0;
-		}
-		// else numThreads is 1 (no multi-threading)
+	cerr << endl;
 
-		
-		//
-		// I betta validate that damn shit!
-		//////
-
-		/////
-		// PHASE i
-		////////////
-		// Check that it's squareable
-		///////////////
-
-		// An integer square root will tell us that the thread 
-		//  count spec is valid.
-		numThreadsSqrt = sqrt(numThreads);
-
-		// if the truncated sqrt of thread count over the untrunc-ed sqrt is not 1, 
-		//  the square root is NOT VALID
-		if( ((int)numThreadsSqrt)/numThreadsSqrt != 1.0 ){
-			cerr << "Error:  " << numThreads << " is invalid: not squareable." << endl
-				<< "Defaulting to 1 thread." << endl;
-
-			numThreads = 1;
-			numThreadsSqrt = 1.0;
-			//break;
-		}
-
-		/////
-		// PHASE ii
-		////////////
-		// Check the aspect ratio
-		///////////////
-
-		ARx = (numXPixels/numThreadsSqrt);
-		ARy = (numYPixels/numThreadsSqrt);
-
-		// now ensure that the aspect ratio can be split evenly in this way
-		//  Here, if ARx and ARy are not ints, we have to default to 1 thread.
-		if( ((int)ARx / ARx) != 1.0 || ((int)ARy / ARy) != 1.0 )
-		{
-			cerr << "Error:  The image size: " << numXPixels << "x" << numYPixels
-				<< ", is not divisible into " << numThreads << " threads." << endl
-				<< "Deafualting to 1 thread." << endl;
-
-			numThreads = 1;
-			numThreadsSqrt = 1.0;
-			//break;
-		}
-		
-	}*/
-
-	cerr << "Number of threads to run: " << numThreads << " ." << endl;
-
-	// calculate the increment
-	int pixelX = 0,
-		pixelY = 0;
-	int xIncr = (int)(numXPixels/numThreadsSqrt);
-	int yIncr = (int)(numYPixels/numThreadsSqrt);
-	pthread_t renderCore[numThreads];
-	thread_data* threadArgs = NULL;
-
-	// spawn the threads.
-	for( int tc=0; tc < numThreads; tc++){
-
-		threadArgs = new thread_data();
-
-		// initialize the thread data
-		threadArgs->xi = pixelX;
-		threadArgs->xf = pixelX + xIncr;
-
-		threadArgs->yi = pixelY;
-		threadArgs->yf = pixelY + yIncr;
-
-		threadArgs->n = n;
-		threadArgs->nSqrd = nSqrd;
-		threadArgs->sampling_size = sampling_size;
-
-		// fork a thread
-		int iCreateReturn = pthread_create(&renderCore[tc], NULL, renderScene, (void*)threadArgs);
-
-		//error check the return.
-		if(iCreateReturn == EAGAIN){
-			cout << "The system lacks the resources to create another thread" << endl;
-			exit(-1);
-		}
-
-		// increment the pixelX and pixelY markers
-		if( tc%2 == 0 ){
-			pixelX += xIncr;
-			//pixelY = 0;
-		}
-		else{
-			pixelX = 0;
-			pixelY += yIncr;
-		}
+	// .ppm header, then the pixels in order
+	cout << "P3" << endl;
+	cout << numXPixels << " " << numYPixels << endl;
+	cout << "255" << endl;
+	for( unsigned i=0; i < numXPixels*numYPixels; i++ ){
+		cout << (int)( 255 * finalImage[i][0] ) << " "
+			<< (int)( 255 * finalImage[i][1] ) << " "
+			<< (int)( 255 * finalImage[i][2] ) << " ";
 	}
 
-	// join the threads
-	for( int p=0; p < numThreads; p++ )
-		pthread_join( renderCore[p], NULL );
-
-	// output the color
-	for( unsigned finalY=0; finalY < numYPixels; finalY++ ){
-		for( unsigned finalX=0; finalX < numXPixels; finalX++){
-
-			// get "this pixel" color
-			gmVector3 pixelColor = finalImage[finalX + (finalY*numXPixels)];
-			// output the final color at this point
-			cout << (int)( 255 * pixelColor[0] )
-				<< " "
-				<< (int)( 255 * pixelColor[1] ) 
-				<< " "
-				<< (int)( 255 * pixelColor[2] ) 
-				<< " ";
-		}
-	}
-
-	// destroy the stored image data
 	delete [] finalImage;
-
 	return( 0 );
 }
-
-void testThread( int id ){
-	cerr << id << " ran." << endl;
-}
-

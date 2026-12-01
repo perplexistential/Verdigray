@@ -24,8 +24,8 @@ class lamina{
 			   _c,		// weight factor
 			   _d;		// weight factor
 
-		char* begin_tag() { return "begin_lamina"; }
-		char* end_tag() { return "end_lamina"; }
+		const char* begin_tag() { return "begin_lamina"; }
+		const char* end_tag() { return "end_lamina"; }
 
 		bool read( std::istream& ins );
 };
@@ -35,8 +35,8 @@ typedef vector <lamina*> LaminaVec;
 class hatch_set{
 	public:
 
-		char* begin_tag() { return "begin_hatch"; }
-		char* end_tag() { return "end_hatch"; }
+		const char* begin_tag() { return "begin_hatch"; }
+		const char* end_tag() { return "end_hatch"; }
 
 		// .ray script parsing function
 		bool read( std::istream& ins );

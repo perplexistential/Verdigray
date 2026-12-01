@@ -21,13 +21,13 @@ surface_t::~surface_t( void )
     //cout << "surface_t::destructor" << endl;
 }
 /*****************************************************************************/
-char* surface_t::begin_tag( void )
+const char* surface_t::begin_tag( void )
 {
     //cout << "surface_t::begin_tag" << endl;
     return NULL;
 }
 /*****************************************************************************/
-char* surface_t::end_tag( void )
+const char* surface_t::end_tag( void )
 {
     //cout << "surface_t::end_tag" << endl;
     return NULL;
@@ -38,10 +38,10 @@ void surface_t::read( std::istream& ins )
     //cout << "surface_t::read" << endl;
 }
 /*****************************************************************************/
-bool surface_t::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time )
+surface_t* surface_t::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time )
 {
     //cout << "surface_t::intersect" << endl;
-    return false;
+    return NULL;
 }
 /*****************************************************************************/
 void surface_t::print( ostream& os )
