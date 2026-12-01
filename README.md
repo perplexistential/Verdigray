@@ -1,0 +1,50 @@
+# MoRayTracer
+
+A small C++ ray tracer written in 2007 for an Advanced Computer Graphics course, built on J. Edward Swan II's course framework and the `libgm` graphics-math library. It started as spheres and polygons and ended as a non-photorealistic renderer that draws ray-traced **copperplate engravings**.
+
+![copperplate engraving of the desert scene](docs/gallery/images/cp_desert_2.png)
+
+## Build and render
+
+Needs `g++` (C++17) and `make`. ImageMagick (`magick`) is used to convert the output to PNG.
+
+```sh
+make                              # builds ./mray
+./render.sh scenes/ass4_refract.ray   # writes out/ass4_refract.png
+```
+
+`./render.sh scene.ray [out.png] [threads]`. Or by hand, from inside `scenes/` (the textures are found relative to the current directory):
+
+```sh
+cd scenes && ../mray [threads] < desert_1.ray > desert_1.ppm   # P3 .ppm, bottom row first
+```
+
+`./mray` reads one scene on stdin and writes a `.ppm` to stdout, with progress on stderr. The optional argument is the thread count (default: one per hardware thread).
+
+## Features
+
+- Spheres and polygons, Phong shading, point and directional lights, shadows
+- Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
+- Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block)
+- Motion blur: per-ray time and `time_xform` object motion
+- Texture-mapped spheres (`.ppm` textures)
+- Tone shading and silhouette edges
+- Ray-traced **copperplate engraving** hatching (`begin_hatch` / `begin_lamina` blocks)
+- Multi-threaded rendering (the image is split into 20 blocks handed out to worker threads)
+
+The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples. Copperplate parameters: `hf`/`hb` set the line thickness, and each lamina has `a` (spacing), `e` (plane coefficients), `c` and `d` (weights).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/` | the ray tracer; `src/libgm/` is the vector/matrix library |
+| `scenes/` | `.ray` scene files and the `.ppm` textures they use |
+| `docs/gallery/` | **[the gallery](docs/gallery/README.md)**: every render from the project, by topic |
+| `docs/final-paper-ray_traced_copperplate_engravings.pdf` | the final paper |
+| `docs/presentation/` | the final presentation and multi-threading timings |
+| `docs/references/`, `docs/notes/` | Leister's copper-plates paper, the refraction algorithm, the 20-hour render log |
+
+## History
+
+Branch `imported` is the repository exactly as it was first uploaded (code, archives and ~150 images in one tree). `main` is the cleaned version. Nothing was dropped: the archives and older code were unpacked, compared, and the newest version of each feature carried into `main`.

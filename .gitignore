@@ -1,20 +1,17 @@
-# Object files
+# build output
+build/
+/mray
 *.o
-
-# Libraries
-*.lib
 *.a
+*.d
 
-# Shared objects (inc. Windows DLLs)
-*.dll
-*.so
-*.so.*
-*.dylib
+# renders
+*.ppm
+!scenes/*.ppm
+/out/
 
-# Executables
-*.exe
-*.out
-*.app
-
-# 
+# editor / OS junk
 *~
+*.swp
+Thumbs.db
+.DS_Store

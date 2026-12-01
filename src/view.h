@@ -29,8 +29,8 @@ public:
   //  ensures: A representation of the view is printed to os.
 
   // Tags that delimit a view block
-  char* begin_tag() { return "begin_view"; }
-  char* end_tag()   { return "end_view"; }
+  const char* begin_tag() { return "begin_view"; }
+  const char* end_tag()   { return "end_view"; }
 
   // some added accessors
   unsigned getNumYPixels( void ){ return num_y_pixels; }

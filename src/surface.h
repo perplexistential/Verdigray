@@ -28,11 +28,11 @@ public:
   virtual ~surface_t();     // Destructor
 
   // What is the name of this surface?
-  virtual char* name() { return "surface"; }
+  virtual const char* name() { return "surface"; }
 
   // Tags that delimit surface block
-  virtual char* begin_tag();
-  virtual char* end_tag();
+  virtual const char* begin_tag();
+  virtual const char* end_tag();
 
   virtual void read( std::istream& ins );
   // requires: ins contains the commands that define the surface primitive in
@@ -43,7 +43,7 @@ public:
   //           multiple copies of the same command, the values given by the last
   //           command instance take effect.
 
-  virtual bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time);
+  virtual surface_t* intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time);
   // requires: length( ray.dir ) != 0, t0 > 0, t1 > 0, t1 > t0
   //  ensures: IFF ray strikes this surface, THEN 
   //           this->hit( ray, t0, t1, hit ) == true, AND
