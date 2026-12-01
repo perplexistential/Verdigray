@@ -54,6 +54,19 @@ static int                 nSqrd = 16;
 static double              sampling_size = 0.25;
 static uint64_t            seed = 1;		// --seed: same seed, same image, any thread count
 
+// Adaptive supersampling (see renderTile). The scene's n x n is the cap: every
+// pixel first takes BASE_SAMPLES samples spread over its cell grid, and only goes
+// on to the full n x n where those samples, or the neighbouring pixels, disagree.
+static bool                adaptive = true;		// --sampling fixed turns it off
+static double              thrSample = 0.06;	// samples of one pixel differ by more than this
+static double              thrNeighbour = 0.06;	// pixel differs from a neighbour by more than this
+static const int           BASE_SAMPLES = 4;
+static int                 baseCount = 16;		// samples in the first pass (= nSqrd when not adaptive)
+static std::vector<int>    cellOrder;			// grid cells, the spread-out base cells first
+static std::vector<gmVector3> baseMean;			// first-pass colours, read in the second pass
+static std::vector<uint8_t>   refineFlag;		// the pixel's own samples disagreed
+static std::atomic<long>   refinedPixels(0);
+
 // the camera, worked out once instead of for every sample
 struct Camera {
 	unsigned  numX, numY;
@@ -134,6 +147,30 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
 
+// A grid cell order whose first BASE_SAMPLES cells are spread evenly (cells at 1/4
+// and 3/4 of the grid in each direction), followed by all the others.
+static void initCellOrder( void ){
+	cellOrder.clear();
+	std::vector<bool> used( nSqrd, false );
+	if( adaptive && nSqrd > BASE_SAMPLES ){
+		int a = n / 4, b = ( 3 * n ) / 4;
+		int picks[4] = { a*n + a, a*n + b, b*n + a, b*n + b };
+		for( int c : picks )
+			if( !used[c] ){ used[c] = true; cellOrder.push_back( c ); }
+	}
+	for( int c = 0; c < nSqrd; c++ )
+		if( !used[c] )
+			cellOrder.push_back( c );
+	baseCount = ( adaptive && nSqrd > BASE_SAMPLES ) ? (int)std::min<size_t>( BASE_SAMPLES, cellOrder.size() ) : nSqrd;
+	adaptive = adaptive && baseCount < nSqrd;
+}
+
+static inline double maxDiff( const gmVector3& a, const gmVector3& b ){
+	return std::max( { fabs( a[0]-b[0] ), fabs( a[1]-b[1] ), fabs( a[2]-b[2] ) } );
+}
+
+// Pass 1: every pixel takes baseCount samples. When adaptive, this is a few spread
+// samples; the pixel is flagged if they disagree. Otherwise it is all nSqrd, done.
 static void renderTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
@@ -145,23 +182,74 @@ static void renderTile( int tile ){
 		for( unsigned px = x0; px < x1; px++ ){
 			pixelPermutation( px, py, perm );
 
-			gmVector3 sum;
-			for( int k = 0; k < nSqrd; k++ )
-				sum += samplePixel( px, py, k, perm[k], k );
+			gmVector3 sum, lo, hi;
+			for( int k = 0; k < baseCount; k++ ){
+				gmVector3 c = samplePixel( px, py, cellOrder[k], perm[k], k );
+				sum += c;
+				if( k == 0 ){ lo = c; hi = c; }
+				else for( int ch = 0; ch < 3; ch++ ){
+					lo[ch] = std::min( lo[ch], c[ch] );
+					hi[ch] = std::max( hi[ch], c[ch] );
+				}
+			}
 
-			finalImage[ px + (size_t)py*cam.numX ] = sum / (double)nSqrd;
+			const size_t i = px + (size_t)py*cam.numX;
+			finalImage[i] = sum / (double)baseCount;
+			if( adaptive ){
+				baseMean[i] = finalImage[i];
+				refineFlag[i] = maxDiff( lo, hi ) > thrSample;
+			}
 		}
 	}
 }
 
+// Pass 2 (adaptive only): a pixel is refined to the full n x n samples if its own
+// samples disagreed, or its mean differs from a neighbour's. The neighbour test is
+// what catches an edge that all of a pixel's few samples happened to miss. It reads
+// only baseMean, which this pass never writes, so tiles do not interact.
+static void refineTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+
+	uint16_t perm[MAX_N*MAX_N];
+	long refined = 0;
+
+	for( unsigned py = y0; py < y1; py++ ){
+		for( unsigned px = x0; px < x1; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+
+			bool refine = refineFlag[i];
+			if( !refine ){
+				if( px > 0 )            refine = maxDiff( baseMean[i], baseMean[i-1] ) > thrNeighbour;
+				if( !refine && px+1 < cam.numX ) refine = maxDiff( baseMean[i], baseMean[i+1] ) > thrNeighbour;
+				if( !refine && py > 0 )	refine = maxDiff( baseMean[i], baseMean[i-cam.numX] ) > thrNeighbour;
+				if( !refine && py+1 < cam.numY ) refine = maxDiff( baseMean[i], baseMean[i+cam.numX] ) > thrNeighbour;
+			}
+			if( !refine )
+				continue;
+
+			// the remaining samples, with the same cells and time slices they would
+			// have had in a fixed run
+			pixelPermutation( px, py, perm );
+			gmVector3 sum = baseMean[i] * (double)baseCount;
+			for( int k = baseCount; k < nSqrd; k++ )
+				sum += samplePixel( px, py, cellOrder[k], perm[k], k );
+			finalImage[i] = sum / (double)nSqrd;
+			refined++;
+		}
+	}
+	refinedPixels += refined;
+}
+
 // Run work(tile) for every tile on numThreads threads; the calling thread reports
 // progress meanwhile.
-static void runTiles( int numThreads, int numTiles, const char* what ){
+static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) ){
 	std::atomic<int> nextTile(0), tilesDone(0);
 
 	auto worker = [&]( void ){
 		for( int t = nextTile++; t < numTiles; t = nextTile++ ){
-			renderTile( t );
+			work( t );
 			tilesDone++;
 		}
 	};
@@ -186,7 +274,13 @@ static void runTiles( int numThreads, int numTiles, const char* what ){
 }
 
 /*****************************************************************************/
-// usage:  mray [--threads N] [--seed S] < scene.ray > image.ppm
+// usage:  mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]
+//              < scene.ray > image.ppm
+//   --threads N    worker threads (default: one per hardware thread)
+//   --seed S       random seed; the same seed gives the same image for any N
+//   --sampling     adaptive (default): n x n samples only where the image needs them;
+//                  fixed: n x n samples in every pixel, as the original did
+//   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -195,9 +289,17 @@ int main( int argc, char* argv[] )
 		string a = argv[i];
 		if( a == "--threads" && i+1 < argc )	numThreads = atoi( argv[++i] );
 		else if( a == "--seed" && i+1 < argc )	seed = strtoull( argv[++i], NULL, 10 );
+		else if( a == "--sampling" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "fixed" )			adaptive = false;
+			else if( m == "adaptive" )	adaptive = true;
+			else { cerr << "--sampling: fixed or adaptive" << endl; return 1; }
+		}
+		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
-			cerr << "usage: mray [--threads N] [--seed S] < scene.ray > image.ppm" << endl;
+			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
+				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
 	}
@@ -222,12 +324,25 @@ int main( int argc, char* argv[] )
 	if( numThreads > numTiles )		// more threads than tiles would idle
 		numThreads = numTiles;
 
+	initCellOrder();
 	finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
+	if( adaptive ){
+		baseMean.assign( finalImage.size(), gmVector3() );
+		refineFlag.assign( finalImage.size(), 0 );
+	}
 
-	cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd
-		<< " samples per pixel on " << numThreads << " threads (" << numTiles << " tiles)." << endl;
+	cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << nSqrd
+		<< " samples per pixel (" << ( adaptive ? "adaptive" : "fixed" ) << ") on "
+		<< numThreads << " threads (" << numTiles << " tiles)." << endl;
 
-	runTiles( numThreads, numTiles, "render" );
+	runTiles( numThreads, numTiles, adaptive ? "pass 1" : "render", renderTile );
+	if( adaptive ){
+		runTiles( numThreads, numTiles, "pass 2", refineTile );
+		size_t total = finalImage.size();
+		double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
+		cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
+			<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
+	}
 
 	// .ppm header, then the pixels in order
 	std::string out;
