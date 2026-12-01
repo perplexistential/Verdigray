@@ -58,10 +58,13 @@ gmVector4 ThreeToFour(gmVector3* vec3){
 	return vec4;
 }
 
+thread_local RngState tlsRng = { { 0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL,
+                                    0x94d049bb133111ebULL, 0x2545f4914f6cdd1dULL } };
+
 //generates a psuedo-random double between 0.0 and 0.999...
 double randDouble()
 {
-    return rand()/(double(RAND_MAX)+1);
+    return ( rngNext() >> 11 ) * ( 1.0 / 9007199254740992.0 );	// 53 bits
 }
 
 //generates a psuedo-random double between min and max
@@ -75,15 +78,13 @@ double randDouble(double min, double max)
     }
 }
 
+// a random int in [min, max)
 int randInt(int min, int max)
 {
 	if(min>max){
-		return max + ( rand() % (min-max) );
+		return max + (int)( rngNext() % (uint64_t)(min-max) );
 	}
 	else{
-		return min + ( rand() % (max-min) );
+		return min + (int)( rngNext() % (uint64_t)(max-min) );
 	}
 }
-
-
-

@@ -8,6 +8,7 @@
 #define FUNCTIONS_H
 
 #include <cstdlib>
+#include "rng.h"
 #include <gm.h>
 #include "view.h"
 #include "scene.h"

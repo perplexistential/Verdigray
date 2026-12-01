@@ -45,6 +45,7 @@ static std::atomic<int>    nextBlock(0);
 static int                 n = 4;
 static int                 nSqrd = 16;
 static double              sampling_size = 0.25;
+static uint64_t            seed = 1;		// --seed: same seed, same image, any thread count
 
 // the block of pixels a thread renders
 class thread_data{
@@ -108,6 +109,10 @@ static void renderBlock( int block ){
 				else
 					testPixel = false;
 				*/
+
+				// every pixel draws from its own stream, so the image does not
+				// depend on which thread rendered it, or in what order
+				rngSeed( seed, pixelX, pixelY );
 
 				gmVector3 pixelColor;
 				bool permuteNumUsed[data->nSqrd];
@@ -189,17 +194,28 @@ static void renderWorker( void ){
 }
 
 /*****************************************************************************/
-// usage:  mray [threads] < scene.ray > image.ppm
+// usage:  mray [--threads N] [--seed S] < scene.ray > image.ppm
+//         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
+	int numThreads = (int)std::thread::hardware_concurrency();
+	for( int i = 1; i < argc; i++ ){
+		string a = argv[i];
+		if( a == "--threads" && i+1 < argc )	numThreads = atoi( argv[++i] );
+		else if( a == "--seed" && i+1 < argc )	seed = strtoull( argv[++i], NULL, 10 );
+		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
+		else {
+			cerr << "usage: mray [--threads N] [--seed S] < scene.ray > image.ppm" << endl;
+			return 1;
+		}
+	}
+
 	// Read in the data
 	frame_read( cin );
 
 	const unsigned numXPixels = view.getNumXPixels(),
 	               numYPixels = view.getNumYPixels();
 
-	// number of render threads: first argument, else one per hardware thread
-	int numThreads = argc > 1 ? atoi( argv[1] ) : (int)std::thread::hardware_concurrency();
 	if( numThreads < 1 )
 		numThreads = 1;
 	if( numThreads > BLOCK_COLS*BLOCK_ROWS )	// more threads than blocks would idle
