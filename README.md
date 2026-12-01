@@ -19,18 +19,27 @@ make                              # builds ./mray
 cd scenes && ../mray [threads] < desert_1.ray > desert_1.ppm   # P3 .ppm, bottom row first
 ```
 
-`./mray` reads one scene on stdin and writes a `.ppm` to stdout, with progress on stderr. The optional argument is the thread count (default: one per hardware thread).
+`./mray` reads one scene on stdin and writes a `.ppm` to stdout, with progress on stderr.
+
+| Flag | |
+|---|---|
+| `--threads N` | worker threads (default: one per hardware thread) |
+| `--seed S` | random seed. The same seed gives the same image for any thread count |
+| `--sampling fixed` | take the scene's full `n` x `n` samples in every pixel, as the original did. The default is `adaptive` |
+| `--threshold T` | adaptive: colour difference (0 to 1, default 0.06) that triggers full sampling |
+
+The default build is `-O3 -march=native -flto`, tuned to the machine it is built on. For a portable binary: `make CXXFLAGS=-O2 LDFLAGS=`.
 
 ## Features
 
 - Spheres and polygons, Phong shading, point and directional lights, shadows
 - Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
-- Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block)
+- Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
 - Motion blur: per-ray time and `time_xform` object motion
 - Texture-mapped spheres (`.ppm` textures)
 - Tone shading and silhouette edges
 - Ray-traced **copperplate engraving** hatching (`begin_hatch` / `begin_lamina` blocks)
-- Multi-threaded rendering (the image is split into 20 blocks handed out to worker threads)
+- Multi-threaded rendering (16x16 pixel tiles on a work queue across all cores; per-thread random numbers, so renders are reproducible with `--seed`)
 
 The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples. Copperplate parameters: `hf`/`hb` set the line thickness, and each lamina has `a` (spacing), `e` (plane coefficients), `c` and `d` (weights).
 

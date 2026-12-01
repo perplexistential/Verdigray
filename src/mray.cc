@@ -15,9 +15,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -243,14 +244,18 @@ static void refineTile( int tile ){
 }
 
 // Run work(tile) for every tile on numThreads threads; the calling thread reports
-// progress meanwhile.
+// progress meanwhile, and wakes the moment the last tile is finished.
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) ){
-	std::atomic<int> nextTile(0), tilesDone(0);
+	std::atomic<int> nextTile(0);
+	std::mutex mtx;
+	std::condition_variable tileFinished;
+	int tilesDone = 0;						// guarded by mtx
 
 	auto worker = [&]( void ){
 		for( int t = nextTile++; t < numTiles; t = nextTile++ ){
 			work( t );
-			tilesDone++;
+			{ std::lock_guard<std::mutex> lock( mtx ); tilesDone++; }
+			tileFinished.notify_one();
 		}
 	};
 
@@ -260,14 +265,16 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 
 	const bool tty = isatty( 2 );
 	int lastShown = -1;
+	std::unique_lock<std::mutex> lock( mtx );
 	while( tilesDone < numTiles ){
+		tileFinished.wait( lock );
 		int pct = 100 * tilesDone / numTiles;
 		if( tty ? pct != lastShown : ( pct / 25 != lastShown / 25 ) ){
 			cerr << ( tty ? "\r" : "" ) << what << ": " << pct << "%" << ( tty ? "  " : "\n" ) << flush;
 			lastShown = pct;
 		}
-		std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
 	}
+	lock.unlock();
 	for( auto& w : workers )
 		w.join();
 	cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
