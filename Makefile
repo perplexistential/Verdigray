@@ -1,9 +1,11 @@
 # MoRayTracer: plain Makefile, no dependencies beyond a C++ compiler and pthreads.
-#   make            optimised build -> ./mray
+#   make            optimised build -> ./mray   (-O3 -march=native -flto: tuned to THIS cpu;
+#                   for a portable binary:  make CXXFLAGS="-O2" LDFLAGS="")
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
 CXX      ?= g++
-CXXFLAGS ?= -O2
+CXXFLAGS ?= -O3 -march=native -flto
+LDFLAGS  ?= -O3 -march=native -flto
 CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc
 LDLIBS   := -lm -pthread
 
