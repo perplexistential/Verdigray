@@ -164,7 +164,7 @@ def main():
         if r.returncode or not r.stdout:
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
         # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
-        noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in )")
+        noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device )")
         msgs = [l for l in r.stderr.decode().replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
         if msgs and not warned:
             warned.append(1)
