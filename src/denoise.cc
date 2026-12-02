@@ -16,6 +16,8 @@
 
 #include "denoise.h"
 #include <algorithm>
+#include <chrono>
+#include <sys/resource.h>
 #include <iostream>
 
 #ifdef MRAY_HAVE_OIDN
@@ -23,9 +25,21 @@
 
 bool denoiseAvailable( void ){ return true; }
 
+// "balanced", not the default "high": on the 4-core laptop this was tuned on, the
+// three high-quality filters took ~25 CPU s on a 480x600 frame, balanced ~9, and the
+// two results differ by RMSE 0.006 (8-bit), invisible side by side (2026-12-01).
+static const oidn::Quality OIDN_QUALITY = oidn::Quality::Balanced;
+
 bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& albedo,
 		const std::vector<gmVector3>& normal, const std::vector<float>& ink,
 		int w, int h, int numThreads ){
+	using clk = std::chrono::steady_clock;
+	auto ms = []( clk::time_point a, clk::time_point b ){ return std::chrono::duration<double, std::milli>( b - a ).count(); };
+	// process CPU seconds (only OIDN's threads run now): steadier than wall time on a busy machine
+	auto cpu = [](){ rusage r; getrusage( RUSAGE_SELF, &r );
+		return r.ru_utime.tv_sec + r.ru_stime.tv_sec + 1e-6 * ( r.ru_utime.tv_usec + r.ru_stime.tv_usec ); };
+	const double c0 = cpu();
+	const clk::time_point t0 = clk::now();
 	const size_t n = (size_t)w * h, bytes = n * 3 * sizeof( float );
 	std::vector<float> col( n * 3 ), alb( n * 3 ), nor( n * 3 ), out( n * 3 );
 	for( size_t i = 0; i < n; i++ )
@@ -45,6 +59,7 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 		return false;
 	}
 
+	const clk::time_point t1 = clk::now();
 	oidn::BufferRef colBuf = device.newBuffer( bytes ), albBuf = device.newBuffer( bytes ),
 		norBuf = device.newBuffer( bytes ), outBuf = device.newBuffer( bytes );
 	colBuf.write( 0, bytes, col.data() );
@@ -55,14 +70,17 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 	oidn::FilterRef albF = device.newFilter( "RT" );
 	albF.setImage( "albedo", albBuf, oidn::Format::Float3, w, h );
 	albF.setImage( "output", albBuf, oidn::Format::Float3, w, h );
+	albF.set( "quality", OIDN_QUALITY );
 	albF.commit();
 	albF.execute();
 	oidn::FilterRef norF = device.newFilter( "RT" );
 	norF.setImage( "normal", norBuf, oidn::Format::Float3, w, h );
 	norF.setImage( "output", norBuf, oidn::Format::Float3, w, h );
+	norF.set( "quality", OIDN_QUALITY );
 	norF.commit();
 	norF.execute();
 
+	const clk::time_point t2 = clk::now();
 	oidn::FilterRef f = device.newFilter( "RT" );
 	f.setImage( "color",  colBuf, oidn::Format::Float3, w, h );
 	f.setImage( "albedo", albBuf, oidn::Format::Float3, w, h );
@@ -70,6 +88,7 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 	f.setImage( "output", outBuf, oidn::Format::Float3, w, h );
 	f.set( "hdr", true );
 	f.set( "cleanAux", true );
+	f.set( "quality", OIDN_QUALITY );
 	f.commit();
 	f.execute();
 
@@ -78,6 +97,10 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 		return false;
 	}
 	outBuf.read( 0, bytes, out.data() );
+	const clk::time_point t3 = clk::now();
+	// where the time goes, for tuning (device setup, guide prefilters, beauty)
+	std::cerr << "denoise: device " << ms( t0, t1 ) << " ms, albedo+normal prefilter " << ms( t1, t2 )
+		<< " ms, beauty " << ms( t2, t3 ) << " ms; " << cpu() - c0 << " CPU s (" << numThreads << " threads)" << std::endl;
 
 	for( size_t i = 0; i < n; i++ ){
 		const double k = ink[i];
