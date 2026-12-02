@@ -55,3 +55,15 @@ gmVector3 surface_t::getNormal( gmVector3 rt )
 
     return normal;
 }
+/*****************************************************************************/
+gmVector3 surface_t::objectPoint( gmVector3 p, double time )
+{
+  gmVector4 q( p[0], p[1], p[2], 1.0 );
+  // the same time_xform the intersectors apply (sphere, polygon)
+  if( changesWithTime && time > 0 ){
+    gmMatrix4 T = ( time*timeTransform ) + ( 1.0 - time ) * gmMatrix4::identity();
+    q = T.inverse() * q;
+  }
+  q = objectFrame * q;
+  return gmVector3( q[0], q[1], q[2] );
+}

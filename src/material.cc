@@ -22,6 +22,7 @@ material::material( void ){
 	bIsTextureMapped = false;
 	bHasEdges = false;
 	bHasHatches = false;
+	bHasStipple = false;
 	bHasSubsurface = false;
 
 	// init the material properties
@@ -83,6 +84,7 @@ void material::read( std::istream& ins ){
 	bIsTextureMapped = false;
 	bHasEdges = false;
 	bHasHatches = false;
+	bHasStipple = false;
 	bHasSubsurface = false;
 
 	// init the material properties
@@ -169,6 +171,11 @@ void material::read( std::istream& ins ){
 		else if( cmd == "begin_hatch" ){
 			if( hatches.read( ins ) )
 				bHasHatches = true;
+		}
+		// Stippling (stipple_set.h) ////
+		else if( cmd == "begin_stipple" ){
+			if( stipple.read( ins ) )
+				bHasStipple = true;
 		}
 		////
 

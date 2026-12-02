@@ -1,0 +1,161 @@
+# scenes/stipple_copper.ray: the soft_shadows_copper.ray set-up stippled instead of hatched,
+# copper-red ink on warm paper. White materials (hb 0.4, hf 1.3), so the lighting alone
+# sets the tone: lit sides go almost bare, the soft shadow fills in, the umbra merges.
+begin_frame
+
+  begin_scene
+    background 0.96 0.9 0.8
+
+    # one big area light: a sphere of radius 1.6, high up and to the left
+    begin_light
+      position -4 7 4
+      radius 1.6
+      shadow_samples 16
+      color 1 1 1
+    end_light
+
+    # floor
+    begin_poly
+      vertex -12 -1 -12
+      vertex  12 -1 -12
+      vertex  12 -1  12
+      vertex -12 -1  12
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 5
+        begin_stipple
+          spacing 0.05
+          hb 0.4
+          hf 1.3
+          jitter 1
+          seed 1
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+        end_stipple
+      end_material
+    end_poly
+
+    # big sphere
+    begin_sphere
+      position -0.4 0.2 -0.6
+      radius 1.2
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 40
+        edge_color 0.52 0.2 0.09
+        begin_stipple
+          spacing 0.05
+          hb 0.4
+          hf 1.3
+          jitter 1
+          seed 1
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+        end_stipple
+      end_material
+    end_sphere
+
+    # middle sphere
+    begin_sphere
+      position 2.0 -0.35 0.9
+      radius 0.65
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 40
+        edge_color 0.52 0.2 0.09
+        begin_stipple
+          spacing 0.05
+          hb 0.4
+          hf 1.3
+          jitter 1
+          seed 1
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+        end_stipple
+      end_material
+    end_sphere
+
+    # small sphere
+    begin_sphere
+      position 0.6 -0.6 2.4
+      radius 0.4
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 40
+        edge_color 0.52 0.2 0.09
+        begin_stipple
+          spacing 0.05
+          hb 0.4
+          hf 1.3
+          jitter 1
+          seed 1
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+        end_stipple
+      end_material
+    end_sphere
+
+    # box, turned 30 degrees about y, resting on the floor
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform  0.606 0 0.35  -2.9
+                 0     0.7 0    -0.3
+                -0.35 0 0.606  1.6
+                 0     0   0     1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 10
+        begin_stipple
+          spacing 0.05
+          hb 0.4
+          hf 1.3
+          jitter 1
+          seed 1
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+        end_stipple
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi    -0.5 -0.3 0.4
+    eye    1.5 4.5 11
+    vwidth 1
+    aspect 1.333
+    xres   640
+    focal  1.5
+    up     0 1 0
+    n      4
+  end_view
+
+end_frame
