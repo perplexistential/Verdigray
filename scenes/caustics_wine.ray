@@ -1,9 +1,8 @@
 # scenes/caustics_wine.ray: caustics, the light a glass of red wine focuses onto the table.
-# One wine glass, half full, on a pale matte cloth, lit by two small, low, warm lamps behind it, 20 degrees apart.
-# Each lamp throws the glass's long shadow toward the camera. The wine (a lens with a flat top) bends its lamp's light
-# steeply down, so it lands in a red arch across the stem's shadow just past the foot, short of the bowl's shadow.
-# The two shadows overlap, and so do the two red arches, like a Venn diagram. The empty upper bowl throws fainter
-# white caustics into the bowls' shadows further out.
+# One wine glass, two thirds full, on a pale matte cloth, lit by two small warm lamps behind it, 45 degrees up and
+# 18 degrees apart. Their two bowl shadows land on the cloth just past the foot and overlap like a Venn diagram; the
+# wine, a lens, focuses each lamp into a red heart inside the shadows, and the glass rims throw white arcs around them.
+# A low three-quarter camera from the right frames the whole glass and both shadows.
 # The arches come from the caustic photon map (`caustic_photons`, src/photon.cc): photons are traced from the lamps
 # through the glass and the wine and stored where they land on the cloth. Without it (caustic_photons 0) the path
 # tracer alone finds them only as speckle. The wine's red is its Beer absorption (`refract_extinct`, per unit length).
@@ -15,7 +14,7 @@ begin_frame
   max_bounces 4
   clamp_indirect 10
   tonemap agx
-  exposure -0.5
+  exposure -1.0
   denoise on
 
   # the caustic photon map: photons emitted (shared between the lamps), photons per estimate, largest radius
@@ -27,17 +26,17 @@ begin_frame
     background 0.015 0.013 0.012
     background2 0.03 0.028 0.03
 
-    # lamp A: low, behind and to the left (24 degrees up, 10 degrees left of straight behind)
+    # lamp A: behind and to the left (45 degrees up, 9 degrees left of straight behind)
     begin_light
-      position -1.586 4.067 -8.997
+      position -1.106 7.071 -6.984
       radius 0.12
       shadow_samples 16
       color 1.0 0.78 0.5
     end_light
 
-    # lamp B: low, behind and to the right
+    # lamp B: behind and to the right
     begin_light
-      position 1.586 4.067 -8.997
+      position 1.106 7.071 -6.984
       radius 0.12
       shadow_samples 16
       color 1.0 0.78 0.5
@@ -76,7 +75,7 @@ begin_frame
 
     # the wine: a separate lathe inside the glass; refract_extinct is what is left per unit (10 cm) of wine
     begin_mesh
-      file "../models/wine/wine_half.obj"
+      file "../models/wine/wine_two_thirds.obj"
       smooth 1
       begin_material
         color .02 0 0
@@ -92,8 +91,8 @@ begin_frame
   end_scene
 
   begin_view
-    coi 0 0.2 1.15
-    eye 1.0 2.05 4.8
+    coi -0.2 0.8 1.3
+    eye 6.0 3.85 5.4
     vwidth 1
     aspect 1.333
     xres 960

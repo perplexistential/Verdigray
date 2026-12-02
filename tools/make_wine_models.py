@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes models/wine/{glass,wine,wine_half,bottle,cork}.obj for scenes/still_life.ray (units: 1 = 10 cm, y up, standing on y = 0)."""
+"""Writes models/wine/{glass,wine,wine_two_thirds,bottle,cork}.obj for scenes/still_life.ray (units: 1 = 10 cm, y up, standing on y = 0)."""
 import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lathe import revolve
@@ -28,7 +28,8 @@ glass = [(0, 0.03), (0.30, 0.025), (0.40, 0.03)] + [(0.40, 0.03)] + outer + [out
 revolve(glass, os.path.join(out, "glass.obj"), 48)
 
 # wine: fills the bowl to y = level, a hair inside the glass. wine.obj: 1.32 (a third of the bowl, the still
-# lifes); wine_half.obj: 1.62 (about half, scenes/caustics_wine.ray: a bigger lens of wine for the caustic)
+# lifes); wine_two_thirds.obj: 1.76 (two thirds,
+# scenes/caustics_wine.ray: a bigger lens of wine for the caustic)
 def wine_profile(level):
     g = 0.012
     wine = [(0.0, 0.9+g)] + [(r-g if r > 0.1 else r, y+g) for (r, y) in reversed(inner[1:])]
@@ -45,7 +46,7 @@ def wine_profile(level):
     # walk it so the liquid is on the left: out along the bottom is wrong way round; fix by building explicitly
     return [(0.0, 0.9+g)] + wr[1:-3] + [(rs, level), (rs, level), (0.0, level)]
 revolve(wine_profile(1.32), os.path.join(out, "wine.obj"), 48)
-revolve(wine_profile(1.62), os.path.join(out, "wine_half.obj"), 48)
+revolve(wine_profile(1.76), os.path.join(out, "wine_two_thirds.obj"), 48)
 
 # bottle: a solid of dark green glass, 3.1 tall, base r 0.40
 bottle = [(0, 0.0), (0.34, 0.0), (0.38, 0.0)] + [(0.38, 0.0)] + \
