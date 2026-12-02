@@ -4,6 +4,7 @@
 #   make EMBREE=0   build without Embree even if it is installed
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
+#   make fetch-models     re-download the scans in models/ and convert them to OBJ (models/README.md)
 #   make gallery-render   render the scenes in gallery-scenes.txt -> renders/<date>/ + index.html
 #   make movie [MOVIE=scenes/x.ray]   render an animated scene -> renders/movies/x.mp4 (see movie.py)
 CXX      ?= g++
@@ -53,5 +54,8 @@ MOVIE ?= scenes/movie_copper_orbit.ray
 movie: mray
 	./movie.py $(MOVIE)
 
+fetch-models:
+	./models/fetch-models.sh
+
 -include $(OBJS:.o=.d)
-.PHONY: debug clean gallery-render movie
+.PHONY: debug clean gallery-render movie fetch-models

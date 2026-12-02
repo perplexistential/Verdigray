@@ -56,6 +56,7 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
 - Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
 - Motion blur: per-ray time and `time_xform` object motion
+- OBJ meshes (`begin_mesh`, tinyobjloader): 250k triangles load in about 0.25 s; see `scenes/marble_bust.ray` and `src/mesh.h`
 - Texture-mapped spheres (`.ppm` textures)
 - Tone shading and silhouette edges
 - Ray-traced **copperplate engraving** hatching (`begin_hatch` / `begin_lamina` blocks)
