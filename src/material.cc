@@ -23,6 +23,7 @@ material::material( void ){
 	bHasEdges = false;
 	bHasHatches = false;
 	bHasStipple = false;
+	bHasProcTex = false;
 	bHasSubsurface = false;
 
 	// init the material properties
@@ -86,6 +87,7 @@ void material::read( std::istream& ins ){
 	bHasEdges = false;
 	bHasHatches = false;
 	bHasStipple = false;
+	bHasProcTex = false;
 	bHasSubsurface = false;
 
 	// init the material properties
@@ -184,6 +186,14 @@ void material::read( std::istream& ins ){
 		else if( cmd == "begin_stipple" ){
 			if( stipple.read( ins ) )
 				bHasStipple = true;
+		}
+		// Solid procedural texture (procedural_texture.h) ////
+		else if( cmd == "begin_texture" ){
+			procTex = procedural_texture();
+			if( procTex.read( ins ) )
+				bHasProcTex = true;
+			if( procTex.endedMaterial() )
+				seen_end_tag = true;
 		}
 		////
 

@@ -31,6 +31,10 @@ Lens samples come from the per-pixel seeded stream, so use a larger `n` for smoo
 **Stippling:** a `begin_stipple` block in a material (`spacing` in world units, `hb`/`hf` tone as in hatching, `jitter` 0 to 1, `seed`, `ink_color`/`paper_color`/`paper_mix`) draws the shaded tone in ink dots instead of lines; see `src/stipple_set.h`.
 Dots are cut from a hashed 3D grid of balls fixed in each object's own frame (Worley's cellular lookup), so they don't swim in movies; darker tone, bigger and more dots. Demos: `scenes/stipple.ray`, `scenes/stipple_copper.ray`, `scenes/marble_bust_stipple.ray`.
 
+**Procedural textures:** a `begin_texture noise|turbulence|marble|wood|checker` ... `end_texture` block in a material sets its colour from a solid 3D pattern (`scale`, `octaves`, `turbulence`, `rings`, `axis`, `seed`, `color_a`/`color_b` or `ramp t r g b` stops; all in `src/procedural_texture.h`).
+The pattern is computed in the object's own frame, so it sticks to the object in a movie. `bump S` also tilts the normal by the pattern. It combines with `subsurface` (marble), soft shadows, DOF, hatching and stippling.
+The noise is Ken Perlin's Improved Noise (2002), ported from his reference code. Demo: `scenes/procedural_textures.ray` → [docs/notes/procedural-textures.png](docs/notes/procedural-textures.png) (880x400, 12 to 84 s on 4 threads, depending on the load on the shared laptop).
+
 **Render a movie:** `make movie` (or `./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S] [--still SECONDS]`) renders an animated scene to `renders/movies/<scene>.mp4`, frames beside it.
 A movie scene is a normal `.ray` plus a `begin_animation` block of keyframe tracks (`track angle` / `key 0 -40 ease_in_out` / `key 5 320` / `end_track`; eases: linear, ease_in, ease_out, ease_in_out, step).
 Anywhere in the scene, `{expression}` is replaced per frame, using the track names, `t` (seconds), `u` (0 to 1) and math: `position {7*sin(rad(angle))} {lift} 0`.

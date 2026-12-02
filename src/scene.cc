@@ -1306,6 +1306,17 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	else{
 		matColor  = surfaceMat->getColor();
 	}
+	// a solid procedural texture (procedural_texture.h), in the object's own
+	//  frame so it sticks to moving objects; its bump tilts the normal that
+	//  shading, subsurface and reflection all see from here on
+	if( surfaceMat->hasProcTexture() ){
+		procedural_texture* pt = surfaceMat->getProcTexture();
+		gmVector3 p = ray.get_p();
+		matColor = pt->color( surface->objectPoint( p, time ) );
+		if( pt->getBump() != 0.0 )
+			hit.setNormal( pt->bumpNormal( hit.getNormal(), p,
+				[&]( const gmVector3& w ){ return surface->objectPoint( w, time ); } ) );
+	}
 
 	// UPDATE the final color
 	finalColor = matColor;
