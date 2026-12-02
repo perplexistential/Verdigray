@@ -46,6 +46,14 @@ class Light{
 		// the k-th of gridN()^2 stratified points on the light, seen from p
 		gmVector3 samplePoint( const gmVector3& p, int k );
 
+		// for metal shading's MIS (metal.cc): the sampled shape's area,
+		//  facing, direction pdf, ray hit and solid angle as seen from p
+		double sampleArea( void );
+		gmVector3 sampleNormal( const gmVector3& p );
+		double pdfToward( const gmVector3& p, const gmVector3& wi, double dist );
+		bool hitBy( const gmVector3& p, const gmVector3& wi, double& t );
+		double solidAngle( const gmVector3& p );
+
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
@@ -132,6 +140,11 @@ class Scene{
 		//  (a random point on an area light). Used at subsurface probe points.
 		gmVector3 directIrradiance(const gmVector3& p, const gmVector3& n,
 				double time);
+
+		// physically based metal: GGX BRDF, direct light + VNDF-sampled
+		//  reflections (metal.cc, microfacet.h)
+		gmVector3 calcMetalColor(surface_t* surface, material* surfaceMat,
+				ray_t& ray, hit_t& hit, int recDepth, double time);
 
 		gmVector3 calcReflectColor(material* surfaceMat, ray_t& ray,
 				hit_t& hit, int recDepth, int numRaysToCast, double time);

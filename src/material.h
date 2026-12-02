@@ -14,6 +14,7 @@
 #include <vector>
 #include "hatch_set.h"
 #include "stipple_set.h"
+#include "microfacet.h"
 
 class material{
 	public:
@@ -77,6 +78,10 @@ class material{
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
 		bool hasStipple( void ){ return bHasStipple; }		// drawn in stipple dots
 		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
+
+		// physically based metal (`metal`, `roughness`...; microfacet.h)
+		bool isMetal( void ){ return metal.on; }
+		metal_params* getMetal( void ){ return &metal; }
 	
 	private:
 		// the color vector
@@ -109,6 +114,7 @@ class material{
 		// hatching pattern params
 		hatch_set hatches;
 		stipple_set stipple;
+		metal_params metal;
 		
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object

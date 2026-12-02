@@ -77,6 +77,10 @@ The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `s
 Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
 Without a size a light is the old point light, unchanged. Demo: `scenes/soft_shadows.ray`, `scenes/soft_shadows_copper.ray`; before/after in [docs/notes/soft-shadows.png](docs/notes/soft-shadows.png).
 
+**Metals:** `metal copper|gold|silver|aluminium|iron` (or `metal R G B`, the F0 colour) in a `begin_material` makes a physically based GGX microfacet metal (Walter 2007; Smith G2, Heitz 2014; Schlick Fresnel; F0 from Hoffman's SIGGRAPH 2012 course notes). `roughness r` runs 0 (mirror) to 1.
+Brushed metal: `roughness_uv u v` (u along the grain) with `tangent x y z`, or `brush_center x y z` for spun circles. Reflections use visible-normal sampling (Heitz 2018), `metal_samples N` rays (default 8), seeded like everything else; area lights mix light and BRDF samples (MIS).
+Demo: `scenes/metals.ray` → [docs/notes/metals.png](docs/notes/metals.png) (960x640, n 6: 58 s on 6 threads). Code: `src/microfacet.h`, `src/metal.cc`. Other materials are unchanged.
+
 **Specular strength:** `specular S` in a `begin_material` scales the Phong highlight (default 1; `0` = matte; `phong 6` with `specular 0.1` gives a broad soft sheen). A hatched material with `specular 0` is tone-only, with no highlight spots.
 
 **Subsurface scattering (marble, wax, skin):** in a `begin_material` with `ambient`/`phong`, `subsurface R G B radius strength`: `radius` is the scatter width in scene units, `R G B` scale it per channel (`1 .7 .5`: red travels furthest), `strength` 0..1 is the share of the diffuse that scatters; `subsurface_samples N` (default 16) trades noise for time.
