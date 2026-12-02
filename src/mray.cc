@@ -31,6 +31,7 @@ using namespace std;
 #include "view.h"
 #include "scene.h"
 #include "functions.h"
+#include "input_line.h"
 
 // pixel isolating bool
 bool testPixel = false;
@@ -327,8 +328,15 @@ int main( int argc, char* argv[] )
 		}
 	}
 
-	// Read in the data
-	frame_read( cin );
+	// Read in the data (through a line counter, so parse warnings name the scene line)
+	{
+		LineCountingBuf lineCounter( cin.rdbuf() );
+		std::streambuf* original = cin.rdbuf( &lineCounter );
+		sceneLineCounter() = &lineCounter;
+		frame_read( cin );
+		sceneLineCounter() = nullptr;
+		cin.rdbuf( original );
+	}
 	cameraInit();
 
 	// build the ray-query accelerator over the scene's surfaces

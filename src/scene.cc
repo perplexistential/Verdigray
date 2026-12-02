@@ -797,89 +797,70 @@ bool Scene::calcEdge( surface_t* surface, ray_t& ray, hit_t& hit ){
 	return false;
 }
 
+// Leister's sawtooth (Eq.2, Eq.3): (x mod a)/a as a continuous ramp in [0,1)
+// on BOTH sides of zero. For x < 0 the paper writes (a - |x| mod a)/a, which is
+// the same ramp; C's fmod would give a negative remainder there instead.
+static inline double leisterSawtooth( double x, double a ){
+	double q = x / a;
+	double b = q - floor( q );
+	return ( b >= 1.0 ) ? 0.0 : b;	// q tiny and negative can round to 1
+}
+
+// Leister's union (Eq.4): x1 U x2 = max(x1,x2) if x2 >= 0, min(x1,-x2) if x2 < 0.
+// A negative weight (c < 0) makes x2 negative and turns the union into an
+// intersection of the light parts: the cross-hatch of Fig. 2(4).
+static inline double leisterUnion( double x1, double x2 ){
+	return ( x2 >= 0 ) ? max( x1, x2 ) : min( x1, -x2 );
+}
+
 // calculate the copperplate engraving hatching pattern(s)
+//
+// Leister, "Computer Generated Copper Plates", CGF 13(1) 1994, Eq.5:
+//   kappa = U_i( c_i*b_i ) U r*c0  +  Sum_i( d_i*b_i )  +  r*d0  +  (h - hb)*hf
+// b_i: the sawtooth of lamina i's plane equation at the hit point (Eq.3);
+// r:   the optional depth-ring term (lambda mod a0)/a0 (Eq.2), off unless the
+//      hatch block sets `ring a0 c0 d0` (or `legacy_rings`, see hatch_set.h);
+// h:   the brightness of the shaded colour.
+// kappa >= 0.5 is paper (white), below is ink. See docs/notes/leister-check.md.
 gmVector3 Scene::calcHatching(surface_t* surface, ray_t& ray, hit_t& hit,
 		gmVector3 finalColor){
-
-//
-// This is the formula from the Leister paper
-//  It was poorly explained.
-//  kappa = Union{0 to 1}( Union( c_0*b_0 , r*c_0 ) ,Union)( c_1*b_1 , r*c_0 ) ) 
-//  			+ Sum( d_0 * b_0, d_1 * b_1 ) + r * d_0
-//  			+ (h - hb) * hf
-////////////////////////////////////////////////////////////////////////////////
 
 	gmVector3 t = ray.get_p();
 	material* surfaceMat = surface->getMaterial();
 	hatch_set* hatches = surfaceMat->getHatches();
 
-	// data I've stored for readability
-	double a0 = hatches->get_a0(),
-		   c0 = hatches->get_c0(),
-		   d0 = hatches->get_d0(),
-		   l = fmod(hit.getT(), a0) / a0;
+	double h = (finalColor[0] + finalColor[1] + finalColor[2]) / 3.0,
+		   thickness = ( h - hatches->get_hb() ) * hatches->get_hf();
 
-	// intermed. calcs for kappa
-	double LtimesC0 = l * c0,
-		   h = (finalColor[0] + finalColor[1] + finalColor[2]) / 3.0,
-		   //h = 0.5,
-		   thickness = ( h - hatches->get_hb() ) * hatches->get_hf(),
-		   LtimesD0 = l * d0;
-	
-	// the outer union of the kappa calc
-	// 	I'll accumulate this over time
-	double unionPart = 0.0;
-	double theSum = 0.0;
+	double unionPart = 0.0;		// U_i c_i*b_i
+	double theSum = 0.0;		// Sum_i d_i*b_i
 
-	// loop over the lamina, calculating the hatching
-	for( int h=0; h < hatches->numOfLamina(); h++ ){
+	for( int i=0; i < hatches->numOfLamina(); i++ ){
 
-		// get the h-th lamina
-		lamina* lam = hatches->getLamina(h);
+		lamina* lam = hatches->getLamina(i);
+		const gmVector4& e = *lam->_e;
 
-		// get the lamina properties
-		double a = lam->_a,				// the offset between planes
-			   e1 = (*lam->_e)[0],		// e_i,1
-			   e2 = (*lam->_e)[1],		// e_i,2
-			   e3 = (*lam->_e)[2],		// e_i,3
-			   e4 = (*lam->_e)[3],		// e_i,4
-			   f = e1*t[0] + e2*t[1] + e3*t[2] + e4;	// the plane equation
+		// the plane equation f_i = e_i . (t, 1), then the sawtooth b_i
+		double f = e[0]*t[0] + e[1]*t[1] + e[2]*t[2] + e[3],
+			   b = leisterSawtooth( f, lam->_a );
 
-		// calculate b_i
-		double b;
-		if( f >= 0 )
-			b = fmod(f, a) / a;
-		else // f < 0
-			b = a - ( fmod(f, a) / a );
-
-		double innerUnion,
-			   DtimesB = lam->_d * b,
-			   CtimesB = lam->_c * b;
-
-		// add DtimesB to the sum ( for use in the Kappa calc )
-		theSum += DtimesB + thickness + LtimesD0;
-
-		if( LtimesC0 >= 0 )
-			innerUnion = max( CtimesB, LtimesC0 );
-		else
-			innerUnion = min( CtimesB, 1 - LtimesC0 );
-	
-		if( h > 0 ){
-			if( innerUnion >= 0 )
-				unionPart = max( unionPart , innerUnion );
-			else
-				unionPart = min( unionPart , 1 - innerUnion );
-		}
-		else
-			unionPart = innerUnion;
+		double CtimesB = lam->_c * b;
+		unionPart = ( i == 0 ) ? CtimesB : leisterUnion( unionPart, CtimesB );
+		theSum += lam->_d * b;
 	}
 
-	double kappa = unionPart + theSum;// + LtimesD0 + thickness;
+	// the depth-ring term and the brightness term join ONCE, outside the loop
+	if( hatches->hasRing() ){
+		double r = leisterSawtooth( hit.getT(), hatches->get_a0() );
+		unionPart = leisterUnion( unionPart, r * hatches->get_c0() );
+		theSum += r * hatches->get_d0();
+	}
+
+	double kappa = unionPart + theSum + thickness;
 	
 	if( kappa >= 0.5 )
 		return gmVector3( 1, 1, 1 );
 	else{
-		//return gmVector3( 0, 0, 0 );
 		return surfaceMat->getEdgeColor();
 	}
 }

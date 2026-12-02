@@ -46,16 +46,26 @@ class hatch_set{
 		int numOfLamina( void ){ return _laminaVec.size(); }
 		lamina* getLamina( int index ){ return _laminaVec[index]; }
 
-		// convenience accessors
-		double get_a0( void ){ return _laminaVec[0]->_a; }
-		double get_c0( void ){ return _laminaVec[0]->_c; }
-		double get_d0( void ){ return _laminaVec[0]->_d; }
+		// Leister's depth-ring term r = (lambda mod a0)/a0 (Eq.2), weighted
+		// by c0 (in the union) and d0 (in the sum) of Eq.5. It is OFF unless
+		// the hatch block has `ring a0 c0 d0`, or `legacy_rings`, which
+		// restores the pre-fix behaviour: r always on, using lamina 0's a, c, d.
+		bool hasRing( void ){ return _hasRing || _legacyRings; }
+		bool legacyRings( void ){ return _legacyRings; }
+		double get_a0( void ){ return _legacyRings ? _laminaVec[0]->_a : _ringA; }
+		double get_c0( void ){ return _legacyRings ? _laminaVec[0]->_c : _ringC; }
+		double get_d0( void ){ return _legacyRings ? _laminaVec[0]->_d : _ringD; }
 
 	private:
 		LaminaVec _laminaVec;	// the first plane's coefficients
 		double _hf,			// line thickness factor
 			   _hb;			// line thickness term
 			   // (h - hb)hf  =  line thickness modifier
+		bool _hasRing = false,		// `ring a0 c0 d0` given
+			 _legacyRings = false;	// `legacy_rings` given
+		double _ringA = 1.0,
+			   _ringC = 0.0,
+			   _ringD = 0.0;
 };
 
 #endif

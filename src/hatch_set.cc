@@ -11,7 +11,25 @@
 #include <cstdlib>
 #include <gmVec4.h>
 #include <vector>
+#include <limits>
 #include "hatch_set.h"
+#include "input_line.h"
+
+// Unknown words in a hatch/lamina block used to be dropped silently, so a
+// typo like `#begin_lamina` (no space after '#') quietly disabled a lamina.
+// One warning per line: the first unknown token stands for the rest of it.
+static void warnUnknown( const char* block, const std::string& tok ){
+	static int lastLine = -1;
+	int line = sceneInputLine();
+	if( line == lastLine && line > 0 )
+		return;
+	lastLine = line;
+	std::cerr << "warning: scene line " << line << ": " << block
+		<< ": unknown token '" << tok << "' ignored";
+	if( tok.size() > 1 && tok[0] == '#' )
+		std::cerr << " (a comment is '#' followed by a space)";
+	std::cerr << std::endl;
+}
 
 bool hatch_set::read( std::istream& ins ){
 	
@@ -25,12 +43,18 @@ bool hatch_set::read( std::istream& ins ){
 	// hatching lines
 	_hf = 1.0;
 	_hb = 0.0;
+	_hasRing = false;
+	_legacyRings = false;
 
 	// Loop and read until we reach the end of the view construct
-	while( !ins.eof() && !seen_end_tag ){
+	while( !seen_end_tag ){
 		
 		//
-		ins >> cmd;
+		if( !( ins >> cmd ) ){
+			std::cerr << "warning: scene line " << sceneInputLine() << ": begin_hatch: no "
+				<< end_tag() << " before the end of the file" << std::endl;
+			break;
+		}
 		//
 		
 		// Skip a comment line; ignore input until end-of-line		
@@ -48,10 +72,38 @@ bool hatch_set::read( std::istream& ins ){
 			// temporary holder of input
 			lamina* newLamina = new lamina();
 
-			if( ( newLamina->read(ins) ) && (numOfLamina() < 2) ){
+			int line = sceneInputLine();
+			if( !newLamina->read(ins) ){
+				std::cerr << "warning: scene line " << line << ": lamina ignored: it needs a, e, c and d" << std::endl;
+				delete newLamina;
+			}
+			else if( newLamina->_a <= 0 ){
+				std::cerr << "warning: scene line " << line << ": lamina ignored: a must be > 0" << std::endl;
+				delete newLamina;
+			}
+			else if( numOfLamina() >= 2 ){
+				std::cerr << "warning: scene line " << line << ": lamina ignored: at most 2 laminae per hatch" << std::endl;
+				delete newLamina;
+			}
+			else{
 				_laminaVec.push_back( newLamina );
 				seen_lamina = true;
 			}
+		}
+		// Leister's Eq.2 depth-ring term, with its own spacing and weights
+		else if( cmd == "ring" ){
+			if( !( ins >> _ringA >> _ringC >> _ringD ) ){
+				std::cerr << "warning: scene line " << sceneInputLine() << ": ring ignored: it needs three numbers, a0 c0 d0" << std::endl;
+				ins.clear();	// let the next word parse as a command
+			}
+			else if( _ringA <= 0 )
+				std::cerr << "warning: scene line " << sceneInputLine() << ": ring ignored: a0 must be > 0" << std::endl;
+			else
+				_hasRing = true;
+		}
+		// old look: r always on, using lamina 0's a, c, d (see hatch_set.h)
+		else if( cmd == "legacy_rings" ){
+			_legacyRings = true;
 		}
 		else if( cmd == "hf" ){
 			ins >> _hf;
@@ -61,7 +113,14 @@ bool hatch_set::read( std::istream& ins ){
 			ins >> _hb;
 			seen_hb = true;
 		}
+		else
+			warnUnknown( "begin_hatch", cmd );
 	}
+
+	if( _hasRing && _legacyRings )
+		std::cerr << "warning: begin_hatch has both ring and legacy_rings; legacy_rings wins" << std::endl;
+	if( seen_lamina && !( seen_hf && seen_hb ) )
+		std::cerr << "warning: scene line " << sceneInputLine() << ": hatch ignored: it needs hf and hb" << std::endl;
 
 	// Does this material have hatching lines?
 	if( seen_lamina && seen_hf && seen_hb )
@@ -87,10 +146,14 @@ bool lamina::read( std::istream& ins ){
 	_d = 1.0;
 
 	// Loop and read until we reach the end of the view construct
-	while( !ins.eof() && !seen_end_tag ){
+	while( !seen_end_tag ){
 
 		//
-		ins >> cmd;
+		if( !( ins >> cmd ) ){
+			std::cerr << "warning: scene line " << sceneInputLine() << ": begin_lamina: no "
+				<< end_tag() << " before the end of the file" << std::endl;
+			break;
+		}
 		//
 		
 		// Skip a comment line; ignore input until end-of-line		
@@ -119,6 +182,8 @@ bool lamina::read( std::istream& ins ){
 			ins >> _d;
 			seen_d = true;
 		}
+		else
+			warnUnknown( "begin_lamina", cmd );
 	}
 
 	if( seen_e && seen_a && seen_c && seen_d )

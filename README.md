@@ -57,7 +57,30 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - BVH / Embree ray acceleration (`--accel`)
 - Multi-threaded rendering (16x16 pixel tiles on a work queue across all cores; per-thread random numbers, so renders are reproducible with `--seed`)
 
-The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples. Copperplate parameters: `hf`/`hb` set the line thickness, and each lamina has `a` (spacing), `e` (plane coefficients), `c` and `d` (weights).
+The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples.
+
+### Copperplate parameters
+
+These follow Leister, "Computer Generated Copper Plates" (1994), Eq.2-5. Each pixel's tone is κ = ∪ᵢ cᵢbᵢ ∪ r·c0 + Σᵢ dᵢbᵢ + r·d0 + (h−hb)·hf. Paper (white) is where κ ≥ 0.5; ink is everywhere else. Background and a recommended recipe are in [docs/notes/leister-check.md](docs/notes/leister-check.md).
+
+```
+begin_hatch
+  hb 0.35            # brightness offset   } tone term (h - hb)*hf, h = shaded brightness 0..1
+  hf 2.4             # brightness factor   }
+  begin_lamina       # 1 or 2 laminae (a third is ignored with a warning)
+    a 1              # sawtooth period: b = (f mod a)/a, f = e.(x,y,z,1); line spacing = a/|(e1,e2,e3)|
+    e 7.07 -7.07 0 0 # plane coefficients; f may be negative
+    c 0.0            # weight in the union (cross-hatch, Fig. 2(4): lamina 1 c=1, lamina 2 c=-1)
+    d 1.0            # weight in the sum
+  end_lamina
+  ring 0.5 0 1       # optional: depth rings r = (λ mod a0)/a0 with weights c0 d0 (Eq.2). Off if absent.
+  legacy_rings       # optional: the pre-2026-12 look, rings always on using lamina 0's a, c, d
+end_hatch
+```
+
+- `#` starts a comment only as its own word (`# like this`). Unknown words in a hatch or lamina block (e.g. `#begin_lamina`) are ignored with a warning on stderr that gives the scene line.
+- `legacy_rings` restores only the ring term. Before the 2026-12 fix, the tone term and `r·d0` were also added once per lamina. A two-lamina scene therefore will not match its old render exactly. A one-lamina scene with f ≥ 0 will match.
+- `scenes/leister_crosshatch.ray` is a minimal cross-hatch example.
 
 ## Layout
 

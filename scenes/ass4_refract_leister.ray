@@ -35,7 +35,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (UR blue): ONE lamina, line spacing 0.1 world units,
 			# plane normal (1, -1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.349
 			hf 2.38
@@ -68,7 +68,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (UL blue): ONE lamina, line spacing 0.1 world units,
 			# plane normal (1, -1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.349
 			hf 2.38
@@ -100,7 +100,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (small green): ONE lamina, line spacing 0.1 world units,
 			# plane normal (1, -1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.168
 			hf 3.25
@@ -132,7 +132,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (big green): ONE lamina, line spacing 0.1 world units,
 			# plane normal (1, -1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.168
 			hf 3.25
@@ -172,7 +172,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (red centre): ONE lamina, line spacing 0.1 world units,
 			# plane normal (1, 1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.135
 			hf 3.45
@@ -220,7 +220,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (floor (mirror: wide, thin lines)): ONE lamina, line spacing 0.3 world units,
 			# plane normal (1, 0, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb -0.2
 			hf 1.0
