@@ -66,11 +66,18 @@ public:
   bool movesWithTime( void ){ return changesWithTime; }
   // true if the object has a time_xform (motion blur)
 
+  gmVector3 objectPoint( gmVector3 p, double time );
+  // the world point p in this object's own frame, in world units: undoes
+  //  the time_xform at 'time', then objectFrame (set by each surface's
+  //  read(): the sphere's centre, the polygon's transform, the mesh's
+  //  rotate/translate). Stipple dots live here, so they stick to the object.
+
  
 protected:
   material mat;
   gmMatrix4 timeTransform;
   bool changesWithTime;
+  gmMatrix4 objectFrame = gmMatrix4::identity();	// world -> object (world units)
 };
 
 #endif
