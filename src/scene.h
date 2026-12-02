@@ -89,6 +89,7 @@ typedef list<surface_t*> surfaceList;
 // How the image is made (path.cc, tonemap.h). Set by scene/frame tokens
 //   integrator whitted|path   max_bounces N   clamp_indirect X
 //   tonemap none|aces|agx   exposure EV
+//   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
 // --tonemap / --exposure.
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -99,6 +100,10 @@ struct RenderSettings {
 	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
 	double     clampIndirect = 10.0;			// path: brightest light found after the first hit (0 = off)
+	// path: a homogeneous fog filling the scene's bounding box (path.cc)
+	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
+	gmVector3  fogColor = gmVector3( 1, 1, 1 );	// single-scattering albedo sigma_s / sigma_t
+	double     fogG = 0.0;						// Henyey-Greenstein anisotropy (-1, 1); 0 = isotropic
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
@@ -160,6 +165,8 @@ class Scene{
 		// collect the emissive surfaces for direct sampling; after read()
 		void buildEmitters( void );
 		int numEmitters( void ){ return (int)emitters.size(); }
+		// the fog's extent (the scene's bounding box); after read(), if fog is on
+		void buildFog( void );
 
 		// the surface colour at a hit: material colour, texture map or solid
 		//  texture (whose bump also tilts hit's normal)
@@ -234,6 +241,12 @@ class Scene{
 		std::vector<Emitter> emitters;
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)
 		double               emitterPower = 0.0;
+		// fog (path.cc): on, and the box it fills
+		bool   fogOn = false;
+		double fogLo[3] = { 0, 0, 0 }, fogHi[3] = { 0, 0, 0 };
+		bool   fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 );
+		double fogTr( const gmVector3& o, const gmVector3& d, double tMax );
+		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time );
 
 		list<surface_t*> surfacesInScene;
 		list<Light*> lightsInScene;
