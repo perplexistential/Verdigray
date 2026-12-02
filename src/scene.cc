@@ -684,8 +684,11 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		if( r >= rMax )
 			continue;
 		// a golden-ratio sequence over the angle, jittered
-		double phi = 2.0 * M_PI * fmod( phiOff + ( k * S + s ) * 0.6180339887498949
-				+ randDouble() / ( N * S ), 1.0 );
+		//  (sample s of the pixel takes sub-stratum s of the jitter; NOT the golden
+		//  sequence over k*S+s: one sample's angles would then step 4*0.618 = 0.47,
+		//  nearly half a turn, bunching into two directions; 25% more noise, measured)
+		double phi = 2.0 * M_PI * fmod( phiOff + k * 0.6180339887498949
+				+ ( s + randDouble() ) / ( N * S ), 1.0 );
 		double l = 2.0 * sqrt( rMax * rMax - r * r );
 		gmVector3 base = po + ( vx * cos( phi ) + vy * sin( phi ) ) * r - vz * ( 0.5 * l );
 
