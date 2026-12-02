@@ -74,8 +74,6 @@ begin_frame
         color .9 0 0
         ambient .3 .4 .5
         phong 5
-		refract_extinct 1.0 1.5 1.5
-		refract_index 1.5
       end_material
     end_sphere
 
