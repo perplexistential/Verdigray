@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes models/wine/{glass,wine,bottle,cork}.obj for scenes/still_life.ray (units: 1 = 10 cm, y up, standing on y = 0)."""
+"""Writes models/wine/{glass,wine,wine_half,bottle,cork}.obj for scenes/still_life.ray (units: 1 = 10 cm, y up, standing on y = 0)."""
 import math, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lathe import revolve
@@ -27,22 +27,25 @@ glass = [(0, 0.0), (0.38, 0.0), (0.40, 0.0), (0.40, 0.0)]          # flat unders
 glass = [(0, 0.03), (0.30, 0.025), (0.40, 0.03)] + [(0.40, 0.03)] + outer + [outer[-1]] + inner
 revolve(glass, os.path.join(out, "glass.obj"), 48)
 
-# wine: fills the bowl to y = 1.32, a hair inside the glass
-g = 0.012
-wine = [(0.0, 0.9+g)] + [(r-g if r > 0.1 else r, y+g) for (r, y) in reversed(inner[1:])]
-wine = [p for p in wine if p[1] < 1.32]
-wr = [p for p in wine]
-# surface radius where the glass bowl is at y = 1.32 (interpolate on the inner curve)
-rs = None
-for (r1, y1), (r2, y2) in zip(inner[:-1], inner[1:]):
-    lo, hi = min(y1, y2), max(y1, y2)
-    if lo <= 1.32 <= hi and y1 != y2: rs = r1 + (r2-r1)*(1.32-y1)/(y2-y1)
-rs -= g
-wr = sorted(wr, key=lambda p: p[1])            # rising from the bowl bottom
-wr = [(0.0, wr[0][1])] + [p for p in wr if p[0] > 0] + [(rs, 1.32), (rs, 1.32), (0.0, 1.32)]
-# walk it so the liquid is on the left: out along the bottom is wrong way round; fix by building explicitly
-wine_prof = [(0.0, 0.9+g)] + wr[1:-3] + [(rs, 1.32), (rs, 1.32), (0.0, 1.32)]
-revolve(wine_prof, os.path.join(out, "wine.obj"), 48)
+# wine: fills the bowl to y = level, a hair inside the glass. wine.obj: 1.32 (a third of the bowl, the still
+# lifes); wine_half.obj: 1.62 (about half, scenes/caustics_wine.ray: a bigger lens of wine for the caustic)
+def wine_profile(level):
+    g = 0.012
+    wine = [(0.0, 0.9+g)] + [(r-g if r > 0.1 else r, y+g) for (r, y) in reversed(inner[1:])]
+    wine = [p for p in wine if p[1] < level]
+    wr = [p for p in wine]
+    # surface radius where the glass bowl is at y = level (interpolate on the inner curve)
+    rs = None
+    for (r1, y1), (r2, y2) in zip(inner[:-1], inner[1:]):
+        lo, hi = min(y1, y2), max(y1, y2)
+        if lo <= level <= hi and y1 != y2: rs = r1 + (r2-r1)*(level-y1)/(y2-y1)
+    rs -= g
+    wr = sorted(wr, key=lambda p: p[1])            # rising from the bowl bottom
+    wr = [(0.0, wr[0][1])] + [p for p in wr if p[0] > 0] + [(rs, level), (rs, level), (0.0, level)]
+    # walk it so the liquid is on the left: out along the bottom is wrong way round; fix by building explicitly
+    return [(0.0, 0.9+g)] + wr[1:-3] + [(rs, level), (rs, level), (0.0, level)]
+revolve(wine_profile(1.32), os.path.join(out, "wine.obj"), 48)
+revolve(wine_profile(1.62), os.path.join(out, "wine_half.obj"), 48)
 
 # bottle: a solid of dark green glass, 3.1 tall, base r 0.40
 bottle = [(0, 0.0), (0.34, 0.0), (0.38, 0.0)] + [(0.38, 0.0)] + \
