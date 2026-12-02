@@ -8,6 +8,7 @@
 //#include "functions.h"
 #include "scene.h"
 #include "surfaces.h"
+#include "mesh.h"
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
@@ -228,6 +229,18 @@ void Scene::read( istream& ins ){
 			surfacesInScene.push_back(surface);
 
 			seen_a_surface = true;
+			surface = NULL;
+		}
+		else if( cmd == "begin_mesh" ){
+			// an OBJ mesh: its triangles go in as one polygon (see mesh.h)
+			surface = new meshSurface();
+			surface->read( ins );
+			if( ((polygon*)surface)->getNumFaces() > 0 ){
+				surfacesInScene.push_back(surface);
+				seen_a_surface = true;
+			}
+			else
+				delete surface;
 			surface = NULL;
 		}
 		else if( cmd == "begin_light" ){

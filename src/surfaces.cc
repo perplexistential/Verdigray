@@ -305,6 +305,29 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 	if( (nc % 2) != 0 ){
 		ray.set_p(t);
 		hit.setT(t);
+		if( cornerNormals && numVerts == 3 && !doTransform ){
+			// barycentric weights of p in the triangle, blend the corner normals
+			gmVector3 q1 = FourToThree( vertices[1] ),
+					  q2 = FourToThree( vertices[2] );
+			gmVector3 e1 = q1 - p0, e2 = q2 - p0, ep = p - p0;
+			double d11 = dot(e1,e1), d12 = dot(e1,e2), d22 = dot(e2,e2),
+				   dp1 = dot(ep,e1), dp2 = dot(ep,e2),
+				   den = d11*d22 - d12*d12;
+			if( fabs(den) > 1e-300 ){
+				double w1 = ( d22*dp1 - d12*dp2 ) / den,
+					   w2 = ( d11*dp2 - d12*dp1 ) / den,
+					   w0 = 1.0 - w1 - w2;
+				gmVector3 sn = w0*cornerNormals[0] + w1*cornerNormals[1] + w2*cornerNormals[2];
+				double len = sn.length();
+				if( len > 1e-12 ){
+					sn = sn * ( 1.0 / len );
+					if( dot( sn, normal ) < 0 )		// keep the face's side
+						sn = -sn;
+					hit.setNormal( sn );
+					return true;
+				}
+			}
+		}
 		hit.setNormal( normal );
 		return true;
 	}

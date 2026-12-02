@@ -72,7 +72,13 @@ class plane{
 		gmVector4 getVertex(int index){ return *(vertices[index]); }
 		vector<int> getVertexIndices( void ){ return vertexIndices; }
 		int getNumVertices(){ return vertices.size(); }
+
+		// smooth shading (OBJ meshes, mesh.cc): the unit normals at this
+		// triangle's three corners. When set, intersect() reports the normal
+		// interpolated at the hit point instead of the flat face normal.
+		void setCornerNormals( const gmVector3* n ){ cornerNormals = n; }
 	private:
+		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
 		gmVector3 normal;
 		vertexPtrList vertices;
 		vector<int> vertexIndices;
