@@ -32,6 +32,8 @@ using namespace std;
 #include "scene.h"
 #include "functions.h"
 #include "input_line.h"
+#include "sampler.h"
+#include "denoise.h"
 
 // pixel isolating bool
 bool testPixel = false;
@@ -69,6 +71,18 @@ static int                 baseCount = 16;		// samples in the first pass (= nSqr
 static std::vector<gmVector3> baseMean;			// first-pass colours, read in the second pass
 static std::vector<uint8_t>   refineFlag;		// the pixel's own samples disagreed
 static std::atomic<long>   refinedPixels(0);
+
+// --stratify on (default): lens, area-light and SSS samples stratified over each
+// pixel's samples (sampler.h). --denoise (or `denoise on` in the scene): Open Image
+// Denoise on the float image, guided by the first-hit albedo and normal averaged
+// over each pixel's samples; pixels whose first hit is ink (hatching, stippling,
+// edges) keep their own colour (see denoise.cc).
+static bool                stratify = true;
+static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
+static bool                sceneDenoise = false;	// `denoise on` in the frame
+static bool                wantAov = false;
+static std::vector<gmVector3> aovAlbedo, aovNormal;	// per-pixel means
+static std::vector<float>     aovInk;				// share of samples whose first hit is ink
 
 // the camera, worked out once instead of for every sample
 struct Camera {
@@ -112,6 +126,26 @@ static void lensPoint( double& lx, double& ly ){
 	}
 }
 
+// The same, from this sample's stratified point (sampler.h): the pixel's samples
+// cover the lens evenly. A polygon takes the fan triangle from the first coordinate
+// and stretches what is left of it back over [0,1).
+static void lensPointStratified( double& lx, double& ly ){
+	double u, v;
+	stratified2D( DIM_LENS, 0, 1, u, v );
+	if( cam.blades >= 3 ){
+		const double a = 2.0 * M_PI / cam.blades;
+		double fu = u * cam.blades;
+		int k = std::min( (int)fu, cam.blades - 1 );
+		u = fu - k;
+		double a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		double r1 = sqrt( u ), r2 = v;
+		double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;
+		lx = w0 * cos( a0 ) + w1 * cos( a1 );
+		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+	}else
+		concentricDisc( u, v, lx, ly );
+}
+
 /*****************************************************************************/
 /*****************************************************************************/
 static void frame_read( istream& ins )
@@ -130,6 +164,13 @@ static void frame_read( istream& ins )
 	    else if( cmd == view.begin_tag() )  { view.read( ins ); }
 		// Read in the scene block
 		else if( cmd == scene.begin_tag() ) { scene.read(ins); }
+		// `denoise on|off`: denoise this image (--denoise / --no-denoise win)
+		else if( cmd == "denoise" ) {
+			string v;  ins >> v;
+			if( v == "on" || v == "1" )			sceneDenoise = true;
+			else if( v == "off" || v == "0" )	sceneDenoise = false;
+			else cerr << "denoise: on or off, not '" << v << "'" << endl;
+		}
 		// Read in the thread options
 		else if( cmd == "") {
 
@@ -178,6 +219,14 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// which thread rendered it, or in what order
 	rngSeed( seed, (uint64_t)py * cam.numX + px, (uint64_t)k + 1 );
 
+	// the camera ray's first hit: stratified across the pixel, AOVs noted
+	pixSamp.stratify = stratify;
+	pixSamp.primary = true;
+	pixSamp.seed = seed;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
+	pixSamp.k = k;   pixSamp.count = nSqrd;
+	pixSamp.hit = false;   pixSamp.ink = false;
+	pixSamp.albedo = scene.getBGColor();   pixSamp.normal = gmVector3();
+
 	int ui = cell / n, vi = cell % n;
 	double x = (double)px + ui * sampling_size + randDouble() * sampling_size,
 		   y = (double)py + vi * sampling_size + randDouble() * sampling_size;
@@ -197,7 +246,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// after the time, so scenes without an aperture draw exactly the numbers they always did.
 	if( cam.aperture > 0 ){
 		double lx, ly;
-		lensPoint( lx, ly );
+		if( stratify ) lensPointStratified( lx, ly );
+		else           lensPoint( lx, ly );
 		gmVector3 focusPt = cam.eye + thisRay.get_dir() * ( cam.focusDist / cam.wr * -1.0 );
 		gmVector3 o = cam.eye + ( lx * cam.aperture ) * cam.U + ( ly * cam.aperture ) * cam.V;
 		thisRay.set_origin( o );
@@ -230,10 +280,12 @@ static void renderTile( int tile ){
 		for( unsigned px = x0; px < x1; px++ ){
 			pixelPlan( px, py, perm, order );
 
-			gmVector3 sum, lo, hi;
+			gmVector3 sum, lo, hi, alb, nor;
+			float ink = 0.0f;
 			for( int k = 0; k < baseCount; k++ ){
 				gmVector3 c = samplePixel( px, py, order[k], perm[k], k );
 				sum += c;
+				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 				if( k == 0 ){ lo = c; hi = c; }
 				else for( int ch = 0; ch < 3; ch++ ){
 					lo[ch] = std::min( lo[ch], c[ch] );
@@ -243,6 +295,11 @@ static void renderTile( int tile ){
 
 			const size_t i = px + (size_t)py*cam.numX;
 			finalImage[i] = sum / (double)baseCount;
+			if( wantAov ){
+				aovAlbedo[i] = alb / (double)baseCount;
+				aovNormal[i] = nor / (double)baseCount;
+				aovInk[i] = ink / baseCount;
+			}
 			if( adaptive ){
 				baseMean[i] = finalImage[i];
 				refineFlag[i] = maxDiff( lo, hi ) > thrSample;
@@ -281,9 +338,23 @@ static void refineTile( int tile ){
 			// have had in a fixed run
 			pixelPlan( px, py, perm, order );
 			gmVector3 sum = baseMean[i] * (double)baseCount;
-			for( int k = baseCount; k < nSqrd; k++ )
+			gmVector3 alb, nor;
+			float ink = 0.0f;
+			if( wantAov ){
+				alb = aovAlbedo[i] * (double)baseCount;
+				nor = aovNormal[i] * (double)baseCount;
+				ink = aovInk[i] * baseCount;
+			}
+			for( int k = baseCount; k < nSqrd; k++ ){
 				sum += samplePixel( px, py, order[k], perm[k], k );
+				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
+			}
 			finalImage[i] = sum / (double)nSqrd;
+			if( wantAov ){
+				aovAlbedo[i] = alb / (double)nSqrd;
+				aovNormal[i] = nor / (double)nSqrd;
+				aovInk[i] = ink / nSqrd;
+			}
 			refined++;
 		}
 	}
@@ -337,6 +408,10 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
 //   --accel A      ray queries: brute (every object), bvh (ours), embree
 //                  (default: embree, or bvh when built without Embree)
+//   --stratify     on (default): lens, area-light and SSS samples stratified over
+//                  each pixel's samples; off: independent samples, as before
+//   --denoise      Open Image Denoise the image (also `denoise on` in the scene);
+//                  --no-denoise overrides the scene
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -353,12 +428,21 @@ int main( int argc, char* argv[] )
 			else { cerr << "--sampling: fixed or adaptive" << endl; return 1; }
 		}
 		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
+		else if( a == "--denoise" )		denoiseOpt = 1;
+		else if( a == "--no-denoise" )	denoiseOpt = 0;
+		else if( a == "--stratify" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			stratify = true;
+			else if( m == "off" )	stratify = false;
+			else { cerr << "--stratify: on or off" << endl; return 1; }
+		}
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
-				"            [--accel " << availableAccelNames() << "] < scene.ray > image.ppm" << endl;
+				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
+				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
 	}
@@ -406,6 +490,16 @@ int main( int argc, char* argv[] )
 
 	initBaseCount();
 	finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
+	const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
+	if( denoise && !denoiseAvailable() )
+		cerr << "denoise: mray was built without Open Image Denoise (Fedora: sudo dnf install oidn-devel,"
+			" then make); writing the image without denoising" << endl;
+	wantAov = denoise && denoiseAvailable();
+	if( wantAov ){
+		aovAlbedo.assign( finalImage.size(), gmVector3() );
+		aovNormal.assign( finalImage.size(), gmVector3() );
+		aovInk.assign( finalImage.size(), 0.0f );
+	}
 	if( adaptive ){
 		baseMean.assign( finalImage.size(), gmVector3() );
 		refineFlag.assign( finalImage.size(), 0 );
@@ -422,6 +516,13 @@ int main( int argc, char* argv[] )
 		double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
 		cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
 			<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
+	}
+
+	if( wantAov ){
+		auto t0 = std::chrono::steady_clock::now();
+		if( denoiseImage( finalImage, aovAlbedo, aovNormal, aovInk, cam.numX, cam.numY, numThreads ) )
+			cerr << "denoised in " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 	}
 
 	// .ppm header, then the pixels in order

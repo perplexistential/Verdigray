@@ -4,6 +4,9 @@
 // 	the definitions of the utilitary functions
 
 #include "functions.h"
+#include "sampler.h"
+
+thread_local PixelSampler pixSamp;
 
 gmVector3 castRay(ray_t& thisRay, double t0, double t1,
 		double time, int recDepth){

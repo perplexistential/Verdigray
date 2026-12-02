@@ -12,6 +12,7 @@
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
+#include "sampler.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -152,7 +153,10 @@ void Light::read( std::istream& ins ){
 gmVector3 Light::samplePoint( const gmVector3& p, int k ){
 	double u = ( k % grid + randDouble() ) / grid,
 		   v = ( k / grid + randDouble() ) / grid;
+	return pointAt( p, u, v );
+}
 
+gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 	if( shape == RECT )
 		return position + rectU * ( ( u - 0.5 ) * width ) + rectV * ( ( v - 0.5 ) * height );
 
@@ -379,10 +383,12 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 	gmVector3 normal = hit.getNormal();
 
 	// ... used here.
+	int lightIndex = -1;
 	for(lightIter = lightsInScene.begin();
 			lightIter != lightsInScene.end();
 			lightIter++)
 	{
+		lightIndex++;
 		// Get the lights color(convenience)
 		gmVector3 lightCol = (*lightIter)->getColor();
 
@@ -420,9 +426,21 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		}
 		else{
 			int nRays = light->gridN() * light->gridN(), reached = 0;
+			// the camera ray's first hit: the pixel's samples share one stratified
+			//  set of points on this light (sampler.h); otherwise a jittered grid
+			const bool strat = pixSamp.strata();
+			const int dim = DIM_LIGHT + lightIndex;
 			shadowRay.set_origin(p);
 			for( int k = 0; k < nRays; k++ ){
-				gmVector3 toLight = light->samplePoint( p, k ) - p;
+				gmVector3 target;
+				if( strat ){
+					double u, v;
+					stratified2D( dim, k, nRays, u, v );
+					target = light->pointAt( p, u, v );
+				}
+				else
+					target = light->samplePoint( p, k );
+				gmVector3 toLight = target - p;
 				double dist = toLight.length();
 				if( dist <= gmEPSILON ){
 					reached++;		// on the light itself
@@ -575,7 +593,7 @@ static inline double cbSampleR( double d, double u ){
 static inline double cbRMax( double d ){ return 3.0 * d * log( 750.0 ); }
 
 gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
-		double time){
+		double time, int stratum){
 	gmVector3 E( 0.0, 0.0, 0.0 );
 	ray_t shadowRay;
 	shadowRay.set_origin( p );
@@ -588,7 +606,9 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 			l = light->getVector();
 		else{
 			gmVector3 target = light->isArea()
-				? light->samplePoint( p, randInt( 0, light->gridN() * light->gridN() ) )
+				? light->samplePoint( p, stratum >= 0
+						? stratum % ( light->gridN() * light->gridN() )
+						: randInt( 0, light->gridN() * light->gridN() ) )
 				: light->getVector();
 			l = target - p;
 			double dist = l.length();
@@ -630,8 +650,26 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 	// stratification: the axis cycles normal, tangent, normal, tangent;
 	//  channel, radius and angle are jittered strata over the N samples
 	//  (random offsets per shading point, so strata don't line up in an image)
-	const int axisOff = randInt( 0, 4 ), chOff = randInt( 0, 3 );
-	const double rOff = randDouble(), phiOff = randDouble();
+	//  On the camera ray's first hit the offsets are per pixel instead, and each
+	//  of the pixel's S samples takes its own sub-stratum s of every stratum, so
+	//  the pixel's S x N probes together are one stratified set (sampler.h);
+	//  their light points cycle through the light's grid cells the same way.
+	int axisOff, chOff, s = 0, S = 1, lightOff = -1;
+	double rOff, phiOff;
+	if( pixSamp.strata() ){
+		uint64_t h = pixelHash( DIM_SSS );
+		S = (int)nextPow2( (uint32_t)pixSamp.count );
+		s = (int)shuffledK( DIM_SSS );
+		axisOff = (int)( ( h & 3 ) + s ) % 4;
+		chOff = (int)( ( ( h >> 2 ) % 3 ) + s ) % 3;
+		rOff = ( ( h >> 8 ) & 0xffffff ) / 16777216.0;
+		phiOff = ( ( h >> 32 ) & 0xffffff ) / 16777216.0;
+		lightOff = (int)( ( h >> 56 ) & 0xff );
+	}
+	else{
+		axisOff = randInt( 0, 4 );  chOff = randInt( 0, 3 );
+		rOff = randDouble();  phiOff = randDouble();
+	}
 	for( int k = 0; k < N; k++ ){
 		// the projection axis vz (the probe direction) and its disc vx, vy
 		int ax = ( k + axisOff ) % 4;
@@ -641,13 +679,16 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		else{ vx = ns; vy = ss; vz = ts; }
 
 		int ch = ( k + chOff ) % 3;
-		double ur = fmod( ( k + randDouble() ) / N + rOff, 1.0 );
+		double ur = fmod( ( k + ( s + randDouble() ) / S ) / N + rOff, 1.0 );
 		double r = cbSampleR( d[ch], ur ), rMax = cbRMax( d[ch] );
 		if( r >= rMax )
 			continue;
 		// a golden-ratio sequence over the angle, jittered
+		//  (sample s of the pixel takes sub-stratum s of the jitter; NOT the golden
+		//  sequence over k*S+s: one sample's angles would then step 4*0.618 = 0.47,
+		//  nearly half a turn, bunching into two directions; 25% more noise, measured)
 		double phi = 2.0 * M_PI * fmod( phiOff + k * 0.6180339887498949
-				+ randDouble() / N, 1.0 );
+				+ ( s + randDouble() ) / ( N * S ), 1.0 );
 		double l = 2.0 * sqrt( rMax * rMax - r * r );
 		gmVector3 base = po + ( vx * cos( phi ) + vy * sin( phi ) ) * r - vz * ( 0.5 * l );
 
@@ -701,7 +742,8 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		if( pdf <= 0.0 )
 			continue;
 
-		gmVector3 E = directIrradiance( pi, ni, time );
+		gmVector3 E = directIrradiance( pi, ni, time,
+				lightOff >= 0 ? lightOff + s * N + k : -1 );
 		if( E[0] + E[1] + E[2] <= 0.0 )
 			continue;
 
@@ -1286,9 +1328,21 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	// Edge Drawing 
 	////////////////
 	
+	// the camera ray's first hit: note its albedo and normal for the denoiser
+	//  (below, once the colour is known), and whether it is ink (never denoised)
+	const bool firstHit = pixSamp.primary && !pixSamp.hit;
+	if( firstHit ){
+		pixSamp.hit = true;
+		pixSamp.ink = surfaceMat->hasEdges() || surfaceMat->hasHatches() || surfaceMat->hasStipple();
+		gmVector3 nn = hit.getNormal();
+		double len = nn.length();
+		pixSamp.normal = len > 0.0 ? nn / len : nn;
+	}
+
 	// if this object has edges, ...
 	if( surfaceMat->hasEdges()  ){
 		if( calcEdge( surface, ray, hit ) ){
+			if( firstHit ) pixSamp.albedo = surfaceMat->getEdgeColor();
 			return surfaceMat->getEdgeColor();
 		}
 	}
@@ -1320,6 +1374,8 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 
 	// UPDATE the final color
 	finalColor = matColor;
+	if( firstHit )
+		pixSamp.albedo = matColor;
 
 	// a physically based metal shades itself (metal.cc); ink still applies
 	if( surfaceMat->isMetal() ){
@@ -1360,6 +1416,9 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	if( recDepth < 2 ){
 		numRaysToCast = 5;
 	}
+
+	// reflected and refracted rays are not the camera ray's first hit
+	pixSamp.primary = false;
 
 	// increment the recursion depth
 	recDepth++;
