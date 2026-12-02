@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Render a movie from one .ray scene plus a description of how things move.
+
+    ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
+               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
+
+The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
+`clock` and glTF's keyframe channels):
+
+1. A `begin_animation ... end_animation` block of named keyframe tracks:
+
+       begin_animation
+         duration 5            # seconds (frames = duration * fps unless --frames)
+         fps 24
+         seed 7                # fixed per movie, so sampling noise does not flicker
+         track angle           # a named value; keys are "key <seconds> <value(s)> [ease]"
+           key 0   0   ease_in_out     # ease = how to get from THIS key to the next:
+           key 5   360                 # linear (default), ease_in, ease_out, ease_in_out, step
+         end_track
+       end_animation
+
+   A key may hold several numbers (`key 0  1 2 3`): the track is then a tuple.
+2. Anywhere in the scene, `{expression}` is replaced per frame by its value. The expression
+   is Python arithmetic over the track names, `t` (seconds), `u` (0..1 through the movie),
+   `frame`, and math (sin, cos, rad, pi, sqrt, ...). E.g. `position {6*sin(rad(angle))} 4 {6*cos(rad(angle))}`.
+
+Each frame is expanded to a plain .ray, rendered by ./mray (from scenes/, so textures
+resolve) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
+Motion blur: mray's shutter still works inside each frame for objects with time_xform,
+but the script does not derive time_xform from the tracks.
+"""
+import argparse, math, os, re, shutil, subprocess, sys, time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+EASES = {
+    "linear":      lambda s: s,
+    "step":        lambda s: 0.0,
+    "ease_in":     lambda s: s * s,
+    "ease_out":    lambda s: 1 - (1 - s) * (1 - s),
+    "ease_in_out": lambda s: s * s * (3 - 2 * s),     # smoothstep
+}
+MATH = {k: getattr(math, k) for k in dir(math) if not k.startswith("_")}
+MATH.update(rad=math.radians, deg=math.degrees, abs=abs, min=min, max=max)
+
+
+def die(msg):
+    sys.exit(f"movie: {msg}")
+
+
+def parse_animation(text):
+    """Split the scene into (scene text without the block, settings, tracks)."""
+    m = re.search(r"^\s*begin_animation\b(.*?)^\s*end_animation\b", text, re.S | re.M)
+    if not m:
+        die("no begin_animation ... end_animation block in the scene")
+    settings, tracks, cur = {}, {}, None
+    for n, raw in enumerate(m.group(1).splitlines(), 1):
+        w = raw.split("#", 1)[0].split()
+        if not w:
+            continue
+        if w[0] not in ("end_track",) and len(w) < 2:
+            die(f"animation line {n}: '{w[0]}' needs a value: {raw.strip()}")
+        if w[0] == "track":
+            cur = tracks.setdefault(w[1], [])
+        elif w[0] == "end_track":
+            cur = None
+        elif w[0] == "key":
+            if cur is None:
+                die(f"animation line {n}: 'key' outside a track: {raw.strip()}")
+            ease = "linear"
+            if w[-1] in EASES:
+                ease = w.pop()
+            try:
+                time_, vals = float(w[1]), [float(x) for x in w[2:]]
+            except ValueError:
+                die(f"animation line {n}: expected 'key <seconds> <numbers> [ease]' "
+                    f"(eases: {', '.join(EASES)}): {raw.strip()}")
+            if not vals:
+                die(f"animation line {n}: key has no value: {raw.strip()}")
+            cur.append((time_, vals, ease))
+        elif w[0] in ("duration", "fps", "seed"):
+            settings[w[0]] = float(w[1])
+        else:
+            die(f"animation line {n}: unknown word '{w[0]}'")
+    for name, keys in tracks.items():
+        keys.sort(key=lambda k: k[0])
+        if not keys or len({len(k[1]) for k in keys}) != 1:
+            die(f"track '{name}': needs keys that all have the same number of values")
+    return text[:m.start()] + text[m.end():], settings, tracks
+
+
+def sample(keys, t):
+    """Value of a track at time t: held before the first key and after the last."""
+    if t <= keys[0][0]:
+        vals = keys[0][1]
+    elif t >= keys[-1][0]:
+        vals = keys[-1][1]
+    else:
+        for (t0, a, ease), (t1, b, _) in zip(keys, keys[1:]):
+            if t0 <= t <= t1:
+                s = EASES[ease]((t - t0) / (t1 - t0)) if t1 > t0 else 1.0
+                vals = [x + (y - x) * s for x, y in zip(a, b)]
+                break
+    return vals[0] if len(vals) == 1 else tuple(vals)
+
+
+def expand(scene, tracks, t, u, frame):
+    env = dict(MATH, t=t, u=u, frame=frame)
+    env.update({name: sample(keys, t) for name, keys in tracks.items()})
+
+    def sub(m):
+        try:
+            v = eval(m.group(1), {"__builtins__": {}}, env)
+        except Exception as e:
+            die(f"frame {frame}: cannot evaluate {{{m.group(1)}}}: {type(e).__name__}: {e}")
+        return " ".join(f"{x:.6g}" for x in v) if isinstance(v, tuple) else f"{v:.6g}"
+    # comment lines ("# ...") are left alone, so braces in prose don't need to be valid
+    return "".join(l if l.lstrip().startswith("#") else re.sub(r"\{([^{}]+)\}", sub, l)
+                   for l in scene.splitlines(keepends=True))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("scene")
+    ap.add_argument("--frames", type=int, help="frame count (default: duration * fps)")
+    ap.add_argument("--fps", type=float)
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--threads", type=int)
+    ap.add_argument("--out", help="mp4 path (default renders/movies/<scene>.mp4)")
+    ap.add_argument("--still", type=float, metavar="SECONDS", help="render only the frame at this time, to <out>.png")
+    ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
+    a = ap.parse_args()
+
+    name = os.path.splitext(os.path.basename(a.scene))[0]
+    scene, st, tracks = parse_animation(open(a.scene).read())
+    fps = a.fps or st.get("fps", 24)
+    frames = a.frames or max(1, round(st.get("duration", 4) * fps))
+    seed = a.seed if a.seed is not None else int(st.get("seed", 1))
+    out = os.path.abspath(a.out or os.path.join(ROOT, "renders", "movies", name + ".mp4"))
+    fdir = os.path.splitext(out)[0] + "_frames"
+
+    mray = os.path.join(ROOT, "mray")
+    if not os.access(mray, os.X_OK):
+        subprocess.run(["make", "-C", ROOT], check=True)
+    for tool in ("magick",) + (() if a.still is not None else ("ffmpeg",)):
+        if not shutil.which(tool):
+            die(f"'{tool}' not found on PATH")
+
+    # Frame i is at t = i/fps, so the last frame is at duration - 1/fps: a movie whose tracks
+    # end where they started (a full orbit) loops without a repeated frame.
+    span = max(1, frames - 1) / fps
+    warned = []
+
+    def render(i, t, png):
+        ray = expand(scene, tracks, t, min(1.0, t / span), i)
+        if a.keep_ray:
+            open(png[:-4] + ".ray", "w").write(ray)
+        cmd = [mray, "--seed", str(seed)] + (["--threads", str(a.threads)] if a.threads else [])
+        r = subprocess.run(cmd, input=ray.encode(), cwd=os.path.join(ROOT, "scenes"),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode or not r.stdout:
+            die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
+        # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
+        noise = re.compile(r"\s*(pass \d|Rendering |embree:|accel:|\d+ of \d+ pixels)")
+        msgs = [l for l in r.stderr.decode().replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
+        if msgs and not warned:
+            warned.append(1)
+            print(f"movie: mray said on frame {i} (shown once):\n  " + "\n  ".join(msgs[:20]), file=sys.stderr)
+        subprocess.run(["magick", "-", "-flip", png], input=r.stdout, check=True)
+
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if a.still is not None:
+        png = os.path.splitext(out)[0] + f"_t{a.still:g}.png"
+        render(round(a.still * fps), a.still, png)
+        print(f"wrote {png}")
+        return
+
+    os.makedirs(fdir, exist_ok=True)
+    for old in os.listdir(fdir):
+        if old.startswith("frame_"):
+            os.remove(os.path.join(fdir, old))
+    t0 = time.time()
+    for i in range(frames):
+        render(i, i / fps, os.path.join(fdir, f"frame_{i:04d}.png"))
+        el = time.time() - t0
+        print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / (i + 1) * (frames - i - 1):4.0f}s left",
+              end="", file=sys.stderr, flush=True)
+    print(file=sys.stderr)
+
+    # The first encoder that works. Fedora's ffmpeg-free lists libopenh264 but fails to open it
+    # unless the openh264 package is installed, so each is tried rather than trusted.
+    tries = [("libx264", ["-crf", "18", "-preset", "slow"]),
+             ("libopenh264", ["-b:v", "8M"]),
+             ("libvpx-vp9", ["-crf", "20", "-b:v", "0", "-row-mt", "1"]),
+             ("mpeg4", ["-q:v", "2"])]
+    for codec, vq in tries:
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-framerate", f"{fps:g}",
+               "-i", os.path.join(fdir, "frame_%04d.png"), "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+               "-c:v", codec, *vq, "-pix_fmt", "yuv420p", "-movflags", "+faststart", out]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode == 0 and os.path.getsize(out) > 0:
+            break
+        print(f"movie: encoder {codec} failed, trying the next: {(r.stderr.strip().splitlines() or [''])[-1]}", file=sys.stderr)
+    else:
+        if os.path.exists(out):
+            os.remove(out)
+        die(f"no encoder worked; last ffmpeg error:\n{r.stderr}")
+    print(f"wrote {out}  ({frames} frames at {fps:g} fps, {codec}, seed {seed}, {time.time() - t0:.0f}s); frames in {fdir}")
+
+
+if __name__ == "__main__":
+    main()
