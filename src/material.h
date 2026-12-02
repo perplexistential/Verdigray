@@ -15,6 +15,7 @@
 #include "hatch_set.h"
 #include "stipple_set.h"
 #include "microfacet.h"
+#include "procedural_texture.h"
 
 class material{
 	public:
@@ -67,6 +68,9 @@ class material{
 
 		// Stippling (begin_stipple; see stipple_set.h)
 		stipple_set* getStipple( void ){ return &stipple; }
+
+		// Solid procedural texture (begin_texture; see procedural_texture.h)
+		procedural_texture* getProcTexture( void ){ return &procTex; }
 		
 		// Boolean accesssors
 		bool hasShadingOn( void ){ return bShadingOn; }	// uses ambient & diffuse
@@ -77,6 +81,7 @@ class material{
 		bool hasEdges( void ){ return bHasEdges; }			// has colored edges
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
 		bool hasStipple( void ){ return bHasStipple; }		// drawn in stipple dots
+		bool hasProcTexture( void ){ return bHasProcTex; }	// solid procedural colour
 		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
 
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
@@ -115,6 +120,7 @@ class material{
 		hatch_set hatches;
 		stipple_set stipple;
 		metal_params metal;
+		procedural_texture procTex;
 		
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object
@@ -128,6 +134,7 @@ class material{
 		bool bHasEdges;			// this object should be drawn with edges
 		bool bHasHatches;		// this object is a copperplate engraving
 		bool bHasStipple;		// this object is stippled
+		bool bHasProcTex;		// colour from a procedural solid texture
 		bool bHasSubsurface;	// this object scatters light beneath its surface
 };
 
