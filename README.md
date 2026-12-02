@@ -23,6 +23,11 @@ cd scenes && ../mray [threads] < desert_1.ray > desert_1.ppm   # P3 .ppm, bottom
 PNGs and a thumbnail contact sheet `index.html` land in `renders/<date>/` (git-ignored, on disk); it prints one line per scene and the index path.
 Scenes that fail to parse or exceed `SCENE_TIMEOUT` (default 600 s) are listed under Failures.
 
+**Render a movie:** `make movie` (or `./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S] [--still SECONDS]`) renders an animated scene to `renders/movies/<scene>.mp4`, frames beside it.
+A movie scene is a normal `.ray` plus a `begin_animation` block of keyframe tracks (`track angle` / `key 0 -40 ease_in_out` / `key 5 320` / `end_track`; eases: linear, ease_in, ease_out, ease_in_out, step).
+Anywhere in the scene, `{expression}` is replaced per frame, using the track names, `t` (seconds), `u` (0 to 1) and math: `position {7*sin(rad(angle))} {lift} 0`.
+The seed is fixed per movie, so frames don't flicker. Needs `ffmpeg` and `magick`. The format is documented at the top of `movie.py`.
+
 `./mray` reads one scene on stdin and writes a `.ppm` to stdout, with progress on stderr.
 
 | Flag | |

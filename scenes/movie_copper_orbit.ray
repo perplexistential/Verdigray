@@ -1,0 +1,110 @@
+# scenes/movie_copper_orbit.ray: a movie (render with ./movie.py scenes/movie_copper_orbit.ray).
+# Leister's cross-hatched sphere (scenes/leister_crosshatch.ray) in the 'verdigris' copper look
+# (scenes/make_copper_looks.py look 4: copper ink on patina), on a hatched plate. A light orbits once:
+# the hatch planes are fixed in the world, so the lines stay put while the ink thickens and thins
+# with the light, the dark cross-hatch swings round the sphere and its shadow sweeps the floor.
+# Values in curly braces are worked out per frame from the tracks in begin_animation.
+
+begin_animation
+  duration 5
+  fps 24
+  seed 7
+  # angle of the light round the vertical axis, degrees; eases in and out of one full turn
+  track angle
+    key 0   -40  ease_in_out
+    key 5   320
+  end_track
+  # height of the light: dips low at half time (long shadow), back up at the end
+  track lift
+    key 0    5   ease_in_out
+    key 2.5  1.5 ease_in_out
+    key 5    5
+  end_track
+end_animation
+
+begin_frame
+
+  begin_scene
+    background 0.52 0.76 0.68
+
+    # the orbiting key light
+    begin_light
+      position {7*sin(rad(angle))} {lift} {7*cos(rad(angle))}
+      color 1 1 1
+    end_light
+
+    begin_sphere
+      position 0 0 0
+      radius 1
+      begin_material
+        color 0.636735 0.930612 0.832653
+        ambient .1 .1 .1
+        phong 20
+        edge_color 0.5 0.24 0.1
+        begin_hatch
+          ink_color 0.5 0.24 0.1
+          paper_color 0.52 0.76 0.68
+          paper_mix 0.3
+          # tone term (h - hb)*hf: heavy cross-hatch in shadow, open at the highlight
+          hb 0.2
+          hf 0.8
+          begin_lamina
+            a 1
+            e 5.893 5.893 0 0
+            c 1.0
+            d 0.0
+          end_lamina
+          begin_lamina
+            a 1
+            e 5.893 -5.893 0 0
+            c -1.0
+            d 0.0
+          end_lamina
+        end_hatch
+      end_material
+    end_sphere
+
+    # the plate under the sphere: one lamina of lines running away from the camera, 0.2 apart
+    # (lines across the view would crowd into moire towards the horizon)
+    begin_poly
+      vertex -9 -1  6
+      vertex  9 -1  6
+      vertex  9 -1 -14
+      vertex -9 -1 -14
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.636735 0.930612 0.832653
+        ambient .1 .1 .1
+        phong 5
+        # no edge_color here: a polygon's silhouette shell shadows the polygon itself
+        begin_hatch
+          ink_color 0.5 0.24 0.1
+          paper_color 0.52 0.76 0.68
+          paper_mix 0.3
+          hb 0.25
+          hf 1.0
+          begin_lamina
+            a 1
+            e 5 0 0 0
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi    0 -0.2 0
+    eye    0 2.6 9
+    vwidth 3.2
+    aspect 1.6
+    xres   640
+    focal  4
+    up     0 1 0
+    n      3
+  end_view
+
+end_frame

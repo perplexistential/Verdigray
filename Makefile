@@ -5,6 +5,7 @@
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
 #   make gallery-render   render the scenes in gallery-scenes.txt -> renders/<date>/ + index.html
+#   make movie [MOVIE=scenes/x.ray]   render an animated scene -> renders/movies/x.mp4 (see movie.py)
 CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -flto
 LDFLAGS  ?= -O3 -march=native -flto
@@ -48,5 +49,9 @@ clean:
 gallery-render: mray
 	./gallery-render.sh
 
+MOVIE ?= scenes/movie_copper_orbit.ray
+movie: mray
+	./movie.py $(MOVIE)
+
 -include $(OBJS:.o=.d)
-.PHONY: debug clean gallery-render
+.PHONY: debug clean gallery-render movie

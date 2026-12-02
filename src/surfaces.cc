@@ -445,7 +445,10 @@ void polygon::read( std::istream& ins ){
     }
 
 	if(!(seen_end_tag && ( verts_seen > 2 ) && seen_poly && seen_transform && seen_mat)){
-		cerr << "Error reading material: missing attributes" << endl;
+		cerr << "Error reading begin_poly: missing" << ( seen_end_tag ? "" : " end_poly" )
+			 << ( verts_seen > 2 ? "" : " vertex(>=3)" ) << ( seen_poly ? "" : " poly" )
+			 << ( seen_transform ? "" : " transform" ) << ( seen_mat ? "" : " begin_material" )
+			 << "; the polygon is dropped" << endl;
 		return;
 	}
 
