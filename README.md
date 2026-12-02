@@ -55,7 +55,7 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 
 ## Features
 
-- Spheres and polygons, Phong shading, point and directional lights, shadows; soft shadows from area lights (`radius`, `size`)
+- Spheres and polygons, Phong shading, point and directional lights, shadows; soft shadows from area lights (`radius`, `size`); subsurface scattering (`subsurface`)
 - Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
 - Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
 - Motion blur: per-ray time and `time_xform` object motion
@@ -71,6 +71,10 @@ The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `s
 **Soft shadows:** give a `position` light a size inside `begin_light`: `radius R` (a sphere), or `size W H` with `normal x y z` (a rectangle, default normal `0 -1 0`).
 Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
 Without a size a light is the old point light, unchanged. Demo: `scenes/soft_shadows.ray`, `scenes/soft_shadows_copper.ray`; before/after in [docs/notes/soft-shadows.png](docs/notes/soft-shadows.png).
+
+**Subsurface scattering (marble, wax, skin):** in a `begin_material` with `ambient`/`phong`, `subsurface R G B radius strength`: `radius` is the scatter width in scene units, `R G B` scale it per channel (`1 .7 .5`: red travels furthest), `strength` 0..1 is the share of the diffuse that scatters; `subsurface_samples N` (default 16) trades noise for time.
+Light entering the surface nearby (Christensen-Burley profile, probe rays as in pbrt) leaves at the shading point, so thin parts glow when lit from behind and the hatching thins where they do.
+Demo: `scenes/subsurface.ray`, `scenes/subsurface_copper.ray`; diffuse vs subsurface in [docs/notes/subsurface.png](docs/notes/subsurface.png).
 
 ### Copperplate parameters
 

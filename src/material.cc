@@ -9,6 +9,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstdlib>
+#include <algorithm>
 #include "material.h"
 
 material::material( void ){
@@ -20,6 +21,7 @@ material::material( void ){
 	bIsTextureMapped = false;
 	bHasEdges = false;
 	bHasHatches = false;
+	bHasSubsurface = false;
 
 	// init the material properties
 	// mat color
@@ -44,6 +46,10 @@ material::material( void ){
 	toneParam_y = 0.5;
 	toneParam_alpha = 0.25;
 	toneParam_beta = 0.25;
+	// subsurface scattering (off)
+	sssRadius = gmVector3();
+	sssStrength = 0.0;
+	sssSamples = 16;
 }
 
 material::~material( void ){}
@@ -76,6 +82,7 @@ void material::read( std::istream& ins ){
 	bIsTextureMapped = false;
 	bHasEdges = false;
 	bHasHatches = false;
+	bHasSubsurface = false;
 
 	// init the material properties
 	// mat color
@@ -100,6 +107,10 @@ void material::read( std::istream& ins ){
 	toneParam_y = 0.5;
 	toneParam_alpha = 0.25;
 	toneParam_beta = 0.25;
+	// subsurface scattering (off)
+	sssRadius = gmVector3();
+	sssStrength = 0.0;
+	sssSamples = 16;
 	///////////
 		
 	// Loop and read until we reach the end of the view construct
@@ -210,6 +221,42 @@ void material::read( std::istream& ins ){
 			seen_refr_index=true;
 		}
 		else if( cmd == "blur" ){ ins >> blur; }
+		////
+
+		// Subsurface scattering ////
+		//  subsurface R G B  radius  strength
+		//   R G B     per-channel scatter distance (multiplies radius): red
+		//             travels further in marble and skin, e.g. 1 .6 .4
+		//   radius    the profile width d in scene units (Christensen-Burley)
+		//   strength  0..1, the share of the diffuse that scatters
+		//  subsurface_samples N   probe rays per shading point (default 16)
+		else if( cmd == "subsurface" ){
+			gmVector3 rgb;
+			double radius = 0.0, strength = 0.0;
+			ins >> rgb >> radius >> strength;
+			if( ins.fail() || radius <= 0.0 || strength <= 0.0 ){
+				std::cerr << "material: 'subsurface R G B radius strength' needs radius > 0"
+					" and strength > 0; subsurface off" << std::endl;
+				if( ins.fail() && !ins.eof() ) ins.clear();
+			}
+			else{
+				for( int c=0; c < 3; c++ )
+					sssRadius[c] = std::max( rgb[c], 1e-3 ) * radius;
+				sssStrength = std::min( strength, 1.0 );
+				bHasSubsurface = true;
+			}
+		}
+		else if( cmd == "subsurface_samples" ){
+			ins >> sssSamples;
+			if( ins.fail() ){
+				// a word where the number belongs used to stall the parse forever
+				std::cerr << "material: 'subsurface_samples N' needs a number; using 16" << std::endl;
+				if( !ins.eof() ) ins.clear();
+				sssSamples = 16;
+			}
+			if( sssSamples < 1 ) sssSamples = 1;
+			if( sssSamples > 1024 ) sssSamples = 1024;
+		}
 		////
 
 		// Texture Maps ////

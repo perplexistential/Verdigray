@@ -111,10 +111,23 @@ class Scene{
 		// texture mapping
 		gmVector3 calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit);
 
-		// Phong
+		// Phong. diffuseScale dims the diffuse term (a subsurface material
+		//  moves that share of its diffuse into calcSubsurface)
 		gmVector3 calcPhongColor(material* surfaceMat, ray_t& ray,
 				hit_t& hit, gmVector3 matColor, double time, 
-				gmVector3 eye);
+				gmVector3 eye, double diffuseScale = 1.0);
+
+		// subsurface scattering: the diffuse light that enters 'surface'
+		//  near the hit and leaves at it (Christensen-Burley profile, probe
+		//  rays as in pbrt). Same units as the Phong diffuse term.
+		gmVector3 calcSubsurface(surface_t* surface, material* surfaceMat,
+				ray_t& ray, hit_t& hit, gmVector3 albedo, double time);
+
+		// direct light reaching point p with normal n: sum over the lights
+		//  of color * max(0, n.l) * visibility, ONE shadow ray per light
+		//  (a random point on an area light). Used at subsurface probe points.
+		gmVector3 directIrradiance(const gmVector3& p, const gmVector3& n,
+				double time);
 
 		gmVector3 calcReflectColor(material* surfaceMat, ray_t& ray,
 				hit_t& hit, int recDepth, int numRaysToCast, double time);
