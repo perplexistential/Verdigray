@@ -515,6 +515,11 @@ int main( int argc, char* argv[] )
 		<< std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - buildStart ).count()
 		<< " ms" << endl;
+	// the caustic photon map traces photons through the accelerator
+	if( rs.integrator == INTEGRATOR_PATH )
+		scene.buildCausticMap( std::max( 1, numThreads ), seed );
+	else if( rs.causticPhotons > 0 )
+		cerr << "caustics: ignored (they need `integrator path`)" << endl;
 
 	if( numThreads < 1 )
 		numThreads = 1;

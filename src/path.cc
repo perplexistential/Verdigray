@@ -76,6 +76,15 @@
 // directional light are dimmed by the fog between the point and the box's side
 // rather than put out entirely. It fills the inside of glass too. No fog: none
 // of this runs, and the image is as before.
+//
+// Caustics: `caustic_photons N` traces a caustic photon map (photon.cc, after
+// Jensen 2001) of the light that reaches a diffuse surface through glass, liquid
+// or a mirror. At a path's first diffuse (Phong) vertex the map's irradiance x
+// albedo / pi is added; a diffuse bounce from that vertex then no longer adds a
+// light or an emissive surface it reaches through a specular chain (the map
+// holds that light already). The sky is not in the map and is still added.
+// Later diffuse vertices are path traced as before. N = 0 (the default): none
+// of this runs, and the image is as before.
 // *****************************************************************************
 
 #include "scene.h"
@@ -84,6 +93,7 @@
 #include "microfacet.h"
 #include "tonemap.h"
 #include "accel.h"
+#include "photon.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -397,6 +407,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	const double sigmaT = fogOn ? settings.fogDensity : 0.0;
 	const gmVector3 fogAlbedo = toLinear( settings.fogColor );
 	bool prevFog = false;		// the last vertex was a scattering in the fog
+	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
+	//  bounce there, light reached through glass or a mirror is the map's
+	bool causticLooked = false, causticCovered = false;
 
 	for( int depth = 0; ; depth++ ){
 		hit_t hit;
@@ -442,6 +455,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				pdfPrev = phaseHG( dot( d, wi ), settings.fogG );
 				specular = false;
 				prevFog = true;
+				causticCovered = false;
 				bounces++;
 				pPrev = pm;
 				ray.set_origin( pm );
@@ -457,6 +471,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		if( depth > 0 ){
 			if( hl ){
+				if( causticCovered && specular )
+					break;		// in the caustic map already
 				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
 				double w = 1.0;
 				if( !specular ){
@@ -506,7 +522,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		// a glowing surface (its front only: the side its normal points to)
-		if( m->hasEmission() && dot( n, wo ) > 0.0 ){
+		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticCovered && specular && emitterPdfArea( s ) > 0.0 ) ){
 			double w = 1.0;
 			if( !specular && depth > 0 ){
 				double pA = emitterPdfArea( s );
@@ -557,6 +573,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 			if( wi.length() <= gmEPSILON )
 				break;
+			if( causticCovered && !isCausticCaster( m ) )
+				causticCovered = false;		// photons don't come this way
 			specular = true;
 			pdfPrev = 0.0;
 			pPrev = p;
@@ -701,6 +719,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			direct += calcSubsurface( s, m, ray, hit, albedo, time ) * sss;
 		addRadiance( L, mul( beta, direct ), depth, clampMax );
 
+		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
+		bool causticHere = false;
+		if( caustics && !causticLooked && !isMetal && aD > 0.0 ){
+			causticLooked = causticHere = true;
+			const gmVector3 E = caustics->irradiance( p, ns );
+			if( E[0] + E[1] + E[2] > 0.0 )
+				addRadiance( L, mul( beta, mul( kd, E ) ) * ( ( 1.0 - sss ) / M_PI ), 0, clampMax );
+		}
+
 		pixSamp.primary = false;	// from here on, not the camera ray's first hit
 
 		////////// the bounce //////////
@@ -719,6 +746,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
 			pdfPrev = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
 			specular = false;
+			causticCovered = false;
 			bounces++;
 		}
 		else if( c < pMirror ){
@@ -736,6 +764,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			beta = mul( beta, R ) / pMirror;
 			pdfPrev = 0.0;
 			specular = true;
+			if( causticCovered && !isCausticCaster( m ) )
+				causticCovered = false;		// photons don't come this way
 		}
 		else{
 			// cosine-weighted diffuse bounce: BSDF x cos / pdf = albedo
@@ -749,6 +779,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			beta = mul( beta, kd ) / ( 1.0 - pMirror );
 			pdfPrev = ( 1.0 - pMirror ) * z / M_PI;
 			specular = false;
+			causticCovered = causticHere;
 			bounces++;
 		}
 		if( max3( beta ) <= 0.0 )

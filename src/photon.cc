@@ -1,0 +1,432 @@
+// *****************************************************************************
+//    file: photon.cc
+// purpose: The caustic photon map (photon.h): photon tracing from the lights
+//          (Scene::buildCausticMap), the kd-tree, and the irradiance estimate.
+//
+// Only caustic paths, L S+ D, are stored: a photon leaves a light, passes
+// through or off at least one specular surface (glass, liquid, a mirror lobe),
+// and is stored where it first lands on a diffuse (Phong) surface. It is traced
+// no further, except on along that surface's own mirror lobe. Photons that land
+// on a diffuse surface before any specular one are dropped (direct light already
+// covers them). The path integrator (path.cc) looks the map up at a path's first
+// diffuse vertex and, from a diffuse bounce there, no longer adds light that it
+// reaches through glass or a mirror, so that light is not counted twice.
+//
+// Photons are aimed at the specular objects only (Jensen 2001, section 5.1.2's
+// projection maps, here simplified to one cone per light around the bounding
+// sphere of every glass, liquid and mirror surface), so almost none are wasted.
+//
+// Light units. mray's point and area lights have no falloff: a light of colour C
+// gives irradiance pi C cos at any distance (path.cc). So a photon from one is
+// given the intensity pi C (per steradian, in every direction it is aimed) and,
+// when it is stored, is multiplied by the square of the length of its whole path
+// (the distance the light "unfolded" along the bent path): a photon that went
+// straight would then give exactly pi C cos, as the direct light does, and the
+// caustic keeps the same brightness relative to the lit table as it would with a
+// real (inverse-square) light at that distance. Directional lights send parallel
+// photons, irradiance pi C. Emissive surfaces are physical (radiance, with
+// falloff): photon flux = Le cos / (pdf_area pdf_dir N), no path-length factor.
+//
+// Not done: fog is ignored by the photons (no attenuation, no scattering);
+// moving objects are traced at time 0; Whitted-shaded (NPR) and metal surfaces
+// stop a photon without storing it.
+// *****************************************************************************
+
+#include "scene.h"
+#include "photon.h"
+#include "functions.h"
+#include "rng.h"
+#include "accel.h"
+#include "tonemap.h"
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <chrono>
+
+///////////// the kd-tree (Jensen 2001, ch. 6) ////////////////////////////////
+
+void CausticMap::buildRange( int lo, int hi ){
+	if( hi - lo <= 0 )
+		return;
+	if( hi - lo == 1 ){
+		photons[lo].axis = 0;
+		return;
+	}
+	float bmin[3], bmax[3];
+	for( int a = 0; a < 3; a++ ){ bmin[a] = std::numeric_limits<float>::max(); bmax[a] = -bmin[a]; }
+	for( int i = lo; i < hi; i++ )
+		for( int a = 0; a < 3; a++ ){
+			bmin[a] = std::min( bmin[a], photons[i].pos[a] );
+			bmax[a] = std::max( bmax[a], photons[i].pos[a] );
+		}
+	int axis = 0;
+	for( int a = 1; a < 3; a++ )
+		if( bmax[a] - bmin[a] > bmax[axis] - bmin[axis] ) axis = a;
+	const int mid = ( lo + hi ) / 2;
+	std::nth_element( photons.begin() + lo, photons.begin() + mid, photons.begin() + hi,
+		[axis]( const Photon& x, const Photon& y ){ return x.pos[axis] < y.pos[axis]; } );
+	photons[mid].axis = axis;
+	buildRange( lo, mid );
+	buildRange( mid + 1, hi );
+}
+
+void CausticMap::build( void ){
+	buildRange( 0, (int)photons.size() );
+}
+
+// the k nearest so far: a max-heap on squared distance
+struct KnnHeap {
+	std::vector<std::pair<float,int>> h;
+	int k;
+	float maxD2;		// search radius^2: rMax^2 until k are found, then the k-th nearest
+	void add( float d2, int i ){
+		if( (int)h.size() < k ){
+			h.push_back( { d2, i } );
+			std::push_heap( h.begin(), h.end() );
+			if( (int)h.size() == k ) maxD2 = h.front().first;
+		}
+		else if( d2 < h.front().first ){
+			std::pop_heap( h.begin(), h.end() );
+			h.back() = { d2, i };
+			std::push_heap( h.begin(), h.end() );
+			maxD2 = h.front().first;
+		}
+	}
+};
+
+void CausticMap::knn( int lo, int hi, const float q[3], KnnHeap& heap ) const {
+	if( hi - lo <= 0 )
+		return;
+	const int mid = ( lo + hi ) / 2;
+	const Photon& p = photons[mid];
+	if( hi - lo > 1 ){
+		const float d = q[p.axis] - p.pos[p.axis];
+		if( d < 0.0f ){
+			knn( lo, mid, q, heap );
+			if( d * d < heap.maxD2 ) knn( mid + 1, hi, q, heap );
+		}
+		else{
+			knn( mid + 1, hi, q, heap );
+			if( d * d < heap.maxD2 ) knn( lo, mid, q, heap );
+		}
+	}
+	const float dx = q[0] - p.pos[0], dy = q[1] - p.pos[1], dz = q[2] - p.pos[2];
+	const float d2 = dx * dx + dy * dy + dz * dz;
+	if( d2 < heap.maxD2 )
+		heap.add( d2, mid );
+}
+
+gmVector3 CausticMap::irradiance( const gmVector3& p, const gmVector3& ns ) const {
+	if( photons.empty() )
+		return gmVector3();
+	thread_local KnnHeap heap;
+	heap.h.clear();
+	heap.h.reserve( k );
+	heap.k = k;
+	heap.maxD2 = (float)( rMax * rMax );
+	const float q[3] = { (float)p[0], (float)p[1], (float)p[2] };
+	knn( 0, (int)photons.size(), q, heap );
+	if( heap.h.empty() )
+		return gmVector3();
+	// the disc the estimate covers: out to the k-th photon, or rMax if fewer were found
+	const double r2 = (int)heap.h.size() == k ? heap.h.front().first : rMax * rMax;
+	if( r2 <= 0.0 )
+		return gmVector3();
+	const double r = sqrt( r2 );
+	gmVector3 sum;
+	for( const auto& e : heap.h ){
+		const Photon& ph = photons[e.second];
+		// only light that arrived on the side we are looking at
+		if( ph.dir[0] * ns[0] + ph.dir[1] * ns[1] + ph.dir[2] * ns[2] >= 0.0 )
+			continue;
+		const double w = 1.0 - sqrt( e.first ) / r;		// cone filter, k = 1
+		sum += gmVector3( ph.power[0], ph.power[1], ph.power[2] ) * w;
+	}
+	// cone filter normalisation 1 - 2 / (3k) = 1/3 (Jensen 2001, eq. 7.6)
+	return sum / ( ( 1.0 / 3.0 ) * M_PI * r2 );
+}
+
+///////////// photon tracing ////////////////////////////////////////////////
+
+static inline gmVector3 mulv( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+static inline double mean3v( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
+static inline double max3v( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+
+static inline void frameAroundP( const gmVector3& w, gmVector3& a, gmVector3& b ){
+	gmVector3 ref = fabs( w[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+	a = cross( ref, w );
+	a.normalize();
+	b = cross( w, a );
+}
+
+// a direction uniform in the cone of half-angle acos(cosMax) around axis
+static inline gmVector3 sampleCone( const gmVector3& axis, double cosMax, double u, double v ){
+	double c = 1.0 - u * ( 1.0 - cosMax ), s = sqrt( std::max( 0.0, 1.0 - c * c ) ), phi = 2.0 * M_PI * v;
+	gmVector3 a, b;
+	frameAroundP( axis, a, b );
+	return a * ( s * cos( phi ) ) + b * ( s * sin( phi ) ) + axis * c;
+}
+
+// One photon from o along d with flux phi. unfold: multiply by the squared path
+//  length when stored (lights without falloff). Stores at the first diffuse
+//  surface after a specular one (path.cc's dielectric and mirror rules).
+void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
+		std::vector<Photon>& out ){
+	const double inf = std::numeric_limits<double>::infinity();
+	const bool linear = settings.tonemap != TONEMAP_NONE;
+	int specularCount = 0;
+	double pathLen = 0.0;
+	d.normalize();
+	for( int depth = 0; depth < 24; depth++ ){
+		ray_t ray;
+		ray.set_origin( o );
+		ray.set_dir( d );
+		hit_t hit;
+		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, 0.0 );
+		if( !s )
+			return;
+		const double t = hit.getT();
+		pathLen += t;
+		const gmVector3 p = ray.get_p();
+		material* m = s->getMaterial();
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+
+		// as tracePath: Whitted-shaded (NPR, unshaded) surfaces end the path, glass too
+		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+		if( npr || !( m->isMetal() || m->hasShadingOn() ) )
+			return;
+
+		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
+			const bool entering = dot( d, n ) < 0.0;
+			if( !entering ){		// Beer, as path.cc
+				gmVector3 ext = m->getRefractExtinction();
+				phi = mulv( phi, gmVector3( exp( -ext[0] * t ), exp( -ext[1] * t ), exp( -ext[2] * t ) ) );
+			}
+			const double ior = m->getRefractIndex();
+			const double eta = entering ? 1.0 / ior : ior;
+			const gmVector3 nn = entering ? n : -n;
+			const double cosI = std::min( 1.0, -dot( d, nn ) );
+			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
+			double F = 1.0, cosT = 0.0;
+			if( sin2T < 1.0 ){
+				cosT = sqrt( 1.0 - sin2T );
+				double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
+				double rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
+				F = 0.5 * ( rs * rs + rp * rp );
+			}
+			gmVector3 wi;
+			if( randDouble() < F )
+				wi = d + nn * ( 2.0 * cosI );
+			else{
+				wi = d * eta + nn * ( eta * cosI - cosT );
+				double blur = m->getBlur();
+				if( blur > 0.0 ){
+					gmVector3 a, b;
+					wi.normalize();
+					frameAroundP( wi, a, b );
+					wi = wi + a * ( blur * ( randDouble() - 0.5 ) ) + b * ( blur * ( randDouble() - 0.5 ) );
+				}
+			}
+			if( wi.length() <= gmEPSILON )
+				return;
+			wi.normalize();
+			specularCount++;
+			o = p;  d = wi;
+			continue;
+		}
+
+		if( m->isMetal() )
+			return;		// not a Lambertian surface: the photon ends unstored
+
+		// a diffuse (Phong) surface: store, if light got here through glass or a mirror
+		if( specularCount > 0 ){
+			Photon ph;
+			const gmVector3 P = unfold ? phi * ( pathLen * pathLen ) : phi;
+			for( int a = 0; a < 3; a++ ){
+				ph.pos[a] = (float)p[a];
+				ph.power[a] = (float)P[a];
+				ph.dir[a] = (float)d[a];
+			}
+			ph.axis = 0;
+			out.push_back( ph );
+		}
+		// on along the surface's mirror lobe (as path.cc picks it), if it is a
+		//  mirror photons are aimed at (isCausticCaster); else done
+		if( !isCausticCaster( m ) )
+			return;
+		gmVector3 R = m->getReflect();
+		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+		hit_t h2 = hit;
+		const gmVector3 albedo = linear ? tonemap::srgbDecode( surfaceAlbedo( s, ray, h2, 0.0 ) )
+			: surfaceAlbedo( s, ray, h2, 0.0 );
+		const gmVector3 kd = mulv( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+		const double aR = mean3v( R ), aD = mean3v( kd );
+		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
+			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+		if( randDouble() >= pMirror )
+			return;
+		const gmVector3 ns = dot( n, d ) < 0.0 ? n : -n;
+		gmVector3 wi = d - ns * ( 2.0 * dot( d, ns ) );
+		double g = m->getGloss();
+		if( g > 0.0 ){
+			gmVector3 a, b;
+			frameAroundP( wi, a, b );
+			wi = wi + a * ( g * ( randDouble() - 0.5 ) ) + b * ( g * ( randDouble() - 0.5 ) );
+			wi.normalize();
+		}
+		if( dot( wi, ns ) <= 0.0 )
+			return;
+		phi = mulv( phi, R ) / pMirror;
+		if( max3v( phi ) <= 0.0 )
+			return;
+		specularCount++;
+		o = p;  d = wi;
+	}
+}
+
+void Scene::buildCausticMap( int numThreads, uint64_t seed ){
+	delete caustics;
+	caustics = NULL;
+	const long N = settings.causticPhotons;
+	if( N <= 0 )
+		return;
+	auto t0 = std::chrono::steady_clock::now();
+
+	// what to aim at: the bounding sphere of the glass, liquid and mirror surfaces
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( surfacesInScene, prims, shells );
+	double lo[3], hi[3], slo[3], shi[3];
+	for( int a = 0; a < 3; a++ ){
+		lo[a] = slo[a] = std::numeric_limits<double>::infinity();
+		hi[a] = shi[a] = -lo[a];
+	}
+	int casters = 0;
+	for( const AccelPrim& p : prims ){
+		for( int a = 0; a < 3; a++ ){ slo[a] = std::min( slo[a], p.lo[a] ); shi[a] = std::max( shi[a], p.hi[a] ); }
+		if( !isCausticCaster( p.owner->getMaterial() ) )
+			continue;
+		casters++;
+		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] ); hi[a] = std::max( hi[a], p.hi[a] ); }
+	}
+	if( !casters ){
+		cerr << "caustics: no glass, liquid or mirror to aim photons at; off" << endl;
+		return;
+	}
+	const gmVector3 tc( 0.5 * ( lo[0] + hi[0] ), 0.5 * ( lo[1] + hi[1] ), 0.5 * ( lo[2] + hi[2] ) );
+	const double tr = 0.5 * sqrt( ( hi[0] - lo[0] ) * ( hi[0] - lo[0] ) + ( hi[1] - lo[1] ) * ( hi[1] - lo[1] )
+		+ ( hi[2] - lo[2] ) * ( hi[2] - lo[2] ) );
+	const double sceneR = 0.5 * sqrt( ( shi[0] - slo[0] ) * ( shi[0] - slo[0] ) + ( shi[1] - slo[1] ) * ( shi[1] - slo[1] )
+		+ ( shi[2] - slo[2] ) * ( shi[2] - slo[2] ) );
+	const double rMax = settings.causticRadius > 0.0 ? settings.causticRadius : 0.05 * tr;
+
+	// the sources: each light, and the emissive surfaces as one; photons shared equally
+	std::vector<Light*> lights( lightsInScene.begin(), lightsInScene.end() );
+	const int numSources = (int)lights.size() + ( emitters.empty() ? 0 : 1 );
+	if( numSources == 0 ){
+		cerr << "caustics: no lights; off" << endl;
+		return;
+	}
+	const long perSource = std::max( 1L, N / numSources );
+
+	// one photon of source src, number i (its own random stream: any thread count, same map)
+	auto emit = [&]( int src, std::vector<Photon>& out ){
+		const double u = randDouble(), v = randDouble();
+		if( src < (int)lights.size() ){
+			Light* L = lights[src];
+			const gmVector3 C = L->getColor();
+			if( L->getIdentity() == DIR_LIGHT ){
+				// parallel photons over a disc covering the target, from outside the scene
+				gmVector3 w = L->getVector();
+				w.normalize();
+				gmVector3 a, b;
+				frameAroundP( w, a, b );
+				double r = tr * sqrt( u ), ph = 2.0 * M_PI * v;
+				gmVector3 o = tc + w * ( 2.0 * sceneR + tr ) + a * ( r * cos( ph ) ) + b * ( r * sin( ph ) );
+				gmVector3 phi = C * ( M_PI * M_PI * tr * tr / (double)perSource );
+				tracePhoton( o, -w, phi, false, out );
+				return;
+			}
+			// point or area light: a point on it, then a direction in the cone to the target
+			gmVector3 o = L->isArea() ? L->pointAt( tc, randDouble(), randDouble() ) : L->getVector();
+			gmVector3 axis = tc - o;
+			double dist = axis.length();
+			double cosMax = -1.0;
+			if( dist > tr ){
+				axis = axis / dist;
+				cosMax = sqrt( std::max( 0.0, 1.0 - ( tr / dist ) * ( tr / dist ) ) );
+			}
+			else
+				axis = gmVector3( 0, 1, 0 );
+			gmVector3 d = sampleCone( axis, cosMax, u, v );
+			if( !L->emitsToward( o + d ) )
+				return;		// a rectangle light's back
+			const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
+			tracePhoton( o, d, C * ( M_PI / ( pdf * (double)perSource ) ), true, out );
+			return;
+		}
+		// the emissive surfaces: a point by power, then a direction in the cone
+		double u0 = randDouble(), u1 = randDouble(), u2 = randDouble();
+		gmVector3 y, ny;
+		double pA;
+		gmVector3 E = sampleEmitter( tc, u0, u1, u2, y, ny, pA );
+		gmVector3 axis = tc - y;
+		double dist = axis.length();
+		double cosMax = -1.0;
+		if( dist > tr ){
+			axis = axis / dist;
+			cosMax = sqrt( std::max( 0.0, 1.0 - ( tr / dist ) * ( tr / dist ) ) );
+		}
+		else
+			axis = ny;
+		gmVector3 d = sampleCone( axis, cosMax, u, v );
+		double c = dot( ny, d );
+		if( c <= 0.0 || pA <= 0.0 )
+			return;		// emitted on the back
+		const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
+		tracePhoton( y + ny * gmEPSILON, d, E * ( c / ( pA * pdf * (double)perSource ) ), false, out );
+	};
+
+	// batches of photons on the threads; concatenated in batch order
+	const long BATCH = 4096;
+	const long batchesPerSource = ( perSource + BATCH - 1 ) / BATCH;
+	const long numBatches = batchesPerSource * numSources;
+	std::vector<std::vector<Photon>> batchOut( numBatches );
+	std::atomic<long> next( 0 );
+	auto worker = [&](){
+		for( long b; ( b = next.fetch_add( 1 ) ) < numBatches; ){
+			const int src = (int)( b / batchesPerSource );
+			const long first = ( b % batchesPerSource ) * BATCH;
+			const long count = std::min( BATCH, perSource - first );
+			rngSeed( seed ^ 0xC0571C5ULL, (uint64_t)src + 1, (uint64_t)b + 1 );
+			for( long i = 0; i < count; i++ )
+				emit( src, batchOut[b] );
+		}
+	};
+	std::vector<std::thread> pool;
+	for( int i = 0; i < std::max( 1, numThreads ); i++ )
+		pool.emplace_back( worker );
+	for( auto& th : pool )
+		th.join();
+
+	caustics = new CausticMap( std::max( 1, settings.causticK ), rMax );
+	size_t total = 0;
+	for( auto& v : batchOut ) total += v.size();
+	caustics->photons.reserve( total );
+	for( auto& v : batchOut )
+		caustics->photons.insert( caustics->photons.end(), v.begin(), v.end() );
+	caustics->build();
+	cerr << "caustics: " << perSource * numSources << " photons from " << numSources << " source(s), "
+		<< total << " stored, k " << caustics->k << ", radius " << rMax << ", in "
+		<< std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count()
+		<< " ms" << endl;
+	if( total == 0 ){
+		delete caustics;
+		caustics = NULL;
+	}
+}

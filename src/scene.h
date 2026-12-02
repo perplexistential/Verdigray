@@ -15,8 +15,12 @@
 #include <gm.h>
 #include "surfaces.h"
 #include "accel.h"
+#include <cstdint>
 
 using namespace std;
+
+struct Photon;
+class CausticMap;
 
 #define DIR_LIGHT 2
 #define POS_LIGHT 1
@@ -90,6 +94,7 @@ typedef list<surface_t*> surfaceList;
 //   integrator whitted|path   max_bounces N   clamp_indirect X
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
+//   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
 // --tonemap / --exposure.
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -104,6 +109,11 @@ struct RenderSettings {
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
 	gmVector3  fogColor = gmVector3( 1, 1, 1 );	// single-scattering albedo sigma_s / sigma_t
 	double     fogG = 0.0;						// Henyey-Greenstein anisotropy (-1, 1); 0 = isotropic
+	// path: a caustic photon map (photon.cc): photons emitted (0 = off), the
+	//  largest search radius (0 = 5% of the glass's bounding radius), photons per estimate
+	long       causticPhotons = 0;
+	double     causticRadius = 0.0;
+	int        causticK = 64;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
@@ -167,6 +177,9 @@ class Scene{
 		int numEmitters( void ){ return (int)emitters.size(); }
 		// the fog's extent (the scene's bounding box); after read(), if fog is on
 		void buildFog( void );
+		// trace settings.causticPhotons photons into the caustic map (photon.cc);
+		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
+		void buildCausticMap( int numThreads, uint64_t seed );
 
 		// the surface colour at a hit: material colour, texture map or solid
 		//  texture (whose bump also tilts hit's normal)
@@ -247,6 +260,10 @@ class Scene{
 		bool   fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 );
 		double fogTr( const gmVector3& o, const gmVector3& d, double tMax );
 		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time );
+		// caustic photon map (photon.cc); NULL = off
+		CausticMap* caustics = NULL;
+		void tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
+				std::vector<Photon>& out );
 
 		list<surface_t*> surfacesInScene;
 		list<Light*> lightsInScene;
