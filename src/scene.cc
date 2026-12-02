@@ -228,6 +228,22 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( !ins.fail() )
 			for( int i = 0; i < 3; i++ ) rs.fogColor[i] = std::max( 0.0, std::min( 1.0, c[i] ) );
 	}
+	// caustic photon map (photon.cc): photons emitted, largest search radius, photons per estimate
+	else if( cmd == "caustic_photons" ){
+		long n = 0;
+		ins >> n;
+		if( !ins.fail() ) rs.causticPhotons = std::max( 0L, std::min( n, 100000000L ) );
+	}
+	else if( cmd == "caustic_radius" ){
+		double r = 0.0;
+		ins >> r;
+		if( !ins.fail() ) rs.causticRadius = std::max( 0.0, r );
+	}
+	else if( cmd == "caustic_k" ){
+		int k = 64;
+		ins >> k;
+		if( !ins.fail() ) rs.causticK = std::max( 1, std::min( k, 4096 ) );
+	}
 	else if( cmd == "fog_g" ){
 		double g = 0.0;
 		ins >> g;
