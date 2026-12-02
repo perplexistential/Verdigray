@@ -33,6 +33,9 @@ void view_t::read( istream& ins )
 	// set the sampling size to 4 automatically
 	n = 4;
 
+	// thin lens off unless the view block asks for it
+	aperture = 0; focus_distance = 0; aperture_blades = 0; aperture_rotation = 0;
+
     // Loop and read until we reach the end of the view construct
     while( !ins.eof() && !seen_end_tag ) 
     {
@@ -51,6 +54,10 @@ void view_t::read( istream& ins )
 	else if( cmd == "focal" )  { ins >> focal_length; seen_focal = true; }
 	else if( cmd == "up" )     { ins >> up;           seen_up = true; }
 	else if( cmd == "n" )	   { ins >> n; }
+	else if( cmd == "aperture" )          { ins >> aperture; }
+	else if( cmd == "focus_distance" )    { ins >> focus_distance; }
+	else if( cmd == "aperture_blades" )   { ins >> aperture_blades; }
+	else if( cmd == "aperture_rotation" ) { ins >> aperture_rotation; }
     }
     
 	// Make sure we've seen every command at least once
@@ -58,6 +65,9 @@ void view_t::read( istream& ins )
 				seen_focal && seen_up )){
 		cerr << "Error: did not see a necessary view command in view block!" << endl;
 	}
+
+    if( aperture > 0 && focus_distance <= 0 )
+	cerr << "Warning: aperture needs a positive focus_distance; rendering a pinhole." << endl, aperture = 0;
 
     // Calculate the private parameters that depend on what was read in above
     viewport_v = viewport_u / aspect_ratio;
@@ -78,6 +88,9 @@ ostream& operator << ( ostream& os, const view_t& v )
     os << "aspect: "         << v.aspect_ratio << "\n";
     os << "xres x yres: "    << v.num_x_pixels << " x " << v.num_y_pixels << "\n";
     os << "focal: "          << v.focal_length << "\n";
+    if( v.aperture > 0 )
+	os << "aperture: " << v.aperture << "  focus_distance: " << v.focus_distance
+	   << "  blades: " << v.aperture_blades << "\n";
     os << "up: "             << v.up           << "\n";
     os << "u,v,w: "          << v.u << v.v << v.w << "\n";
     return os;

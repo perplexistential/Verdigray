@@ -75,6 +75,9 @@ struct Camera {
 	unsigned  numX, numY;
 	double    ru, rv, llu, llv, wr;
 	gmVector3 eye, U, V, W;
+	// thin lens: aperture radius, distance of the focus plane, polygon blades (0 = round)
+	double    aperture, focusDist, bladeRot;
+	int       blades;
 };
 static Camera cam;
 
@@ -87,6 +90,26 @@ static void cameraInit( void ){
 	cam.wr  = -view.getFocalLength();
 	cam.eye = view.getEye();
 	cam.U = view.getVectorU();   cam.V = view.getVectorV();   cam.W = view.getVectorW();
+	cam.aperture = view.getAperture();   cam.focusDist = view.getFocusDistance();
+	cam.blades = view.getApertureBlades();   cam.bladeRot = view.getApertureRotation() * M_PI / 180.0;
+}
+
+// A point on the lens, as (right, up) offsets in units of the aperture radius: uniform
+// over the disc, or over a regular polygon with `blades` sides (a random triangle of
+// the fan around the centre, then a uniform point in it).
+static void lensPoint( double& lx, double& ly ){
+	if( cam.blades >= 3 ){
+		const double a = 2.0 * M_PI / cam.blades;
+		int k = std::min( (int)( randDouble() * cam.blades ), cam.blades - 1 );
+		double a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		double r1 = sqrt( randDouble() ), r2 = randDouble();
+		double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;		// weights of the two corners; the centre has the rest
+		lx = w0 * cos( a0 ) + w1 * cos( a1 );
+		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+	}else{
+		double r = sqrt( randDouble() ), th = 2.0 * M_PI * randDouble();
+		lx = r * cos( th );   ly = r * sin( th );
+	}
 }
 
 /*****************************************************************************/
@@ -168,6 +191,18 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 
 	// the time at which to render a surface hit by this ray
 	double time = ( randDouble() + slice ) / nSqrd;
+
+	// thin lens: leave from a random point of the lens, aimed at where the pinhole ray
+	// meets the focus plane, so that plane stays sharp and everything else blurs. Drawn
+	// after the time, so scenes without an aperture draw exactly the numbers they always did.
+	if( cam.aperture > 0 ){
+		double lx, ly;
+		lensPoint( lx, ly );
+		gmVector3 focusPt = cam.eye + thisRay.get_dir() * ( cam.focusDist / cam.wr * -1.0 );
+		gmVector3 o = cam.eye + ( lx * cam.aperture ) * cam.U + ( ly * cam.aperture ) * cam.V;
+		thisRay.set_origin( o );
+		thisRay.set_dir( focusPt - o );
+	}
 
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
