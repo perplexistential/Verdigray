@@ -52,7 +52,7 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 
 ## Features
 
-- Spheres and polygons, Phong shading, point and directional lights, shadows
+- Spheres and polygons, Phong shading, point and directional lights, shadows; soft shadows from area lights (`radius`, `size`)
 - Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
 - Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
 - Motion blur: per-ray time and `time_xform` object motion
@@ -63,6 +63,10 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - Multi-threaded rendering (16x16 pixel tiles on a work queue across all cores; per-thread random numbers, so renders are reproducible with `--seed`)
 
 The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples.
+
+**Soft shadows:** give a `position` light a size inside `begin_light`: `radius R` (a sphere), or `size W H` with `normal x y z` (a rectangle, default normal `0 -1 0`).
+Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
+Without a size a light is the old point light, unchanged. Demo: `scenes/soft_shadows.ray`, `scenes/soft_shadows_copper.ray`; before/after in [docs/notes/soft-shadows.png](docs/notes/soft-shadows.png).
 
 ### Copperplate parameters
 
