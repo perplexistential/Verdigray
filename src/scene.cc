@@ -160,43 +160,6 @@ void Scene::read( istream& ins ){
 }
 /////////////////////////////////////////////////
 
-surface_t* Scene::checkIntersections(ray_t& ray, double t0, double t1, hit_t& hit, 
-		double time, bool checkOne)
-{	
-
-	list<surface_t*>::iterator surfaceIter;
-	surface_t* nearestSurface = NULL;
-
-	/* For every object in scene */
-	for(surfaceIter = surfacesInScene.begin(); 
-			surfaceIter != surfacesInScene.end();
-			surfaceIter++)
-	{
-
-		/* If ray intersects this object { */
-		surface_t* hitObject = (*surfaceIter)->intersect(ray, t0, t1, hit, time);
-
-		if( hitObject != NULL ){
-
-			//cerr << "we got a hit" << endl;
-
-			// ---Optimization---
-			// for checking a single intersection
-			//  when you don't need the closest t
-			if(checkOne){
-				return hitObject;
-			}
-
-			t1 = hit.getT();
-			nearestSurface = hitObject;
-		}
-	}
-
-	if( nearestSurface )
-		return nearestSurface;
-
-	return NULL;
-}
 
 void Scene::calcNextBGColor( int y, int numYPixels ){
 	// this function calculates the background color as a ratio to rows rendered
@@ -333,7 +296,6 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		}
 
 		ray_t shadowRay;
-		hit_t intersection;
 
 		if( l.length() <= gmEPSILON ){
 			cerr << "the l vector" << endl;
@@ -345,13 +307,11 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 
 		// if the surface is not occluded from the light by
 		//  another surface, calc the diffuse/specular
-		if( ! (checkIntersections(
+		if( ! occluded(
 						shadowRay,
 						gmEPSILON,
 						std::numeric_limits<double>::infinity(),
-						intersection,
-						time,
-						true)))
+						time))
 		{
 			/////////////
 			// DIFFUSE //

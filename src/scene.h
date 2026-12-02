@@ -12,6 +12,7 @@
 #include <list>
 #include <gm.h>
 #include "surfaces.h"
+#include "accel.h"
 
 using namespace std;
 
@@ -58,10 +59,21 @@ class Scene{
 		void calcNextBGColor( int y, int numYPixels );
 		bool getHasTwoColors( void ){ return hasTwoBGColors; }
 
-		// checks each object for a collision with 'ray' and returns
-		//  the nearest one.
+		// the nearest surface 'ray' hits in [t0,t1] (NULL if none), through
+		//  the accelerator set with setAccel() (see accel.h)
 		surface_t* checkIntersections(ray_t& ray, double t0, double t1, 
-				hit_t& hit, double time, bool checkOne=false);
+				hit_t& hit, double time){
+			return accel->closest(ray, t0, t1, hit, time);
+		}
+
+		// true if anything blocks 'ray' in [t0,t1] (shadow rays)
+		bool occluded(ray_t& ray, double t0, double t1, double time){
+			return accel->occluded(ray, t0, t1, time);
+		}
+
+		// the ray-query backend; set once after read(), before rendering
+		void setAccel( Accel* a ){ accel = a; }
+		Accel* getAccel( void ){ return accel; }
 
 		// CalcColAtPoint functions ////////////////
 		bool calcEdge(surface_t* surface, ray_t& ray, hit_t& hit);
@@ -104,6 +116,7 @@ class Scene{
 	private:
 		list<surface_t*> surfacesInScene;
 		list<Light*> lightsInScene;
+		Accel* accel = NULL;
 
 		gmVector3 background1;
 		gmVector3 background2;

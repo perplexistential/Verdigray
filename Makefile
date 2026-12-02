@@ -1,6 +1,7 @@
-# MoRayTracer: plain Makefile, no dependencies beyond a C++ compiler and pthreads.
+# MoRayTracer: plain Makefile. Needs a C++ compiler and pthreads; Embree 4 is optional.
 #   make            optimised build -> ./mray   (-O3 -march=native -flto: tuned to THIS cpu;
 #                   for a portable binary:  make CXXFLAGS="-O2" LDFLAGS="")
+#   make EMBREE=0   build without Embree even if it is installed
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
 CXX      ?= g++
@@ -8,9 +9,27 @@ CXXFLAGS ?= -O3 -march=native -flto
 LDFLAGS  ?= -O3 -march=native -flto
 override CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc
 LDLIBS   := -lm -pthread
+.DEFAULT_GOAL := mray
+
+# Embree 4 (Fedora: embree-devel). Found -> `--accel embree` is the default;
+# not found -> built without it and the default is our own `--accel bvh`.
+EMBREE ?= $(shell printf '\043include <embree4/rtcore.h>\n' | $(CXX) -x c++ -E - >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(EMBREE),1)
+  override CXXFLAGS += -DMRAY_HAVE_EMBREE
+  LDLIBS   += -lembree4
+  $(info mray: Embree 4 found: building with --accel embree (default), bvh and brute)
+else
+  $(info mray: Embree 4 not found (or EMBREE=0): building WITHOUT Embree; default --accel bvh. Install embree-devel for Embree.)
+endif
 
 SRCS := $(wildcard src/*.cc) $(wildcard src/libgm/*.cc)
 OBJS := $(SRCS:%.cc=build/%.o)
+
+# switching EMBREE on/off rebuilds everything
+EMBREE_STAMP := build/embree.$(EMBREE)
+$(OBJS): $(EMBREE_STAMP)
+$(EMBREE_STAMP):
+	@mkdir -p build && rm -f build/embree.* && touch $@
 
 mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
