@@ -58,6 +58,24 @@
 // 2D points, as pbrt's PaddedSobolSampler). --stratify off: independent randoms.
 // The first hit's albedo and normal go to the denoiser (glass: albedo 1, as the
 // OIDN docs suggest for dielectrics; metal: its F0).
+//
+// Fog: `fog density D` (sigma_t per scene unit), `fog_color R G B` (the single-
+// scattering albedo sigma_s / sigma_t, an sRGB colour like a material's) and
+// `fog_g G` (Henyey-Greenstein anisotropy, > 0 scatters forward). A homogeneous
+// medium with a grey extinction, as pbrt's HomogeneousMedium (pbrt-v3 section
+// 15.2.1 / pbrt-v4 section 11.4 and 14.2): every ray samples a free-flight
+// distance t = -ln(1 - u) / sigma_t; if that comes before the surface (or light)
+// the ray would reach, the path scatters there: the throughput takes the albedo
+// (transmittance / pdf = 1, as sigma_t is the same in R, G and B), the lights and
+// emitters are sampled with the phase function as the "BSDF" (MIS with the
+// phase-sampled direction, which is exact for HG: f / pdf = 1), and the new
+// direction is drawn from HG. Shadow rays, from surfaces and from the fog, are
+// dimmed by the transmittance exp(-sigma_t x). A scattering counts as a bounce.
+// The fog fills the scene's bounding box (pbrt attaches a medium to an enclosing
+// shape; ours is the box around every surface), so the background and a
+// directional light are dimmed by the fog between the point and the box's side
+// rather than put out entirely. It fills the inside of glass too. No fog: none
+// of this runs, and the image is as before.
 // *****************************************************************************
 
 #include "scene.h"
@@ -65,6 +83,7 @@
 #include "sampler.h"
 #include "microfacet.h"
 #include "tonemap.h"
+#include "accel.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -94,7 +113,7 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
-	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_LIGHT = 16 };
+	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_LIGHT = 16 };
 
 // a 2D point for this camera sample: stratified over the pixel's samples, or random
 static inline void sample2D( int depth, int slot, double& u, double& v ){
@@ -210,6 +229,153 @@ gmVector3 Scene::sampleEmitter( const gmVector3& p, double u0, double u1, double
 	return e.emission;
 }
 
+///////////// fog ////////////////////////////////////////////////////////
+
+// Henyey-Greenstein phase function in terms of the angle between the direction
+// the light travels on (d) and on after scattering (wi): cosT = d . wi, so g > 0
+// is forward scattering. Normalised over the sphere (1 / 4pi when g = 0).
+static inline double phaseHG( double cosT, double g ){
+	double denom = 1.0 + g * g - 2.0 * g * cosT;
+	return ( 1.0 - g * g ) / ( 4.0 * M_PI * denom * sqrt( std::max( denom, 1e-12 ) ) );
+}
+
+// a direction drawn from HG around d (pbrt-v3 HenyeyGreenstein::Sample_p, its
+// cosine flipped to be about d rather than about the reversed ray); pdf = phaseHG
+static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double v ){
+	double cosT;
+	if( fabs( g ) < 1e-3 )
+		cosT = 1.0 - 2.0 * u;
+	else{
+		double sq = ( 1.0 - g * g ) / ( 1.0 + g - 2.0 * g * u );
+		cosT = ( 1.0 + g * g - sq * sq ) / ( 2.0 * g );
+	}
+	cosT = std::max( -1.0, std::min( 1.0, cosT ) );
+	double sinT = sqrt( std::max( 0.0, 1.0 - cosT * cosT ) ), phi = 2.0 * M_PI * v;
+	gmVector3 a, b;
+	frameAround( d, a, b );
+	return a * ( sinT * cos( phi ) ) + b * ( sinT * sin( phi ) ) + d * cosT;
+}
+
+// the box the fog fills: around every surface the accelerator sees
+void Scene::buildFog( void ){
+	fogOn = false;
+	if( settings.fogDensity <= 0.0 )
+		return;
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( surfacesInScene, prims, shells );
+	if( prims.empty() ){
+		cerr << "fog: no surfaces to put it around; off" << endl;
+		return;
+	}
+	for( int k = 0; k < 3; k++ ){ fogLo[k] = std::numeric_limits<double>::infinity();  fogHi[k] = -fogLo[k]; }
+	for( const AccelPrim& p : prims )
+		for( int k = 0; k < 3; k++ ){
+			fogLo[k] = std::min( fogLo[k], p.lo[k] );
+			fogHi[k] = std::max( fogHi[k], p.hi[k] );
+		}
+	fogOn = true;
+	cerr << "fog: density " << settings.fogDensity << ", colour " << settings.fogColor
+		<< ", g " << settings.fogG << ", in the box (" << fogLo[0] << " " << fogLo[1] << " " << fogLo[2]
+		<< ") - (" << fogHi[0] << " " << fogHi[1] << " " << fogHi[2] << ")" << endl;
+}
+
+// the part [t0, t1] of the ray o + t d (d unit), 0 <= t <= tMax, inside the fog's
+//  box (slab test); false if none
+bool Scene::fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 ){
+	t0 = 0.0;  t1 = tMax;
+	for( int k = 0; k < 3; k++ ){
+		if( fabs( d[k] ) < 1e-15 ){
+			if( o[k] < fogLo[k] || o[k] > fogHi[k] ) return false;
+			continue;
+		}
+		double inv = 1.0 / d[k];
+		double a = ( fogLo[k] - o[k] ) * inv, b = ( fogHi[k] - o[k] ) * inv;
+		if( a > b ) std::swap( a, b );
+		t0 = std::max( t0, a );
+		t1 = std::min( t1, b );
+		if( t0 > t1 ) return false;
+	}
+	return true;
+}
+
+// the fraction of light that gets through the fog from o to o + tMax d (d unit)
+double Scene::fogTr( const gmVector3& o, const gmVector3& d, double tMax ){
+	double t0, t1;
+	if( !fogOn || !fogSpan( o, d, tMax, t0, t1 ) )
+		return 1.0;
+	return exp( -settings.fogDensity * ( t1 - t0 ) );
+}
+
+// next-event estimation at a point p in the fog, the ray having come along d:
+//  light from the lights and emitters scattered toward -d (phase x Le x Tr),
+//  before the albedo and the path's throughput. MIS with the phase-sampled bounce.
+gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time ){
+	const double inf = std::numeric_limits<double>::infinity();
+	const double g = settings.fogG;
+	gmVector3 direct;
+	ray_t shadowRay;
+	shadowRay.set_origin( p );
+	int li = -1;
+	for( Light* light : lightsInScene ){
+		li++;
+		const gmVector3 C = light->getColor();
+		if( !light->isArea() ){
+			// point and directional lights: no falloff (irradiance pi C), as on surfaces
+			const bool dir = light->getIdentity() == DIR_LIGHT;
+			gmVector3 wi = dir ? light->getVector() : light->getVector() - p;
+			double dist = wi.length();
+			if( dist <= gmEPSILON ) continue;
+			wi = wi / dist;
+			if( dir ) dist = inf;
+			shadowRay.set_dir( wi );
+			if( occluded( shadowRay, gmEPSILON, dir ? inf : dist - gmEPSILON, time ) ) continue;
+			direct += C * ( M_PI * phaseHG( dot( d, wi ), g ) * fogTr( p, wi, dist ) );
+			continue;
+		}
+		// area light: one point, MIS with the phase function
+		if( !light->emitsToward( p ) ) continue;
+		double u, v;
+		sample2D( depth, PSLOT_LIGHT + li, u, v );
+		gmVector3 wi = light->pointAt( p, u, v ) - p;
+		double dist = wi.length();
+		if( dist <= gmEPSILON ) continue;
+		wi = wi / dist;
+		double pl = light->pdfToward( p, wi, dist );
+		if( pl <= 0.0 ) continue;
+		shadowRay.set_dir( wi );
+		if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
+		const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
+		double f = phaseHG( dot( d, wi ), g );
+		double w = pl / ( pl + f );
+		direct += Le * ( f * fogTr( p, wi, dist ) * w / pl );
+	}
+	// one point on the emissive surfaces
+	if( !emitters.empty() ){
+		double u0, u1, u2, unused;
+		sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+		sample2D( depth, PSLOT_EMIT_B, u0, unused );
+		gmVector3 y, ny;
+		double pA;
+		gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA );
+		gmVector3 wi = y - p;
+		double dist = wi.length();
+		if( dist > gmEPSILON ){
+			wi = wi / dist;
+			double cosY = -dot( ny, wi );		// one-sided: p must be in front
+			if( cosY > 1e-6 ){
+				shadowRay.set_dir( wi );
+				if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
+					double pe = pA * dist * dist / cosY;
+					double f = phaseHG( dot( d, wi ), g );
+					double w = pe / ( pe + f );
+					direct += E * ( f * fogTr( p, wi, dist ) * w / pe );
+				}
+			}
+		}
+	}
+	return direct;
+}
+
 ///////////// the integrator ///////////////////////////////////////////////
 
 gmVector3 Scene::tracePath( ray_t& camRay, double time ){
@@ -227,6 +393,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	//  Light colours and `emission` are intensities and stay as written.
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 	auto toLinear = [&]( const gmVector3& c ){ return linear ? tonemap::srgbDecode( c ) : c; };
+	// fog: sigma_t, and the albedo (a colour, decoded like a material's)
+	const double sigmaT = fogOn ? settings.fogDensity : 0.0;
+	const gmVector3 fogAlbedo = toLinear( settings.fogColor );
+	bool prevFog = false;		// the last vertex was a scattering in the fog
 
 	for( int depth = 0; ; depth++ ){
 		hit_t hit;
@@ -235,20 +405,63 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		const gmVector3 d = ray.get_dir_norm();
 
 		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		Light* hl = NULL;
+		double tl = tHit;
 		if( depth > 0 ){
-			Light* hl = NULL;
-			double tl = tHit;
 			for( Light* l : lightsInScene ){
 				double t;
 				// a rectangle light's back emits nothing; the ray goes on past it
 				if( l->hitBy( pPrev, d, t ) && t < tl && l->emitsToward( pPrev ) ){ tl = t; hl = l; }
 			}
+		}
+
+		////////// fog: does the ray scatter before what it reaches? //////////
+		if( sigmaT > 0.0 ){
+			const gmVector3 o = ray.get_origin();
+			double f0, f1, uf, unused;
+			sample2D( depth, PSLOT_FOG, uf, unused );
+			const double tf = -log( 1.0 - std::min( uf, 1.0 - 1e-12 ) ) / sigmaT;
+			if( fogSpan( o, d, tl, f0, f1 ) && f0 + tf < f1 ){
+				const gmVector3 pm = o + d * ( f0 + tf );
+				beta = mul( beta, fogAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
+				// the camera ray scattered first: the fog is what the denoiser sees here
+				if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
+					pixSamp.hit = true;
+					pixSamp.ink = false;
+					pixSamp.albedo = fogAlbedo;
+					pixSamp.normal = gmVector3();
+				}
+				addRadiance( L, mul( beta, fogInScatter( pm, d, depth, time ) ), depth, clampMax );
+				pixSamp.primary = false;
+				if( bounces >= maxBounces || depth + 1 >= maxVertices || max3( beta ) <= 0.0 )
+					break;
+				double u, v, c, c2;
+				sample2D( depth, PSLOT_BSDF, u, v );
+				sample2D( depth, PSLOT_CHOICE, c, c2 );
+				gmVector3 wi = sampleHG( d, settings.fogG, u, v );		// f / pdf = 1
+				pdfPrev = phaseHG( dot( d, wi ), settings.fogG );
+				specular = false;
+				prevFog = true;
+				bounces++;
+				pPrev = pm;
+				ray.set_origin( pm );
+				ray.set_dir( wi );
+				if( depth >= 3 ){
+					double q = std::max( 0.05, 1.0 - max3( beta ) );
+					if( c2 < q ) break;
+					beta = beta / ( 1.0 - q );
+				}
+				continue;
+			}
+		}
+
+		if( depth > 0 ){
 			if( hl ){
 				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
 				double w = 1.0;
 				if( !specular ){
-					// the previous vertex took nL samples of this light
-					int nL = depth == 1 ? hl->gridN() * hl->gridN() : 1;
+					// the previous vertex took nL samples of this light (a fog vertex: 1)
+					int nL = ( depth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
 					double pl = hl->pdfToward( pPrev, d, tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
@@ -347,6 +560,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			specular = true;
 			pdfPrev = 0.0;
 			pPrev = p;
+			prevFog = false;
 			ray.set_origin( p );
 			ray.set_dir( wi );
 			pixSamp.primary = false;
@@ -415,6 +629,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			const gmVector3 C = light->getColor();
 			if( !light->isArea() ){
 				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
+				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
 				if( wi.length() <= gmEPSILON ) continue;
 				wi.normalize();
 				gmVector3 f = evalF( wi, 1.0 - sss );
@@ -422,7 +637,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
 				if( occluded( shadowRay, gmEPSILON, inf, time ) ) continue;
-				direct += mul( f, C ) * M_PI + C * h;
+				if( fogOn )		// through the fog to the light (or the fog's side)
+					direct += ( mul( f, C ) * M_PI + C * h ) * fogTr( p, wi, lightDist );
+				else
+					direct += mul( f, C ) * M_PI + C * h;
 				continue;
 			}
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
@@ -448,7 +666,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				shadowRay.set_dir( wi );
 				if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfB( wi ) );
-				sum += mul( f, Le ) * ( w / pl ) + C * h;
+				if( fogOn )
+					sum += ( mul( f, Le ) * ( w / pl ) + C * h ) * fogTr( p, wi, dist );
+				else
+					sum += mul( f, Le ) * ( w / pl ) + C * h;
 			}
 			direct += sum / (double)nL;
 		}
@@ -471,7 +692,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 					if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
 						double pe = pA * dist * dist / cosY;
 						double w = pe / ( pe + pdfB( wi ) );
-						direct += mul( f, E ) * ( w / pe );
+						direct += mul( f, E ) * ( w / pe * ( fogOn ? fogTr( p, wi, dist ) : 1.0 ) );
 					}
 				}
 			}
@@ -533,6 +754,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		if( max3( beta ) <= 0.0 )
 			break;
 		pPrev = p;
+		prevFog = false;
 		ray.set_origin( p );
 		ray.set_dir( wi );
 		// Russian roulette after bounce 3
