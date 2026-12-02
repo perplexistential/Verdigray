@@ -1,5 +1,19 @@
 # Does our copperplate engraving match Leister's paper?
 
+> **Status: fixed in 5e596e3** (branch mrt-07-leister-fixes, 2026-12-01). Deviations 2-5 in the table below are fixed in `Scene::calcHatching`:
+> - The ring term r is off unless `ring a0 c0 d0` is given. `legacy_rings` restores the old always-on rings.
+> - The sawtooth is continuous for f < 0.
+> - The union follows Eq.4.
+> - The tone and r·d0 terms are added once.
+>
+> `hatch_set::read` and `lamina::read` now warn on unknown tokens and give the scene line.
+> Before/after image: `docs/notes/leister-fix-side-by-side.png`.
+> - The `*_leister` scenes are unchanged.
+> - desert_1_1000px loses the wide ring bands and the doubled tone: its sphere and pyramid go from heavy black banding to a lighter, even two-lamina triangle/dot texture.
+> - `scenes/leister_crosshatch.ray` shows the Fig. 2(4) cross-hatch, which now works.
+>
+> The parameter docs are in the README, under "Copperplate parameters". The text below is the original check, kept as written.
+
 Source: Wolfgang Leister, "Computer Generated Copper Plates", Computer Graphics Forum 13(1), March 1994, pp. 69-77.
 Our copy, `docs/references/Leister_Computer_Generated_Copper_Plates.pdf`, is a 2007 printout of Leister's 1997 web reprint (nr.no), 9 pages.
 Page numbers below are pages of that PDF. Two limits of this copy:
@@ -74,7 +88,7 @@ The recipe, used in `scenes/ass4_refract_leister.ray` and `scenes/desert_1_leist
 3. **Plane normal perpendicular to the view direction** gives straight parallel lines, as in Fig. 2. Tilting it toward the camera bends the lines around the form. A large tilt gives concentric ovals, which is what the current big green sphere shows. Give overlapping objects different directions; the red sphere here uses (1,1,0) against (1,−1,0).
 4. **e = unit normal × (a / s)**, with **e4 large enough that f ≥ 0** on the object (this works around bug 3).
 5. **hb, hf from the object's measured h.** Render once without hatches and read h in shadow and on the lit side. Then set hf = 0.4/(h_lit − h_shadow) and hb = h_shadow + 0.16/hf. That gives about 65% ink in shadow, 25% on the lit side and 0 at the highlight.
-6. **Workaround until bug 2 is fixed: a = 1000.** Then r = λ/1000 ≈ 0.01, effectively off. Because b is unchanged when a and e are scaled together, this alters nothing else. After the fix, use a = s·‖e‖ with any ‖e‖.
+6. **(No longer needed: the ring term is off by default now.) Workaround until bug 2 is fixed: a = 1000.** Then r = λ/1000 ≈ 0.01, effectively off. Because b is unchanged when a and e are scaled together, this alters nothing else. After the fix, use a = s·‖e‖ with any ‖e‖.
 
 | Scene / object | h shadow→lit (measured) | spacing | normal | hb | hf |
 |---|---|---|---|---|---|
@@ -89,7 +103,7 @@ Every lamina uses `a 1000`, `c 0.0` and `d 1.0`. The e values are in the .ray fi
 
 desert_1 caveat: every light sits behind the hatched objects, so Leister's tone term has nothing to work with. The recommended parameters give clean, even hatching but no modelling. For a shaded engraving, add a key light on the camera side. I tried a grey pyramid: h stayed a flat 0.278 (ambient only), so I reverted it.
 
-## Code fix (follow-up brief; not done here)
+## Code fix (done: see Status at the top)
 
 1. Give r its own material parameters `a0 c0 d0` in `begin_hatch`, defaulting to c0 = d0 = 0 (off), and compute r once, outside the lamina loop.
 2. `b = f/a − floor(f/a)` for all f. This replaces both branches and fixes the f<0 bug.
