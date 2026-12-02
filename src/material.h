@@ -84,6 +84,10 @@ class material{
 		bool hasProcTexture( void ){ return bHasProcTex; }	// solid procedural colour
 		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
 
+		// emission R G B: radiance the surface gives off (path.cc treats it as a light)
+		bool hasEmission( void ){ return bHasEmission; }
+		gmVector3 getEmission( void ){ return emission; }
+
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
 		metal_params* getMetal( void ){ return &metal; }
@@ -121,6 +125,7 @@ class material{
 		stipple_set stipple;
 		metal_params metal;
 		procedural_texture procTex;
+		gmVector3 emission;		// `emission R G B` (0 = none)
 		
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object
@@ -136,6 +141,7 @@ class material{
 		bool bHasStipple;		// this object is stippled
 		bool bHasProcTex;		// colour from a procedural solid texture
 		bool bHasSubsurface;	// this object scatters light beneath its surface
+		bool bHasEmission;		// this object glows (`emission`)
 };
 
 #endif

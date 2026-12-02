@@ -203,4 +203,18 @@ struct metal_params {
 	}
 };
 
+// The metal's shading-frame tangent at p (unit normal n): along the brushing
+// (roughness_u), around brush_center for spun circles, or any perpendicular.
+inline gmVector3 metalTangent( const metal_params& m, const gmVector3& p, const gmVector3& n ){
+	gmVector3 t;
+	if( m.hasBrushCenter )
+		t = cross( n, p - m.brushCenter );	// circles around the centre
+	else if( m.hasTangent )
+		t = m.tangent - n * dot( n, m.tangent );
+	if( t.length() < 1e-9 )
+		t = cross( std::fabs( n[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), n );
+	t.normalize();
+	return t;
+}
+
 #endif

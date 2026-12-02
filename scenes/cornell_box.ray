@@ -105,7 +105,8 @@ begin_frame
       end_material
     end_poly
 
-    # the lamp panel you see in the ceiling (the light itself is the area light above)
+    # the lamp panel you see in the ceiling (the light itself is the area light just below it).
+    # `emission` makes it a light for `integrator path` (Whitted ignores it; ambient 1 is its glow).
     begin_poly
       vertex -0.55 1.985 0.55
       vertex 0.55 1.985 0.55
@@ -118,6 +119,7 @@ begin_frame
         ambient 1 1 1
         phong 1
         specular 0
+        emission 4 3.8 3.3
       end_material
     end_poly
 

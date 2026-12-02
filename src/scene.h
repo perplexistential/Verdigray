@@ -10,6 +10,8 @@
 
 #include <iostream>
 #include <list>
+#include <string>
+#include <vector>
 #include <gm.h>
 #include "surfaces.h"
 #include "accel.h"
@@ -56,6 +58,12 @@ class Light{
 		bool hitBy( const gmVector3& p, const gmVector3& wi, double& t );
 		double solidAngle( const gmVector3& p );
 
+		// path tracing: a rectangle light emits on its `normal` side only (a
+		//  ceiling lamp does not light the ceiling); Whitted's are two-sided
+		bool emitsToward( const gmVector3& p ){
+			return shape != RECT || dot( normal, p - position ) > 0.0;
+		}
+
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
@@ -77,6 +85,34 @@ class Light{
 };
 
 typedef list<surface_t*> surfaceList;
+
+// How the image is made (path.cc, tonemap.h). Set by scene/frame tokens
+//   integrator whitted|path   max_bounces N   clamp_indirect X
+//   tonemap none|aces|agx   exposure EV
+// and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
+// --tonemap / --exposure.
+enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
+enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
+struct RenderSettings {
+	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
+	int        maxBounces = 4;					// path: diffuse/glossy bounces
+	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
+	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
+	double     clampIndirect = 10.0;			// path: brightest light found after the first hit (0 = off)
+};
+
+// Reads one of the RenderSettings tokens (cmd already read) and its argument;
+// false if cmd is not one of them. Shared by the scene block and the frame.
+bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSettings& rs );
+
+// One emissive triangle (or sphere) for sampling emitters directly (path.cc)
+struct Emitter {
+	surface_t* surface;
+	bool       sphere;
+	gmVector3  a, b, c;		// triangle corners; sphere: a = centre, b[0] = radius
+	double     area;
+	gmVector3  emission;
+};
 typedef list<Light*> lightList;
 
 class Scene{
@@ -110,6 +146,24 @@ class Scene{
 		// the ray-query backend; set once after read(), before rendering
 		void setAccel( Accel* a ){ accel = a; }
 		Accel* getAccel( void ){ return accel; }
+
+		// how to render (integrator, tone map): see RenderSettings
+		RenderSettings settings;
+
+		// what a ray that leaves the scene sees. Whitted (as it always was): the
+		//  flat background (background2 is ignored). Path: background at the
+		//  bottom of the sky (direction -y) to background2 at the top (+y).
+		gmVector3 backgroundToward( const gmVector3& dir );
+
+		// path tracing (path.cc): the radiance arriving along a camera ray
+		gmVector3 tracePath( ray_t& ray, double time );
+		// collect the emissive surfaces for direct sampling; after read()
+		void buildEmitters( void );
+		int numEmitters( void ){ return (int)emitters.size(); }
+
+		// the surface colour at a hit: material colour, texture map or solid
+		//  texture (whose bump also tilts hit's normal)
+		gmVector3 surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, double time );
 
 		// CalcColAtPoint functions ////////////////
 		bool calcEdge(surface_t* surface, ray_t& ray, hit_t& hit);
@@ -173,6 +227,14 @@ class Scene{
 		lightList* getLightList() { return &lightsInScene; }
 
 	private:
+		// path.cc helpers
+		gmVector3 sampleEmitter( const gmVector3& p, double u0, double u1, double u2,
+				gmVector3& y, gmVector3& ny, double& pdfA );
+		double emitterPdfArea( surface_t* s );
+		std::vector<Emitter> emitters;
+		std::vector<double>  emitterCdf;	// by power (area x mean emission)
+		double               emitterPower = 0.0;
+
 		list<surface_t*> surfacesInScene;
 		list<Light*> lightsInScene;
 		Accel* accel = NULL;
