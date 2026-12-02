@@ -33,6 +33,7 @@ class material{
 		void setColor( gmVector3 newCol ){ color = newCol; }
 		gmVector3 getAmbient( void ){ return ambient; }
 		int getPhongExponent( void ){ return phongExp; }
+		double getSpecularStrength( void ){ return specStrength; }
 		
 		// Reflection / Glossy Reflections
 		gmVector3 getReflect( void ){ return reflectivity; }	
@@ -82,6 +83,7 @@ class material{
 		gmVector3 color;		// the color of some surface
 		gmVector3 ambient;  	// ambient light component
 		int phongExp;			// k_spec
+		double specStrength;	// scales the specular term (default 1; 0 = matte)
 		gmVector3 reflectivity;	// self-explanatory
 		double gloss;			// this is to generate perturbed samples
 		gmVector3 refrExtinction; // the extinction rate of refr color

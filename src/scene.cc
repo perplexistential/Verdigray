@@ -518,7 +518,7 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			specTemp = pow( specTemp, phongExp );
 
 			// calculate the specular light
-			specular = lightCol * specTemp;
+			specular = lightCol * ( specTemp * surfaceMat->getSpecularStrength() );
 						
 			// a subsurface material scatters part of its diffuse instead
 			if( diffuseScale != 1.0 )

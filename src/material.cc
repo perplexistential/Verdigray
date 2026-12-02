@@ -30,6 +30,7 @@ material::material( void ){
 	color = gmVector3();
 	// phong shading
 	phongExp = 1;
+	specStrength = 1.0;
 	ambient = gmVector3();
 	// edges
 	edgeColor = gmVector3(0.0, 0.0, 0.0);
@@ -92,6 +93,7 @@ void material::read( std::istream& ins ){
 	color = gmVector3();
 	// phong shading
 	phongExp = 1;
+	specStrength = 1.0;
 	ambient = gmVector3();
 	// edges
 	edgeColor = gmVector3(0.0, 0.0, 0.0);
@@ -146,6 +148,10 @@ void material::read( std::istream& ins ){
 		else if( cmd == "phong" ){
 			ins >> phongExp;	
 			seen_phong = true;	
+		}
+		// specular strength: scales the specular term (default 1, 0 = matte)
+		else if( cmd == "specular" ){
+			ins >> specStrength;
 		}
 
 		// Edges ////
