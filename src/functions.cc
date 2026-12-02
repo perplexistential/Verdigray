@@ -22,7 +22,7 @@ gmVector3 castRay(ray_t& thisRay, double t0, double t1,
 
 	// if we didn't hit anything
 	if( hitSurface == NULL ){
-		finalColor = scene.getBGColor();
+		finalColor = scene.backgroundToward( thisRay.get_dir_norm() );
 	}
 	// let the fun begin!
 	else{

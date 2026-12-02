@@ -54,6 +54,9 @@ material::material( void ){
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
 	sssSamples = 16;
+	// emission (off)
+	emission = gmVector3();
+	bHasEmission = false;
 }
 
 material::~material( void ){}
@@ -120,6 +123,9 @@ void material::read( std::istream& ins ){
 	sssSamples = 16;
 	// metal (off)
 	metal = metal_params();
+	// emission (off)
+	emission = gmVector3();
+	bHasEmission = false;
 	///////////
 		
 	// Loop and read until we reach the end of the view construct
@@ -223,6 +229,20 @@ void material::read( std::istream& ins ){
 				bIsReflective = true;
 		}
 		else if( cmd == "gloss" ){ ins >> gloss; }
+		////
+
+		// Emission ////
+		//  emission R G B   the surface glows with this radiance (any material):
+		//   a light for the path integrator (hit by bounce rays, and sampled
+		//   directly: path.cc). Whitted ignores it (`ambient` is its glow), so a
+		//   scene can carry both and render as before under Whitted.
+		else if( cmd == "emission" ){
+			ins >> emission;
+			if( !ins.fail() ){
+				for( int c=0; c < 3; c++ ) emission[c] = std::max( emission[c], 0.0 );
+				bHasEmission = emission[0] + emission[1] + emission[2] > 0.0;
+			}
+		}
 		////
 
 		// Refractivity ////
