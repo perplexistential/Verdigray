@@ -1,19 +1,18 @@
 # scenes/penumbra_wine.ray: hero still life for penumbra (soft shadows from an area light).
-# Wine bottle, glass of wine, cork, cheese, grapes and a pear on a wooden table. ONE large, low, warm key light
-# from the left (a window, 5 x 3.6, about 9 away, tilted down a little) and a weak cool fill from the front right.
+# Wine bottle, glass of wine, cork, cheese, grapes and a pear on a matte cream cloth. ONE large, low, warm key light
+# from the left (a window, 2.5 x 1.5, about 9 away, tilted down a little) and a weak cool fill from the front right.
 # Where an object touches the table its shadow is sharp; it blurs with distance from the contact, so the long
 # shadows run hard at the base and soft at the far end: contact-hardening penumbra, from the size of the window.
 # Path traced (integrator path), AgX tone map, denoised. Units: 1 = 10 cm, y up. The lathe models are in models/wine/.
 # Render (from scenes/):  ../mray --denoise < penumbra_wine.ray | magick - -flip out.png
-# The key light's `size` line is the knob: the comparison strip in docs/notes/penumbra.png renders it at 0 (a
-# point light: tiny `radius`), 0.8, 2 and 5.
+# The key light's `size` line is the knob: the comparison strip in docs/notes/penumbra.png renders it at a point light, 0.4 x 0.25, 1 x 0.6 and 2.5 x 1.5 (the hero).
 begin_frame
 
   integrator path
   max_bounces 4
   clamp_indirect 10
   tonemap agx
-  exposure 0.5
+  exposure 1.5
   denoise on
 
   begin_scene
@@ -23,7 +22,7 @@ begin_frame
     # key: a low, large, warm window on the left
     begin_light
       position -9 1.5 4
-      size 5 3.0
+      size 2.5 1.5
       normal .91 -.12 -.40
       shadow_samples 64
       color 3.6 2.9 2.0
@@ -46,12 +45,10 @@ begin_frame
       poly 3 2 1 0
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color .36 .2 .1
-        ambient .12 .08 .05
-        phong 80
-        specular .35
-        reflectivity .1 .1 .1
-        gloss .05
+        color .85 .78 .62
+        ambient .12 .1 .08
+        phong 4
+        specular 0
       end_material
     end_poly
 
