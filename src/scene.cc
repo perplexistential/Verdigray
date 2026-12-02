@@ -178,7 +178,52 @@ gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 
 
 //////////////////// Scene //////////////////////
-Scene::Scene(){}
+Scene::Scene(){ hasTwoBGColors = false; }
+
+bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSettings& rs ){
+	std::string v;
+	if( cmd == "integrator" ){
+		ins >> v;
+		if( v == "path" )			rs.integrator = INTEGRATOR_PATH;
+		else if( v == "whitted" )	rs.integrator = INTEGRATOR_WHITTED;
+		else cerr << "warning: scene line " << sceneInputLine() << ": integrator: whitted or path, not '" << v << "'" << endl;
+	}
+	else if( cmd == "max_bounces" ){
+		int b = 4;
+		ins >> b;
+		if( !ins.fail() ) rs.maxBounces = std::max( 0, std::min( b, 64 ) );
+	}
+	else if( cmd == "tonemap" ){
+		ins >> v;
+		if( v == "none" )		rs.tonemap = TONEMAP_NONE;
+		else if( v == "aces" )	rs.tonemap = TONEMAP_ACES;
+		else if( v == "agx" )	rs.tonemap = TONEMAP_AGX;
+		else cerr << "warning: scene line " << sceneInputLine() << ": tonemap: none, aces or agx, not '" << v << "'" << endl;
+	}
+	else if( cmd == "clamp_indirect" ){
+		double c = 10.0;
+		ins >> c;
+		if( !ins.fail() ) rs.clampIndirect = std::max( 0.0, c );
+	}
+	else if( cmd == "exposure" ){
+		double ev = 0.0;
+		ins >> ev;
+		if( !ins.fail() ) rs.exposure = ev;
+	}
+	else
+		return false;
+	return true;
+}
+
+gmVector3 Scene::backgroundToward( const gmVector3& dir ){
+	if( settings.integrator != INTEGRATOR_PATH )
+		return currentBG;
+	if( !hasTwoBGColors )
+		return background1;
+	double len = dir.length();
+	double t = len > 0.0 ? 0.5 * ( 1.0 + dir[1] / len ) : 0.5;
+	return background1 * ( 1.0 - t ) + background2 * t;
+}
 Scene::~Scene(){}
 
 void Scene::read( istream& ins ){
@@ -253,6 +298,8 @@ void Scene::read( istream& ins ){
 			light->read( ins );
 			lightsInScene.push_back(light);
 		}
+		// integrator / max_bounces / tonemap / exposure (RenderSettings)
+		else if( readRenderSetting( cmd, ins, settings ) ){}
 		recoverBadNumber( ins, "scene", cmd );
 	}
 
@@ -1315,6 +1362,31 @@ gmVector3 Scene::calcStippling(surface_t* surface, ray_t& ray,
 	return paper;
 }
 
+gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, double time ){
+	material* surfaceMat = surface->getMaterial();
+	gmVector3 matColor = gmVector3();
+	// if the material has a texture map,
+	if( surfaceMat->isTextureMapped() ){
+		// get the color from the texture map
+		matColor = calcTexColor( surface, ray, hit );
+	}
+	else{
+		matColor  = surfaceMat->getColor();
+	}
+	// a solid procedural texture (procedural_texture.h), in the object's own
+	//  frame so it sticks to moving objects; its bump tilts the normal that
+	//  shading, subsurface and reflection all see from here on
+	if( surfaceMat->hasProcTexture() ){
+		procedural_texture* pt = surfaceMat->getProcTexture();
+		gmVector3 p = ray.get_p();
+		matColor = pt->color( surface->objectPoint( p, time ) );
+		if( pt->getBump() != 0.0 )
+			hit.setNormal( pt->bumpNormal( hit.getNormal(), p,
+				[&]( const gmVector3& w ){ return surface->objectPoint( w, time ); } ) );
+	}
+	return matColor;
+}
+
 gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit, 
 		gmVector3 eye, int recDepth, double time){
 
@@ -1351,26 +1423,7 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	// Tex Mapping
 	///////////////
 
-	gmVector3 matColor = gmVector3();
-	// if the material has a texture map,
-	if( surfaceMat->isTextureMapped() ){
-		// get the color from the texture map
-		matColor = calcTexColor( surface, ray, hit );
-	}
-	else{
-		matColor  = surfaceMat->getColor();
-	}
-	// a solid procedural texture (procedural_texture.h), in the object's own
-	//  frame so it sticks to moving objects; its bump tilts the normal that
-	//  shading, subsurface and reflection all see from here on
-	if( surfaceMat->hasProcTexture() ){
-		procedural_texture* pt = surfaceMat->getProcTexture();
-		gmVector3 p = ray.get_p();
-		matColor = pt->color( surface->objectPoint( p, time ) );
-		if( pt->getBump() != 0.0 )
-			hit.setNormal( pt->bumpNormal( hit.getNormal(), p,
-				[&]( const gmVector3& w ){ return surface->objectPoint( w, time ); } ) );
-	}
+	gmVector3 matColor = surfaceAlbedo( surface, ray, hit, time );
 
 	// UPDATE the final color
 	finalColor = matColor;

@@ -32,6 +32,18 @@ Lens samples are stratified over each pixel's samples (below); use a larger `n` 
 `--denoise` (or `denoise on` in the scene) runs [Open Image Denoise](https://www.openimagedenoise.org/) on the float image, guided by first-hit albedo and normal; it is optional like Embree (Fedora: `sudo dnf install oidn-devel`, then `make`) and on by default in `movie.py` (`--no-denoise` to skip).
 Hatching, stippling and edge ink are never denoised. Comparison: `docs/notes/denoise.png`.
 
+**Path tracing (light that bounces):** `integrator path` in the scene (or `--integrator path`) renders with a path tracer instead of the original Whitted ray tracer: colour bleeds from wall to wall, corners and ceilings fill with bounced light, glass throws caustics. `integrator whitted` stays the default, so old scenes render byte for byte as before.
+Each hit samples the lights directly and takes one sampled bounce, combined with multiple importance sampling; Russian roulette after bounce 3; samples come from the per-pixel Sobol points above. Phong materials bounce as Lambertian diffuse (plus `reflectivity`/`gloss` as a mirror lobe; `ambient` is ignored, the bounces replace it), `metal` through its GGX lobe, glass by Fresnel reflection or refraction. Hatching, stippling, edges and tone shading stay Whitted. Code: `src/path.cc`.
+- `max_bounces N` (default 4): diffuse and glossy bounces. Mirror and glass bounces are free up to N + 8, so light gets through a glass of wine.
+- `emission R G B` in any `begin_material`: the surface is a light, on its front side (where its normal points: the side from which a `begin_poly` face's vertices run counter-clockwise; a sphere's outside). Emissive polygons, meshes and spheres are also sampled directly. Whitted ignores `emission`.
+- `clamp_indirect X` (default 10, 0 = off): light found after the first hit is capped at X, which removes fireflies the denoiser can't.
+- Lights keep their old brightness: an area light lights a surface as it does in Whitted. They are invisible to camera rays, as before, and a `size` light emits only on its `normal` side.
+- Escaping rays see the sky: `background` at the bottom (−y) to `background2` at the top (+y), in reflections and refractions too (path only; Whitted keeps its flat background).
+- Pair it with `--denoise`: about 30 s for the Cornell box at n 4. Comparison: [docs/notes/path-tracing.png](docs/notes/path-tracing.png).
+- Known, not tuned: the Cornell cube's contact with the floor reads weak (its cast shadow falls under and behind it with this lighting); at low samples the denoiser leaves a few specks and glints (still life: back wall, table reflection under the glass); contrast is set only by the `agx` curve below.
+
+**Tone mapping:** `tonemap none|aces|agx` and `exposure EV` (in the scene, or `--tonemap`, `--exposure`). Applied after the denoiser, before the 8-bit write. `none` (default) is the old output: ×2^EV, clamped, no sRGB step. `aces` is Stephen Hill's fit of the ACES RRT/ODT (from MJP's BakingLab, MIT licence). `agx` is an **AgX-style** transform written for mray after Troy Sobotka's AgX method (inset, log2 over AgX's 16.5 stops, a sigmoid with deep blacks, outset); it is not bit-exact AgX. Both end in the sRGB transfer, so with them the scene's colours are read as sRGB and decoded to linear first, and look as written. Prefer `agx` for new path-traced scenes. Code: `src/tonemap.h`; curve before and after tuning: [docs/notes/path-tracing-agx-before-after.png](docs/notes/path-tracing-agx-before-after.png).
+
 **Stippling:** a `begin_stipple` block in a material (`spacing` in world units, `hb`/`hf` tone as in hatching, `jitter` 0 to 1, `seed`, `ink_color`/`paper_color`/`paper_mix`) draws the shaded tone in ink dots instead of lines; see `src/stipple_set.h`.
 Dots are cut from a hashed 3D grid of balls fixed in each object's own frame (Worley's cellular lookup), so they don't swim in movies; darker tone, bigger and more dots. Demos: `scenes/stipple.ray`, `scenes/stipple_copper.ray`, `scenes/marble_bust_stipple.ray`.
 
@@ -53,6 +65,8 @@ The seed is fixed per movie, so frames don't flicker. Needs `ffmpeg` and `magick
 | `--sampling fixed` | take the scene's full `n` x `n` samples in every pixel, as the original did. The default is `adaptive` |
 | `--threshold T` | adaptive: colour difference (0 to 1, default 0.06) that triggers full sampling |
 | `--accel A` | `brute`, `bvh` or `embree`: how rays find what they hit (below) |
+| `--integrator I` | `whitted` (default) or `path` (path tracing); overrides the scene. `--max-bounces N`, `--clamp-indirect X` likewise |
+| `--tonemap T` | `none` (default), `aces` or `agx`; `--exposure EV`. Override the scene |
 
 The default build is `-O3 -march=native -flto`, tuned to the machine it is built on. For a portable binary: `make CXXFLAGS=-O2 LDFLAGS=`.
 

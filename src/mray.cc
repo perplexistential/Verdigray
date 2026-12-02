@@ -34,6 +34,7 @@ using namespace std;
 #include "input_line.h"
 #include "sampler.h"
 #include "denoise.h"
+#include "tonemap.h"
 
 // pixel isolating bool
 bool testPixel = false;
@@ -171,6 +172,8 @@ static void frame_read( istream& ins )
 			else if( v == "off" || v == "0" )	sceneDenoise = false;
 			else cerr << "denoise: on or off, not '" << v << "'" << endl;
 		}
+		// integrator / max_bounces / tonemap / exposure, also allowed in the frame
+		else if( readRenderSetting( cmd, ins, scene.settings ) ) {}
 		// Read in the thread options
 		else if( cmd == "") {
 
@@ -254,6 +257,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.set_dir( focusPt - o );
 	}
 
+	if( scene.settings.integrator == INTEGRATOR_PATH )
+		return scene.tracePath( thisRay, time );
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
 
@@ -412,10 +417,18 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  each pixel's samples; off: independent samples, as before
 //   --denoise      Open Image Denoise the image (also `denoise on` in the scene);
 //                  --no-denoise overrides the scene
+//   --integrator   whitted (default) or path: path tracing (path.cc); overrides
+//                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
+//                  --clamp-indirect X: its `clamp_indirect` (0 = off)
+//   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
+//                  override the scene's `tonemap` / `exposure`
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
 	int numThreads = (int)std::thread::hardware_concurrency();
+	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
+	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
+	double cliExposure = NAN, cliClamp = NAN;
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
 		string a = argv[i];
@@ -436,12 +449,30 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	stratify = false;
 			else { cerr << "--stratify: on or off" << endl; return 1; }
 		}
+		else if( a == "--integrator" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "path" )			cliIntegrator = INTEGRATOR_PATH;
+			else if( m == "whitted" )	cliIntegrator = INTEGRATOR_WHITTED;
+			else { cerr << "--integrator: whitted or path" << endl; return 1; }
+		}
+		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
+		else if( a == "--tonemap" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "none" )		cliTonemap = TONEMAP_NONE;
+			else if( m == "aces" )	cliTonemap = TONEMAP_ACES;
+			else if( m == "agx" )	cliTonemap = TONEMAP_AGX;
+			else { cerr << "--tonemap: none, aces or agx" << endl; return 1; }
+		}
+		else if( a == "--exposure" && i+1 < argc )	cliExposure = atof( argv[++i] );
+		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
+				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
@@ -457,6 +488,16 @@ int main( int argc, char* argv[] )
 		cin.rdbuf( original );
 	}
 	cameraInit();
+	RenderSettings& rs = scene.settings;
+	if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
+	if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
+	if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
+	if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
+	if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
+	if( rs.integrator == INTEGRATOR_PATH ){
+		cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
+		scene.buildEmitters();
+	}
 
 	// build the ray-query accelerator over the scene's surfaces
 	auto buildStart = std::chrono::steady_clock::now();
@@ -520,7 +561,9 @@ int main( int argc, char* argv[] )
 
 	if( wantAov ){
 		auto t0 = std::chrono::steady_clock::now();
-		if( denoiseImage( finalImage, aovAlbedo, aovNormal, aovInk, cam.numX, cam.numY, numThreads ) )
+		// path tracing is HDR: keep values over 1 for the tone map
+		const bool hdr = rs.integrator == INTEGRATOR_PATH || rs.tonemap != TONEMAP_NONE;
+		if( denoiseImage( finalImage, aovAlbedo, aovNormal, aovInk, cam.numX, cam.numY, numThreads, hdr ) )
 			cerr << "denoised in " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 	}
@@ -529,11 +572,18 @@ int main( int argc, char* argv[] )
 	std::string out;
 	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
 	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
-	for( const gmVector3& c : finalImage )
+	// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
+	//  to [0,1] that Whitted's colours (clamped per sample) never needed
+	//  Whitted's colours are display values: decoded to linear before a tone map
+	const bool whittedTM = rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE;
+	for( const gmVector3& linear : finalImage ){
+		const gmVector3 c = tonemap::apply( whittedTM ? tonemap::srgbDecode( linear ) : linear,
+				rs.tonemap, rs.exposure );
 		for( int ch = 0; ch < 3; ch++ ){
 			out += std::to_string( (int)( 255 * c[ch] ) );
 			out += ' ';
 		}
+	}
 	fwrite( out.data(), 1, out.size(), stdout );
 
 	delete accel;
