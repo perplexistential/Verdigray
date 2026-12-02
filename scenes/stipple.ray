@@ -27,13 +27,13 @@ begin_frame
                 0 0 1 0
                 0 0 0 1
       begin_material
-        color .75 .72 .66
+        color .9 .9 .9
         ambient .1 .1 .1
         phong 5
         begin_stipple
           spacing 0.05
           hb 0.4
-          hf 1.2
+          hf 1.3
           jitter 1
           seed 1
           ink_color 0 0 0
@@ -48,14 +48,14 @@ begin_frame
       position -0.4 0.2 -0.6
       radius 1.2
       begin_material
-        color .80 .35 .30
+        color .9 .9 .9
         ambient .1 .1 .1
         phong 40
         edge_color 0 0 0
         begin_stipple
           spacing 0.05
           hb 0.4
-          hf 1.2
+          hf 1.3
           jitter 1
           seed 1
           ink_color 0 0 0
@@ -70,14 +70,14 @@ begin_frame
       position 2.0 -0.35 0.9
       radius 0.65
       begin_material
-        color .35 .55 .80
+        color .9 .9 .9
         ambient .1 .1 .1
         phong 40
         edge_color 0 0 0
         begin_stipple
           spacing 0.05
           hb 0.4
-          hf 1.2
+          hf 1.3
           jitter 1
           seed 1
           ink_color 0 0 0
@@ -92,14 +92,14 @@ begin_frame
       position 0.6 -0.6 2.4
       radius 0.4
       begin_material
-        color .85 .80 .35
+        color .9 .9 .9
         ambient .1 .1 .1
         phong 40
         edge_color 0 0 0
         begin_stipple
           spacing 0.05
           hb 0.4
-          hf 1.2
+          hf 1.3
           jitter 1
           seed 1
           ink_color 0 0 0
@@ -130,13 +130,13 @@ begin_frame
                 -0.35 0 0.606  1.6
                  0     0   0     1
       begin_material
-        color .55 .75 .50
+        color .9 .9 .9
         ambient .1 .1 .1
         phong 10
         begin_stipple
           spacing 0.05
           hb 0.4
-          hf 1.2
+          hf 1.3
           jitter 1
           seed 1
           ink_color 0 0 0
