@@ -210,6 +210,29 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		ins >> ev;
 		if( !ins.fail() ) rs.exposure = ev;
 	}
+	// fog (path.cc): extinction per scene unit, single-scattering albedo, HG anisotropy
+	else if( cmd == "fog" ){
+		ins >> v;
+		if( v == "density" ){
+			double d = 0.0;
+			ins >> d;
+			if( !ins.fail() ) rs.fogDensity = std::max( 0.0, d );
+		}
+		else if( v == "off" )
+			rs.fogDensity = 0.0;
+		else cerr << "warning: scene line " << sceneInputLine() << ": fog: 'fog density D' or 'fog off', not 'fog " << v << "'" << endl;
+	}
+	else if( cmd == "fog_color" ){
+		gmVector3 c;
+		ins >> c;
+		if( !ins.fail() )
+			for( int i = 0; i < 3; i++ ) rs.fogColor[i] = std::max( 0.0, std::min( 1.0, c[i] ) );
+	}
+	else if( cmd == "fog_g" ){
+		double g = 0.0;
+		ins >> g;
+		if( !ins.fail() ) rs.fogG = std::max( -0.99, std::min( 0.99, g ) );
+	}
 	else
 		return false;
 	return true;

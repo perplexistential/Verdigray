@@ -497,7 +497,10 @@ int main( int argc, char* argv[] )
 	if( rs.integrator == INTEGRATOR_PATH ){
 		cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
 		scene.buildEmitters();
+		scene.buildFog();
 	}
+	else if( rs.fogDensity > 0.0 )
+		cerr << "fog: ignored (it needs `integrator path`)" << endl;
 
 	// build the ray-query accelerator over the scene's surfaces
 	auto buildStart = std::chrono::steady_clock::now();
