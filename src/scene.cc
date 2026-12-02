@@ -10,6 +10,9 @@
 #include "surfaces.h"
 #include "functions.h"
 #include <gmMat4.h>
+#include "input_line.h"
+#include <algorithm>
+#include <cmath>
 //#include <math.h>
 
 using namespace std;
@@ -44,10 +47,21 @@ gmVector3 Light::getColor( void ){
 	return color;
 }
 
+// one warning per scene line for words the light block does not know
+static void warnLight( const std::string& what ){
+	static int lastLine = -1;
+	int line = sceneInputLine();
+	if( line == lastLine && line > 0 )
+		return;
+	lastLine = line;
+	cerr << "warning: scene line " << line << ": begin_light: " << what << endl;
+}
+
 void Light::read( std::istream& ins ){
 		
 	std::string cmd;        // Buffer to hold each command
 	bool   seen_end_tag  = false; // Stop reading at end of view block
+	int    samples = 0;            // shadow_samples; 0 = default
 	
 	// Loop and read until we reach the end of the view construct
 	while( !ins.eof() && !seen_end_tag ){
@@ -75,7 +89,83 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "color" ){			// color
 			ins >> color;
 		}
-	}	
+		else if( cmd == "radius" ){
+			ins >> radius;
+			shape = radius > 0.0 ? SPHERE : POINT;
+		}
+		else if( cmd == "size" ){
+			ins >> width >> height;
+			shape = ( width > 0.0 || height > 0.0 ) ? RECT : POINT;
+		}
+		else if( cmd == "normal" ){
+			ins >> normal;
+		}
+		else if( cmd == "shadow_samples" ){
+			ins >> samples;
+		}
+		else
+			warnLight( "unknown token '" + cmd + "' ignored" );
+
+		// a word where a number belongs (`radius abc`) leaves the stream
+		//  failed, and the loop used to spin on it forever
+		if( ins.fail() && !ins.eof() ){
+			warnLight( "bad number after '" + cmd + "'; rest of the light block skipped" );
+			ins.clear();
+			std::string skip;
+			while( ins >> skip && skip != this->end_tag() ) {}
+			seen_end_tag = true;
+		}
+	}
+
+	if( shape != POINT && identity != POS_LIGHT ){
+		warnLight( "radius/size need a position light; ignored" );
+		shape = POINT;
+	}
+	if( shape == RECT ){
+		if( normal.length() <= gmEPSILON )
+			normal = gmVector3( 0, -1, 0 );
+		normal.normalize();
+		// edges: any two unit vectors perpendicular to the normal
+		gmVector3 ref = fabs( normal[1] ) < 0.9 ? gmVector3( 0, 1, 0 ) : gmVector3( 1, 0, 0 );
+		rectU = cross( ref, normal );
+		rectU.normalize();
+		rectV = cross( normal, rectU );
+	}
+	if( shape == POINT )
+		grid = 1;		// one ray hits a point light: extra samples would only cost
+	else{
+		if( samples <= 0 )
+			samples = 16;
+		if( samples > 1024 ){
+			warnLight( "shadow_samples capped at 1024" );
+			samples = 1024;
+		}
+		grid = std::max( 1, (int)lround( sqrt( (double)samples ) ) );
+	}
+}
+
+// Point k (0..grid^2-1) of a stratified grid over the light: one jittered point
+// in each cell of [0,1]^2, mapped onto the light. A sphere light is sampled as
+// the disc through its centre facing p (the sphere's silhouette, seen from p).
+gmVector3 Light::samplePoint( const gmVector3& p, int k ){
+	double u = ( k % grid + randDouble() ) / grid,
+		   v = ( k / grid + randDouble() ) / grid;
+
+	if( shape == RECT )
+		return position + rectU * ( ( u - 0.5 ) * width ) + rectV * ( ( v - 0.5 ) * height );
+
+	// SPHERE: a disc of the sphere's radius perpendicular to p -> centre
+	gmVector3 w = position - p;
+	double len = w.length();
+	if( len <= gmEPSILON )
+		return position;
+	w = w / len;
+	gmVector3 ref = fabs( w[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+	gmVector3 a = cross( ref, w );
+	a.normalize();
+	gmVector3 b = cross( w, a );
+	double r = radius * sqrt( u ), th = 2.0 * M_PI * v;
+	return position + a * ( r * cos( th ) ) + b * ( r * sin( th ) );
 }
 
 /////////////////////////////////////////////////
@@ -301,17 +391,39 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			cerr << "the l vector" << endl;
 		}
 
-		// store the rays direction, l, and origin, p.
-		shadowRay.set_origin(p);
-		shadowRay.set_dir(l);
+		// the fraction of the light this point sees: 0 or 1 for a point or
+		//  directional light (one ray, as always); for a light with a size,
+		//  the share of n x n jittered rays to points on it that get there
+		double visible = 0.0;
+		Light* light = *lightIter;
+		if( !light->isArea() ){
+			// store the rays direction, l, and origin, p.
+			shadowRay.set_origin(p);
+			shadowRay.set_dir(l);
+			visible = occluded( shadowRay, gmEPSILON,
+					std::numeric_limits<double>::infinity(), time ) ? 0.0 : 1.0;
+		}
+		else{
+			int nRays = light->gridN() * light->gridN(), reached = 0;
+			shadowRay.set_origin(p);
+			for( int k = 0; k < nRays; k++ ){
+				gmVector3 toLight = light->samplePoint( p, k ) - p;
+				double dist = toLight.length();
+				if( dist <= gmEPSILON ){
+					reached++;		// on the light itself
+					continue;
+				}
+				shadowRay.set_dir( toLight );
+				// stop at the light: things beyond it cast no shadow
+				if( !occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) )
+					reached++;
+			}
+			visible = (double)reached / nRays;
+		}
 
-		// if the surface is not occluded from the light by
+		// if the surface is not (fully) occluded from the light by
 		//  another surface, calc the diffuse/specular
-		if( ! occluded(
-						shadowRay,
-						gmEPSILON,
-						std::numeric_limits<double>::infinity(),
-						time))
+		if( visible > 0.0 )
 		{
 			/////////////
 			// DIFFUSE //
@@ -393,8 +505,11 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			// calculate the specular light
 			specular = lightCol * specTemp;
 						
-			// add the two colors into the final
-			phongColor += diffuse + specular;
+			// add the two colors into the final, dimmed by any partial shadow
+			if( visible < 1.0 )
+				phongColor += ( diffuse + specular ) * visible;
+			else
+				phongColor += diffuse + specular;
 		}
 	}
 

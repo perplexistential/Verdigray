@@ -19,6 +19,16 @@ using namespace std;
 #define DIR_LIGHT 2
 #define POS_LIGHT 1
 
+// A light: `position` (point) or `direction` (directional). A positional
+// light can be given a size, which makes its shadows soft:
+//   radius R           a sphere of radius R around position
+//   size W H           a W x H rectangle centred on position,
+//   normal x y z       ... facing along normal (default 0 -1 0: facing down)
+//   shadow_samples N   shadow rays per shading point, rounded to an n x n
+//                      grid (default 16 when the light has a size, else 1)
+// Shadow rays go to jittered points on the light (per-thread RNG, so --seed
+// fixes them); the fraction that reach it scales the diffuse and specular.
+// Without a size a light is the original point light, bit for bit.
 class Light{
 	public:
 		Light( );
@@ -29,15 +39,31 @@ class Light{
 		gmVector3 getColor( void );
 		int getIdentity( void ){ return identity; }
 
+		// does this light have a size (soft shadows)?
+		bool isArea( void ){ return identity == POS_LIGHT && shape != POINT; }
+		// shadow rays per shading point (an n x n grid, n = gridN())
+		int gridN( void ){ return grid; }
+		// the k-th of gridN()^2 stratified points on the light, seen from p
+		gmVector3 samplePoint( const gmVector3& p, int k );
+
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
 	protected:
+		enum Shape { POINT, SPHERE, RECT };
+
 		gmVector3 position;
 		gmVector3 direction;
 		gmVector3 color;
 
-		int identity;
+		int identity = 0;
+
+		Shape shape = POINT;
+		double radius = 0.0;			// SPHERE
+		double width = 0.0, height = 0.0;	// RECT
+		gmVector3 normal = gmVector3( 0, -1, 0 );
+		gmVector3 rectU, rectV;			// RECT edge directions (unit)
+		int grid = 1;
 };
 
 typedef list<surface_t*> surfaceList;
