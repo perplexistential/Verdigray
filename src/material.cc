@@ -116,6 +116,8 @@ void material::read( std::istream& ins ){
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
 	sssSamples = 16;
+	// metal (off)
+	metal = metal_params();
 	///////////
 		
 	// Loop and read until we reach the end of the view construct
@@ -272,6 +274,9 @@ void material::read( std::istream& ins ){
 			if( sssSamples > 1024 ) sssSamples = 1024;
 		}
 		////
+
+		// Physically based metal (microfacet.h) ////
+		else if( metal.read( cmd, ins ) ){}
 
 		// Texture Maps ////
 		else if( cmd == "texture" ){

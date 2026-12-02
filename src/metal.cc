@@ -1,0 +1,202 @@
+// *****************************************************************************
+//    file: metal.cc
+// purpose: Shading for `metal` materials: the GGX microfacet BRDF of
+//          microfacet.h, lit by the scene's lights and reflecting the scene
+//          through importance-sampled (VNDF) rays. Only metal materials come
+//          here (Scene::calcPointColor), so every other scene renders as before.
+//
+// Light units. mray's lights have no falloff: a light of colour C gives a
+// white Lambertian surface C cos(theta), i.e. pi * (1/pi) * C cos. A metal is
+// lit the same way: pi * f * C * cos. An area light is the average of that
+// over its surface, which is radiance Le = pi C / Omega(p) spread over the
+// solid angle Omega(p) it covers. Light samples (stratified, as for shadows)
+// and VNDF rays that hit the light are combined with multiple importance
+// sampling, balance heuristic (Veach 1997; pbrt-v4 section 13.4), so a
+// near-mirror still shows the light's shape instead of sparse fireflies.
+// *****************************************************************************
+
+#include "scene.h"
+#include "functions.h"
+#include "microfacet.h"
+#include <cmath>
+#include <limits>
+
+static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+
+static const int METAL_MAX_DEPTH = 5;	// metal-to-metal bounces
+
+///////////// Light: what the metal BRDF needs to know about an area light /////
+
+// area of the shape samplePoint() draws from (a sphere light is its disc)
+double Light::sampleArea( void ){
+	return shape == RECT ? width * height : M_PI * radius * radius;
+}
+
+// facing direction of that shape, seen from p
+gmVector3 Light::sampleNormal( const gmVector3& p ){
+	if( shape == RECT )
+		return normal;
+	gmVector3 w = position - p;
+	double len = w.length();
+	return len > gmEPSILON ? w / len : gmVector3( 0, 1, 0 );
+}
+
+// solid-angle density of a direction wi from p to a uniform point on the
+// light 'dist' away (both faces emit, as the shadow code assumes)
+double Light::pdfToward( const gmVector3& p, const gmVector3& wi, double dist ){
+	double a = sampleArea(), c = fabs( dot( sampleNormal( p ), wi ) );
+	if( a <= 1e-12 || c <= 1e-9 ) return 0.0;
+	return dist * dist / ( a * c );
+}
+
+// does the ray p + t wi (wi unit) hit the light's shape? t > 0 on a hit
+bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
+	if( !isArea() || sampleArea() <= 1e-12 ) return false;
+	gmVector3 nrm = sampleNormal( p );
+	double denom = dot( wi, nrm );
+	if( fabs( denom ) < 1e-12 ) return false;
+	t = dot( position - p, nrm ) / denom;
+	if( t <= gmEPSILON ) return false;
+	gmVector3 q = p + wi * t - position;
+	if( shape == RECT )
+		return fabs( dot( q, rectU ) ) <= 0.5 * width && fabs( dot( q, rectV ) ) <= 0.5 * height;
+	return q.length() <= radius;
+}
+
+// solid angle the light covers from p (its centre's projected area / d^2)
+double Light::solidAngle( const gmVector3& p ){
+	gmVector3 w = position - p;
+	double d2 = dot( w, w );
+	if( d2 <= 1e-12 ) return 2.0 * M_PI;
+	double c = fabs( dot( sampleNormal( p ), w ) ) / sqrt( d2 );
+	return std::min( 2.0 * M_PI, std::max( 1e-6, sampleArea() * c / d2 ) );
+}
+
+///////////// Scene::calcMetalColor /////////////////////////////////////////
+
+gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
+		ray_t& ray, hit_t& hit, int recDepth, double time){
+
+	metal_params* m = surfaceMat->getMetal();
+	const gmVector3 f0 = m->f0;
+	const double ax = m->ax, ay = m->ay;
+	const double inf = std::numeric_limits<double>::infinity();
+
+	gmVector3 p = ray.get_p();
+	gmVector3 wo = -ray.get_dir_norm();
+	gmVector3 n = hit.getNormal();
+	n.normalize();
+	if( dot( n, wo ) < 0.0 )
+		n = -n;			// the side we see (a disc seen from below)
+
+	// shading frame: t is the brushing direction (roughness_u)
+	gmVector3 t;
+	if( m->hasBrushCenter )
+		t = cross( n, p - m->brushCenter );	// circles around the centre
+	else if( m->hasTangent )
+		t = m->tangent - n * dot( n, m->tangent );
+	if( t.length() < 1e-9 )
+		t = cross( fabs( n[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), n );
+	t.normalize();
+	gmVector3 b = cross( n, t );
+
+	auto toLocal = [&]( const gmVector3& v ){
+		return gmVector3( dot( v, t ), dot( v, b ), dot( v, n ) ); };
+	auto toWorld = [&]( const gmVector3& v ){
+		return t * v[0] + b * v[1] + n * v[2]; };
+
+	gmVector3 woL = toLocal( wo );
+	if( woL[2] < 1e-4 ){ woL[2] = 1e-4; woL.normalize(); }
+
+	// reflection rays here: many at the first hit, fewer in reflections
+	int nB = recDepth >= METAL_MAX_DEPTH ? 0
+	       : recDepth == 0 ? m->samples
+	       : recDepth == 1 ? std::max( 1, m->samples / 4 ) : 1;
+
+	// ambient, as the Phong materials have it
+	gmVector3 color = mul( surfaceMat->getAmbient(), f0 );
+
+	ray_t shadowRay;
+	shadowRay.set_origin( p );
+
+	//////// direct light ////////
+	for( list<Light*>::iterator it = lightsInScene.begin(); it != lightsInScene.end(); it++ ){
+		Light* light = *it;
+		gmVector3 C = light->getColor();
+
+		if( !light->isArea() ){
+			gmVector3 wi = light->getIdentity() == DIR_LIGHT
+				? light->getVector() : light->getVector() - p;
+			if( wi.length() <= gmEPSILON ) continue;
+			wi.normalize();
+			gmVector3 fc = ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
+			if( fc[0] + fc[1] + fc[2] <= 0.0 ) continue;
+			shadowRay.set_dir( wi );
+			if( occluded( shadowRay, gmEPSILON, inf, time ) ) continue;
+			color += mul( fc, C ) * M_PI;
+			continue;
+		}
+
+		// area light: stratified points on it, MIS-weighted against VNDF rays
+		int nL = light->gridN() * light->gridN();
+		gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
+		gmVector3 sum;
+		for( int k = 0; k < nL; k++ ){
+			gmVector3 d = light->samplePoint( p, k ) - p;
+			double dist = d.length();
+			if( dist <= gmEPSILON ) continue;
+			gmVector3 wi = d / dist, wiL = toLocal( wi );
+			gmVector3 fc = ggx::evalCos( f0, woL, wiL, ax, ay );
+			if( fc[0] + fc[1] + fc[2] <= 0.0 ) continue;
+			double pl = light->pdfToward( p, wi, dist );
+			if( pl <= 0.0 ) continue;
+			shadowRay.set_dir( wi );
+			if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
+			double w = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0;
+			sum += mul( fc, Le ) * ( w / pl );
+		}
+		color += sum / (double)nL;
+	}
+
+	//////// reflection: VNDF-sampled rays ////////
+	gmVector3 refl;
+	for( int j = 0; j < nB; j++ ){
+		double u1 = ( j + randDouble() ) / nB, u2 = randDouble();
+		gmVector3 wm = ggx::sampleVNDF( woL, ax, ay, u1, u2 );
+		gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
+		if( wiL[2] <= 0.0 ) continue;		// scattered below the surface: lost
+		gmVector3 weight = ggx::schlick( f0, dot( woL, wm ) )
+			* ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
+		gmVector3 wi = toWorld( wiL );
+		wi.normalize();
+
+		// the nearest area light on the ray, if nothing is in front of it
+		Light* hitLight = NULL;
+		double tLight = inf;
+		for( list<Light*>::iterator it = lightsInScene.begin(); it != lightsInScene.end(); it++ ){
+			double tl;
+			if( (*it)->hitBy( p, wi, tl ) && tl < tLight ){ tLight = tl; hitLight = *it; }
+		}
+		shadowRay.set_dir( wi );
+		if( hitLight && !occluded( shadowRay, gmEPSILON, tLight - gmEPSILON, time ) ){
+			int nL = hitLight->gridN() * hitLight->gridN();
+			double pl = hitLight->pdfToward( p, wi, tLight ),
+			       pb = ggx::pdfVNDF( woL, wiL, ax, ay );
+			double w = nB * pb / ( nL * pl + nB * pb );
+			gmVector3 Le = hitLight->getColor() * ( M_PI / hitLight->solidAngle( p ) );
+			refl += mul( weight, Le ) * w;
+			continue;
+		}
+
+		ray_t next;
+		next.set_origin( p );
+		next.set_dir( wi );
+		refl += mul( weight, castRay( next, gmEPSILON, inf, time, recDepth + 1 ) );
+	}
+	if( nB > 0 )
+		color += refl / (double)nB;
+
+	return color;
+}

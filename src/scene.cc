@@ -1310,6 +1310,16 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	// UPDATE the final color
 	finalColor = matColor;
 
+	// a physically based metal shades itself (metal.cc); ink still applies
+	if( surfaceMat->isMetal() ){
+		finalColor = calcMetalColor( surface, surfaceMat, ray, hit, recDepth, time );
+		if( surfaceMat->hasStipple() )
+			return calcStippling( surface, ray, finalColor, time );
+		if( surfaceMat->hasHatches() )
+			return calcHatching( surface, ray, hit, finalColor );
+		return finalColor;
+	}
+
 	//////////////
 	// Phong Shading
 	/////////////////
