@@ -72,6 +72,8 @@ The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `s
 Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
 Without a size a light is the old point light, unchanged. Demo: `scenes/soft_shadows.ray`, `scenes/soft_shadows_copper.ray`; before/after in [docs/notes/soft-shadows.png](docs/notes/soft-shadows.png).
 
+**Specular strength:** `specular S` in a `begin_material` scales the Phong highlight (default 1; `0` = matte; `phong 6` with `specular 0.1` gives a broad soft sheen). A hatched material with `specular 0` is tone-only, with no highlight spots.
+
 **Subsurface scattering (marble, wax, skin):** in a `begin_material` with `ambient`/`phong`, `subsurface R G B radius strength`: `radius` is the scatter width in scene units, `R G B` scale it per channel (`1 .7 .5`: red travels furthest), `strength` 0..1 is the share of the diffuse that scatters; `subsurface_samples N` (default 16) trades noise for time.
 Light entering the surface nearby (Christensen-Burley profile, probe rays as in pbrt) leaves at the shading point, so thin parts glow when lit from behind and the hatching thins where they do.
 Demo: `scenes/subsurface.ray`, `scenes/subsurface_copper.ray`; diffuse vs subsurface in [docs/notes/subsurface.png](docs/notes/subsurface.png).

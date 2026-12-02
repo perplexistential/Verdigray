@@ -41,7 +41,8 @@ begin_frame
       begin_material
         color .93 .92 .89
         ambient .05 .045 .045
-        phong 40
+        phong 6
+        specular 0.1
         subsurface 1.0 .72 .52  0.12  0.85
         subsurface_samples 24
       end_material
