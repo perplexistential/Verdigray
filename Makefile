@@ -4,6 +4,7 @@
 #   make EMBREE=0   build without Embree even if it is installed
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
+#   make gallery-render   render the scenes in gallery-scenes.txt -> renders/<date>/ + index.html
 CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -flto
 LDFLAGS  ?= -O3 -march=native -flto
@@ -44,5 +45,8 @@ debug: clean mray
 clean:
 	rm -rf build mray
 
+gallery-render: mray
+	./gallery-render.sh
+
 -include $(OBJS:.o=.d)
-.PHONY: debug clean
+.PHONY: debug clean gallery-render

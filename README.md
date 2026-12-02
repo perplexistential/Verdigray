@@ -19,6 +19,10 @@ make                              # builds ./mray
 cd scenes && ../mray [threads] < desert_1.ray > desert_1.ppm   # P3 .ppm, bottom row first
 ```
 
+**Render the showcase:** `make gallery-render` renders the scenes listed in `gallery-scenes.txt` (edit it to change them) with default settings.
+PNGs and a thumbnail contact sheet `index.html` land in `renders/<date>/` (git-ignored, on disk); it prints one line per scene and the index path.
+Scenes that fail to parse or exceed `SCENE_TIMEOUT` (default 600 s) are listed under Failures.
+
 `./mray` reads one scene on stdin and writes a `.ppm` to stdout, with progress on stderr.
 
 | Flag | |
