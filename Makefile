@@ -1,7 +1,7 @@
-# MoRayTracer: plain Makefile. Needs a C++ compiler and pthreads; Embree 4 is optional.
+# MoRayTracer: plain Makefile. Needs a C++ compiler and pthreads; Embree 4 and OIDN 2 are optional.
 #   make            optimised build -> ./mray   (-O3 -march=native -flto: tuned to THIS cpu;
 #                   for a portable binary:  make CXXFLAGS="-O2" LDFLAGS="")
-#   make EMBREE=0   build without Embree even if it is installed
+#   make EMBREE=0   build without Embree even if it is installed (OIDN=0: same for Open Image Denoise)
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
 #   make fetch-models     re-download the scans in models/ and convert them to OBJ (models/README.md)
@@ -25,14 +25,29 @@ else
   $(info mray: Embree 4 not found (or EMBREE=0): building WITHOUT Embree; default --accel bvh. Install embree-devel for Embree.)
 endif
 
+# Open Image Denoise 2 (Fedora: oidn-devel), for --denoise. Found -> built in;
+# not found -> --denoise says so and writes the image as rendered.
+OIDN ?= $(shell printf '\043include <OpenImageDenoise/oidn.hpp>\n' | $(CXX) -x c++ -E - >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(OIDN),1)
+  override CXXFLAGS += -DMRAY_HAVE_OIDN
+  LDLIBS   += -lOpenImageDenoise
+  $(info mray: Open Image Denoise found: --denoise available)
+else
+  $(info mray: Open Image Denoise not found (or OIDN=0): --denoise unavailable. Install oidn-devel for it.)
+endif
+
 SRCS := $(wildcard src/*.cc) $(wildcard src/libgm/*.cc)
 OBJS := $(SRCS:%.cc=build/%.o)
 
-# switching EMBREE on/off rebuilds everything
+# switching EMBREE on/off rebuilds everything; switching OIDN, just denoise.o
 EMBREE_STAMP := build/embree.$(EMBREE)
 $(OBJS): $(EMBREE_STAMP)
 $(EMBREE_STAMP):
 	@mkdir -p build && rm -f build/embree.* && touch $@
+OIDN_STAMP := build/oidn.$(OIDN)
+build/src/denoise.o: $(OIDN_STAMP)
+$(OIDN_STAMP):
+	@mkdir -p build && rm -f build/oidn.* && touch $@
 
 mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)

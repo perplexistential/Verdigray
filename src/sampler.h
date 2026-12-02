@@ -1,0 +1,104 @@
+// *****************************************************************************
+//    file: sampler.h
+// purpose: Stratified samples across the samples of one pixel, plus the first-hit
+//          AOVs (albedo, normal) the denoiser reads.
+//
+// Before this, every camera sample drew its lens point, its area-light shadow
+// points and its SSS probe offsets independently, so 4 samples of a pixel could
+// all land on one side of the lens or of the light. Here the k-th camera sample
+// of a pixel takes point k of a 2D Sobol (0,2)-sequence, so together the pixel's
+// samples cover the lens (or light) evenly: any 2^m of them that start at a
+// multiple of 2^m are one per 2^m-th of the square, in every elementary stratum
+// shape. (The adaptive pass's first 4 samples are such a block.)
+//
+// Each pixel and each "dimension" (lens, light 0, light 1, SSS, ...) gets its own
+// random digital shift (XOR of the point's bits: keeps the strata, adds the
+// jitter) and its own XOR of the sample index (so lens point k and light point k
+// are not the same point), both hashed from --seed and the pixel. Nothing is
+// drawn from the per-sample random stream, and the same seed gives the same image.
+//
+// Only the camera ray's first hit is stratified; reflection and refraction rays,
+// and everything with --stratify off, sample as before.
+// *****************************************************************************
+
+#ifndef SAMPLER_H
+#define SAMPLER_H
+
+#include <cstdint>
+#include <cmath>
+#include <gm.h>
+#include "rng.h"
+
+struct PixelSampler {
+	bool      stratify = false;	// --stratify on (the default)
+	bool      primary  = false;	// shading the camera ray's first hit (set per sample)
+	uint64_t  seed = 0, pixel = 0;
+	int       k = 0;				// this camera sample's index in the pixel
+	int       count = 1;			// samples per pixel (the scene's n x n)
+
+	// first-hit AOVs of this sample, for the denoiser
+	bool      hit = false;
+	bool      ink = false;			// the first hit is NPR ink (hatching, stippling, edges)
+	gmVector3 albedo, normal;
+
+	bool strata( void ) const { return stratify && primary; }
+};
+
+extern thread_local PixelSampler pixSamp;
+
+// sample dimensions: each gets its own scramble
+enum { DIM_LENS = 1, DIM_SSS = 2, DIM_LIGHT = 16 /* + light index */ };
+
+inline uint32_t nextPow2( uint32_t x ){
+	uint32_t p = 1;
+	while( p < x ) p <<= 1;
+	return p;
+}
+
+// 64 bits hashed from (seed, pixel, dim)
+inline uint64_t pixelHash( int dim ){
+	uint64_t x = pixSamp.seed ^ 0x5851f42d4c957f2dULL;
+	x = splitmix64( x ) ^ ( pixSamp.pixel * 0xd6e8feb86659fd93ULL );
+	x = splitmix64( x ) ^ ( (uint64_t)dim * 0xa0761d6478bd642fULL );
+	return splitmix64( x );
+}
+
+// this camera sample's stratum in dim: k with its low bits XORed per pixel and dim,
+// in [0, nextPow2(count))
+inline uint32_t shuffledK( int dim ){
+	uint32_t P = nextPow2( (uint32_t)pixSamp.count );
+	return (uint32_t)pixSamp.k ^ ( (uint32_t)( pixelHash( dim ) >> 40 ) & ( P - 1 ) );
+}
+
+// point i of the 2D Sobol (0,2)-sequence (van der Corput, and Sobol's second dimension)
+inline void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
+	a = 0;  b = 0;
+	for( uint32_t v = 1u << 31, w = 1u << 31; i; i >>= 1, v >>= 1, w ^= w >> 1 )
+		if( i & 1 ){ a ^= v;  b ^= w; }
+}
+
+// Point j (of m) for this camera sample in dimension dim, in [0,1)^2. The pixel's
+// count x m points are one stretch of the sequence: sample k's m points start at
+// k' * nextPow2(m) (k' = the shuffled k).
+inline void stratified2D( int dim, int j, int m, double& u, double& v ){
+	uint64_t h = pixelHash( dim );
+	uint32_t P = nextPow2( (uint32_t)pixSamp.count ), M = nextPow2( (uint32_t)m );
+	uint32_t kk = (uint32_t)pixSamp.k ^ ( (uint32_t)( h >> 40 ) & ( P - 1 ) );
+	uint32_t a, b;
+	sobol2D( kk * M + (uint32_t)j, a, b );
+	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
+	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
+	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );
+}
+
+// the unit square onto the unit disc, keeping strata compact (Shirley and Chiu 1997)
+inline void concentricDisc( double u, double v, double& x, double& y ){
+	double a = 2.0 * u - 1.0, b = 2.0 * v - 1.0;
+	if( a == 0.0 && b == 0.0 ){ x = y = 0.0; return; }
+	double r, th;
+	if( fabs( a ) > fabs( b ) ){ r = a; th = ( M_PI / 4.0 ) * ( b / a ); }
+	else                       { r = b; th = M_PI / 2.0 - ( M_PI / 4.0 ) * ( a / b ); }
+	x = r * cos( th );   y = r * sin( th );
+}
+
+#endif
