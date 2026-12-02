@@ -1,0 +1,182 @@
+# scenes/cornell_box.ray: the Cornell box, the canonical ray-tracing test scene.
+# Red left wall, green right wall, white floor / ceiling / back; a rectangular area light in the
+# ceiling (soft shadows, penumbras under the cube and the sphere); a marble cube with subsurface
+# scattering and a glass sphere (refraction, with the red and green walls bending through it).
+# The box is 4 wide, centred on the origin; the front is open and the camera looks in.
+# Render (from scenes/):  ../mray < cornell_box.ray | magick - -flip out.png
+begin_frame
+
+  begin_scene
+    background 0 0 0
+
+    begin_light
+      position 0 1.9 0
+      size 1.1 1.1
+      normal 0 -1 0
+      shadow_samples 16
+      color 1.25 1.18 1
+    end_light
+
+    begin_light
+      position 0 1.9 1.5
+      size 3 .8
+      normal 0 -1 -.35
+      shadow_samples 9
+      color 0.55 0.52 0.45
+    end_light
+
+    # floor
+    begin_poly
+      vertex -2 -2 -2
+      vertex 2 -2 -2
+      vertex 2 -2 2
+      vertex -2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .17 .17 .17
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # ceiling
+    begin_poly
+      vertex -2 2 2
+      vertex 2 2 2
+      vertex 2 2 -2
+      vertex -2 2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .4 .4 .39
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # back wall
+    begin_poly
+      vertex -2 2 -2
+      vertex 2 2 -2
+      vertex 2 -2 -2
+      vertex -2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .17 .17 .17
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # left wall (red)
+    begin_poly
+      vertex -2 2 2
+      vertex -2 2 -2
+      vertex -2 -2 -2
+      vertex -2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .65 .06 .05
+        ambient .17 .03 .03
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # right wall (green)
+    begin_poly
+      vertex 2 2 -2
+      vertex 2 2 2
+      vertex 2 -2 2
+      vertex 2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .12 .45 .15
+        ambient .03 .17 .05
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # the lamp panel you see in the ceiling (the light itself is the area light above)
+    begin_poly
+      vertex -0.55 1.985 0.55
+      vertex 0.55 1.985 0.55
+      vertex 0.55 1.985 -0.55
+      vertex -0.55 1.985 -0.55
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 1 .96 .85
+        ambient 1 1 1
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    # marble cube, turned 18 degrees, subsurface
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.66574 0 -0.21631 -0.85
+                0 0.95 0 -1.05
+                0.21631 0 0.66574 -0.75
+                0 0 0 1
+      begin_material
+        color .9 .88 .84
+        ambient .45 .45 .43
+        phong 30
+        specular .25
+        subsurface 1 .75 .55  .3  .6
+        subsurface_samples 24
+      end_material
+    end_poly
+
+    # glass sphere
+    begin_sphere
+      position 0.95 -1.38 0.55
+      radius 0.62
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 200
+        specular 1
+        reflectivity .08 .08 .08
+        refract_extinct .96 .99 .97
+        refract_index 1.5
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 -.1 0
+    eye 0 .5 9.2
+    vwidth 1
+    aspect 1
+    xres 480
+    focal 1.5
+    up 0 1 0
+    n 4
+  end_view
+
+end_frame
