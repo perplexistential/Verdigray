@@ -45,6 +45,8 @@ class Light{
 		int gridN( void ){ return grid; }
 		// the k-th of gridN()^2 stratified points on the light, seen from p
 		gmVector3 samplePoint( const gmVector3& p, int k );
+		// the point at (u, v) in [0,1)^2 on the light, seen from p
+		gmVector3 pointAt( const gmVector3& p, double u, double v );
 
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
@@ -129,9 +131,10 @@ class Scene{
 
 		// direct light reaching point p with normal n: sum over the lights
 		//  of color * max(0, n.l) * visibility, ONE shadow ray per light
-		//  (a random point on an area light). Used at subsurface probe points.
+		//  (a random point on an area light; with stratum >= 0, a jittered
+		//  point in grid cell stratum % cells). Used at subsurface probe points.
 		gmVector3 directIrradiance(const gmVector3& p, const gmVector3& n,
-				double time);
+				double time, int stratum = -1);
 
 		gmVector3 calcReflectColor(material* surfaceMat, ray_t& ray,
 				hit_t& hit, int recDepth, int numRaysToCast, double time);

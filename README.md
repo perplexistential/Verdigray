@@ -26,7 +26,11 @@ PNGs and a thumbnail contact sheet `index.html` land in `renders/<date>/` (git-i
 Scenes that fail to parse or exceed `SCENE_TIMEOUT` (default 600 s) are listed under Failures.
 
 **Depth of field:** add `aperture <radius>` and `focus_distance <d>` to the view block (thin lens; `d` is measured along the view axis; no aperture = pinhole, scenes render byte-identically). `aperture_blades N` and `aperture_rotation <degrees>` give polygonal bokeh.
-Lens samples come from the per-pixel seeded stream, so use a larger `n` for smooth blur (`n 12` in `scenes/depth_of_field.ray`). In a movie, `aperture {a}` / `focus_distance {f}` take track values, so a focus pull is a track.
+Lens samples are stratified over each pixel's samples (below); use a larger `n` for smooth blur (`n 12` in `scenes/depth_of_field.ray`). In a movie, `aperture {a}` / `focus_distance {f}` take track values, so a focus pull is a track.
+
+**Clean at low samples:** lens, area-light and SSS samples are stratified across each pixel's samples (a scrambled Sobol sequence per pixel, fixed by `--seed`; `--stratify off` gives the old independent samples).
+`--denoise` (or `denoise on` in the scene) runs [Open Image Denoise](https://www.openimagedenoise.org/) on the float image, guided by first-hit albedo and normal; it is optional like Embree (Fedora: `sudo dnf install oidn-devel`, then `make`) and on by default in `movie.py` (`--no-denoise` to skip).
+Hatching, stippling and edge ink are never denoised. Comparison: `docs/notes/denoise.png`.
 
 **Stippling:** a `begin_stipple` block in a material (`spacing` in world units, `hb`/`hf` tone as in hatching, `jitter` 0 to 1, `seed`, `ink_color`/`paper_color`/`paper_mix`) draws the shaded tone in ink dots instead of lines; see `src/stipple_set.h`.
 Dots are cut from a hashed 3D grid of balls fixed in each object's own frame (Worley's cellular lookup), so they don't swim in movies; darker tone, bigger and more dots. Demos: `scenes/stipple.ray`, `scenes/stipple_copper.ray`, `scenes/marble_bust_stipple.ray`.
