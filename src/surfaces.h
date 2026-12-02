@@ -67,7 +67,7 @@ class plane{
 
 		void addVertex( gmVector4* newVertex ){ vertices.push_back(newVertex); }
 		void addIndex( int newIndex ){ vertexIndices.push_back(newIndex); }
-		bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, gmMatrix4 T );
+		bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T );
 
 		gmVector4 getVertex(int index){ return *(vertices[index]); }
 		vector<int> getVertexIndices( void ){ return vertexIndices; }
@@ -110,6 +110,12 @@ class polygon : public surface_t{
 		int getNumFaces( void ){ return polyList.size(); }
 
 		polygon* getEdgePoly( void ){ return edgePoly; }
+
+		// for the accelerators (accel*.cc): one face, without copying it.
+		// intersectFace() is intersect() for face f alone (no edge shell);
+		// on a hit it also sets the hit's face index.
+		plane* getFacePtr( int faceIndex ){ return &polyList[faceIndex]; }
+		bool intersectFace( int f, ray_t& ray, double t0, double t1, hit_t& hit, double time );
 
 	protected:
 		vertexPtrList vertices;		// type vector< gmVector4 * >

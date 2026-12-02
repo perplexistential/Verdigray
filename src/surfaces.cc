@@ -195,139 +195,118 @@ void sphere::print( std::ostream& os ){
 plane::plane( void ){}
 plane::~plane( void ){}
 
-bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, gmMatrix4 T){
+// Ray/face test: hit the face's plane, then a 2D even-odd point-in-polygon
+// test with the face flattened onto the axis plane its normal is most
+// aligned with. No heap allocation: the moved vertices (time_xform) are
+// computed on the fly, in the same order and arithmetic as before.
+bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T){
 
-	double denom = dot( ray.get_dir_norm(), normal );
+	gmVector3 dirNorm = ray.get_dir_norm(),
+			  origin = ray.get_origin();
+
+	double denom = dot( dirNorm, normal );
 	
 	if( gmFuzEQ(denom, 0) ){	
 		return false;
 	}
 
-	// calculate the time transformation of this face
-	vector<gmVector4*> vertsAtT;
+	const unsigned numVerts = vertices.size();
 
-	if( doTransform ){
-		for( unsigned i=0; i < vertices.size(); i++ ){
+	// vertex i at this time (moved by T when the object has a time_xform)
+	auto vertAt = [&]( unsigned i ) -> gmVector3 {
+		if( doTransform ){
 			gmVector4 vert = T * (*(vertices[i]));
-			vertsAtT.push_back( new gmVector4( vert ) ); //
+			return FourToThree( &vert );
 		}
-	}
-	else{
-		/*for( unsigned i=0; i < vertices.size(); i++ ){
-			gmVector4 vert = *(vertices[i]);
-			vertsAtT.push_back( new gmVector4(vert)  ); //
-		}*/
-		vertsAtT = vertices;
-	}
+		return FourToThree( vertices[i] );
+	};
 
-	gmVector3 p0 = FourToThree( vertsAtT[0] );
-	double t = dot( (p0 - ray.get_origin()) , normal );
+	gmVector3 p0 = vertAt( 0 );
+	double t = dot( (p0 - origin) , normal );
 	t = t / denom;
 
-	if( t >= t0  && t < t1){
+	if( !( t >= t0  && t < t1 ) )
+		return false;
 
-		int u, v;
-		gmVector3 p = ray.get_origin() + t*ray.get_dir_norm();
-			
-		// determine which axis plane to which to flatten the surface
-		if( ( gmAbs(normal[2]) > gmAbs(normal[0]) ) && 
-				( gmAbs(normal[2]) > gmAbs(normal[1]) ) )
-		{
-			u = 0;
-			v = 1;
-		}
-		else if( gmAbs(normal[1]) > gmAbs(normal[0]) ){
-			u = 0;
-			v = 2;
+	int u, v;
+	gmVector3 p = origin + t*dirNorm;
+		
+	// determine which axis plane to which to flatten the surface
+	if( ( gmAbs(normal[2]) > gmAbs(normal[0]) ) && 
+			( gmAbs(normal[2]) > gmAbs(normal[1]) ) )
+	{
+		u = 0;
+		v = 1;
+	}
+	else if( gmAbs(normal[1]) > gmAbs(normal[0]) ){
+		u = 0;
+		v = 2;
+	}
+	else{
+		u = 1;
+		v = 2;
+	}
+
+	// Begin the 2D Point-in-Polygon algo //
+	// ////////////////////////////////// //
+	// (vertices relative to p, in the u,v plane)
+
+	// the first vertex; it is also the wrap-around end of the last edge
+	double u0 = p0[u] - p[u],
+		   v0 = p0[v] - p[v];
+
+	// initialize the edge counter
+	int nc = 0;
+	// and the sign holder  ( nsh = vb1)
+	double nsh = gmSign( v0 );
+
+	// the previous vertex
+	double ua = u0,
+		   va = v0;
+
+	// iterate over the edges
+	for( unsigned i = 1; i <= numVerts; i++ ){
+
+		// the endpoint coords of the current edge
+		// (wrap the first and last vertex for the final edge)
+		double ub, vb;
+		if( i == numVerts ){
+			ub = u0;
+			vb = v0;
 		}
 		else{
-			u = 1;
-			v = 2;
+			gmVector3 vert = vertAt( i );
+			ub = vert[u] - p[u];
+			vb = vert[v] - p[v];
 		}
 
-		vector<gmVector3> tempVerts;
+		double sh = nsh;
+		nsh = gmSign(vb);
 
-		// convert the coords of the poly to 2-space
-		vector<gmVector4*>::iterator vertexIter;
-		for( vertexIter = vertsAtT.begin();
-				vertexIter != vertsAtT.end();
-				vertexIter++)
-		{
-			gmVector4* vertPtr = (*vertexIter),
-				vert = *vertPtr;
-	
-			// poosh thuh nu vecta onduh leest
-			tempVerts.push_back( gmVector3( ( vert[u] - p[u] ), 
-						( vert[v] - p[v] ) ,0) );
-		}
-
-		// Begin the 2D Point-in-Polygon algo //
-		// ////////////////////////////////// //
-
-		// initialize the edge counter
-		int nc = 0;
-		// and the sign holder  ( nsh = vb1)
-		double nsh = gmSign( (tempVerts[0])[1] );
-
-		// iterate over the edges
-		for( unsigned i = 1; i <= tempVerts.size(); i++ ){
-
-			// the previous
-			int curr,
-				prev = i - 1;
-			
-			// wrap the first and last vertex for the final edge
-			if( i == tempVerts.size() )
-				curr = 0;
-			else
-				curr = i;
-
-			// the endpoint coords of the current edge
-			double ub = (tempVerts[curr])[0],
-				   vb = (tempVerts[curr])[1],
-				   ua = (tempVerts[prev])[0],
-				   va = (tempVerts[prev])[1];
-
-			double sh = nsh;
-			nsh = gmSign(vb);
-
-			if( gmFuzEQ(sh, nsh) ){
-				continue; // no cross
-			}
-
+		if( !gmFuzEQ(sh, nsh) ){
 			// if the current u coord is > 0 and the previous u coord is > 0...
 			if( (ua > 0) &&	(ub > 0) ){
 				nc++;		// edge crosses the +u axis
 			}
 			else if( (ua < 0) && (ub < 0) ){
-				continue;
+				// no cross
 			}
 			else if( (ua - (va * ( (ub-ua) / (vb-va) ))) > 0 ){
 				nc++;	// edge crosses the +u axis
 			}
 		}
 
-		// if the remainder of divison of number of crosses over 2 is not 0
-		//  (nc is odd) .... return true(intersection)
-		if( (nc % 2) != 0 ){
-			ray.set_p(t);
-			hit.setT(t);
-			hit.setNormal( normal );
-
-			if( doTransform ){
-				// destroy the dynamic data
-				for(unsigned c=0; c < vertsAtT.size(); c++)
-					delete vertsAtT[c];
-			}
-
-			return true;
-		}
+		ua = ub;
+		va = vb;
 	}
 
-	if( doTransform ){
-		// destroy the dynamic data
-		for(unsigned c=0; c < vertsAtT.size(); c++)
-			delete vertsAtT[c];	
+	// if the remainder of divison of number of crosses over 2 is not 0
+	//  (nc is odd) .... return true(intersection)
+	if( (nc % 2) != 0 ){
+		ray.set_p(t);
+		hit.setT(t);
+		hit.setNormal( normal );
+		return true;
 	}
 
 	return false;
@@ -598,6 +577,24 @@ surface_t* polygon::intersect( ray_t& ray, double t0, double t1, hit_t& hit, dou
 
  
 	return NULL;
+}
+
+bool polygon::intersectFace( int f, ray_t& ray, double t0, double t1, hit_t& hit, double time ){
+
+	bool doTransform = false;
+	gmMatrix4 transAtTime;
+
+	// the same time_xform as intersect()
+	if( changesWithTime && time > 0 ){
+		transAtTime = ( time*timeTransform ) + (1.0 - time) * gmMatrix4::identity();
+		doTransform = true;
+	}
+
+	if( polyList[f].intersect(ray, t0, t1, hit, doTransform, transAtTime) ){
+		hit.setHitFaceIndex(f);
+		return true;
+	}
+	return false;
 }
 
 void polygon::print( std::ostream& os ){

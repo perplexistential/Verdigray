@@ -21,6 +21,8 @@
 #include <mutex>
 #include <thread>
 #include <unistd.h>
+#include <chrono>
+#include <string>
 #include <vector>
 
 using namespace std;
@@ -291,16 +293,19 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 
 /*****************************************************************************/
 // usage:  mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]
-//              < scene.ray > image.ppm
+//              [--accel brute|bvh|embree] < scene.ray > image.ppm
 //   --threads N    worker threads (default: one per hardware thread)
 //   --seed S       random seed; the same seed gives the same image for any N
 //   --sampling     adaptive (default): n x n samples only where the image needs them;
 //                  fixed: n x n samples in every pixel, as the original did
 //   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
+//   --accel A      ray queries: brute (every object), bvh (ours), embree
+//                  (default: embree, or bvh when built without Embree)
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
 	int numThreads = (int)std::thread::hardware_concurrency();
+	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
 		string a = argv[i];
 		if( a == "--threads" && i+1 < argc )	numThreads = atoi( argv[++i] );
@@ -312,10 +317,12 @@ int main( int argc, char* argv[] )
 			else { cerr << "--sampling: fixed or adaptive" << endl; return 1; }
 		}
 		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
+		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
+		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
-				"            < scene.ray > image.ppm" << endl;
+				"            [--accel " << availableAccelNames() << "] < scene.ray > image.ppm" << endl;
 			return 1;
 		}
 	}
@@ -323,6 +330,20 @@ int main( int argc, char* argv[] )
 	// Read in the data
 	frame_read( cin );
 	cameraInit();
+
+	// build the ray-query accelerator over the scene's surfaces
+	auto buildStart = std::chrono::steady_clock::now();
+	Accel* accel = makeAccel( accelName, *scene.getSurfaceList() );
+	if( !accel ){
+		cerr << "unknown or unavailable --accel '" << accelName << "'; use "
+			<< availableAccelNames() << endl;
+		return 2;
+	}
+	scene.setAccel( accel );
+	cerr << "accel: " << accel->name() << ", built in "
+		<< std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - buildStart ).count()
+		<< " ms" << endl;
 
 	if( numThreads < 1 )
 		numThreads = 1;
@@ -371,5 +392,6 @@ int main( int argc, char* argv[] )
 		}
 	fwrite( out.data(), 1, out.size(), stdout );
 
+	delete accel;
 	return( 0 );
 }

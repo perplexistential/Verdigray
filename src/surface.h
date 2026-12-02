@@ -63,6 +63,9 @@ public:
   gmMatrix4* getTimeMatrix( void ){ return &timeTransform; }
   // get the time matrix for this object
 
+  bool movesWithTime( void ){ return changesWithTime; }
+  // true if the object has a time_xform (motion blur)
+
  
 protected:
   material mat;

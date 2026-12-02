@@ -1,0 +1,403 @@
+// *************************************************************************
+//    file: accel_embree.cc
+// purpose: The Embree 4 backend (built only when the Makefile finds Embree).
+//
+//  Two Embree scenes: "main" (spheres + polygon faces) and "shell" (the edge
+//  shells of polygons with edge lines); PrimAccel (accel.cc) combines them.
+//  Each scene holds up to two geometries:
+//    - a triangle mesh: every face that is static, planar and convex,
+//      fan-triangulated and enlarged a little (primID -> face through
+//      Geom::triPrim);
+//    - a user geometry: spheres, moving faces (time_xform), and faces that
+//      are not planar or not convex, intersected by the original double
+//      precision code (intersectPrim). The scene files contain such faces:
+//      `poly 4 3 2 1  # the bottom` parses the comment words as vertex 0.
+//
+//  Embree only finds candidates. Every candidate, triangle or user prim, is
+//  decided by considerPrim(): the original double precision face/sphere
+//  test, the query's filter and the brute loop's tie rule, and the answer is
+//  that exact hit. Embree works in float, so the triangles are enlarged a
+//  little: no face hit the double test would find is lost at an edge, and
+//  the double test rejects what the enlargement adds. It also rejects float
+//  self-hits (secondary rays start at t0 = 1e-10 from their surface).
+// *************************************************************************
+
+#ifdef MRAY_HAVE_EMBREE
+
+#include "accel.h"
+#include "functions.h"
+#include <embree4/rtcore.h>
+#include <cmath>
+#include <limits>
+#include <memory>
+
+using namespace std;
+
+namespace {
+
+// one Embree geometry and the prims behind its primIDs
+struct Geom{
+	bool user;					// user geometry, else triangles
+	vector<AccelPrim> prims;	// user: primID indexes this
+	vector<unsigned> triPrim;	// triangles: primID -> index into prims
+};
+
+// per-query data handed to the callbacks (Embree passes &base back)
+struct QueryCtx{
+	RTCRayQueryContext base;	// must be first
+	ray_t* ray;					// the double precision ray
+	double t0, t1, time;
+	const PrimFilter* filter;
+	PrimHit* best;				// closest-hit queries: the exact best so far
+	bool occludedOnly;
+	bool visitAll;				// tie pass: consider every candidate, accept none
+};
+
+const unsigned INVALID = RTC_INVALID_GEOMETRY_ID;
+
+inline const AccelPrim& primOf( const Geom* g, unsigned primID ){
+	return g->user ? g->prims[primID] : g->prims[ g->triPrim[primID] ];
+}
+
+inline bool consider( const QueryCtx* q, const AccelPrim& p ){
+	return considerPrim( p, *q->ray, q->t0, q->t1, q->time, *q->filter,
+			*q->best, q->occludedOnly );
+}
+
+////////////////////////////////////////////////////////////////////////
+// callbacks
+
+// triangles: Embree's float candidate stands only if the exact test agrees
+void triFilter( const RTCFilterFunctionNArguments* args ){
+	const QueryCtx* q = (const QueryCtx*)args->context;
+	const Geom* g = (const Geom*)args->geometryUserPtr;
+	for( unsigned i=0; i < args->N; i++ ){
+		if( args->valid[i] != -1 )
+			continue;
+		if( !consider( q, primOf( g, RTCHitN_primID( args->hit, args->N, i ) ) )
+				|| q->visitAll )
+			args->valid[i] = 0;
+	}
+}
+
+void userBounds( const RTCBoundsFunctionArguments* args ){
+	const AccelPrim& p = ((const Geom*)args->geometryUserPtr)->prims[args->primID];
+	RTCBounds* b = args->bounds_o;
+	// round outwards when narrowing to float
+	b->lower_x = nextafterf( (float)p.lo[0], -INFINITY );
+	b->lower_y = nextafterf( (float)p.lo[1], -INFINITY );
+	b->lower_z = nextafterf( (float)p.lo[2], -INFINITY );
+	b->upper_x = nextafterf( (float)p.hi[0],  INFINITY );
+	b->upper_y = nextafterf( (float)p.hi[1],  INFINITY );
+	b->upper_z = nextafterf( (float)p.hi[2],  INFINITY );
+}
+
+void userIntersect( const RTCIntersectFunctionNArguments* args ){
+	if( args->N != 1 || !args->valid[0] )
+		return;
+	const QueryCtx* q = (const QueryCtx*)args->context;
+	const AccelPrim& p = ((const Geom*)args->geometryUserPtr)->prims[args->primID];
+	if( !consider( q, p ) )
+		return;
+	// report it to Embree so it culls farther boxes; round tfar up so an
+	// equal-t candidate (tie rule) still reaches the filter
+	RTCRayHit* rh = (RTCRayHit*)args->rayhit;
+	rh->ray.tfar = min( nextafterf( (float)q->best->t(), INFINITY ), rh->ray.tfar );
+	gmVector3 n = q->best->hit.getNormal();
+	rh->hit.Ng_x = n[0];
+	rh->hit.Ng_y = n[1];
+	rh->hit.Ng_z = n[2];
+	rh->hit.u = rh->hit.v = 0;
+	rh->hit.primID = args->primID;
+	rh->hit.geomID = args->geomID;
+	rh->hit.instID[0] = INVALID;
+}
+
+void userOccluded( const RTCOccludedFunctionNArguments* args ){
+	if( args->N != 1 || !args->valid[0] )
+		return;
+	const QueryCtx* q = (const QueryCtx*)args->context;
+	const AccelPrim& p = ((const Geom*)args->geometryUserPtr)->prims[args->primID];
+	if( consider( q, p ) && !q->visitAll )
+		((RTCRay*)args->ray)->tfar = -INFINITY;	// Embree's "occluded" mark
+}
+
+void deviceError( void*, RTCError code, const char* str ){
+	cerr << "embree error " << (int)code << ": " << ( str ? str : "" ) << endl;
+}
+
+////////////////////////////////////////////////////////////////////////
+// which faces can be Embree triangles
+
+// The face's vertices (consecutive repeats removed, enlarged slightly), if
+// the face is a static, planar, convex, simply wound polygon, so a fan of
+// triangles covers everything plane::intersect()'s even-odd test can hit.
+// Else empty.
+vector<gmVector3> triangulableFace( const AccelPrim& p ){
+	vector<gmVector3> out;
+	polygon* poly = (polygon*)p.surf;
+	if( poly->movesWithTime() )
+		return out;
+	plane* face = poly->getFacePtr( p.face );
+	gmVector3 n = face->getNormal();
+	if( !std::isfinite(n[0]) || !std::isfinite(n[1]) || !std::isfinite(n[2]) )
+		return out;
+
+	vector<gmVector3> v;
+	for( gmVector4* vp : *face->getVertices() ){
+		gmVector3 q = FourToThree( vp );
+		if( v.empty() || !( q == v.back() ) )
+			v.push_back( q );
+	}
+	while( v.size() > 1 && v.front() == v.back() )
+		v.pop_back();
+	if( v.size() < 3 )
+		return out;
+
+	// planar: every vertex on the plane through v[0]
+	double scale = 0;
+	for( auto& q : v )
+		for( int a=0; a < 3; a++ )
+			scale = max( scale, fabs(q[a]) );
+	for( auto& q : v )
+		if( fabs( dot( q - v[0], n ) ) > 1e-9 * ( 1.0 + scale ) )
+			return out;
+
+	// convex and wound once: every turn the same way, turns sum to one loop
+	double turn = 0;
+	int sign = 0;
+	for( size_t i=0; i < v.size(); i++ ){
+		gmVector3 e0 = v[(i+1) % v.size()] - v[i],
+				  e1 = v[(i+2) % v.size()] - v[(i+1) % v.size()];
+		double c = dot( cross( e0, e1 ), n ),
+			   d = dot( e0, e1 );
+		if( fabs(c) > 1e-12 * ( e0.length() * e1.length() ) ){
+			int s = c > 0 ? 1 : -1;
+			if( sign && s != sign )
+				return out;
+			sign = s;
+		}
+		turn += atan2( c, d );
+	}
+	if( fabs( fabs(turn) - 2*M_PI ) > 1e-6 )
+		return out;
+
+	// enlarge: push each vertex away from the centroid, well past float
+	// round-off at this scale (the exact test trims it back)
+	gmVector3 c;
+	for( auto& q : v )
+		c += q;
+	c /= (double)v.size();
+	double pad = 1e-5 * ( 1.0 + scale );
+	for( auto& q : v ){
+		gmVector3 d = q - c;
+		double len = d.length();
+		if( len > 0 )
+			q += d * ( pad / len );
+	}
+	return v;
+}
+
+////////////////////////////////////////////////////////////////////////
+class EmbreeAccel : public PrimAccel{
+	public:
+		EmbreeAccel( std::list<surface_t*>& surfaces ){
+			device = rtcNewDevice( NULL );
+			if( !device ){
+				cerr << "embree: rtcNewDevice failed (error " << (int)rtcGetDeviceError(NULL) << ")" << endl;
+				return;		// ok() is false; the factory gives up
+			}
+			rtcSetDeviceErrorFunction( device, deviceError, NULL );
+
+			vector<AccelPrim> mainPrims, shellPrims;
+			gatherAccelPrims( surfaces, mainPrims, shellPrims );
+			mainScene = buildScene( mainPrims, mainGeoms );
+			shellScene = buildScene( shellPrims, shellGeoms );
+			hasShells = !shellPrims.empty();
+		}
+
+		~EmbreeAccel(){
+			if( mainScene ) rtcReleaseScene( mainScene );
+			if( shellScene ) rtcReleaseScene( shellScene );
+			if( device ) rtcReleaseDevice( device );
+		}
+
+		bool ok( void ) const { return device && mainScene && shellScene; }
+		const char* name( void ) const { return "embree"; }
+
+		size_t counts[3] = { 0, 0, 0 };	// triangles, faces as triangles, user prims
+
+	private:
+		RTCDevice device = NULL;
+		RTCScene mainScene = NULL, shellScene = NULL;
+		vector< unique_ptr<Geom> > mainGeoms, shellGeoms;	// by geomID
+
+		RTCScene buildScene( vector<AccelPrim>& prims, vector< unique_ptr<Geom> >& geoms ){
+			RTCScene scene = rtcNewScene( device );
+			rtcSetSceneFlags( scene, RTC_SCENE_FLAG_ROBUST );
+			rtcSetSceneBuildQuality( scene, RTC_BUILD_QUALITY_HIGH );
+
+			unique_ptr<Geom> tris( new Geom ), users( new Geom );
+			tris->user = false;
+			users->user = true;
+			vector<float> verts;
+			vector<unsigned> index;
+			for( const AccelPrim& p : prims ){
+				vector<gmVector3> v;
+				if( p.face >= 0 )
+					v = triangulableFace( p );
+				if( v.empty() ){
+					users->prims.push_back( p );
+					continue;
+				}
+				unsigned base = verts.size() / 3, pi = tris->prims.size();
+				tris->prims.push_back( p );
+				for( auto& q : v )
+					for( int a=0; a < 3; a++ )
+						verts.push_back( (float)q[a] );
+				for( unsigned k=1; k+1 < v.size(); k++ ){	// fan from v[0]
+					index.push_back( base );
+					index.push_back( base + k );
+					index.push_back( base + k + 1 );
+					tris->triPrim.push_back( pi );
+				}
+			}
+			counts[0] += tris->triPrim.size();
+			counts[1] += tris->prims.size();
+			counts[2] += users->prims.size();
+
+			if( !tris->triPrim.empty() ){
+				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_TRIANGLE );
+				float* vb = (float*)rtcSetNewGeometryBuffer( g, RTC_BUFFER_TYPE_VERTEX, 0,
+						RTC_FORMAT_FLOAT3, 3*sizeof(float), verts.size()/3 );
+				copy( verts.begin(), verts.end(), vb );
+				unsigned* ib = (unsigned*)rtcSetNewGeometryBuffer( g, RTC_BUFFER_TYPE_INDEX, 0,
+						RTC_FORMAT_UINT3, 3*sizeof(unsigned), index.size()/3 );
+				copy( index.begin(), index.end(), ib );
+				rtcSetGeometryUserData( g, tris.get() );
+				rtcSetGeometryIntersectFilterFunction( g, triFilter );
+				rtcSetGeometryOccludedFilterFunction( g, triFilter );
+				attach( scene, g, tris, geoms );
+			}
+			if( !users->prims.empty() ){
+				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_USER );
+				rtcSetGeometryUserPrimitiveCount( g, users->prims.size() );
+				rtcSetGeometryUserData( g, users.get() );
+				rtcSetGeometryBoundsFunction( g, userBounds, users.get() );
+				rtcSetGeometryIntersectFunction( g, userIntersect );
+				rtcSetGeometryOccludedFunction( g, userOccluded );
+				attach( scene, g, users, geoms );
+			}
+			rtcCommitScene( scene );
+			return scene;
+		}
+
+		void attach( RTCScene scene, RTCGeometry g, unique_ptr<Geom>& geom,
+				vector< unique_ptr<Geom> >& geoms )
+		{
+			rtcCommitGeometry( g );
+			unsigned id = rtcAttachGeometry( scene, g );
+			rtcReleaseGeometry( g );
+			if( geoms.size() <= id )
+				geoms.resize( id + 1 );
+			geoms[id] = std::move( geom );
+		}
+
+		static void setupRay( RTCRay& r, ray_t& ray, double t0, double t1 ){
+			gmVector3 o = ray.get_origin(), d = ray.get_dir_norm();
+			r.org_x = o[0]; r.org_y = o[1]; r.org_z = o[2];
+			r.dir_x = d[0]; r.dir_y = d[1]; r.dir_z = d[2];
+			r.tnear = (float)t0;
+			r.tfar = nextafterf( (float)t1, INFINITY );	// the exact test bounds it
+			r.time = 0;
+			r.mask = 0xFFFFFFFF;
+			r.id = 0;
+			r.flags = 0;
+		}
+
+	protected:
+		bool query( Set set, ray_t& ray, double t0, double t1, double time,
+				const PrimFilter& f, PrimHit& out )
+		{
+			QueryCtx q;
+			rtcInitRayQueryContext( &q.base );
+			q.ray = &ray;
+			q.t0 = t0;
+			q.t1 = t1;
+			q.time = time;
+			q.filter = &f;
+			q.best = &out;
+			q.occludedOnly = false;
+			q.visitAll = false;
+
+			RTCRayHit rh;
+			setupRay( rh.ray, ray, t0, t1 );
+			rh.hit.geomID = INVALID;
+			rh.hit.instID[0] = INVALID;
+
+			RTCIntersectArguments args;
+			rtcInitIntersectArguments( &args );
+			args.context = &q.base;
+			RTCScene scene = set == MAIN ? mainScene : shellScene;
+			rtcIntersect1( scene, &rh, &args );
+			if( !out.prim )
+				return false;
+
+			// Tie pass. Embree culls by its float t, so a face at exactly the
+			// same double t (a duplicated face, wound from another vertex) or
+			// a hair nearer may never reach the filter. Visit every candidate
+			// in a thin band around the hit; considerPrim() keeps the exact
+			// nearest, ties broken as the brute loop does.
+			gmVector3 o = ray.get_origin();
+			double bt = out.t(),
+				   band = 1e-5 * ( 1.0 + bt + max( fabs(o[0]), max( fabs(o[1]), fabs(o[2]) ) ) );
+			RTCRay r;
+			setupRay( r, ray, max( t0, bt - band ), bt + band );
+			q.visitAll = true;
+			RTCOccludedArguments oargs;
+			rtcInitOccludedArguments( &oargs );
+			oargs.context = &q.base;
+			rtcOccluded1( scene, &r, &oargs );
+
+			// the answer is the exact hit the callbacks kept, not Embree's float one
+			return true;
+		}
+
+		bool any( Set set, ray_t& ray, double t0, double t1, double time ){
+			PrimFilter all;
+			PrimHit unused;
+			QueryCtx q;
+			rtcInitRayQueryContext( &q.base );
+			q.ray = &ray;
+			q.t0 = t0;
+			q.t1 = t1;
+			q.time = time;
+			q.filter = &all;
+			q.best = &unused;
+			q.occludedOnly = true;
+			q.visitAll = false;
+
+			RTCRay r;
+			setupRay( r, ray, t0, t1 );
+			RTCOccludedArguments args;
+			rtcInitOccludedArguments( &args );
+			args.context = &q.base;
+			rtcOccluded1( set == MAIN ? mainScene : shellScene, &r, &args );
+			return r.tfar == -INFINITY;
+		}
+};
+
+}	// namespace
+
+Accel* makeEmbreeAccel( std::list<surface_t*>& surfaces ){
+	EmbreeAccel* a = new EmbreeAccel( surfaces );
+	if( !a->ok() ){
+		delete a;
+		return NULL;
+	}
+	cerr << "embree: " << a->counts[1] << " faces as " << a->counts[0] << " triangles, "
+		<< a->counts[2] << " user prims (spheres, moving or non-convex faces)" << endl;
+	return a;
+}
+
+#endif	// MRAY_HAVE_EMBREE
