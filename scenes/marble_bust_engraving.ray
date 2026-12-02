@@ -1,0 +1,117 @@
+# scenes/marble_bust_engraving.ray: the hero bust as a copperplate print, look 3 "copper plate"
+# (docs/notes/copper-looks.png): dark ink on a copper-coloured plate. The hatching reads the shaded
+# brightness h, so the subsurface glow thins the lines (nose, ears, curls, drapery edges) and the soft
+# shadow edges grade the line weight. Leister recipe (docs/notes/leister-check.md): one lamina per
+# object, c 0 d 1, hb/hf from the measured h; diagonal lines on the bust, the opposite diagonal on the plinth.
+# Render (from scenes/, so the model path resolves):  nice ../mray < marble_bust_engraving.ray | magick - -flip out.png
+begin_frame
+
+  begin_scene
+    background 0.72 0.45 0.2
+
+    # key: a big soft rectangle from the left and above, in front of the bust (penumbra)
+    begin_light
+      position -7 5 3
+      size 3.5 3.5
+      normal 0.75 -0.5 -0.35
+      shadow_samples 25
+      color 1.9 1.78 1.6
+    end_light
+
+    # rim: dim, cool, from behind on the right, to separate the silhouette from the dark wall
+    begin_light
+      position 5 2.5 -5
+      radius 0.6
+      shadow_samples 9
+      color .75 .85 1.05
+    end_light
+
+    # fill: very dim, warm, from the right
+    begin_light
+      position 8 1 6
+      color .3 .27 .24
+    end_light
+
+    # the bust (about 3.6 units tall; the scan is 89 units, y up)
+    begin_mesh
+      file "../models/aphrodite.obj"
+      scale 0.04
+      recenter
+      rotate 180 0 0
+      translate 0 0.28 0
+      smooth 1
+      begin_material
+        color .93 .92 .89
+        ambient .05 .045 .045
+        phong 40
+        subsurface 1.0 .72 .52  0.12  0.85
+        subsurface_samples 24
+        begin_hatch
+          ink_color 0.13 0.06 0.03
+          paper_color 0.72 0.45 0.2
+          paper_mix 0.45
+          hb 0.45
+          hf 0.9
+          begin_lamina
+            a 1000
+            e 14142.1 -14142.1 0 1000000
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_mesh
+
+    # plinth: a unit cube (-1..1) scaled to 1.5 wide, 2.2 tall, top at y = -1.5
+    begin_poly
+      vertex  1  1  1 # 0
+      vertex  1  1 -1 # 1
+      vertex -1  1 -1 # 2
+      vertex -1  1  1 # 3
+      vertex  1 -1  1 # 4
+      vertex  1 -1 -1 # 5
+      vertex -1 -1 -1 # 6
+      vertex -1 -1  1 # 7
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.5 0 0 0
+                0 1.1 0 -2.6
+                0 0 1.5 0
+                0 0 0 1
+      begin_material
+        color .3 .285 .26
+        ambient .03 .03 .03
+        phong 8
+        begin_hatch
+          ink_color 0.13 0.06 0.03
+          paper_color 0.72 0.45 0.2
+          paper_mix 0.45
+          hb 0.139
+          hf 1.0
+          begin_lamina
+            a 1000
+            e 14142.1 14142.1 0 1000000
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_poly
+  end_scene
+
+  begin_view
+    coi    0 0.15 0
+    eye    0.9 0.9 10.9
+    vwidth 5.2
+    aspect 0.8
+    xres   900
+    focal  11
+    up     0 1 0
+    n      6
+  end_view
+
+end_frame
