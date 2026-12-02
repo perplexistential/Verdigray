@@ -1,35 +1,40 @@
 # scenes/marble_bust_engraving.ray: the hero bust as a copperplate print, look 3 "copper plate"
-# (docs/notes/copper-looks.png): dark ink on a copper-coloured plate. The hatching reads the shaded
-# brightness h, so the subsurface glow thins the lines (nose, ears, curls, drapery edges) and the soft
-# shadow edges grade the line weight. Leister recipe (docs/notes/leister-check.md): one lamina per
-# object, c 0 d 1, hb/hf from the measured h; diagonal lines on the bust, the opposite diagonal on the plinth.
+# (docs/notes/copper-looks.png) with a flat plate (paper_mix 0): pure dark ink on copper.
+# Matte (specular 0) so the tone is only diffuse + subsurface + soft shadow: the SSS glow thins the
+# lines on the lit cheek, curls and drapery, and the penumbra grades the line weight.
+# Leister recipe (docs/notes/leister-check.md), lines ~0.022 world units apart (3-4 px at 900 px):
+#   bust   lamina 1 c 0 d 1: near-horizontal lines, the plane tilted toward the camera so they bend over the form
+#          lamina 2 c 0 d .35: a diagonal family that only breaks the paper gaps where the tone is deep (cross-hatch)
+#   plinth one lamina, wider and lighter diagonal hatching; silhouette edges on the bust.
 # Render (from scenes/, so the model path resolves):  nice ../mray < marble_bust_engraving.ray | magick - -flip out.png
 begin_frame
 
   begin_scene
     background 0.72 0.45 0.2
 
-    # key: a big soft rectangle from the left and above, in front of the bust (penumbra)
+    # key: a big soft rectangle from the front-left, above (penumbra)
     begin_light
-      position -7 5 3
+      position -5 5 8
       size 3.5 3.5
-      normal 0.75 -0.5 -0.35
+      normal 0.49 -0.39 -0.78
       shadow_samples 25
-      color 1.9 1.78 1.6
+      color 1.0 .94 .86
     end_light
 
-    # rim: dim, cool, from behind on the right, to separate the silhouette from the dark wall
+    # fill: soft, from the front-right, so the shadow side keeps a ramp instead of going flat
+    begin_light
+      position 6 1.5 8
+      radius 1.5
+      shadow_samples 9
+      color .2 .19 .17
+    end_light
+
+    # rim: dim, from behind on the right
     begin_light
       position 5 2.5 -5
       radius 0.6
       shadow_samples 9
-      color .75 .85 1.05
-    end_light
-
-    # fill: very dim, warm, from the right
-    begin_light
-      position 8 1 6
-      color .3 .27 .24
+      color .35 .38 .45
     end_light
 
     # the bust (about 3.6 units tall; the scan is 89 units, y up)
@@ -44,17 +49,18 @@ begin_frame
         color .93 .92 .89
         ambient .05 .045 .045
         phong 40
+        specular 0
         subsurface 1.0 .72 .52  0.12  0.85
-        subsurface_samples 24
+        subsurface_samples 96
         begin_hatch
           ink_color 0.13 0.06 0.03
           paper_color 0.72 0.45 0.2
-          paper_mix 0.45
-          hb 0.45
-          hf 0.9
+          paper_mix 0
+          hb 0.58
+          hf 2.0
           begin_lamina
             a 1000
-            e 14142.1 -14142.1 0 1000000
+            e 0 43000 14500 1000000
             c 0.0
             d 1.0
           end_lamina
@@ -83,18 +89,19 @@ begin_frame
                 0 0 1.5 0
                 0 0 0 1
       begin_material
-        color .3 .285 .26
+        color .5 .48 .45
         ambient .03 .03 .03
         phong 8
+        specular 0
         begin_hatch
           ink_color 0.13 0.06 0.03
           paper_color 0.72 0.45 0.2
-          paper_mix 0.45
-          hb 0.139
+          paper_mix 0
+          hb 0.15
           hf 1.0
           begin_lamina
             a 1000
-            e 14142.1 14142.1 0 1000000
+            e 11785 -11785 0 1000000
             c 0.0
             d 1.0
           end_lamina
@@ -111,7 +118,7 @@ begin_frame
     xres   900
     focal  11
     up     0 1 0
-    n      6
+    n      3
   end_view
 
 end_frame
