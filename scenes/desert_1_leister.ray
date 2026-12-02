@@ -79,7 +79,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (red sphere (back-lit, flat h=0.039)): ONE lamina, line spacing 0.2 world units,
 			# plane normal (1, -1, 0) (perpendicular to the view, so lines run straight across the form like Leister Fig. 2).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			hb 0.099
 			hf 1.0
@@ -164,7 +164,7 @@ begin_frame
 		begin_hatch
 			# Leister-check params (pyramid): ONE lamina, line spacing 0.2 world units,
 			# plane normal (0, 1, 1): tilted 45 deg toward the camera so each face gets its own line direction (chevron at the ridge).
-			# e = unit_normal * (a / spacing); a=1000 only to switch off the code's built-in depth-ring term r.
+			# e = unit_normal * (a / spacing). a=1000 was a workaround for the old always-on depth-ring term r (fixed; r is now off unless `ring` is given); now it only drops that term's tiny r·d ≈ λ/1000 shift.
 			# ink fraction ~= 0.49 + hf*(hb - h)   (c=0, d=1: plain Eq.5 sum, no union / no triangle pattern)
 			# pyramid is black and back-lit: h == 0 everywhere, so this is a constant ~50% line weight
 			hb 0.01
