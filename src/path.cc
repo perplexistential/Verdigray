@@ -1,0 +1,546 @@
+// *****************************************************************************
+//    file: path.cc
+// purpose: `integrator path`: a unidirectional path tracer over the scene's
+//          physically based materials, so light bounces (colour bleeding, soft
+//          ambient fill, lit ceilings). The default `integrator whitted` never
+//          comes here, so old scenes render exactly as before.
+//
+// The estimator is the standard one (Veach 1997, ch. 9-10; pbrt-v4 section 13.4,
+// "Improving the sampling of light"): at every vertex, next-event estimation
+// (one shadow ray per light, or the light's shadow_samples at the camera ray's
+// first hit) plus one sampled bounce; a bounce ray that lands on a light or an
+// emissive surface adds it, and the two estimates are combined by multiple
+// importance sampling (balance heuristic). Russian roulette after bounce 3.
+//
+// Materials:
+//   Phong ("ambient" + "phong")  Lambertian diffuse, albedo = colour (texture,
+//       solid texture) x (1 - reflectivity); cosine-weighted bounces. The Phong
+//       highlight is kept as a direct-light term (the scene's look), and
+//       `reflectivity` (+ `gloss`) is a mirror (or blurred mirror) lobe.
+//       `ambient` is ignored: the bounces are the ambient light now.
+//       `subsurface`: at the first hit its share of the direct light goes
+//       through Scene::calcSubsurface (direct light only); bounces see plain diffuse.
+//   metal   GGX (microfacet.h): light samples and VNDF-sampled bounces, MIS.
+//   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
+//       reflection or refraction, Beer absorption inside, `blur` jitters the
+//       refracted ray. Delta lobes: no light sampling through them.
+//   hatching, stippling, edges, tone shading, and materials without shading:
+//       shaded by Whitted (Scene::calcPointColor), and the path stops there.
+//   emission R G B (any material)  radiance from the surface's front (the side
+//       its normal points to: for a begin_poly face, the side from which the
+//       vertices run counter-clockwise, as the Cornell box's walls face in;
+//       a sphere's outside). Emissive polygons, meshes and spheres are also
+//       sampled directly, by power (not moving ones).
+//
+// Light units. mray's lights have no falloff: a light of colour C lights a white
+// Lambertian surface to C cos(theta) (irradiance pi C cos). An area light is
+// given the radiance Le = pi C / Omega(p), Omega(p) the solid angle it covers
+// from the receiving point p, as metal.cc does, so path-traced direct light
+// matches the Whitted image and old scenes keep their brightness. A rectangle
+// light emits on its `normal` side only here (Whitted lights both ways, so a
+// lamp just below the ceiling lit the ceiling; path tracing does not). Lights
+// themselves are invisible to camera rays (as in Whitted; the scene's visible
+// lamp is geometry), but bounce rays (mirrors, glass, diffuse) see them.
+// `emission` is plain radiance, with the usual inverse-square falloff.
+//
+// Colours: with `tonemap none` the colours are used as written (display values,
+// as Whitted does). With aces or agx the image is linear and the tone map ends in
+// the sRGB transfer, so material colours (albedo, textures, metal F0), Whitted-
+// shaded colours and the background are decoded from sRGB first, and show up as
+// written. Light colours and `emission` are intensities, used as written.
+//
+// Bounces: `max_bounces N` (default 4) counts diffuse and glossy bounces;
+// mirror and glass bounces are free up to N + 8 in total, so light gets through
+// a glass with wine in it (six interfaces).
+//
+// Samples come from the per-pixel Sobol points of sampler.h: each bounce and each
+// decision has its own dimension, stratified over the pixel's samples (padded
+// 2D points, as pbrt's PaddedSobolSampler). --stratify off: independent randoms.
+// The first hit's albedo and normal go to the denoiser (glass: albedo 1, as the
+// OIDN docs suggest for dielectrics; metal: its F0).
+// *****************************************************************************
+
+#include "scene.h"
+#include "functions.h"
+#include "sampler.h"
+#include "microfacet.h"
+#include "tonemap.h"
+#include <cmath>
+#include <limits>
+#include <algorithm>
+#include <cstring>
+
+static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
+static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+
+// `clamp_indirect X` (default 10, 0 = off): a contribution found after the first
+// vertex is scaled down to at most X in its brightest channel. Rare paths (a
+// caustic through the glass, a diffuse bounce onto a small bright light) are
+// fireflies the denoiser cannot remove. Biased, on purpose; X = 10 is about
+// 5.8 stops over mid grey, past AgX's white.
+static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
+	if( !( c[0] == c[0] && c[1] == c[1] && c[2] == c[2] ) )
+		return;		// NaN
+	if( depth > 0 && clampMax > 0.0 ){
+		double m = max3( c );
+		if( m > clampMax )
+			c = c * ( clampMax / m );
+	}
+	L += c;
+}
+
+// sample dimensions of the path (sampler.h's DIM_* are below 100)
+enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
+	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_LIGHT = 16 };
+
+// a 2D point for this camera sample: stratified over the pixel's samples, or random
+static inline void sample2D( int depth, int slot, double& u, double& v ){
+	if( pixSamp.stratify )
+		stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + slot, 0, 1, u, v );
+	else{
+		u = randDouble();  v = randDouble();
+	}
+}
+
+// any two unit vectors that make an orthonormal frame with unit w
+static inline void frameAround( const gmVector3& w, gmVector3& a, gmVector3& b ){
+	gmVector3 ref = fabs( w[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+	a = cross( ref, w );
+	a.normalize();
+	b = cross( w, a );
+}
+
+// unpolarised Fresnel reflectance of a smooth dielectric (pbrt-v4 FrDielectric);
+//  cosI, cosT > 0, eta = n_incident / n_transmitted
+static inline double fresnelDielectric( double cosI, double cosT, double eta ){
+	double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
+	double rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
+	return 0.5 * ( rs * rs + rp * rp );
+}
+
+///////////// emissive surfaces ////////////////////////////////////////////
+
+void Scene::buildEmitters( void ){
+	emitters.clear();
+	emitterCdf.clear();
+	emitterPower = 0.0;
+	int skippedMoving = 0;
+	for( surface_t* s : surfacesInScene ){
+		material* m = s->getMaterial();
+		if( !m->hasEmission() )
+			continue;
+		if( s->movesWithTime() ){ skippedMoving++; continue; }
+		gmVector3 E = m->getEmission();
+		if( !strcmp( s->name(), "sphere" ) ){
+			sphere* sp = (sphere*)s;
+			Emitter e;
+			e.surface = s;  e.sphere = true;
+			e.a = sp->getCenter();  e.b = gmVector3( sp->getRadius(), 0, 0 );
+			e.area = 4.0 * M_PI * sp->getRadius() * sp->getRadius();
+			e.emission = E;
+			emitters.push_back( e );
+		}
+		else if( !strcmp( s->name(), "polygon" ) ){
+			polygon* poly = (polygon*)s;
+			for( int f = 0; f < poly->getNumFaces(); f++ ){
+				plane* face = poly->getFacePtr( f );
+				int nv = face->getNumVertices();
+				if( nv < 3 ) continue;
+				gmVector4 v0 = face->getVertex( 0 );
+				gmVector3 a = FourToThree( &v0 );
+				for( int k = 1; k + 1 < nv; k++ ){		// a fan: the faces are convex
+					gmVector4 v1 = face->getVertex( k ), v2 = face->getVertex( k + 1 );
+					Emitter e;
+					e.surface = s;  e.sphere = false;
+					e.a = a;  e.b = FourToThree( &v1 );  e.c = FourToThree( &v2 );
+					e.area = 0.5 * cross( e.b - e.a, e.c - e.a ).length();
+					e.emission = E;
+					if( e.area > 1e-12 )
+						emitters.push_back( e );
+				}
+			}
+		}
+	}
+	for( const Emitter& e : emitters ){
+		emitterPower += e.area * mean3( e.emission );
+		emitterCdf.push_back( emitterPower );
+	}
+	if( emitterPower <= 0.0 ){
+		emitters.clear();
+		emitterCdf.clear();
+	}
+	if( skippedMoving )
+		cerr << "path: " << skippedMoving << " moving emissive surface(s) are not sampled directly"
+			" (bounce rays still see them)" << endl;
+	if( !emitters.empty() )
+		cerr << "path: " << emitters.size() << " emissive triangle(s)/sphere(s) sampled as lights" << endl;
+}
+
+// density (per unit area) of the point y on surface s under sampleEmitter
+double Scene::emitterPdfArea( surface_t* s ){
+	if( emitters.empty() || s->movesWithTime() )
+		return 0.0;
+	material* m = s->getMaterial();
+	return m->hasEmission() ? mean3( m->getEmission() ) / emitterPower : 0.0;
+}
+
+// a point y (normal ny) on the emitters, chosen by power then uniformly by area;
+//  returns its emission, pdfA its density per unit area
+gmVector3 Scene::sampleEmitter( const gmVector3& p, double u0, double u1, double u2,
+		gmVector3& y, gmVector3& ny, double& pdfA ){
+	double target = u0 * emitterPower;
+	size_t i = std::lower_bound( emitterCdf.begin(), emitterCdf.end(), target ) - emitterCdf.begin();
+	if( i >= emitters.size() ) i = emitters.size() - 1;
+	const Emitter& e = emitters[i];
+	if( e.sphere ){
+		double z = 1.0 - 2.0 * u1, r = sqrt( std::max( 0.0, 1.0 - z * z ) ), phi = 2.0 * M_PI * u2;
+		ny = gmVector3( r * cos( phi ), r * sin( phi ), z );
+		y = e.a + ny * e.b[0];
+	}
+	else{
+		double su = sqrt( u1 );
+		y = e.a * ( 1.0 - su ) + e.b * ( su * ( 1.0 - u2 ) ) + e.c * ( su * u2 );
+		ny = cross( e.b - e.a, e.c - e.a );
+		ny.normalize();
+	}
+	pdfA = mean3( e.emission ) / emitterPower;
+	return e.emission;
+}
+
+///////////// the integrator ///////////////////////////////////////////////
+
+gmVector3 Scene::tracePath( ray_t& camRay, double time ){
+	const double inf = std::numeric_limits<double>::infinity();
+	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
+	const double clampMax = settings.clampIndirect;
+
+	gmVector3 L, beta( 1.0, 1.0, 1.0 );
+	ray_t ray = camRay;
+	int bounces = 0;			// diffuse and glossy bounces so far
+	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
+	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
+	gmVector3 pPrev = ray.get_origin();
+	// tone mapped: surface and background colours are decoded from sRGB (see the top).
+	//  Light colours and `emission` are intensities and stay as written.
+	const bool linear = settings.tonemap != TONEMAP_NONE;
+	auto toLinear = [&]( const gmVector3& c ){ return linear ? tonemap::srgbDecode( c ) : c; };
+
+	for( int depth = 0; ; depth++ ){
+		hit_t hit;
+		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
+		const double tHit = s ? hit.getT() : inf;
+		const gmVector3 d = ray.get_dir_norm();
+
+		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		if( depth > 0 ){
+			Light* hl = NULL;
+			double tl = tHit;
+			for( Light* l : lightsInScene ){
+				double t;
+				// a rectangle light's back emits nothing; the ray goes on past it
+				if( l->hitBy( pPrev, d, t ) && t < tl && l->emitsToward( pPrev ) ){ tl = t; hl = l; }
+			}
+			if( hl ){
+				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
+				double w = 1.0;
+				if( !specular ){
+					// the previous vertex took nL samples of this light
+					int nL = depth == 1 ? hl->gridN() * hl->gridN() : 1;
+					double pl = hl->pdfToward( pPrev, d, tl );
+					w = pdfPrev / ( nL * pl + pdfPrev );
+				}
+				addRadiance( L, mul( beta, Le ) * w, depth, clampMax );
+				break;
+			}
+		}
+
+		if( s == NULL ){
+			gmVector3 bg = toLinear( backgroundToward( d ) );
+			if( depth == 0 )
+				pixSamp.albedo = bg;
+			addRadiance( L, mul( beta, bg ), depth, clampMax );
+			break;
+		}
+
+		material* m = s->getMaterial();
+		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+		if( npr || !( m->isMetal() || m->hasShadingOn() ) ){
+			// Whitted shades it, and the path ends (calcPointColor notes the AOVs)
+			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), depth, time );
+			c.clamp( 0.0, 1.0 );
+			c = toLinear( c );
+			addRadiance( L, mul( beta, c ), depth, clampMax );
+			break;
+		}
+
+		const gmVector3 p = ray.get_p();
+		const gmVector3 albedo = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+		const gmVector3 wo = -d;
+		const gmVector3 ns = dot( n, wo ) >= 0.0 ? n : -n;		// the side the ray arrived on
+
+		// the camera ray's first hit: the denoiser's guides
+		if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
+			pixSamp.hit = true;
+			pixSamp.ink = false;
+			pixSamp.normal = n;
+			pixSamp.albedo = m->isMetal() ? toLinear( m->getMetal()->f0 )
+				: m->isDielectric() ? gmVector3( 1.0, 1.0, 1.0 ) : albedo;
+		}
+
+		// a glowing surface (its front only: the side its normal points to)
+		if( m->hasEmission() && dot( n, wo ) > 0.0 ){
+			double w = 1.0;
+			if( !specular && depth > 0 ){
+				double pA = emitterPdfArea( s );
+				if( pA > 0.0 ){
+					double cosY = std::max( fabs( dot( n, d ) ), 1e-9 );
+					double pe = pA * tHit * tHit / cosY;
+					w = pdfPrev / ( pdfPrev + pe );
+				}
+			}
+			addRadiance( L, mul( beta, m->getEmission() ) * w, depth, clampMax );
+		}
+
+		////////// glass: Fresnel picks reflection or refraction //////////
+		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
+			const bool entering = dot( d, n ) < 0.0;
+			if( !entering ){
+				// Beer: the ray crossed the inside (refract_extinct is per unit length)
+				gmVector3 ext = m->getRefractExtinction();
+				beta = mul( beta, gmVector3( exp( -ext[0] * tHit ), exp( -ext[1] * tHit ), exp( -ext[2] * tHit ) ) );
+			}
+			if( depth + 1 >= maxVertices )
+				break;
+			const double ior = m->getRefractIndex();
+			const double eta = entering ? 1.0 / ior : ior;
+			const gmVector3 nn = entering ? n : -n;		// faces the incoming ray
+			const double cosI = std::min( 1.0, -dot( d, nn ) );
+			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
+			double F = 1.0, cosT = 0.0;
+			if( sin2T < 1.0 ){
+				cosT = sqrt( 1.0 - sin2T );
+				F = fresnelDielectric( cosI, cosT, eta );
+			}
+			double u, v, c, c2;
+			sample2D( depth, PSLOT_BSDF, u, v );
+			sample2D( depth, PSLOT_CHOICE, c, c2 );
+			gmVector3 wi;
+			if( c < F )
+				wi = d + nn * ( 2.0 * cosI );
+			else{
+				wi = d * eta + nn * ( eta * cosI - cosT );
+				double blur = m->getBlur();
+				if( blur > 0.0 ){
+					gmVector3 a, b;
+					wi.normalize();
+					frameAround( wi, a, b );
+					wi = wi + a * ( blur * ( u - 0.5 ) ) + b * ( blur * ( v - 0.5 ) );
+				}
+			}
+			if( wi.length() <= gmEPSILON )
+				break;
+			specular = true;
+			pdfPrev = 0.0;
+			pPrev = p;
+			ray.set_origin( p );
+			ray.set_dir( wi );
+			pixSamp.primary = false;
+			// Russian roulette after bounce 3
+			if( depth >= 3 ){
+				double q = std::max( 0.05, 1.0 - max3( beta ) );
+				if( c2 < q ) break;
+				beta = beta / ( 1.0 - q );
+			}
+			continue;
+		}
+
+		////////// direct light: evalF(wi) = BSDF x cos, pdfB(wi) = the bounce's pdf //////////
+		const bool isMetal = m->isMetal();
+		gmVector3 R = ( !isMetal && m->isReflective() ) ? m->getReflect() : gmVector3();
+		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+		const double aR = mean3( R ), aD = mean3( kd );
+		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
+			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+		// subsurface takes its share of the first hit's direct light
+		const double sss = ( depth == 0 && m->hasSubsurface() ) ? m->getSubsurfaceStrength() : 0.0;
+
+		// metal frame
+		metal_params* mp = m->getMetal();
+		const gmVector3 f0 = toLinear( mp->f0 );
+		gmVector3 tX, tY, woL;
+		if( isMetal ){
+			tX = metalTangent( *mp, p, ns );
+			tY = cross( ns, tX );
+			woL = gmVector3( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
+			if( woL[2] < 1e-4 ){ woL[2] = 1e-4; woL.normalize(); }
+		}
+		auto toLocal = [&]( const gmVector3& v ){
+			return gmVector3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); };
+
+		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			if( isMetal )
+				return ggx::evalCos( f0, woL, toLocal( wi ), mp->ax, mp->ay );
+			double c = dot( ns, wi );
+			return c > 0.0 ? kd * ( diffuseShare * c / M_PI ) : gmVector3();
+		};
+		auto pdfB = [&]( const gmVector3& wi ) -> double {
+			if( isMetal )
+				return ggx::pdfVNDF( woL, toLocal( wi ), mp->ax, mp->ay );
+			double c = dot( ns, wi );
+			return c > 0.0 ? ( 1.0 - pMirror ) * c / M_PI : 0.0;
+		};
+		// the Phong highlight (not for metals), as Whitted draws it
+		const double ks = isMetal ? 0.0 : m->getSpecularStrength();
+		const int phongN = m->getPhongExponent();
+		auto highlight = [&]( const gmVector3& wi ) -> double {
+			if( ks <= 0.0 ) return 0.0;
+			double c = dot( ns, wi );
+			if( c <= 0.0 ) return 0.0;
+			gmVector3 r = ns * ( 2.0 * c ) - wi;
+			return ks * pow( std::max( 0.0, dot( wo, r ) ), phongN );
+		};
+
+		gmVector3 direct;
+		ray_t shadowRay;
+		shadowRay.set_origin( p );
+		int li = -1;
+		for( Light* light : lightsInScene ){
+			li++;
+			const gmVector3 C = light->getColor();
+			if( !light->isArea() ){
+				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
+				if( wi.length() <= gmEPSILON ) continue;
+				wi.normalize();
+				gmVector3 f = evalF( wi, 1.0 - sss );
+				double h = highlight( wi );
+				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
+				shadowRay.set_dir( wi );
+				if( occluded( shadowRay, gmEPSILON, inf, time ) ) continue;
+				direct += mul( f, C ) * M_PI + C * h;
+				continue;
+			}
+			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+			const int nL = depth == 0 ? light->gridN() * light->gridN() : 1;
+			const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
+			gmVector3 sum;
+			for( int k = 0; k < nL; k++ ){
+				double u, v;
+				if( depth == 0 && pixSamp.stratify )
+					stratified2D( DIM_LIGHT + li, k, nL, u, v );
+				else
+					sample2D( depth, PSLOT_LIGHT + li, u, v );
+				if( !light->emitsToward( p ) ) break;	// p is behind the rectangle
+				gmVector3 wi = light->pointAt( p, u, v ) - p;
+				double dist = wi.length();
+				if( dist <= gmEPSILON ) continue;
+				wi = wi / dist;
+				gmVector3 f = evalF( wi, 1.0 - sss );
+				double h = highlight( wi );
+				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
+				double pl = light->pdfToward( p, wi, dist );
+				if( pl <= 0.0 ) continue;
+				shadowRay.set_dir( wi );
+				if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
+				double w = nL * pl / ( nL * pl + pdfB( wi ) );
+				sum += mul( f, Le ) * ( w / pl ) + C * h;
+			}
+			direct += sum / (double)nL;
+		}
+		// one point on the emissive surfaces
+		if( !emitters.empty() ){
+			double u0, u1, u2, unused;
+			sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+			sample2D( depth, PSLOT_EMIT_B, u0, unused );
+			gmVector3 y, ny;
+			double pA;
+			gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA );
+			gmVector3 wi = y - p;
+			double dist = wi.length();
+			if( dist > gmEPSILON ){
+				wi = wi / dist;
+				double cosY = -dot( ny, wi );		// one-sided: p must be in front
+				gmVector3 f = evalF( wi, 1.0 - sss );
+				if( cosY > 1e-6 && f[0] + f[1] + f[2] > 0.0 ){
+					shadowRay.set_dir( wi );
+					if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
+						double pe = pA * dist * dist / cosY;
+						double w = pe / ( pe + pdfB( wi ) );
+						direct += mul( f, E ) * ( w / pe );
+					}
+				}
+			}
+		}
+		if( sss > 0.0 )
+			direct += calcSubsurface( s, m, ray, hit, albedo, time ) * sss;
+		addRadiance( L, mul( beta, direct ), depth, clampMax );
+
+		pixSamp.primary = false;	// from here on, not the camera ray's first hit
+
+		////////// the bounce //////////
+		if( bounces >= maxBounces || depth + 1 >= maxVertices )
+			break;
+		double u, v, c, c2;
+		sample2D( depth, PSLOT_BSDF, u, v );
+		sample2D( depth, PSLOT_CHOICE, c, c2 );
+		gmVector3 wi;
+		if( isMetal ){
+			gmVector3 wm = ggx::sampleVNDF( woL, mp->ax, mp->ay, u, v );
+			gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
+			if( wiL[2] <= 0.0 ) break;		// scattered below the surface: lost
+			beta = mul( beta, ggx::schlick( f0, dot( woL, wm ) ) )
+				* ( ggx::G2( woL, wiL, mp->ax, mp->ay ) / ggx::G1( woL, mp->ax, mp->ay ) );
+			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+			pdfPrev = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
+			specular = false;
+			bounces++;
+		}
+		else if( c < pMirror ){
+			// mirror, blurred by gloss as in Whitted
+			wi = d - ns * ( 2.0 * dot( d, ns ) );
+			double g = m->getGloss();
+			if( g > 0.0 ){
+				gmVector3 a, b;
+				frameAround( wi, a, b );
+				wi = wi + a * ( g * ( u - 0.5 ) ) + b * ( g * ( v - 0.5 ) );
+				wi.normalize();
+				bounces++;
+			}
+			if( dot( wi, ns ) <= 0.0 ) break;
+			beta = mul( beta, R ) / pMirror;
+			pdfPrev = 0.0;
+			specular = true;
+		}
+		else{
+			// cosine-weighted diffuse bounce: BSDF x cos / pdf = albedo
+			if( aD <= 0.0 ) break;
+			double x, y;
+			concentricDisc( u, v, x, y );
+			double z = sqrt( std::max( 0.0, 1.0 - x * x - y * y ) );
+			gmVector3 a, b;
+			frameAround( ns, a, b );
+			wi = a * x + b * y + ns * z;
+			beta = mul( beta, kd ) / ( 1.0 - pMirror );
+			pdfPrev = ( 1.0 - pMirror ) * z / M_PI;
+			specular = false;
+			bounces++;
+		}
+		if( max3( beta ) <= 0.0 )
+			break;
+		pPrev = p;
+		ray.set_origin( p );
+		ray.set_dir( wi );
+		// Russian roulette after bounce 3
+		if( depth >= 3 ){
+			double q = std::max( 0.05, 1.0 - max3( beta ) );
+			if( c2 < q ) break;
+			beta = beta / ( 1.0 - q );
+		}
+	}
+	return L;
+}

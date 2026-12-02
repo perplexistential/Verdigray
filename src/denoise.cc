@@ -6,7 +6,8 @@
 // prefiltering"): the albedo and normal images are first denoised by their own
 // filters (they are noisy too: depth of field averages different surfaces), then
 // the beauty is denoised with them and cleanAux, so the filter trusts them.
-// The colours are linear and in [0,1] (castRay clamps each sample), passed as HDR.
+// The colours are linear; in [0,1] for Whitted (castRay clamps each sample), above 1
+// for path tracing (hdr: kept for the tone map). Passed to OIDN as HDR either way.
 //
 // NPR ink is not denoised: hatching, stippling and edges are binary by design, and
 // a denoiser would blur the lines into grey. A pixel whose samples all hit ink keeps
@@ -32,7 +33,7 @@ static const oidn::Quality OIDN_QUALITY = oidn::Quality::Balanced;
 
 bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& albedo,
 		const std::vector<gmVector3>& normal, const std::vector<float>& ink,
-		int w, int h, int numThreads ){
+		int w, int h, int numThreads, bool hdr ){
 	using clk = std::chrono::steady_clock;
 	auto ms = []( clk::time_point a, clk::time_point b ){ return std::chrono::duration<double, std::milli>( b - a ).count(); };
 	// process CPU seconds (only OIDN's threads run now): steadier than wall time on a busy machine
@@ -105,7 +106,8 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 	for( size_t i = 0; i < n; i++ ){
 		const double k = ink[i];
 		for( int c = 0; c < 3; c++ ){
-			double d = std::min( std::max( (double)out[3*i+c], 0.0 ), 1.0 );
+			double d = std::max( (double)out[3*i+c], 0.0 );
+			if( !hdr ) d = std::min( d, 1.0 );
 			img[i][c] = img[i][c] * k + d * ( 1.0 - k );
 		}
 	}
@@ -117,7 +119,7 @@ bool denoiseImage( std::vector<gmVector3>& img, const std::vector<gmVector3>& al
 bool denoiseAvailable( void ){ return false; }
 
 bool denoiseImage( std::vector<gmVector3>&, const std::vector<gmVector3>&,
-		const std::vector<gmVector3>&, const std::vector<float>&, int, int, int ){
+		const std::vector<gmVector3>&, const std::vector<float>&, int, int, int, bool ){
 	return false;
 }
 

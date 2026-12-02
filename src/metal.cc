@@ -92,14 +92,7 @@ gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
 		n = -n;			// the side we see (a disc seen from below)
 
 	// shading frame: t is the brushing direction (roughness_u)
-	gmVector3 t;
-	if( m->hasBrushCenter )
-		t = cross( n, p - m->brushCenter );	// circles around the centre
-	else if( m->hasTangent )
-		t = m->tangent - n * dot( n, m->tangent );
-	if( t.length() < 1e-9 )
-		t = cross( fabs( n[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), n );
-	t.normalize();
+	gmVector3 t = metalTangent( *m, p, n );
 	gmVector3 b = cross( n, t );
 
 	auto toLocal = [&]( const gmVector3& v ){
