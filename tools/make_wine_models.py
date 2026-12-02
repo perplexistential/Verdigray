@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Writes models/wine/{glass,wine,bottle,cork}.obj for scenes/still_life.ray (units: 1 = 10 cm, y up, standing on y = 0)."""
+import math, os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lathe import revolve
+
+def spline(pts, per=8):                      # Catmull-Rom through pts (ends doubled), `per` points per span
+    P = [pts[0]] + list(pts) + [pts[-1]]
+    out = []
+    for i in range(1, len(P)-2):
+        p0, p1, p2, p3 = P[i-1], P[i], P[i+1], P[i+2]
+        for s in range(per):
+            t = s/per
+            out.append(tuple(0.5*((2*p1[j]) + (-p0[j]+p2[j])*t + (2*p0[j]-5*p1[j]+4*p2[j]-p3[j])*t*t + (-p0[j]+3*p1[j]-3*p2[j]+p3[j])*t**3) for j in range(2)))
+    out.append(pts[-1])
+    return out
+
+out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "wine")
+os.makedirs(out, exist_ok=True)
+T = 0.025                                    # glass wall
+
+# wine glass: a solid foot + stem + hollow bowl, one closed profile (solid on the left)
+outer = spline([(0.40, 0.05), (0.36, 0.09), (0.12, 0.13), (0.05, 0.22), (0.045, 0.6), (0.06, 0.82),
+                (0.17, 0.95), (0.33, 1.15), (0.43, 1.45), (0.46, 1.75), (0.41, 2.05), (0.37, 2.2)], 4)
+inner = spline([(0.37, 2.2), (0.345, 2.05), (0.39, 1.75), (0.405, 1.45), (0.31, 1.17), (0.16, 1.0), (0.055, 0.9), (0.0, 0.88)], 4)
+glass = [(0, 0.0), (0.38, 0.0), (0.40, 0.0), (0.40, 0.0)]          # flat underside to the foot's edge
+glass = [(0, 0.03), (0.30, 0.025), (0.40, 0.03)] + [(0.40, 0.03)] + outer + [outer[-1]] + inner
+revolve(glass, os.path.join(out, "glass.obj"), 48)
+
+# wine: fills the bowl to y = 1.32, a hair inside the glass
+g = 0.012
+wine = [(0.0, 0.9+g)] + [(r-g if r > 0.1 else r, y+g) for (r, y) in reversed(inner[1:])]
+wine = [p for p in wine if p[1] < 1.32]
+wr = [p for p in wine]
+# surface radius where the glass bowl is at y = 1.32 (interpolate on the inner curve)
+rs = None
+for (r1, y1), (r2, y2) in zip(inner[:-1], inner[1:]):
+    lo, hi = min(y1, y2), max(y1, y2)
+    if lo <= 1.32 <= hi and y1 != y2: rs = r1 + (r2-r1)*(1.32-y1)/(y2-y1)
+rs -= g
+wr = sorted(wr, key=lambda p: p[1])            # rising from the bowl bottom
+wr = [(0.0, wr[0][1])] + [p for p in wr if p[0] > 0] + [(rs, 1.32), (rs, 1.32), (0.0, 1.32)]
+# walk it so the liquid is on the left: out along the bottom is wrong way round; fix by building explicitly
+wine_prof = [(0.0, 0.9+g)] + wr[1:-3] + [(rs, 1.32), (rs, 1.32), (0.0, 1.32)]
+revolve(wine_prof, os.path.join(out, "wine.obj"), 48)
+
+# bottle: a solid of dark green glass, 3.1 tall, base r 0.40
+bottle = [(0, 0.0), (0.34, 0.0), (0.38, 0.0)] + [(0.38, 0.0)] + \
+    spline([(0.40, 0.04), (0.405, 0.4), (0.405, 1.5), (0.38, 1.9), (0.27, 2.2), (0.15, 2.45), (0.115, 2.7), (0.12, 2.95), (0.15, 3.0)], 4) + \
+    [(0.15, 3.0), (0.15, 3.12), (0.0, 3.12)]
+revolve(bottle, os.path.join(out, "bottle.obj"), 48)
+
+# cork: 0.18 radius, 0.4 tall, slightly bevelled
+cork = [(0, 0), (0.17, 0), (0.17, 0), (0.18, 0.02), (0.18, 0.38), (0.18, 0.38), (0.17, 0.4), (0.0, 0.4)]
+revolve(cork, os.path.join(out, "cork.obj"), 32)
+print("wrote", os.path.normpath(out))
