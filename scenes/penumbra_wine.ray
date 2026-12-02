@@ -12,7 +12,7 @@ begin_frame
   max_bounces 4
   clamp_indirect 10
   tonemap agx
-  exposure 1.5
+  exposure 1.0
   denoise on
 
   begin_scene
@@ -311,14 +311,14 @@ begin_frame
   end_scene
 
   begin_view
-    coi 0.4 1.1 0
-    eye 1.2 4.6 12
+    coi 0.5 0.9 0
+    eye 3.8 2.6 9
     vwidth 1
     aspect 1.333
-    xres 480
-    focal 1.5
+    xres 960
+    focal 1.2
     up 0 1 0
-    n 3
+    n 6
   end_view
 
 end_frame
