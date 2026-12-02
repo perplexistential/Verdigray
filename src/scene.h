@@ -108,6 +108,10 @@ class Scene{
 		gmVector3 calcHatching(surface_t* surface, ray_t& ray, hit_t& hit, 
 				gmVector3 finalColor);
 
+		// ray-traced stippling: dots fixed in the object's frame (stipple_set.h)
+		gmVector3 calcStippling(surface_t* surface, ray_t& ray,
+				gmVector3 finalColor, double time);
+
 		// texture mapping
 		gmVector3 calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit);
 

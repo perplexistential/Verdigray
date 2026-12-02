@@ -13,6 +13,7 @@
 #include <gmVec3.h>
 #include <vector>
 #include "hatch_set.h"
+#include "stipple_set.h"
 
 class material{
 	public:
@@ -61,6 +62,9 @@ class material{
 
 		// Hatching lines
 		hatch_set* getHatches( void ){ return &hatches; }
+
+		// Stippling (begin_stipple; see stipple_set.h)
+		stipple_set* getStipple( void ){ return &stipple; }
 		
 		// Boolean accesssors
 		bool hasShadingOn( void ){ return bShadingOn; }	// uses ambient & diffuse
@@ -70,6 +74,7 @@ class material{
 		bool isDielectric( void ){ return bIsDielectric; }		// is refractive
 		bool hasEdges( void ){ return bHasEdges; }			// has colored edges
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
+		bool hasStipple( void ){ return bHasStipple; }		// drawn in stipple dots
 		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
 	
 	private:
@@ -101,6 +106,7 @@ class material{
 
 		// hatching pattern params
 		hatch_set hatches;
+		stipple_set stipple;
 		
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object
@@ -113,6 +119,7 @@ class material{
 		bool bIsTextureMapped;	// this mat has a texture map
 		bool bHasEdges;			// this object should be drawn with edges
 		bool bHasHatches;		// this object is a copperplate engraving
+		bool bHasStipple;		// this object is stippled
 		bool bHasSubsurface;	// this object scatters light beneath its surface
 };
 
