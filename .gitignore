@@ -15,3 +15,6 @@ build/
 *.swp
 Thumbs.db
 .DS_Store
+
+# gallery-render output
+/renders/

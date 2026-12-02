@@ -1,0 +1,7 @@
+# Scenes rendered by `make gallery-render`: one path per line, relative to the repo. Edit freely.
+scenes/engraved_city.ray      # new: ~270 engraved towers (8.6k triangles via Embree), glass + chrome spheres, mirror floor, sunset
+scenes/desert_1_1000px.ray    # the author's desert at 1000px: engraved pyramid + sphere, refraction, textured floor, motion-blurred sun
+scenes/ass4_refract.ray       # copperplate engraving of refracting glass spheres over an engraved block
+scenes/heavy_field.ray        # 3200-triangle terrain + 100 cubes, textured sphere, motion blur
+scenes/pyramid.ray            # blurred reflections and textures, 25% of pixels fully sampled
+scenes/triforce.ray           # polygons and translucency
