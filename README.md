@@ -23,6 +23,9 @@ cd scenes && ../mray [threads] < desert_1.ray > desert_1.ppm   # P3 .ppm, bottom
 PNGs and a thumbnail contact sheet `index.html` land in `renders/<date>/` (git-ignored, on disk); it prints one line per scene and the index path.
 Scenes that fail to parse or exceed `SCENE_TIMEOUT` (default 600 s) are listed under Failures.
 
+**Depth of field:** add `aperture <radius>` and `focus_distance <d>` to the view block (thin lens; `d` is measured along the view axis; no aperture = pinhole, scenes render byte-identically). `aperture_blades N` and `aperture_rotation <degrees>` give polygonal bokeh.
+Lens samples come from the per-pixel seeded stream, so use a larger `n` for smooth blur (`n 12` in `scenes/depth_of_field.ray`). In a movie, `aperture {a}` / `focus_distance {f}` take track values, so a focus pull is a track.
+
 **Render a movie:** `make movie` (or `./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S] [--still SECONDS]`) renders an animated scene to `renders/movies/<scene>.mp4`, frames beside it.
 A movie scene is a normal `.ray` plus a `begin_animation` block of keyframe tracks (`track angle` / `key 0 -40 ease_in_out` / `key 5 320` / `end_track`; eases: linear, ease_in, ease_out, ease_in_out, step).
 Anywhere in the scene, `{expression}` is replaced per frame, using the track names, `t` (seconds), `u` (0 to 1) and math: `position {7*sin(rad(angle))} {lift} 0`.
