@@ -18,7 +18,7 @@ begin_frame
   denoise on
 
   # the caustic photon map: photons emitted (shared between the lamps), photons per estimate, largest radius
-  caustic_photons 6000000
+  caustic_photons 12000000
   caustic_k 100
   caustic_radius 0.06
 
@@ -44,10 +44,10 @@ begin_frame
 
     # pale matte cloth
     begin_poly
-      vertex -20 0 -20
-      vertex 20 0 -20
-      vertex 20 0 20
-      vertex -20 0 20
+      vertex -80 0 -80
+      vertex 80 0 -80
+      vertex 80 0 80
+      vertex -80 0 80
       poly 3 2 1 0
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
