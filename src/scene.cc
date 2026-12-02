@@ -350,7 +350,7 @@ gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit){
 }
 
 gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
-		gmVector3 matColor, double time, gmVector3 eye){
+		gmVector3 matColor, double time, gmVector3 eye, double diffuseScale){
 
 	/////////////
 	// AMBIENT //
@@ -518,6 +518,10 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			// calculate the specular light
 			specular = lightCol * specTemp;
 						
+			// a subsurface material scatters part of its diffuse instead
+			if( diffuseScale != 1.0 )
+				diffuse = diffuse * diffuseScale;
+
 			// add the two colors into the final, dimmed by any partial shadow
 			if( visible < 1.0 )
 				phongColor += ( diffuse + specular ) * visible;
@@ -529,6 +533,184 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 	return phongColor;
 }
 
+
+//////////////////////////////////////////////////////////////////////////
+// Subsurface scattering
+//
+// Christensen & Burley, "Approximate Reflectance Profiles for Efficient
+// Subsurface Scattering", Pixar Tech Memo 15-04 (2015): the diffuse
+// reflectance a distance r from where light enters is
+//     R(r) = A * ( e^(-r/d) + e^(-r/(3d)) ) / ( 8 pi d r )
+// which integrates to the albedo A over the plane. d is the profile width,
+// given per channel by the material (`subsurface R G B radius strength`),
+// so the albedo-to-d fit of the memo is not needed.
+//
+// The exit point p_o is the shading point; entry points p_i are found with
+// probe rays as in pbrt (Pharr, Jakob, Humphreys, PBR 3ed, 15.4): pick an
+// axis (the normal 1/2, each tangent 1/4) and a channel, sample a radius r
+// from that channel's profile, and shoot a segment of length 2 sqrt(rMax^2 -
+// r^2) along the axis through the disc point; any hit on the SAME surface is
+// a candidate p_i (one picked at random, pdf / count). This is what makes
+// thin parts glow: a probe along the normal passes through a slab and finds
+// its lit back face. Light at p_i is direct light only (no path tracer).
+// Estimate:  sum_k R(|p_o - p_i|) * E(p_i) / pdf(p_i)  /  N
+// On a flat, evenly lit surface this tends to A * E, the Phong diffuse.
+
+// The radial density (per unit area) of the profile of width d: R(r)/A.
+static inline double cbPdfArea( double r, double d ){
+	return ( exp( -r / d ) + exp( -r / ( 3.0 * d ) ) ) / ( 8.0 * M_PI * d * r );
+}
+
+// sample a radius from the profile: a mix of exponentials (weights 1/4, 3/4);
+//  u in [0,1) picks the lobe and (rescaled) the radius, so it can be stratified
+static inline double cbSampleR( double d, double u ){
+	if( u < 0.25 )
+		return d * -log( 1.0 - u / 0.25 );
+	return 3.0 * d * -log( 1.0 - ( u - 0.25 ) / 0.75 );
+}
+
+// CDF(rMax) = 0.999: (3/4) e^(-rMax/3d) = 0.001 (the 1/4 term is ~1e-9 there)
+static inline double cbRMax( double d ){ return 3.0 * d * log( 750.0 ); }
+
+gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
+		double time){
+	gmVector3 E( 0.0, 0.0, 0.0 );
+	ray_t shadowRay;
+	shadowRay.set_origin( p );
+	for( list<Light*>::iterator it = lightsInScene.begin();
+			it != lightsInScene.end(); it++ ){
+		Light* light = *it;
+		gmVector3 l;
+		double tMax = std::numeric_limits<double>::infinity();
+		if( light->getIdentity() == DIR_LIGHT )
+			l = light->getVector();
+		else{
+			gmVector3 target = light->isArea()
+				? light->samplePoint( p, randInt( 0, light->gridN() * light->gridN() ) )
+				: light->getVector();
+			l = target - p;
+			double dist = l.length();
+			if( dist <= gmEPSILON ) continue;
+			l = l / dist;
+			if( light->isArea() ) tMax = dist - gmEPSILON;
+		}
+		double ndotl = dot( n, l );
+		if( ndotl <= 0.0 )
+			continue;			// facing away: no shadow ray needed
+		shadowRay.set_dir( l );
+		if( occluded( shadowRay, gmEPSILON, tMax, time ) )
+			continue;
+		E += light->getColor() * ndotl;
+	}
+	return E;
+}
+
+gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
+		ray_t& ray, hit_t& hit, gmVector3 albedo, double time){
+
+	const gmVector3 po = ray.get_p();
+	gmVector3 ns = hit.getNormal();
+	ns.normalize();
+	gmVector3 ref = fabs( ns[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+	gmVector3 ss = cross( ref, ns );
+	ss.normalize();
+	gmVector3 ts = cross( ns, ss );
+
+	const gmVector3 d = surfaceMat->getSubsurfaceRadius();
+	const int N = surfaceMat->getSubsurfaceSamples();
+	const double dMin = std::min( d[0], std::min( d[1], d[2] ) );
+	const int MAX_HITS = 8;
+
+	gmVector3 sum( 0.0, 0.0, 0.0 );
+	ray_t probe;
+	hit_t probeHit;
+
+	// stratification: the axis cycles normal, tangent, normal, tangent;
+	//  channel, radius and angle are jittered strata over the N samples
+	//  (random offsets per shading point, so strata don't line up in an image)
+	const int axisOff = randInt( 0, 4 ), chOff = randInt( 0, 3 );
+	const double rOff = randDouble(), phiOff = randDouble();
+	for( int k = 0; k < N; k++ ){
+		// the projection axis vz (the probe direction) and its disc vx, vy
+		int ax = ( k + axisOff ) % 4;
+		gmVector3 vx, vy, vz;
+		if( ax == 0 || ax == 2 ){ vx = ss; vy = ts; vz = ns; }
+		else if( ax == 1 ){ vx = ts; vy = ns; vz = ss; }
+		else{ vx = ns; vy = ss; vz = ts; }
+
+		int ch = ( k + chOff ) % 3;
+		double ur = fmod( ( k + randDouble() ) / N + rOff, 1.0 );
+		double r = cbSampleR( d[ch], ur ), rMax = cbRMax( d[ch] );
+		if( r >= rMax )
+			continue;
+		// a golden-ratio sequence over the angle, jittered
+		double phi = 2.0 * M_PI * fmod( phiOff + k * 0.6180339887498949
+				+ randDouble() / N, 1.0 );
+		double l = 2.0 * sqrt( rMax * rMax - r * r );
+		gmVector3 base = po + ( vx * cos( phi ) + vy * sin( phi ) ) * r - vz * ( 0.5 * l );
+
+		// every hit on this surface along the segment
+		gmVector3 hitP[MAX_HITS], hitN[MAX_HITS];
+		int nFound = 0;
+		// Each step restarts the probe just past the last hit: a sphere only
+		//  reports its far side to a ray that starts inside it.
+		// (well above sphere::intersect's 1e-10 inside/outside tolerance, or
+		//  a tiny radius could find the same near hit twice)
+		const double step = std::max( 1e-6, 1e-4 * dMin );
+		probe.set_dir( vz );
+		gmVector3 from = base;
+		double left = l;
+		for( int guard = 0; guard < 4 * MAX_HITS && nFound < MAX_HITS && left > 0.0; guard++ ){
+			probe.set_origin( from );
+			surface_t* s = checkIntersections( probe, 0.0, left, probeHit, time );
+			if( s == NULL )
+				break;
+			gmVector3 at = probe.get_p();
+			if( s == surface ){
+				hitP[nFound] = at;
+				hitN[nFound] = probeHit.getNormal();
+				nFound++;
+			}
+			from = at + vz * step;
+			left -= probeHit.getT() + step;
+		}
+		if( nFound == 0 )
+			continue;
+		int pick = std::min( (int)( randDouble() * nFound ), nFound - 1 );
+		gmVector3 pi = hitP[pick], ni = hitN[pick];
+		ni.normalize();
+
+		// pdf of pi over all 3 axes x 3 channels (pbrt's Pdf_Sp)
+		gmVector3 dv = po - pi;
+		double dl[3] = { dot( dv, ss ), dot( dv, ts ), dot( dv, ns ) };
+		double nl[3] = { dot( ni, ss ), dot( ni, ts ), dot( ni, ns ) };
+		double rProj[3] = { sqrt( dl[1]*dl[1] + dl[2]*dl[2] ),
+							sqrt( dl[2]*dl[2] + dl[0]*dl[0] ),
+							sqrt( dl[0]*dl[0] + dl[1]*dl[1] ) };
+		const double axisProb[3] = { 0.25, 0.25, 0.5 };
+		double pdf = 0.0;
+		for( int a = 0; a < 3; a++ ){
+			double rp = std::max( rProj[a], 1e-6 * dMin );
+			for( int c = 0; c < 3; c++ )
+				if( rp < cbRMax( d[c] ) )
+					pdf += cbPdfArea( rp, d[c] ) * fabs( nl[a] ) * axisProb[a] / 3.0;
+		}
+		pdf /= nFound;
+		if( pdf <= 0.0 )
+			continue;
+
+		gmVector3 E = directIrradiance( pi, ni, time );
+		if( E[0] + E[1] + E[2] <= 0.0 )
+			continue;
+
+		// the profile at the true 3D distance (pbrt's Sp)
+		double rr = std::max( dv.length(), 1e-6 * dMin );
+		for( int c = 0; c < 3; c++ )
+			sum[c] += albedo[c] * cbPdfArea( rr, d[c] ) * E[c] / pdf;
+	}
+
+	return sum / (double)N;
+}
 
 gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit, 
 		int recDepth, int numRaysToCast, double time){
@@ -1040,8 +1222,18 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	/////////////////
 
 	if( surfaceMat->hasShadingOn() ){
-		// calculate the phong color
-		finalColor = calcPhongColor(surfaceMat, ray, hit, finalColor, time, eye);
+		if( surfaceMat->hasSubsurface() ){
+			// part of the diffuse is scattered beneath the surface instead;
+			//  hatching below then sees the glow in the shaded brightness h
+			double k = surfaceMat->getSubsurfaceStrength();
+			// two statements: both draw random numbers, and the order of the
+			//  operands of '+' is up to the compiler (same --seed, same image)
+			finalColor = calcPhongColor(surfaceMat, ray, hit, matColor, time, eye, 1.0 - k);
+			finalColor += calcSubsurface(surface, surfaceMat, ray, hit, matColor, time) * k;
+		}
+		else
+			// calculate the phong color
+			finalColor = calcPhongColor(surfaceMat, ray, hit, finalColor, time, eye);
 	}
 	else{
 		// return the mat color
