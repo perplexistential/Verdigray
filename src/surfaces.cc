@@ -76,6 +76,9 @@ void sphere::read( std::istream& ins ){
 	if(!(seen_end_tag && seen_position && seen_radius && seen_mat)){
 		cerr << "Error reading surfaces" << endl;
 	}
+
+	// object frame (stippling): the centre is the origin
+	objectFrame = gmMatrix4::translate( -sphereCenter[0], -sphereCenter[1], -sphereCenter[2] );
 }
 
 surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time ){
@@ -473,6 +476,18 @@ void polygon::read( std::istream& ins ){
 			 << ( seen_transform ? "" : " transform" ) << ( seen_mat ? "" : " begin_material" )
 			 << "; the polygon is dropped" << endl;
 		return;
+	}
+
+	// object frame (stippling): undo the transform, then scale back to world
+	//  units by its mean scale factor (cube root of |det|)
+	{
+		double det = transformMatrix.determinant();
+		if( fabs( det ) > 1e-12 ){
+			double k = cbrt( fabs( det ) );
+			objectFrame = gmMatrix4::scale( k, k, k ) * transformMatrix.inverse();
+		}
+		else
+			objectFrame = gmMatrix4::identity();
 	}
 
 	// apply the transformation to the vertices

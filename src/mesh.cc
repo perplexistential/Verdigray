@@ -106,6 +106,19 @@ void meshSurface::read( std::istream& ins ){
 	lo += shift;
 	hi += shift;
 
+	// object frame (stippling): world -> the file's orientation, in world
+	//  units (rotation and shift undone, scale kept): row i = the rotated
+	//  axis e_i, so objectFrame * p = R^T (p - shift)
+	{
+		gmVector3 axis[3] = { xform( 1, 0, 0 ), xform( 0, 1, 0 ), xform( 0, 0, 1 ) };
+		objectFrame = gmMatrix4::identity();
+		for( int i = 0; i < 3; i++ ){
+			gmVector3 a = axis[i] * ( 1.0 / scale );
+			for( int j = 0; j < 3; j++ ) objectFrame[i][j] = a[j];
+			objectFrame[i][3] = -dot( a, shift );
+		}
+	}
+
 	// the file's normals take the same rotation (no scale), else compute them
 	//  per vertex, area weighted
 	bool fileNormals = smooth && !at.normals.empty();

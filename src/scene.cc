@@ -14,6 +14,7 @@
 #include "input_line.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 //#include <math.h>
 
 using namespace std;
@@ -1180,6 +1181,97 @@ gmVector3 Scene::calcHatching(surface_t* surface, ray_t& ray, hit_t& hit,
 		return hatches->hasInkColor() ? hatches->getInkColor() : surfaceMat->getEdgeColor();
 }
 
+// PCG3D integer hash: Jarzynski & Olano, "Hash Functions for GPU Rendering",
+// JCGT 9(3), 2020 (pcg3d). Three well-mixed 32-bit words from three.
+static inline void pcg3d( uint32_t& x, uint32_t& y, uint32_t& z ){
+	x = x * 1664525u + 1013904223u;
+	y = y * 1664525u + 1013904223u;
+	z = z * 1664525u + 1013904223u;
+	x += y*z; y += z*x; z += x*y;
+	x ^= x >> 16; y ^= y >> 16; z ^= z >> 16;
+	x += y*z; y += z*x; z += x*y;
+}
+
+// ray-traced stippling (begin_stipple, stipple_set.h)
+//
+// The tone h is the shaded brightness, exactly as calcHatching uses it, so
+// lights, soft shadows, SSS glow and reflections all drive the dots. The ink
+// fraction is that of a one-lamina hatch with c 0, d 1:
+//   ink = 0.5 + hf*(hb - h), clamped to 0..1.
+// Dot centres: one per cell of a 3D grid of pitch 'spacing' in the object's
+// own frame (surface_t::objectPoint), moved by a hashed offset of up to
+// +-0.4*jitter cell per axis: Worley's cellular texture lookup ("A Cellular
+// Texture Basis Function", SIGGRAPH 1996): hash the 27 neighbouring cells,
+// no storage, deterministic, thread-safe. jitter 0 is the regular grid that
+// Leister's two-lamina union draws (Fig. 2(3a)); jitter 1 keeps the centres
+// at least 0.2 spacing apart, so they stay evenly spread (a stratified,
+// blue-ish noise; not an exact Poisson-disk set).
+// A point is ink if it lies within r of a dot centre: the surface cuts the
+// balls of radius r into dots. The cut of a 3D ball field covers the same
+// fraction of a surface as the balls fill of space, so r comes from the
+// volume, 4/3 pi r^3 / spacing^3 = ink (the 3D form of pi r^2 / spacing^2).
+// Light tones get fewer, slightly smaller dots; past ink 0.75, r grows to
+// 1.1 cell so the dots merge into solid ink in deep shadow. The edges are
+// hard; the supersampling anti-aliases them.
+gmVector3 Scene::calcStippling(surface_t* surface, ray_t& ray,
+		gmVector3 finalColor, double time){
+
+	material* surfaceMat = surface->getMaterial();
+	stipple_set* st = surfaceMat->getStipple();
+
+	double h = ( finalColor[0] + finalColor[1] + finalColor[2] ) / 3.0;
+	double ink = 0.5 + st->get_hf() * ( st->get_hb() - h );
+
+	bool isInk;
+	if( ink <= 0.0 )
+		isInk = false;
+	else if( ink >= 1.0 )
+		isInk = true;
+	else{
+		// dot radius in cells
+		double r = cbrt( 3.0 * ink / ( 4.0 * M_PI ) );
+		if( ink > 0.75 ){
+			double s = ( ink - 0.75 ) / 0.25;
+			s = s * s * ( 3.0 - 2.0 * s );		// smoothstep
+			r = r + ( 1.1 - r ) * s;
+		}
+		double r2 = r * r;
+
+		gmVector3 q = surface->objectPoint( ray.get_p(), time ) * ( 1.0 / st->getSpacing() );
+		double fx = floor( q[0] ), fy = floor( q[1] ), fz = floor( q[2] );
+		int64_t cx = (int64_t)fx, cy = (int64_t)fy, cz = (int64_t)fz;
+		double px = q[0] - fx, py = q[1] - fy, pz = q[2] - fz;	// in the cell, 0..1
+
+		double amp = 0.8 * st->getJitter();		// offsets in [-0.4, 0.4] * jitter
+		uint32_t seed = st->getSeed();
+		isInk = false;
+		// centres in cells beyond the 27 are > 1.1 cell away: r <= 1.1 needs only these
+		for( int dz = -1; dz <= 1 && !isInk; dz++ )
+		for( int dy = -1; dy <= 1 && !isInk; dy++ )
+		for( int dx = -1; dx <= 1 && !isInk; dx++ ){
+			uint32_t hx = (uint32_t)( cx + dx ) + seed * 0x9E3779B9u,
+					 hy = (uint32_t)( cy + dy ) + seed * 0x85EBCA6Bu,
+					 hz = (uint32_t)( cz + dz );
+			pcg3d( hx, hy, hz );
+			const double u = 1.0 / 4294967296.0;
+			double ox = dx + 0.5 + amp * ( hx * u - 0.5 ) - px,
+				   oy = dy + 0.5 + amp * ( hy * u - 0.5 ) - py,
+				   oz = dz + 0.5 + amp * ( hz * u - 0.5 ) - pz;
+			if( ox*ox + oy*oy + oz*oz <= r2 )
+				isInk = true;
+		}
+	}
+
+	if( isInk )
+		return st->hasInkColor() ? st->getInkColor() : surfaceMat->getEdgeColor();
+
+	gmVector3 paper = st->getPaperColor();
+	double m = st->getPaperMix();
+	if( m > 0.0 )
+		paper = paper * ( 1.0 - m ) + finalColor * m;
+	return paper;
+}
+
 gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit, 
 		gmVector3 eye, int recDepth, double time){
 
@@ -1284,6 +1376,13 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 		//finalColor = refractColor;
 	}
 	
+	//////////////
+	// Stippling (wins over hatching if a material has both)
+	/////////////////////////////////
+	if( surfaceMat->hasStipple() ){
+		return calcStippling( surface, ray, finalColor, time );
+	}
+
 	//////////////
 	// Copperplate Engraved Hatching
 	/////////////////////////////////
