@@ -1,0 +1,173 @@
+# scenes/subsurface_copper.ray: subsurface.ray engraved, copper-red ink on warm paper
+# (the look of soft_shadows_copper.ray). The hatching reads the shaded brightness h,
+# which includes the subsurface glow, so the lines thin where light bleeds through:
+# across the lit slab and around the sphere's soft terminator.
+#
+# The original scene's notes:
+# A marble sphere, a thin upright marble slab and a small marble ball, lit from
+# behind and to the side by an area light, with a dim fill from the front.
+# Light enters the lit back faces and bleeds through to the front: the thin slab
+# and the small ball glow, the big sphere's rim goes soft.
+#   subsurface R G B  radius  strength   (R G B multiply radius: red travels furthest)
+# For the plain-diffuse version delete the `subsurface` lines.
+begin_frame
+
+  begin_scene
+    background 0.96 0.9 0.8
+
+    # the back light: a sphere light behind the objects and off to the right
+    begin_light
+      position 5.5 2.5 -3
+      radius 1.2
+      shadow_samples 16
+      color 1.3 1.25 1.2
+    end_light
+
+    # a dim fill from the camera side so the fronts read
+    begin_light
+      position -4 3 8
+      color .1 .1 .12
+    end_light
+
+    # floor
+    begin_poly
+      vertex -12 -1 -12
+      vertex  12 -1 -12
+      vertex  12 -1  12
+      vertex -12 -1  12
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .35 .33 .32
+        ambient .1 .1 .1
+        phong 5
+        begin_hatch
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+          hb 0.2
+          hf 2.0
+          begin_lamina
+            a 1
+            e 5 0 0 0
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_poly
+
+    # marble sphere
+    begin_sphere
+      position 0.2 0 -0.2
+      radius 1
+      begin_material
+        color .92 .9 .86
+        ambient .1 .1 .1
+        phong 60
+        subsurface 1 .7 .5  0.2  0.9
+        subsurface_samples 128
+        edge_color 0.52 0.2 0.09
+        begin_hatch
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+          hb 0.2
+          hf 2.0
+          begin_lamina
+            a 1
+            e 5.5 5.5 0 0
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_sphere
+
+    # small marble ball
+    begin_sphere
+      position 1.3 -0.65 1.4
+      radius 0.35
+      begin_material
+        color .92 .9 .86
+        ambient .1 .1 .1
+        phong 60
+        subsurface 1 .7 .5  0.2  0.9
+        subsurface_samples 128
+        edge_color 0.52 0.2 0.09
+        begin_hatch
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+          hb 0.2
+          hf 2.0
+          begin_lamina
+            a 1
+            e 7 7 0 0
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_sphere
+
+    # thin marble slab: 1.6 wide, 2 tall, 0.12 thick, turned -35 degrees about y
+    # so its back faces the light (thin parts show translucency best)
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform  0.655 0 -0.0344 -2.3
+                 0     1  0       0
+                 0.459 0  0.0491 -1.2
+                 0     0 0       1
+      begin_material
+        color .92 .9 .86
+        ambient .1 .1 .1
+        phong 60
+        subsurface 1 .7 .5  0.2  0.9
+        subsurface_samples 128
+        begin_hatch
+          ink_color 0.52 0.2 0.09
+          paper_color 0.96 0.9 0.8
+          paper_mix 0
+          hb 0.2
+          hf 2.0
+          begin_lamina
+            a 1
+            e 0 7 0 0
+            c 0.0
+            d 1.0
+          end_lamina
+        end_hatch
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi    -0.6 0 -0.3
+    eye    0.5 1.6 8
+    vwidth 1
+    aspect 1.333
+    xres   400
+    focal  1.5
+    up     0 1 0
+    n      4
+  end_view
+
+end_frame

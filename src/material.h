@@ -50,6 +50,11 @@ class material{
 		double getToneParam_alpha( void ){ return toneParam_alpha; }
 		double getToneParam_beta( void ){ return toneParam_beta; }
 
+		// Subsurface scattering (see Scene::calcSubsurface)
+		gmVector3 getSubsurfaceRadius( void ){ return sssRadius; }
+		double getSubsurfaceStrength( void ){ return sssStrength; }
+		int getSubsurfaceSamples( void ){ return sssSamples; }
+
 		// Silhouette and Contour edges
 		gmVector3 getEdgeColor( void ){ return edgeColor; }
 		double getEdgeThickness( void ){ return edgeWidth; }
@@ -65,6 +70,7 @@ class material{
 		bool isDielectric( void ){ return bIsDielectric; }		// is refractive
 		bool hasEdges( void ){ return bHasEdges; }			// has colored edges
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
+		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
 	
 	private:
 		// the color vector
@@ -87,6 +93,12 @@ class material{
 			   toneParam_alpha,	// the cool factor
 			   toneParam_beta;	// the warm factor
 
+		// subsurface scattering: per-channel profile width d (scene units),
+		//  share of the diffuse it replaces, probe samples per shading point
+		gmVector3 sssRadius;
+		double sssStrength;
+		int sssSamples;
+
 		// hatching pattern params
 		hatch_set hatches;
 		
@@ -101,6 +113,7 @@ class material{
 		bool bIsTextureMapped;	// this mat has a texture map
 		bool bHasEdges;			// this object should be drawn with edges
 		bool bHasHatches;		// this object is a copperplate engraving
+		bool bHasSubsurface;	// this object scatters light beneath its surface
 };
 
 #endif
