@@ -858,11 +858,16 @@ gmVector3 Scene::calcHatching(surface_t* surface, ray_t& ray, hit_t& hit,
 
 	double kappa = unionPart + theSum + thickness;
 	
-	if( kappa >= 0.5 )
-		return gmVector3( 1, 1, 1 );
-	else{
-		return surfaceMat->getEdgeColor();
+	if( kappa >= 0.5 ){
+		// paper: flat paper_color (default white), optionally tinted by the shaded colour
+		gmVector3 paper = hatches->getPaperColor();
+		double m = hatches->getPaperMix();
+		if( m > 0.0 )
+			paper = paper * ( 1.0 - m ) + finalColor * m;
+		return paper;
 	}
+	else
+		return hatches->hasInkColor() ? hatches->getInkColor() : surfaceMat->getEdgeColor();
 }
 
 gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit, 

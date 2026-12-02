@@ -56,7 +56,20 @@ class hatch_set{
 		double get_c0( void ){ return _legacyRings ? _laminaVec[0]->_c : _ringC; }
 		double get_d0( void ){ return _legacyRings ? _laminaVec[0]->_d : _ringD; }
 
+		// Colours of the print. ink_color: the hatch lines (default: the
+		// material's edge_color, as before). paper_color: the gaps between
+		// the lines (default white). paper_mix 0..1: how much of the shaded
+		// colour shows through the gaps (0 = flat paper, the old look).
+		bool hasInkColor( void ){ return _hasInk; }
+		gmVector3 getInkColor( void ){ return _inkColor; }
+		gmVector3 getPaperColor( void ){ return _paperColor; }
+		double getPaperMix( void ){ return _paperMix; }
+
 	private:
+		bool _hasInk = false;
+		gmVector3 _inkColor = gmVector3( 0, 0, 0 );
+		gmVector3 _paperColor = gmVector3( 1, 1, 1 );
+		double _paperMix = 0.0;
 		LaminaVec _laminaVec;	// the first plane's coefficients
 		double _hf,			// line thickness factor
 			   _hb;			// line thickness term

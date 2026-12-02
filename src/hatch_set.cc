@@ -45,6 +45,9 @@ bool hatch_set::read( std::istream& ins ){
 	_hb = 0.0;
 	_hasRing = false;
 	_legacyRings = false;
+	_hasInk = false;
+	_paperColor = gmVector3( 1, 1, 1 );
+	_paperMix = 0.0;
 
 	// Loop and read until we reach the end of the view construct
 	while( !seen_end_tag ){
@@ -104,6 +107,20 @@ bool hatch_set::read( std::istream& ins ){
 		// old look: r always on, using lamina 0's a, c, d (see hatch_set.h)
 		else if( cmd == "legacy_rings" ){
 			_legacyRings = true;
+		}
+		else if( cmd == "ink_color" ){
+			ins >> _inkColor;
+			_inkColor.clamp( 0.0, 1.0 );
+			_hasInk = true;
+		}
+		else if( cmd == "paper_color" ){
+			ins >> _paperColor;
+			_paperColor.clamp( 0.0, 1.0 );
+		}
+		else if( cmd == "paper_mix" ){
+			ins >> _paperMix;
+			if( _paperMix < 0.0 ) _paperMix = 0.0;
+			if( _paperMix > 1.0 ) _paperMix = 1.0;
 		}
 		else if( cmd == "hf" ){
 			ins >> _hf;
