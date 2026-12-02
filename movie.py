@@ -2,7 +2,7 @@
 """Render a movie from one .ray scene plus a description of how things move.
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
-               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
+               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -28,6 +28,8 @@ Each frame is expanded to a plain .ray, rendered by ./mray (from scenes/, so tex
 resolve) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
 Motion blur: mray's shutter still works inside each frame for objects with time_xform,
 but the script does not derive time_xform from the tracks.
+Frames are rendered with mray --denoise (Open Image Denoise, when mray was built with it),
+so low sample counts come out clean; --no-denoise renders them as sampled.
 """
 import argparse, math, os, re, shutil, subprocess, sys, time
 
@@ -128,6 +130,7 @@ def main():
     ap.add_argument("--out", help="mp4 path (default renders/movies/<scene>.mp4)")
     ap.add_argument("--still", type=float, metavar="SECONDS", help="render only the frame at this time, to <out>.png")
     ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
+    ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
     a = ap.parse_args()
 
     name = os.path.splitext(os.path.basename(a.scene))[0]
@@ -154,13 +157,14 @@ def main():
         ray = expand(scene, tracks, t, min(1.0, t / span), i)
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
-        cmd = [mray, "--seed", str(seed)] + (["--threads", str(a.threads)] if a.threads else [])
+        cmd = [mray, "--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \
+              (["--threads", str(a.threads)] if a.threads else [])
         r = subprocess.run(cmd, input=ray.encode(), cwd=os.path.join(ROOT, "scenes"),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode or not r.stdout:
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
         # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
-        noise = re.compile(r"\s*(pass \d|Rendering |embree:|accel:|\d+ of \d+ pixels)")
+        noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in )")
         msgs = [l for l in r.stderr.decode().replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
         if msgs and not warned:
             warned.append(1)
