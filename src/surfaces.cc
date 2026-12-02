@@ -11,6 +11,7 @@
 #include <math.h>
 #include <string.h>
 #include "functions.h"
+#include "input_line.h"
 
 using namespace std;
 
@@ -71,6 +72,7 @@ void sphere::read( std::istream& ins ){
 			ins >> timeTransform;
 			changesWithTime = true;
 		}
+		recoverBadNumber( ins, "begin_sphere", cmd );
     }
 
 	if(!(seen_end_tag && seen_position && seen_radius && seen_mat)){
@@ -465,6 +467,7 @@ void polygon::read( std::istream& ins ){
 			mat = *m;
 			seen_mat = true;
 		}
+		recoverBadNumber( ins, "begin_poly", cmd );
     }
 
 	if(!(seen_end_tag && ( verts_seen > 2 ) && seen_poly && seen_transform && seen_mat)){

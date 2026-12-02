@@ -6,6 +6,7 @@
 //*****************************************************************************
 
 #include "view.h"
+#include "input_line.h"
 
 using namespace std;
 
@@ -58,6 +59,7 @@ void view_t::read( istream& ins )
 	else if( cmd == "focus_distance" )    { ins >> focus_distance; }
 	else if( cmd == "aperture_blades" )   { ins >> aperture_blades; }
 	else if( cmd == "aperture_rotation" ) { ins >> aperture_rotation; }
+	recoverBadNumber( ins, "begin_view", cmd );
     }
     
 	// Make sure we've seen every command at least once

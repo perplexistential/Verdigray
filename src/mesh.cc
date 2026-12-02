@@ -9,6 +9,7 @@
 #include <limits>
 #include <string>
 #include "mesh.h"
+#include "input_line.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -54,6 +55,7 @@ void meshSurface::read( std::istream& ins ){
 			mat.read( ins );
 			seen_mat = true;
 		}
+		recoverBadNumber( ins, "begin_mesh", cmd );
 	}
 	if( !seen_end_tag || path.empty() || !seen_mat ){
 		cerr << "Error reading begin_mesh: missing" << ( seen_end_tag ? "" : " end_mesh" )

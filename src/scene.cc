@@ -248,6 +248,7 @@ void Scene::read( istream& ins ){
 			light->read( ins );
 			lightsInScene.push_back(light);
 		}
+		recoverBadNumber( ins, "scene", cmd );
 	}
 
     // Make sure we've seen the background

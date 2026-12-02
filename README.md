@@ -4,6 +4,8 @@ A small C++ ray tracer written in 2007 for an Advanced Computer Graphics course,
 
 ![copperplate engraving of the desert scene](docs/gallery/images/cp_desert_2.png)
 
+**Docs:** the [wiki](https://github.com/ThatsAMorais/Verdigray/wiki) (GitHub redirects it after the planned org move). **Newer features:** soft shadows from area lights, depth of field, subsurface scattering, OBJ meshes, animated movies, and copper-engraving looks; details under [Features](#features) below.
+
 ## Build and render
 
 Needs `g++` (C++17) and `make`. ImageMagick (`magick`) is used to convert the output to PNG. [Embree 4](https://www.embree.org/) is optional (Fedora: `sudo dnf install embree-devel`): `make` finds it and says so in its first line of output; without it the build still works and uses the built-in BVH.

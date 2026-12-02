@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include "material.h"
+#include "input_line.h"
 
 material::material( void ){
 
@@ -218,7 +219,7 @@ void material::read( std::istream& ins ){
 		}
 		else if( cmd == "refract_index" ){
 			ins >> refrIndex;
-			seen_refr_index=true;
+			seen_refr_index = !ins.fail();	// no value: stay non-refractive (see recoverBadNumber)
 		}
 		else if( cmd == "blur" ){ ins >> blur; }
 		////
@@ -322,6 +323,9 @@ void material::read( std::istream& ins ){
 				texIn.close();
 			}
 		}
+
+		// a missing/bad number (`refract_index` with no value) used to spin here forever
+		recoverBadNumber( ins, "begin_material", cmd );
 	}
 
 	//  turn features on depending on if the proper	 //

@@ -13,6 +13,9 @@
 #define INPUT_LINE_H
 
 #include <streambuf>
+#include <istream>
+#include <iostream>
+#include <string>
 
 class LineCountingBuf : public std::streambuf {
 	public:
@@ -55,6 +58,22 @@ inline LineCountingBuf*& sceneLineCounter() {
 
 inline int sceneInputLine() {
 	return sceneLineCounter() ? sceneLineCounter()->line() : 0;
+}
+
+// A word (or nothing) where a number belongs leaves the stream failed, and a
+// parse loop that keeps reading `ins >> cmd` then spins forever at 100% CPU.
+// Call this after a command has been handled: if the stream failed (and is not
+// simply at end of input), warn with the scene line, clear the failure and
+// return true. The bad token was not consumed, so the loop reads it next as an
+// ordinary word (end_material ends the block, anything else is ignored); the
+// value just read keeps its default.
+inline bool recoverBadNumber( std::istream& ins, const char* block, const std::string& cmd ) {
+	if( !ins.fail() || ins.eof() )
+		return false;
+	std::cerr << "warning: scene line " << sceneInputLine() << ": " << block
+	          << ": missing or bad value after '" << cmd << "'; keeping the default" << std::endl;
+	ins.clear();
+	return true;
 }
 
 #endif
