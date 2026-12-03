@@ -123,6 +123,8 @@ void material::read( std::istream& ins ){
 	sssSamples = 16;
 	// metal (off)
 	metal = metal_params();
+	// principled layers (off)
+	layers = layer_params();
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -308,6 +310,9 @@ void material::read( std::istream& ins ){
 		// Physically based metal (microfacet.h) ////
 		else if( metal.read( cmd, ins ) ){}
 
+		// Principled layers: plastic, clearcoat, sheen (principled.h) ////
+		else if( layers.read( cmd, ins ) ){}
+
 		// Texture Maps ////
 		else if( cmd == "texture" ){
 
@@ -390,6 +395,8 @@ void material::read( std::istream& ins ){
 	// Is this material Refractive?
 	if( seen_extinct && seen_refr_index )
 		bIsDielectric = true;
+
+	layers.finish();
 }
 
 gmVector3 material::getColor(double x, double y){

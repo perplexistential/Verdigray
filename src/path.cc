@@ -21,6 +21,11 @@
 //       `subsurface`: at the first hit its share of the direct light goes
 //       through Scene::calcSubsurface (direct light only); bounces see plain diffuse.
 //   metal   GGX (microfacet.h): light samples and VNDF-sampled bounces, MIS.
+//   plastic, clearcoat, sheen (principled.h)  the principled layers: a soft
+//       plastic base (GGX over diffuse), a clearcoat over any base (metal too),
+//       a Charlie sheen; sampled as one mixture (lobe picked by albedo), MIS with
+//       the lights as metal. Such a material has no Phong highlight, mirror lobe,
+//       subsurface or caustic-map lookup here.
 //   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
 //       reflection or refraction, Beer absorption inside, `blur` jitters the
 //       refracted ray. Delta lobes: no light sampling through them.
@@ -102,6 +107,7 @@
 #include "functions.h"
 #include "sampler.h"
 #include "microfacet.h"
+#include "principled.h"
 #include "tonemap.h"
 #include "accel.h"
 #include "photon.h"
@@ -110,6 +116,7 @@
 #include <limits>
 #include <algorithm>
 #include <cstring>
+#include <optional>
 
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
@@ -560,7 +567,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		material* m = s->getMaterial();
 		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
-		if( npr || !( m->isMetal() || m->hasShadingOn() ) ){
+		if( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ){
 			// Whitted shades it, and the path ends (calcPointColor notes the AOVs)
 			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), depth, time );
 			c.clamp( 0.0, 1.0 );
@@ -657,20 +664,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		////////// direct light: evalF(wi) = BSDF x cos, pdfB(wi) = the bounce's pdf //////////
 		const bool isMetal = m->isMetal();
-		gmVector3 R = ( !isMetal && m->isReflective() ) ? m->getReflect() : gmVector3();
+		const bool layered = m->isLayered();	// principled layers (principled.h)
+		gmVector3 R = ( !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
 		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
 		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aR = mean3( R ), aD = mean3( kd );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
 			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
 		// subsurface takes its share of the first hit's direct light
-		const double sss = ( depth == 0 && m->hasSubsurface() ) ? m->getSubsurfaceStrength() : 0.0;
+		const double sss = ( depth == 0 && m->hasSubsurface() && !layered ) ? m->getSubsurfaceStrength() : 0.0;
 
 		// metal frame
 		metal_params* mp = m->getMetal();
 		const gmVector3 f0 = toLinear( mp->f0 );
 		gmVector3 tX, tY, woL;
-		if( isMetal ){
+		if( isMetal || layered ){
 			tX = metalTangent( *mp, p, ns );
 			tY = cross( ns, tX );
 			woL = gmVector3( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
@@ -678,21 +686,28 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 		auto toLocal = [&]( const gmVector3& v ){
 			return gmVector3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); };
+		std::optional<principled::Layered> lay;
+		if( layered )
+			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL );
 
 		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			if( lay )
+				return lay->evalCos( toLocal( wi ) );
 			if( isMetal )
 				return ggx::evalCos( f0, woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
 			return c > 0.0 ? kd * ( diffuseShare * c / M_PI ) : gmVector3();
 		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
+			if( lay )
+				return lay->pdf( toLocal( wi ) );
 			if( isMetal )
 				return ggx::pdfVNDF( woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
 			return c > 0.0 ? ( 1.0 - pMirror ) * c / M_PI : 0.0;
 		};
 		// the Phong highlight (not for metals), as Whitted draws it
-		const double ks = isMetal ? 0.0 : m->getSpecularStrength();
+		const double ks = ( isMetal || layered ) ? 0.0 : m->getSpecularStrength();
 		const int phongN = m->getPhongExponent();
 		auto highlight = [&]( const gmVector3& wi ) -> double {
 			if( ks <= 0.0 ) return 0.0;
@@ -805,7 +820,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
-		if( caustics && !causticLooked && !isMetal && aD > 0.0 ){
+		if( caustics && !causticLooked && !isMetal && !layered && aD > 0.0 ){
 			causticLooked = causticHere = true;
 			const gmVector3 E = caustics->irradiance( p, ns );
 			if( E[0] + E[1] + E[2] > 0.0 )
@@ -821,7 +836,20 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
 		gmVector3 wi;
-		if( isMetal ){
+		if( lay ){
+			// one lobe, picked by c; the weight is the whole f cos over the mixture pdf
+			gmVector3 wiL;
+			if( !lay->valid() || !lay->sample( u, v, c, wiL ) ) break;
+			const double pdf = lay->pdf( wiL );
+			if( pdf <= 0.0 ) break;
+			beta = mul( beta, lay->evalCos( wiL ) ) / pdf;
+			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
+		else if( isMetal ){
 			gmVector3 wm = ggx::sampleVNDF( woL, mp->ax, mp->ay, u, v );
 			gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
 			if( wiL[2] <= 0.0 ) break;		// scattered below the surface: lost

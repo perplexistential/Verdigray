@@ -15,6 +15,7 @@
 #include "hatch_set.h"
 #include "stipple_set.h"
 #include "microfacet.h"
+#include "principled.h"
 #include "procedural_texture.h"
 
 class material{
@@ -91,6 +92,10 @@ class material{
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
 		metal_params* getMetal( void ){ return &metal; }
+
+		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
+		bool isLayered( void ){ return layers.on(); }
+		layer_params* getLayers( void ){ return &layers; }
 	
 	private:
 		// the color vector
@@ -124,6 +129,7 @@ class material{
 		hatch_set hatches;
 		stipple_set stipple;
 		metal_params metal;
+		layer_params layers;
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
 		
