@@ -1,0 +1,66 @@
+# scenes/layered_2_soft_plastic.ray: glossy soft plastic (plastic, roughness 0.18), a principled layer (src/principled.h)
+# under the photo-studio HDRI (Poly Haven studio_small_09, CC0). One of the five panels of
+# docs/notes/layered-materials.png (tools/layered_sheet.sh).
+# Written by scenes/make_layered.py; edit that, not this.
+# Needs the map: make fetch-hdri.  Render: ./render.sh scenes/layered_2_soft_plastic.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure 0.5
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+
+  begin_scene
+    background .62 .64 .68
+
+    # floor: plain neutral grey
+    begin_poly
+      vertex -30 -1 -30
+      vertex  30 -1 -30
+      vertex  30 -1  30
+      vertex -30 -1  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .5 .5 .5
+        ambient .12 .12 .12
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # the ball: glossy soft plastic
+    begin_sphere
+      position 0 0 0
+      radius 1
+      begin_material
+        color .95 .62 .06
+        ambient .1 .1 .1
+        phong 40
+        plastic
+        roughness 0.18
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi    0 -0.1 0
+    eye    0 1.1 4.6
+    vwidth 1
+    aspect 1
+    xres   480
+    focal  1.75
+    up     0 1 0
+    n      6
+  end_view
+
+end_frame
