@@ -43,6 +43,7 @@ material::material( void ){
 	blur = 0.0;
 	refrExtinction = gmVector3();
 	refrIndex = 0.0;
+	abbe = 0.0;
 	// tex mapping
 	texMap = NULL;
 	// tone shading
@@ -110,6 +111,7 @@ void material::read( std::istream& ins ){
 	blur = 0.0;
 	refrExtinction = gmVector3();
 	refrIndex = 0.0;
+	abbe = 0.0;
 	// tex mapping
 	texMap = NULL;
 	// tone shading
@@ -269,6 +271,19 @@ void material::read( std::istream& ins ){
 			seen_refr_index = !ins.fail();	// no value: stay non-refractive (see recoverBadNumber)
 		}
 		else if( cmd == "blur" ){ ins >> blur; }
+		// dispersion ABBE: the index depends on the wavelength (spectrum.h); refract_index
+		//  is then n_d, the index at 587.6 nm. 0 = off. Path mode only (Whitted ignores it).
+		else if( cmd == "dispersion" ){
+			double v = 0.0;
+			ins >> v;
+			if( !ins.fail() ){
+				if( v < 0.0 || ( v > 0.0 && v < 5.0 ) )
+					std::cerr << "material: 'dispersion " << v << "' (an Abbe number: about 20 for dense"
+						" flint glass to 90 for fluorite) is out of range; dispersion off" << std::endl;
+				else
+					abbe = v;
+			}
+		}
 		////
 
 		// Subsurface scattering ////

@@ -1,0 +1,127 @@
+# scenes/dispersion_prism.ray: dispersion, a glass prism throwing a rainbow fan onto a table.
+# Written by scenes/make_dispersion.py (edit that, not this).
+# A dense flint prism (SF11-like: refract_index 1.785, dispersion 25.7, the Abbe number) stands on a pale table. One
+# small hard lamp, low on the left, shines through a vertical slit in a black card; the beam runs along the table into
+# the prism, which bends it about 65 degrees and spreads it by wavelength (violet most) into a fan of colour. The fan
+# is the caustic photon map (caustic_photons): photons through a dispersive glass each take one wavelength (src/spectrum.h).
+# Path traced, AgX, denoised. Units: 1 = 10 cm, y up.
+# Render (from scenes/):  ../mray --denoise < dispersion_prism.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  exposure 0
+  denoise on
+
+  caustic_photons 6000000
+  caustic_k 60
+  caustic_radius 0.04
+
+  begin_scene
+    background 0.28 0.28 0.29
+    background2 0.32 0.32 0.33
+
+    # the lamp: small and hard
+    begin_light
+      position -11.591 3.106 0.000
+      radius 0.02
+      shadow_samples 4
+      color 1.0 0.97 0.92
+    end_light
+
+    # pale matte table
+    begin_poly
+      vertex -80 0 -80
+      vertex 80 0 -80
+      vertex 80 0 80
+      vertex -80 0 80
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .9 .88 .83
+        ambient .1 .1 .1
+        phong 4
+        specular 0
+      end_material
+    end_poly
+
+    # the black card and its slit (|z| < 0.12, up to y = 2.1)
+    begin_poly
+      vertex -2.5 0 -8
+      vertex -2.5 0 -0.12
+      vertex -2.5 5.0 -0.12
+      vertex -2.5 5.0 -8
+      poly 0 1 2 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 4
+        specular 0
+      end_material
+    end_poly
+    begin_poly
+      vertex -2.5 0 0.12
+      vertex -2.5 0 8
+      vertex -2.5 5.0 8
+      vertex -2.5 5.0 0.12
+      poly 0 1 2 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 4
+        specular 0
+      end_material
+    end_poly
+    begin_poly
+      vertex -2.5 2.1 -0.12
+      vertex -2.5 2.1 0.12
+      vertex -2.5 5.0 0.12
+      vertex -2.5 5.0 -0.12
+      poly 0 1 2 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 4
+        specular 0
+      end_material
+    end_poly
+
+    # the prism (flint glass, faintly reflective)
+    begin_mesh
+      file "../models/dispersion/prism.obj"
+      smooth 0
+      rotate 0 33 0
+      begin_material
+        color .01 .01 .01
+        ambient 0 0 0
+        phong 300
+        specular 1
+        reflectivity .04 .04 .04
+        refract_extinct .99 .99 .99
+        refract_index 1.785
+        dispersion 25.7
+      end_material
+    end_mesh
+
+  end_scene
+
+  begin_view
+    coi 1.8 0.0 -2.2
+    eye 7.0 11.0 4.5
+    vwidth 1
+    aspect 1.333
+    xres 960
+    focal 0.85
+    up 0 1 0
+    n 6
+  end_view
+
+end_frame
