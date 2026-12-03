@@ -21,6 +21,7 @@ using namespace std;
 
 struct Photon;
 class CausticMap;
+class EnvMap;
 
 #define DIR_LIGHT 2
 #define POS_LIGHT 1
@@ -95,6 +96,8 @@ typedef list<surface_t*> surfaceList;
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
+//   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
+//   environment_visible on|off   (path only; env.h)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
 // --tonemap / --exposure.
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -114,6 +117,12 @@ struct RenderSettings {
 	long       causticPhotons = 0;
 	double     causticRadius = 0.0;
 	int        causticK = 64;
+	// path: an HDR environment map lighting the scene (env.h); "" = none (the
+	//  background colours, as before)
+	std::string envPath;
+	double     envRotate = 0.0;					// degrees about +y
+	double     envIntensity = 1.0;
+	bool       envVisible = true;				// camera rays see it (else: background)
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
@@ -180,6 +189,8 @@ class Scene{
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
 		void buildCausticMap( int numThreads, uint64_t seed );
+		// load settings.envPath (env.h); after read(). Off (NULL) without one
+		void buildEnvironment( void );
 
 		// the surface colour at a hit: material colour, texture map or solid
 		//  texture (whose bump also tilts hit's normal)
@@ -262,6 +273,8 @@ class Scene{
 		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
+		// the HDR environment (env.h); NULL = off
+		EnvMap* env = NULL;
 		void tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				std::vector<Photon>& out );
 

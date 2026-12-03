@@ -1,0 +1,238 @@
+# scenes/metals_sky.ray: metals.ray lit only by an HDR environment map (src/env.h): an outdoor sky with the sun (Poly Haven kloofendal_48d_partly_cloudy_puresky, CC0).
+# The soft box light is taken out; the map is the light, importance-sampled, and the background.
+# Written by scenes/make_hdr_env.py from metals.ray; edit that, not this.
+# Needs the map: make fetch-hdri.  Render: ./render.sh scenes/metals_sky.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure -1
+  environment ../models/hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+
+  begin_scene
+    background .62 .64 .68
+
+
+    # floor: plain neutral grey
+    begin_poly
+      vertex -30 -1 -30
+      vertex  30 -1 -30
+      vertex  30 -1  30
+      vertex -30 -1  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .5 .5 .5
+        ambient .12 .12 .12
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # copper, roughness 0.05
+    begin_sphere
+      position -3.0 -0.4 -0.3
+      radius 0.6
+      begin_material
+        metal copper
+        roughness 0.05
+      end_material
+    end_sphere
+
+    # gold, roughness 0.05
+    begin_sphere
+      position -1.0 -0.4 -0.3
+      radius 0.6
+      begin_material
+        metal gold
+        roughness 0.05
+      end_material
+    end_sphere
+
+    # silver, roughness 0.05
+    begin_sphere
+      position 1.0 -0.4 -0.3
+      radius 0.6
+      begin_material
+        metal silver
+        roughness 0.05
+      end_material
+    end_sphere
+
+    # aluminium, roughness 0.05
+    begin_sphere
+      position 3.0 -0.4 -0.3
+      radius 0.6
+      begin_material
+        metal aluminium
+        roughness 0.05
+      end_material
+    end_sphere
+
+    # copper, roughness 0.3
+    begin_sphere
+      position -3.0 -0.4 -1.8
+      radius 0.6
+      begin_material
+        metal copper
+        roughness 0.3
+      end_material
+    end_sphere
+
+    # gold, roughness 0.3
+    begin_sphere
+      position -1.0 -0.4 -1.8
+      radius 0.6
+      begin_material
+        metal gold
+        roughness 0.3
+      end_material
+    end_sphere
+
+    # silver, roughness 0.3
+    begin_sphere
+      position 1.0 -0.4 -1.8
+      radius 0.6
+      begin_material
+        metal silver
+        roughness 0.3
+      end_material
+    end_sphere
+
+    # aluminium, roughness 0.3
+    begin_sphere
+      position 3.0 -0.4 -1.8
+      radius 0.6
+      begin_material
+        metal aluminium
+        roughness 0.3
+      end_material
+    end_sphere
+
+    # copper, roughness 0.6
+    begin_sphere
+      position -3.0 -0.4 -3.3
+      radius 0.6
+      begin_material
+        metal copper
+        roughness 0.6
+      end_material
+    end_sphere
+
+    # gold, roughness 0.6
+    begin_sphere
+      position -1.0 -0.4 -3.3
+      radius 0.6
+      begin_material
+        metal gold
+        roughness 0.6
+      end_material
+    end_sphere
+
+    # silver, roughness 0.6
+    begin_sphere
+      position 1.0 -0.4 -3.3
+      radius 0.6
+      begin_material
+        metal silver
+        roughness 0.6
+      end_material
+    end_sphere
+
+    # aluminium, roughness 0.6
+    begin_sphere
+      position 3.0 -0.4 -3.3
+      radius 0.6
+      begin_material
+        metal aluminium
+        roughness 0.6
+      end_material
+    end_sphere
+
+    # brushed copper disc: spun brushing (circles round its centre),
+    #  tilted 60 degrees toward the camera, resting on the floor. It mirrors
+    #  the sky above the camera; only the anisotropic lobe reaches the light.
+    begin_poly
+      vertex 0.75000 0 0.00000
+      vertex 0.74358 0 0.09789
+      vertex 0.72444 0 0.19411
+      vertex 0.69291 0 0.28701
+      vertex 0.64952 0 0.37500
+      vertex 0.59502 0 0.45657
+      vertex 0.53033 0 0.53033
+      vertex 0.45657 0 0.59502
+      vertex 0.37500 0 0.64952
+      vertex 0.28701 0 0.69291
+      vertex 0.19411 0 0.72444
+      vertex 0.09789 0 0.74358
+      vertex 0.00000 0 0.75000
+      vertex -0.09789 0 0.74358
+      vertex -0.19411 0 0.72444
+      vertex -0.28701 0 0.69291
+      vertex -0.37500 0 0.64952
+      vertex -0.45657 0 0.59502
+      vertex -0.53033 0 0.53033
+      vertex -0.59502 0 0.45657
+      vertex -0.64952 0 0.37500
+      vertex -0.69291 0 0.28701
+      vertex -0.72444 0 0.19411
+      vertex -0.74358 0 0.09789
+      vertex -0.75000 0 0.00000
+      vertex -0.74358 0 -0.09789
+      vertex -0.72444 0 -0.19411
+      vertex -0.69291 0 -0.28701
+      vertex -0.64952 0 -0.37500
+      vertex -0.59502 0 -0.45657
+      vertex -0.53033 0 -0.53033
+      vertex -0.45657 0 -0.59502
+      vertex -0.37500 0 -0.64952
+      vertex -0.28701 0 -0.69291
+      vertex -0.19411 0 -0.72444
+      vertex -0.09789 0 -0.74358
+      vertex -0.00000 0 -0.75000
+      vertex 0.09789 0 -0.74358
+      vertex 0.19411 0 -0.72444
+      vertex 0.28701 0 -0.69291
+      vertex 0.37500 0 -0.64952
+      vertex 0.45657 0 -0.59502
+      vertex 0.53033 0 -0.53033
+      vertex 0.59502 0 -0.45657
+      vertex 0.64952 0 -0.37500
+      vertex 0.69291 0 -0.28701
+      vertex 0.72444 0 -0.19411
+      vertex 0.74358 0 -0.09789
+      poly 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+      transform 1 0 0 0.0
+                0 0.500000 -0.866025 -0.330481
+                0 0.866025 0.500000 2.5
+                0 0 0 1
+      begin_material
+        metal copper
+        roughness_uv 0.06 0.45
+        brush_center 0.0 -0.330481 2.5
+        metal_samples 16
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi    0 -0.75 -0.8
+    eye    0 3.4 8.5
+    vwidth 1
+    aspect 1.5
+    xres   960
+    focal  1.4
+    up     0 1 0
+    n      6
+  end_view
+
+end_frame
