@@ -27,6 +27,11 @@
 // photons, irradiance pi C. Emissive surfaces are physical (radiance, with
 // falloff): photon flux = Le cos / (pdf_area pdf_dir N), no path-length factor.
 //
+// Dispersion (`dispersion ABBE`, spectrum.h): a photon that meets a dispersive
+// glass picks one wavelength there, its power takes that wavelength's RGB weight,
+// and every dispersive surface after refracts it with n(lambda), as tracePath does,
+// so a prism's caustic splits into a rainbow.
+//
 // Not done: fog is ignored by the photons (no attenuation, no scattering);
 // moving objects are traced at time 0; Whitted-shaded (NPR) and metal surfaces
 // stop a photon without storing it.
@@ -38,6 +43,7 @@
 #include "rng.h"
 #include "accel.h"
 #include "tonemap.h"
+#include "spectrum.h"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -181,6 +187,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 	int specularCount = 0;
 	double pathLen = 0.0;
+	double lambda = 0.0;		// dispersion: the photon's wavelength (nm) once it has one
 	d.normalize();
 	for( int depth = 0; depth < 24; depth++ ){
 		ray_t ray;
@@ -208,7 +215,15 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				gmVector3 ext = m->getRefractExtinction();
 				phi = mulv( phi, gmVector3( exp( -ext[0] * t ), exp( -ext[1] * t ), exp( -ext[2] * t ) ) );
 			}
-			const double ior = m->getRefractIndex();
+			double ior = m->getRefractIndex();
+			if( m->isDispersive() ){		// as path.cc: one wavelength from here on
+				if( lambda <= 0.0 ){
+					gmVector3 fac;
+					lambda = spectrum::sampleWavelength( randDouble(), fac );
+					phi = mulv( phi, fac );
+				}
+				ior = m->getRefractIndexAt( lambda );
+			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;
 			const double cosI = std::min( 1.0, -dot( d, nn ) );

@@ -1,0 +1,53 @@
+# scenes/dispersion_gem.ray: dispersion, the fire of a cut gem under studio lights.
+# Written by scenes/make_dispersion.py (edit that, not this).
+# A round brilliant (models/dispersion/gem.obj, Tolkowsky's proportions), table up, tilted toward the camera, under
+# the studio HDRI (make fetch-hdri). Light enters the crown, reflects off the pavilion's facets and leaves through the
+# crown again, split by wavelength: the coloured flashes are the "fire". Diamond's index (2.42) with a lower Abbe number
+# (20 against diamond's 55, about twice its spread) so the fire reads at this size; the map is hidden from the camera.
+# Path traced, AgX, denoised. Render (from scenes/):  ../mray --denoise < dispersion_gem.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 20
+  tonemap agx
+  exposure -1
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate 30
+  environment_intensity 1.0
+  environment_visible off
+  denoise on
+
+  begin_scene
+    background 0.01 0.01 0.012
+    background2 0.01 0.01 0.012
+
+    begin_mesh
+      file "../models/dispersion/gem.obj"
+      smooth 0
+      rotate -20 0 0
+      begin_material
+        color .01 .01 .01
+        ambient 0 0 0
+        phong 300
+        specular 1
+        refract_extinct 1 1 1
+        refract_index 2.42
+        dispersion 20
+      end_material
+    end_mesh
+
+  end_scene
+
+  begin_view
+    coi 0 -0.1 0
+    eye 0 3.9 3.0
+    vwidth 1
+    aspect 1.333
+    xres 960
+    focal 1.1
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame
