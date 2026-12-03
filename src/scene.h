@@ -15,6 +15,7 @@
 #include <gm.h>
 #include "surfaces.h"
 #include "accel.h"
+#include "bloom.h"
 #include <cstdint>
 
 using namespace std;
@@ -98,8 +99,10 @@ typedef list<surface_t*> surfaceList;
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 //   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
 //   environment_visible on|off   (path only; env.h)
+//   bloom S   bloom_radius R   bloom_threshold T   glare S   glare_streaks N
+//     (post-process, either integrator; bloom.h)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
-// --tonemap / --exposure.
+// --tonemap / --exposure / --bloom... / --glare...
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
 struct RenderSettings {
@@ -123,6 +126,8 @@ struct RenderSettings {
 	double     envRotate = 0.0;					// degrees about +y
 	double     envIntensity = 1.0;
 	bool       envVisible = true;				// camera rays see it (else: background)
+	// bloom and glare on the finished image, before the tone map (bloom.h)
+	BloomSettings post;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
