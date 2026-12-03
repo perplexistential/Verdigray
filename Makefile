@@ -5,12 +5,13 @@
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
 #   make fetch-models     re-download the scans in models/ and convert them to OBJ (models/README.md)
+#   make fetch-hdri       download the two CC0 HDR environment maps into models/hdri/ (models/README.md)
 #   make gallery-render   render the scenes in gallery-scenes.txt -> renders/<date>/ + index.html
 #   make movie [MOVIE=scenes/x.ray]   render an animated scene -> renders/movies/x.mp4 (see movie.py)
 CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -flto
 LDFLAGS  ?= -O3 -march=native -flto
-override CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc
+override CXXFLAGS += -std=gnu++17 -Wall -Wextra -Wno-unused-parameter -MMD -MP -Isrc/libgm -Isrc -Ithird_party/stb
 LDLIBS   := -lm -pthread
 .DEFAULT_GOAL := mray
 
@@ -72,5 +73,8 @@ movie: mray
 fetch-models:
 	./models/fetch-models.sh
 
+fetch-hdri:
+	./models/fetch-hdri.sh
+
 -include $(OBJS:.o=.d)
-.PHONY: debug clean gallery-render movie fetch-models
+.PHONY: debug clean gallery-render movie fetch-models fetch-hdri

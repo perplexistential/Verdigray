@@ -85,6 +85,17 @@
 // holds that light already). The sky is not in the map and is still added.
 // Later diffuse vertices are path traced as before. N = 0 (the default): none
 // of this runs, and the image is as before.
+//
+// Environment: `environment FILE.hdr` (env.h) is the radiance of everything far
+// away, in place of the background colours. A ray that leaves the scene (a camera,
+// bounce, mirror or glass ray) takes the map's radiance, x `environment_intensity`;
+// the camera ray itself sees `background` instead with `environment_visible off`.
+// Every vertex (surface or fog) also samples the map once, in proportion to its
+// brightness (pbrt-v4's ImageInfiniteLight), and that light sample and a bounce
+// that escapes are combined by MIS, as for an area light: a small sun or softbox is
+// found by the light sample, a broad sky by the bounce. The map's values are linear
+// radiance, used as written (not decoded from sRGB). No environment: none of this
+// runs, and the image is as before.
 // *****************************************************************************
 
 #include "scene.h"
@@ -94,6 +105,7 @@
 #include "tonemap.h"
 #include "accel.h"
 #include "photon.h"
+#include "env.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -123,7 +135,8 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
-	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_LIGHT = 16 };
+	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
+	PSLOT_LIGHT = 16 };
 
 // a 2D point for this camera sample: stratified over the pixel's samples, or random
 static inline void sample2D( int depth, int slot, double& u, double& v ){
@@ -237,6 +250,26 @@ gmVector3 Scene::sampleEmitter( const gmVector3& p, double u0, double u1, double
 	}
 	pdfA = mean3( e.emission ) / emitterPower;
 	return e.emission;
+}
+
+///////////// environment ////////////////////////////////////////////////
+
+void Scene::buildEnvironment( void ){
+	delete env;
+	env = NULL;
+	if( settings.envPath.empty() )
+		return;
+	EnvMap* e = new EnvMap();
+	if( !e->load( settings.envPath ) ){
+		delete e;
+		cerr << "environment: off (the background colours light the scene)" << endl;
+		return;
+	}
+	e->setRotation( settings.envRotate );
+	e->setIntensity( settings.envIntensity );
+	env = e;
+	cerr << "environment: rotate " << settings.envRotate << ", intensity " << settings.envIntensity
+		<< ( settings.envVisible ? "" : ", hidden from the camera" ) << endl;
 }
 
 ///////////// fog ////////////////////////////////////////////////////////
@@ -383,6 +416,21 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 			}
 		}
 	}
+	// one direction on the environment, MIS with the phase function
+	if( env ){
+		double u, v, pe;
+		sample2D( depth, PSLOT_ENV, u, v );
+		gmVector3 wi;
+		const gmVector3 Le = env->sample( u, v, wi, pe );
+		if( pe > 0.0 ){
+			shadowRay.set_dir( wi );
+			if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
+				double f = phaseHG( dot( d, wi ), g );
+				double w = pe / ( pe + f );
+				direct += Le * ( f * fogTr( p, wi, inf ) * w / pe );
+			}
+		}
+	}
 	return direct;
 }
 
@@ -487,6 +535,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		if( s == NULL ){
+			if( env && ( depth > 0 || settings.envVisible ) ){
+				// the environment; MIS with the light sample taken at the last vertex
+				const gmVector3 Le = env->Le( d );
+				double w = 1.0;
+				if( !specular ){
+					const double pe = env->pdf( d );
+					w = pdfPrev / ( pdfPrev + pe );
+				}
+				if( depth == 0 ){
+					gmVector3 a = Le;
+					a.clamp( 0.0, 1.0 );
+					pixSamp.albedo = a;
+				}
+				addRadiance( L, mul( beta, Le ) * w, depth, clampMax );
+				break;
+			}
 			gmVector3 bg = toLinear( backgroundToward( d ) );
 			if( depth == 0 )
 				pixSamp.albedo = bg;
@@ -711,6 +775,26 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 						double pe = pA * dist * dist / cosY;
 						double w = pe / ( pe + pdfB( wi ) );
 						direct += mul( f, E ) * ( w / pe * ( fogOn ? fogTr( p, wi, dist ) : 1.0 ) );
+					}
+				}
+			}
+		}
+		// one direction on the environment, MIS with the bounce. The Phong highlight
+		//  takes it as a light of colour Le dw / pi (a light of colour C gives C h)
+		if( env ){
+			double u, v, pe;
+			sample2D( depth, PSLOT_ENV, u, v );
+			gmVector3 wi;
+			const gmVector3 Le = env->sample( u, v, wi, pe );
+			if( pe > 0.0 ){
+				gmVector3 f = evalF( wi, 1.0 - sss );
+				double h = highlight( wi );
+				if( f[0] + f[1] + f[2] + h > 0.0 ){
+					shadowRay.set_dir( wi );
+					if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
+						double w = pe / ( pe + pdfB( wi ) );
+						gmVector3 c = mul( f, Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
+						direct += fogOn ? c * fogTr( p, wi, inf ) : c;
 					}
 				}
 			}

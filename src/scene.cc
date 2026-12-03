@@ -249,6 +249,32 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		ins >> g;
 		if( !ins.fail() ) rs.fogG = std::max( -0.99, std::min( 0.99, g ) );
 	}
+	// an HDR environment map (env.h): file (or off), turn about +y, scale, camera sees it
+	else if( cmd == "environment" ){
+		ins >> v;		// one word, as a mesh's `file` (optionally in quotes)
+		if( v.size() >= 2 && v.front() == '"' && v.back() == '"' )
+			v = v.substr( 1, v.size() - 2 );
+		if( v.empty() )
+			cerr << "warning: scene line " << sceneInputLine() << ": environment: a .hdr file, or off" << endl;
+		else
+			rs.envPath = v == "off" ? "" : v;
+	}
+	else if( cmd == "environment_rotate" ){
+		double d = 0.0;
+		ins >> d;
+		if( !ins.fail() ) rs.envRotate = d;
+	}
+	else if( cmd == "environment_intensity" ){
+		double d = 1.0;
+		ins >> d;
+		if( !ins.fail() ) rs.envIntensity = std::max( 0.0, d );
+	}
+	else if( cmd == "environment_visible" ){
+		ins >> v;
+		if( v == "on" )			rs.envVisible = true;
+		else if( v == "off" )	rs.envVisible = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": environment_visible: on or off, not '" << v << "'" << endl;
+	}
 	else
 		return false;
 	return true;
