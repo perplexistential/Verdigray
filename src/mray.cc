@@ -35,6 +35,7 @@ using namespace std;
 #include "sampler.h"
 #include "denoise.h"
 #include "tonemap.h"
+#include "bloom.h"
 
 // pixel isolating bool
 bool testPixel = false;
@@ -422,6 +423,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --clamp-indirect X: its `clamp_indirect` (0 = off)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
+//   --bloom S      glow around bright pixels (0 = off, the default);
+//                  --bloom-radius R, --bloom-threshold T. --glare S: aperture
+//                  spikes, --glare-streaks 4|6|8 (bloom.h); override the scene
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -429,6 +433,8 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
 	double cliExposure = NAN, cliClamp = NAN;
+	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
+	int cliGlareStreaks = 0;
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
 		string a = argv[i];
@@ -464,6 +470,15 @@ int main( int argc, char* argv[] )
 			else { cerr << "--tonemap: none, aces or agx" << endl; return 1; }
 		}
 		else if( a == "--exposure" && i+1 < argc )	cliExposure = atof( argv[++i] );
+		else if( a == "--bloom" && i+1 < argc )				cliBloom = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--bloom-radius" && i+1 < argc )		cliBloomRadius = std::max( 0.0, std::min( atof( argv[++i] ), 1.0 ) );
+		else if( a == "--bloom-threshold" && i+1 < argc )	cliBloomThreshold = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--glare" && i+1 < argc )				cliGlare = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--glare-streaks" && i+1 < argc ){
+			cliGlareStreaks = atoi( argv[++i] );
+			if( cliGlareStreaks != 4 && cliGlareStreaks != 6 && cliGlareStreaks != 8 ){
+				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
+		}
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
@@ -473,6 +488,7 @@ int main( int argc, char* argv[] )
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
+				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
@@ -494,6 +510,11 @@ int main( int argc, char* argv[] )
 	if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 	if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 	if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
+	if( !std::isnan( cliBloom ) )			rs.post.bloom = cliBloom;
+	if( !std::isnan( cliBloomRadius ) )		rs.post.bloomRadius = cliBloomRadius;
+	if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
+	if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
+	if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
 	if( rs.integrator == INTEGRATOR_PATH ){
 		cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
 		scene.buildEmitters();
@@ -581,17 +602,28 @@ int main( int argc, char* argv[] )
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 	}
 
+	//  Whitted's colours are display values: decoded to linear before a tone map
+	//  (and before bloom, which adds light)
+	if( rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE )
+		for( gmVector3& c : finalImage )
+			c = tonemap::srgbDecode( c );
+
+	// bloom and glare (bloom.h): after the denoiser, before the tone map
+	if( rs.post.on() ){
+		auto t0 = std::chrono::steady_clock::now();
+		applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post, rs.exposure, numThreads );
+		cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+	}
+
 	// .ppm header, then the pixels in order
 	std::string out;
 	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
 	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
 	// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
 	//  to [0,1] that Whitted's colours (clamped per sample) never needed
-	//  Whitted's colours are display values: decoded to linear before a tone map
-	const bool whittedTM = rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE;
 	for( const gmVector3& linear : finalImage ){
-		const gmVector3 c = tonemap::apply( whittedTM ? tonemap::srgbDecode( linear ) : linear,
-				rs.tonemap, rs.exposure );
+		const gmVector3 c = tonemap::apply( linear, rs.tonemap, rs.exposure );
 		for( int ch = 0; ch < 3; ch++ ){
 			out += std::to_string( (int)( 255 * c[ch] ) );
 			out += ' ';

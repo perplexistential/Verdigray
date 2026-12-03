@@ -47,6 +47,15 @@ Each hit samples the lights directly and takes one sampled bounce, combined with
 
 **Tone mapping:** `tonemap none|aces|agx` and `exposure EV` (in the scene, or `--tonemap`, `--exposure`). Applied after the denoiser, before the 8-bit write. `none` (default) is the old output: ×2^EV, clamped, no sRGB step. `aces` is Stephen Hill's fit of the ACES RRT/ODT (from MJP's BakingLab, MIT licence). `agx` is an **AgX-style** transform written for mray after Troy Sobotka's AgX method (inset, log2 over AgX's 16.5 stops, a sigmoid with deep blacks, outset); it is not bit-exact AgX. Both end in the sRGB transfer, so with them the scene's colours are read as sRGB and decoded to linear first, and look as written. Prefer `agx` for new path-traced scenes. Code: `src/tonemap.h`; curve before and after tuning: [docs/notes/path-tracing-agx-before-after.png](docs/notes/path-tracing-agx-before-after.png).
 
+**Bloom and glare:** a glow around bright things, made on the finished linear image, after the denoiser and before the tone map, so it works in any scene. Off by default; scenes without it render byte for byte as before.
+- `bloom S`: strength (0 = off). Adds S x the mean of five Gaussian blurs of the glowing pixels, from `bloom_radius`/16 up to `bloom_radius` wide: a tight core and a wide soft skirt, round even around a square lamp.
+- `bloom_radius R`: the widest blur's sigma as a fraction of the image width (default 0.08).
+- `bloom_threshold T`: luminance, after `exposure`, above which pixels glow (default 1, with a soft knee from T/2 to 3T/2).
+- `glare S` and `glare_streaks N` (4, 6 or 8; default 6): spikes like a camera aperture's diffraction, from the same bright pixels.
+- In the scene (frame or scene block) or as `--bloom`, `--bloom-radius`, `--bloom-threshold`, `--glare`, `--glare-streaks`, which override the scene. Whitted's colours stop at 1, so give it a threshold below 1 (about 0.7). In path mode `clamp_indirect` caps how bright a mirrored lamp is, and so how much it glows.
+- Before and after on Dave's eye (`tools/bloom_sheet.sh`): [docs/notes/bloom.png](docs/notes/bloom.png). The sheet switches off the Phong highlight of the floor and mirrors, so the only halo is bloom's. At 480 x 480 on 8 threads bloom took about 35 ms and bloom with glare 130 ms; at 1920 x 1920, under 0.5 s.
+- Written by hand, no new dependency (`src/bloom.cc`): the sum of widening blurs follows Jimenez (SIGGRAPH 2014), the streaks Kawase's light-streak filter (GDC 2003).
+
 **Stippling:** a `begin_stipple` block in a material (`spacing` in world units, `hb`/`hf` tone as in hatching, `jitter` 0 to 1, `seed`, `ink_color`/`paper_color`/`paper_mix`) draws the shaded tone in ink dots instead of lines; see `src/stipple_set.h`.
 Dots are cut from a hashed 3D grid of balls fixed in each object's own frame (Worley's cellular lookup), so they don't swim in movies; darker tone, bigger and more dots. Demos: `scenes/stipple.ray`, `scenes/stipple_copper.ray`, `scenes/marble_bust_stipple.ray`.
 
@@ -70,6 +79,7 @@ The seed is fixed per movie, so frames don't flicker. Needs `ffmpeg` and `magick
 | `--accel A` | `brute`, `bvh` or `embree`: how rays find what they hit (below) |
 | `--integrator I` | `whitted` (default) or `path` (path tracing); overrides the scene. `--max-bounces N`, `--clamp-indirect X` likewise |
 | `--tonemap T` | `none` (default), `aces` or `agx`; `--exposure EV`. Override the scene |
+| `--bloom S` | glow around bright pixels (0 = off); `--bloom-radius R`, `--bloom-threshold T`, `--glare S`, `--glare-streaks N`. Override the scene |
 
 The default build is `-O3 -march=native -flto`, tuned to the machine it is built on. For a portable binary: `make CXXFLAGS=-O2 LDFLAGS=`.
 
