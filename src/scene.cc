@@ -210,6 +210,25 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		ins >> ev;
 		if( !ins.fail() ) rs.exposure = ev;
 	}
+	// bloom and glare (bloom.h)
+	else if( cmd == "bloom" || cmd == "bloom_radius" || cmd == "bloom_threshold" || cmd == "glare" ){
+		double d = 0.0;
+		ins >> d;
+		if( !ins.fail() ){
+			d = std::max( 0.0, d );
+			if( cmd == "bloom" )				rs.post.bloom = d;
+			else if( cmd == "bloom_radius" )	rs.post.bloomRadius = std::min( d, 1.0 );
+			else if( cmd == "bloom_threshold" )	rs.post.bloomThreshold = d;
+			else								rs.post.glare = d;
+		}
+	}
+	else if( cmd == "glare_streaks" ){
+		int k = 6;
+		ins >> k;
+		if( ins.fail() ){}
+		else if( k == 4 || k == 6 || k == 8 )	rs.post.glareStreaks = k;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_streaks: 4, 6 or 8, not " << k << endl;
+	}
 	// fog (path.cc): extinction per scene unit, single-scattering albedo, HG anisotropy
 	else if( cmd == "fog" ){
 		ins >> v;
