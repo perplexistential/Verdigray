@@ -29,6 +29,8 @@
 //   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
 //       reflection or refraction, Beer absorption inside, `blur` jitters the
 //       refracted ray. Delta lobes: no light sampling through them.
+//       `dispersion ABBE`: the first such surface a path meets picks one
+//       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
 //   hatching, stippling, edges, tone shading, and materials without shading:
 //       shaded by Whitted (Scene::calcPointColor), and the path stops there.
 //   emission R G B (any material)  radiance from the surface's front (the side
@@ -112,6 +114,7 @@
 #include "accel.h"
 #include "photon.h"
 #include "env.h"
+#include "spectrum.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -143,6 +146,7 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
+	PSLOT_LAMBDA = 6,
 	PSLOT_LIGHT = 16 };
 
 // a 2D point for this camera sample: stratified over the pixel's samples, or random
@@ -465,6 +469,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB
+	double lambda = 0.0;
 
 	for( int depth = 0; ; depth++ ){
 		hit_t hit;
@@ -616,7 +622,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 			if( depth + 1 >= maxVertices )
 				break;
-			const double ior = m->getRefractIndex();
+			double ior = m->getRefractIndex();
+			if( m->isDispersive() ){
+				// the first dispersive surface picks the path's wavelength (stratified over
+				//  the pixel's samples); its RGB weight / pdf goes into the throughput
+				if( lambda <= 0.0 ){
+					double ul, unused;
+					sample2D( depth, PSLOT_LAMBDA, ul, unused );
+					gmVector3 fac;
+					lambda = spectrum::sampleWavelength( ul, fac );
+					beta = mul( beta, fac );
+				}
+				ior = m->getRefractIndexAt( lambda );
+			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;		// faces the incoming ray
 			const double cosI = std::min( 1.0, -dot( d, nn ) );
