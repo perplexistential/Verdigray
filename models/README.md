@@ -14,3 +14,13 @@
 Fetched by hand, once, with an honest client name; the site's robots.txt allows it.
 
 The converter links `third_party/meshoptimizer` (MIT, Arseny Kapoulkine); the mesh loader in `mray` uses `third_party/tinyobjloader` (MIT, Syoyo Fujita and contributors).
+
+## hdri/: two HDR environment maps (studio and sky lighting)
+
+| File | Source | Licence |
+|---|---|---|
+| `hdri/studio_small_09_2k.hdr` | [Studio Small 09](https://polyhaven.com/a/studio_small_09) by Sergej Majboroda, Poly Haven, 2k Radiance .hdr (6.3 MB): a small photo studio, two soft boxes and two bare lamps | **CC0** ([polyhaven.com/license](https://polyhaven.com/license)) |
+| `hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr` | [Kloofendal 48d Partly Cloudy (Pure Sky)](https://polyhaven.com/a/kloofendal_48d_partly_cloudy_puresky) by Greg Zaal (sky edits: Jarod Guest), Poly Haven, 2k Radiance .hdr (5.5 MB): midday sky with the sun 48 degrees up | **CC0** |
+
+**Not in the repo** (git-ignored): both are over 5 MB, so they are fetched rather than committed. `make fetch-hdri` (`models/fetch-hdri.sh`) downloads them one at a time from Poly Haven's file server, with an honest client name, and checks their MD5s against Poly Haven's API (`api.polyhaven.com/files/<asset>`). Used by `scenes/metals_studio.ray`, `metals_sky.ray` and `caustics_studio.ray` (`scenes/make_hdr_env.py`).
+The `.hdr` reader in `mray` is `third_party/stb/stb_image.h` (v2.34, Sean Barrett; public domain or MIT, your choice).
