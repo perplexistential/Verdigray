@@ -17,6 +17,7 @@
 #include "microfacet.h"
 #include "principled.h"
 #include "procedural_texture.h"
+#include "spectrum.h"
 
 class material{
 	public:
@@ -48,6 +49,11 @@ class material{
 		//double getLastRefrIndex( void ){ return lastRefrIndex; }
 		//void setLastRefrIndex( double n ){ lastRefrIndex = n; }
 		double getBlur( void ){ return blur; }
+		// `dispersion ABBE` (spectrum.h): the index at a wavelength (nm); 0 = none
+		bool isDispersive( void ){ return abbe > 0.0 && bIsDielectric && refrIndex > 0.0; }
+		double getAbbe( void ){ return abbe; }
+		double getRefractIndexAt( double lambdaNm ){
+			return lambdaNm > 0.0 && abbe > 0.0 ? spectrum::cauchyIOR( refrIndex, abbe, lambdaNm ) : refrIndex; }
 		
 		// Tone Shading
 		double getToneParam_b( void ){ return toneParam_b; }
@@ -109,6 +115,7 @@ class material{
 		double refrIndex;		// the index of refraction
 		//double lastRefrIndex;
 		double blur;			// blur factor for refraction rays
+		double abbe;			// `dispersion`: Abbe number V_d (0 = none)
 		gmVector3* texMap;		// the texture map color at points
 		int texHeight;			// the height of the texture map
 		int texWidth;			// the width of the texture map
