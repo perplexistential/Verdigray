@@ -258,6 +258,29 @@ void material::read( std::istream& ins ){
 				bHasEmission = emission[0] + emission[1] + emission[2] > 0.0;
 			}
 		}
+		//  fluorescence ABSORB EMIT [YIELD [WIDTH]]   a dye (spectral.h): takes in
+		//   light shorter than ABSORB nm, gives it out as a band at EMIT nm (WIDTH nm
+		//   across, default 40), YIELD photons out per photon in (default 0.9).
+		//   Path mode; Whitted shows the base `color` only.
+		else if( cmd == "fluorescence" ){
+			std::string rest;
+			std::getline( ins, rest );
+			std::istringstream ls( rest.substr( 0, rest.find( '#' ) ) );
+			auto f = std::make_shared<spectral::Fluorescence>();
+			ls >> f->absorbNm >> f->emitNm;
+			const bool ok = !ls.fail();
+			double y, w;
+			if( ok && ( ls >> y ) ){ f->yield = y;  if( ls >> w ) f->widthNm = w; }
+			if( !ok || f->absorbNm < spectral::LMIN || f->absorbNm > spectral::LMAX
+					|| f->emitNm < spectral::LMIN || f->emitNm > spectral::LMAX
+					|| !( f->yield >= 0.0 && f->yield <= 1.0 ) || !( f->widthNm > 0.0 ) )
+				std::cerr << "material: 'fluorescence ABSORB EMIT [YIELD [WIDTH]]' needs wavelengths from 300"
+					" to 830 nm, a yield from 0 to 1 and a positive width; ignored" << std::endl;
+			else{
+				f->build();
+				fluor = f;
+			}
+		}
 		////
 
 		// Refractivity ////

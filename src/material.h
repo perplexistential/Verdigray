@@ -20,6 +20,7 @@
 #include "thin_film.h"
 #include "procedural_texture.h"
 #include "spectrum.h"
+#include "spectral.h"
 #include "image_texture.h"
 #include <memory>
 
@@ -99,6 +100,13 @@ class material{
 		bool hasEmission( void ){ return bHasEmission; }
 		gmVector3 getEmission( void ){ return emission; }
 
+		// `fluorescence ABSORB EMIT [YIELD [WIDTH]]` (spectral.h): a dye on a diffuse
+		//  surface takes in light shorter than ABSORB nm and gives it out at EMIT nm
+		//  (path mode)
+		const spectral::Fluorescence* getFluorescence( void ){ return fluor.get(); }
+		// uses wavelengths (spectral.h): the scene's paths then carry one each
+		bool isSpectral( void ){ return (bool)fluor; }
+
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
 		metal_params* getMetal( void ){ return &metal; }
@@ -168,6 +176,7 @@ class material{
 		thin_film_params film;
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
+		std::shared_ptr<spectral::Fluorescence> fluor;	// `fluorescence` (NULL = none)
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
 		double normalStrength;
 		double uvScaleU, uvScaleV;
