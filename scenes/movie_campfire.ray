@@ -1,4 +1,4 @@
-# scenes/movie_campfire.ray: a campfire at dusk: flames, glowing smoke, firelight on logs and ground (begin_volume temperature)
+# scenes/movie_campfire.ray: a campfire at dusk: ribbons of flame, smoke, firelight on logs, stones and ground (begin_volume flame_sheet)
 # Written by scenes/make_fire.py (edit that, not this).
 # Render (from the repo):  ./render.sh scenes/movie_campfire.ray out.png
 begin_frame
@@ -15,27 +15,37 @@ begin_frame
 
   max_bounces 6
   clamp_indirect 10
-  exposure 1.5
+  exposure 1.0
+  bloom 0.22
+  bloom_radius 0.035
 
   begin_scene
 
-    background .30 .22 .30
-    background2 .03 .04 .11
+    background .24 .27 .40
+    background2 .030 .062 .165
 
-    # what is left of the daylight: a dim blue sky from above and behind
+    # what is left of the daylight: a blue sky's light from above and behind
     begin_light
       direction -0.3 1 -0.6
-      color .07 .09 .17
+      color .14 .22 .42
     end_light
 
-    # the fire's light: a ball the size of the flames' hot core, blackbody 1700 K, falling off
+    # the fire's light: a ball in the flames' hot core, blackbody 2000 K, falling off
     #  as 1 / d^2 (`color` S at 1 m), and next-event estimated from every surface and the smoke
     begin_light
-      position 0 0.38 0
-      radius 0.16
-      blackbody 1800 {8*(1 + 0.10*sin(2*pi*3*t) + 0.06*sin(2*pi*5*t + 1.3) + 0.04*sin(2*pi*7*t + 0.4))}
+      position 0 0.46 0
+      radius 0.17
+      blackbody 2050 {9*(1 + 0.10*sin(2*pi*3*t) + 0.06*sin(2*pi*5*t + 1.3) + 0.04*sin(2*pi*7*t + 0.4))}
       falloff 1
       shadow_samples 2
+    end_light
+    # the flames in front of the logs: a weaker light low on the camera's side
+    begin_light
+      position 0.04 0.30 0.40
+      radius 0.12
+      blackbody 1950 1.17
+      falloff 1
+      shadow_samples 1
     end_light
 
     # the ground: bare earth
@@ -50,352 +60,4221 @@ begin_frame
                 0 0 1 0
                 0 0 0 1
       begin_material
-        color .24 .18 .13
+        color .34 .25 .17
         ambient .1 .1 .1
         phong 5
         specular 0
+        begin_texture noise
+          scale 7
+          octaves 5
+          color_a .40 .29 .19
+          color_b .20 .15 .11
+        end_texture
       end_material
     end_poly
 
     begin_mesh
       file "../models/fire/log.obj"
-      rotate 32 198.00 0
-      translate 0.1143 -0.01 0.3519
+      scale 0.767
+      rotate 34.12 199.45 0
+      translate 0.0964 -0.0100 0.2731
       begin_material
-        color .16 .10 .06
+        color .22 .15 .10
         ambient .1 .1 .1
         phong 8
-        specular .05
-        begin_texture wood
-          scale 14
-          rings 2
-          turbulence 0.8
-          octaves 4
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
           offset 0 0 0
-          color_a .19 .12 .07
-          color_b .06 .04 .03
+          color_a .07 .045 .03
+          color_b .34 .22 .13
         end_texture
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/ember.obj"
-      rotate 32 198.00 0
-      translate 0.1143 -0.01 0.3519
+      scale 0.767
+      rotate 34.12 199.45 0
+      translate 0.0964 -0.0100 0.2731
       begin_material
-        color .55 .16 .03
+        color .09 .05 .035
         ambient .1 .1 .1
         phong 5
         specular 0
+        emission 0.10 0.018 0.002
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/log.obj"
-      rotate 32 270.00 0
-      translate 0.3700 -0.01 0.0000
+      scale 0.784
+      rotate 32.91 251.69 0
+      translate 0.2911 -0.0100 0.0963
       begin_material
-        color .16 .10 .06
+        color .22 .15 .10
         ambient .1 .1 .1
         phong 8
-        specular .05
-        begin_texture wood
-          scale 14
-          rings 2
-          turbulence 0.8
-          octaves 4
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
           offset 3 0 5
-          color_a .19 .12 .07
-          color_b .06 .04 .03
+          color_a .07 .045 .03
+          color_b .34 .22 .13
         end_texture
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/ember.obj"
-      rotate 32 270.00 0
-      translate 0.3700 -0.01 0.0000
+      scale 0.784
+      rotate 32.91 251.69 0
+      translate 0.2911 -0.0100 0.0963
       begin_material
-        color .55 .16 .03
+        color .09 .05 .035
         ambient .1 .1 .1
         phong 5
         specular 0
+        emission 0.10 0.018 0.002
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/log.obj"
-      rotate 32 342.00 0
-      translate 0.1143 -0.01 -0.3519
+      scale 0.810
+      rotate 37.66 292.73 0
+      translate 0.3171 -0.0100 -0.1329
       begin_material
-        color .16 .10 .06
+        color .22 .15 .10
         ambient .1 .1 .1
         phong 8
-        specular .05
-        begin_texture wood
-          scale 14
-          rings 2
-          turbulence 0.8
-          octaves 4
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
           offset 6 0 10
-          color_a .19 .12 .07
-          color_b .06 .04 .03
+          color_a .07 .045 .03
+          color_b .34 .22 .13
         end_texture
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/ember.obj"
-      rotate 32 342.00 0
-      translate 0.1143 -0.01 -0.3519
+      scale 0.810
+      rotate 37.66 292.73 0
+      translate 0.3171 -0.0100 -0.1329
       begin_material
-        color .55 .16 .03
+        color .09 .05 .035
         ambient .1 .1 .1
         phong 5
         specular 0
+        emission 0.10 0.018 0.002
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/log.obj"
-      rotate 32 414.00 0
-      translate -0.2993 -0.01 -0.2175
+      scale 0.788
+      rotate 34.04 338.29 0
+      translate 0.1292 -0.0100 -0.3245
       begin_material
-        color .16 .10 .06
+        color .22 .15 .10
         ambient .1 .1 .1
         phong 8
-        specular .05
-        begin_texture wood
-          scale 14
-          rings 2
-          turbulence 0.8
-          octaves 4
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
           offset 9 0 15
-          color_a .19 .12 .07
-          color_b .06 .04 .03
+          color_a .07 .045 .03
+          color_b .34 .22 .13
         end_texture
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/ember.obj"
-      rotate 32 414.00 0
-      translate -0.2993 -0.01 -0.2175
+      scale 0.788
+      rotate 34.04 338.29 0
+      translate 0.1292 -0.0100 -0.3245
       begin_material
-        color .55 .16 .03
+        color .09 .05 .035
         ambient .1 .1 .1
         phong 5
         specular 0
+        emission 0.10 0.018 0.002
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/log.obj"
-      rotate 32 486.00 0
-      translate -0.2993 -0.01 0.2175
+      scale 0.729
+      rotate 38.24 398.47 0
+      translate -0.1967 -0.0100 -0.2475
       begin_material
-        color .16 .10 .06
+        color .22 .15 .10
         ambient .1 .1 .1
         phong 8
-        specular .05
-        begin_texture wood
-          scale 14
-          rings 2
-          turbulence 0.8
-          octaves 4
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
           offset 12 0 20
-          color_a .19 .12 .07
-          color_b .06 .04 .03
+          color_a .07 .045 .03
+          color_b .34 .22 .13
         end_texture
       end_material
     end_mesh
     begin_mesh
       file "../models/fire/ember.obj"
-      rotate 32 486.00 0
-      translate -0.2993 -0.01 0.2175
+      scale 0.729
+      rotate 38.24 398.47 0
+      translate -0.1967 -0.0100 -0.2475
       begin_material
-        color .55 .16 .03
+        color .09 .05 .035
         ambient .1 .1 .1
         phong 5
         specular 0
+        emission 0.10 0.018 0.002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/log.obj"
+      scale 0.730
+      rotate 30.87 442.71 0
+      translate -0.3471 -0.0100 -0.0444
+      begin_material
+        color .22 .15 .10
+        ambient .1 .1 .1
+        phong 8
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
+          offset 15 0 25
+          color_a .07 .045 .03
+          color_b .34 .22 .13
+        end_texture
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/ember.obj"
+      scale 0.730
+      rotate 30.87 442.71 0
+      translate -0.3471 -0.0100 -0.0444
+      begin_material
+        color .09 .05 .035
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.10 0.018 0.002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/log.obj"
+      scale 0.682
+      rotate 32.14 499.45 0
+      translate -0.2229 -0.0100 0.2605
+      begin_material
+        color .22 .15 .10
+        ambient .1 .1 .1
+        phong 8
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
+          offset 18 0 30
+          color_a .07 .045 .03
+          color_b .34 .22 .13
+        end_texture
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/ember.obj"
+      scale 0.682
+      rotate 32.14 499.45 0
+      translate -0.2229 -0.0100 0.2605
+      begin_material
+        color .09 .05 .035
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.10 0.018 0.002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/log.obj"
+      scale 0.550
+      rotate 87.00 225.44 0
+      translate 0.3940 0.0450 0.3078
+      begin_material
+        color .22 .15 .10
+        ambient .1 .1 .1
+        phong 8
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
+          offset 21 0 35
+          color_a .07 .045 .03
+          color_b .34 .22 .13
+        end_texture
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/ember.obj"
+      scale 0.550
+      rotate 87.00 225.44 0
+      translate 0.3940 0.0450 0.3078
+      begin_material
+        color .09 .05 .035
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.10 0.018 0.002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/log.obj"
+      scale 0.550
+      rotate 87.00 340.42 0
+      translate 0.1040 0.0450 -0.4891
+      begin_material
+        color .22 .15 .10
+        ambient .1 .1 .1
+        phong 8
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
+          offset 24 0 40
+          color_a .07 .045 .03
+          color_b .34 .22 .13
+        end_texture
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/ember.obj"
+      scale 0.550
+      rotate 87.00 340.42 0
+      translate 0.1040 0.0450 -0.4891
+      begin_material
+        color .09 .05 .035
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.10 0.018 0.002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/log.obj"
+      scale 0.550
+      rotate 87.00 457.58 0
+      translate -0.4668 0.0450 0.1792
+      begin_material
+        color .22 .15 .10
+        ambient .1 .1 .1
+        phong 8
+        specular .06
+        begin_texture turbulence
+          scale 38
+          octaves 5
+          offset 27 0 45
+          color_a .07 .045 .03
+          color_b .34 .22 .13
+        end_texture
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/ember.obj"
+      scale 0.550
+      rotate 87.00 457.58 0
+      translate -0.4668 0.0450 0.1792
+      begin_material
+        color .09 .05 .035
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.10 0.018 0.002
       end_material
     end_mesh
 
-    begin_sphere
-      position 0.6000 0.0210 0.0000
-      radius 0.0700
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0145
+      rotate 0 353.0 0
+      translate -0.2819 0.0058 -0.0291
+      smooth 0
       begin_material
-        color 0.360 0.346 0.324
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.062 0.007 0.0002
       end_material
-    end_sphere
-    begin_sphere
-      position 0.5147 0.0186 0.2478
-      radius 0.0621
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0224
+      rotate 0 86.1 0
+      translate 0.0823 0.0090 -0.2372
+      smooth 0
       begin_material
-        color 0.405 0.389 0.364
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.638 0.086 0.0033
       end_material
-    end_sphere
-    begin_sphere
-      position 0.3639 0.0250 0.4563
-      radius 0.0835
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0207
+      rotate 0 122.4 0
+      translate 0.0240 0.0083 0.2372
+      smooth 0
       begin_material
-        color 0.300 0.288 0.270
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.067 0.008 0.0002
       end_material
-    end_sphere
-    begin_sphere
-      position 0.1379 0.0165 0.6040
-      radius 0.0551
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0281
+      rotate 0 6.8 0
+      translate 0.0832 0.0112 -0.1687
+      smooth 0
       begin_material
-        color 0.395 0.379 0.355
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.137 0.018 0.0006
       end_material
-    end_sphere
-    begin_sphere
-      position -0.1396 0.0245 0.6117
-      radius 0.0818
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0272
+      rotate 0 127.7 0
+      translate -0.1278 0.0109 0.2429
+      smooth 0
       begin_material
-        color 0.373 0.358 0.336
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.079 0.010 0.0003
       end_material
-    end_sphere
-    begin_sphere
-      position -0.3716 0.0195 0.4660
-      radius 0.0649
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0131
+      rotate 0 82.8 0
+      translate 0.1283 0.0052 0.2291
+      smooth 0
       begin_material
-        color 0.307 0.295 0.277
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.183 0.024 0.0008
       end_material
-    end_sphere
-    begin_sphere
-      position -0.5139 0.0201 0.2475
-      radius 0.0669
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0293
+      rotate 0 124.7 0
+      translate 0.1724 0.0117 0.1093
+      smooth 0
       begin_material
-        color 0.417 0.400 0.375
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.217 0.028 0.0010
       end_material
-    end_sphere
-    begin_sphere
-      position -0.5872 0.0241 0.0000
-      radius 0.0804
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0261
+      rotate 0 284.5 0
+      translate 0.1637 0.0104 -0.0249
+      smooth 0
       begin_material
-        color 0.337 0.324 0.303
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.579 0.078 0.0030
       end_material
-    end_sphere
-    begin_sphere
-      position -0.5607 0.0166 -0.2700
-      radius 0.0554
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0189
+      rotate 0 47.9 0
+      translate -0.1769 0.0076 -0.2292
+      smooth 0
       begin_material
-        color 0.334 0.321 0.301
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.123 0.016 0.0005
       end_material
-    end_sphere
-    begin_sphere
-      position -0.3900 0.0253 -0.4891
-      radius 0.0843
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0276
+      rotate 0 35.2 0
+      translate 0.0172 0.0110 -0.1807
+      smooth 0
       begin_material
-        color 0.418 0.401 0.376
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.304 0.040 0.0015
       end_material
-    end_sphere
-    begin_sphere
-      position -0.1318 0.0181 -0.5773
-      radius 0.0603
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0265
+      rotate 0 214.3 0
+      translate 0.1859 0.0106 -0.1172
+      smooth 0
       begin_material
-        color 0.309 0.297 0.278
+        color .035 .025 .02
         ambient .1 .1 .1
-        phong 20
-        specular .08
+        phong 5
+        specular 0
+        emission 0.532 0.071 0.0027
       end_material
-    end_sphere
-    begin_sphere
-      position 0.1268 0.0216 -0.5557
-      radius 0.0721
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0170
+      rotate 0 278.3 0
+      translate 0.1174 0.0068 -0.2132
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.449 0.060 0.0023
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0267
+      rotate 0 38.1 0
+      translate -0.0954 0.0107 0.2025
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.374 0.050 0.0019
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0156
+      rotate 0 64.0 0
+      translate 0.1645 0.0062 0.2437
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.038 0.004 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0143
+      rotate 0 267.7 0
+      translate -0.0900 0.0057 -0.2342
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.056 0.006 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0265
+      rotate 0 31.0 0
+      translate 0.1652 0.0106 0.0356
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.088 0.011 0.0003
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0121
+      rotate 0 66.4 0
+      translate -0.2155 0.0048 -0.0189
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.316 0.042 0.0016
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0181
+      rotate 0 27.7 0
+      translate 0.0534 0.0073 -0.2746
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.092 0.011 0.0003
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0209
+      rotate 0 41.5 0
+      translate -0.0013 0.0084 -0.0568
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.059 0.007 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0130
+      rotate 0 335.6 0
+      translate -0.0964 0.0052 0.1758
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.375 0.050 0.0019
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0219
+      rotate 0 10.4 0
+      translate 0.1191 0.0088 -0.1131
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.077 0.009 0.0003
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0197
+      rotate 0 61.5 0
+      translate -0.0725 0.0079 0.0902
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.803 0.108 0.0042
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0186
+      rotate 0 359.6 0
+      translate 0.2574 0.0074 0.0377
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.366 0.049 0.0018
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0140
+      rotate 0 261.8 0
+      translate -0.2798 0.0056 0.1014
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.234 0.031 0.0011
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0179
+      rotate 0 274.0 0
+      translate -0.0493 0.0072 -0.1488
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.443 0.059 0.0023
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0122
+      rotate 0 175.1 0
+      translate 0.2399 0.0049 0.0643
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.071 0.009 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0258
+      rotate 0 184.1 0
+      translate -0.0731 0.0103 -0.0098
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.574 0.077 0.0030
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0187
+      rotate 0 211.7 0
+      translate 0.0870 0.0075 -0.2821
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.389 0.052 0.0020
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0157
+      rotate 0 141.4 0
+      translate 0.0878 0.0063 -0.2026
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.082 0.010 0.0003
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0176
+      rotate 0 295.0 0
+      translate 0.1242 0.0070 -0.2380
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.042 0.005 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0128
+      rotate 0 127.5 0
+      translate 0.1128 0.0051 -0.1351
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.454 0.061 0.0023
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0168
+      rotate 0 115.5 0
+      translate 0.1237 0.0067 -0.1112
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.144 0.018 0.0006
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0290
+      rotate 0 58.5 0
+      translate -0.1581 0.0116 0.0443
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.273 0.036 0.0013
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0282
+      rotate 0 38.0 0
+      translate 0.1033 0.0113 -0.0624
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.928 0.125 0.0049
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0249
+      rotate 0 243.1 0
+      translate -0.0496 0.0100 0.0840
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.280 0.037 0.0014
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0285
+      rotate 0 127.7 0
+      translate 0.1852 0.0114 0.1236
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.031 0.003 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0154
+      rotate 0 334.7 0
+      translate 0.0189 0.0062 0.0535
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.065 0.008 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0271
+      rotate 0 74.9 0
+      translate -0.1610 0.0109 -0.1560
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.272 0.036 0.0013
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0199
+      rotate 0 348.1 0
+      translate 0.0776 0.0080 0.1245
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.622 0.084 0.0032
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0270
+      rotate 0 175.7 0
+      translate 0.2394 0.0108 0.0488
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.295 0.039 0.0014
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0268
+      rotate 0 206.7 0
+      translate 0.1737 0.0107 -0.2109
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.132 0.017 0.0006
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0252
+      rotate 0 27.0 0
+      translate 0.1581 0.0101 0.0311
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.666 0.090 0.0035
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0293
+      rotate 0 342.5 0
+      translate -0.1337 0.0117 0.0619
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.360 0.048 0.0018
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0213
+      rotate 0 309.1 0
+      translate -0.0365 0.0085 0.2224
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.155 0.020 0.0007
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0149
+      rotate 0 50.3 0
+      translate 0.2698 0.0059 0.1274
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.090 0.011 0.0003
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0296
+      rotate 0 108.1 0
+      translate 0.0001 0.0118 -0.1231
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.689 0.093 0.0036
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0273
+      rotate 0 43.7 0
+      translate 0.1566 0.0109 -0.0466
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.114 0.014 0.0005
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0222
+      rotate 0 57.1 0
+      translate -0.2163 0.0089 0.1865
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.127 0.016 0.0005
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0264
+      rotate 0 302.8 0
+      translate 0.1753 0.0106 -0.1107
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.057 0.007 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0270
+      rotate 0 247.6 0
+      translate -0.0876 0.0108 0.2765
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.035 0.004 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0135
+      rotate 0 293.4 0
+      translate 0.0522 0.0054 0.1923
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.288 0.038 0.0014
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0129
+      rotate 0 127.0 0
+      translate 0.1959 0.0052 0.0769
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.274 0.036 0.0013
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0204
+      rotate 0 38.7 0
+      translate -0.0448 0.0082 0.0387
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.560 0.075 0.0029
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0127
+      rotate 0 19.7 0
+      translate -0.2201 0.0051 -0.1988
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.267 0.035 0.0013
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0284
+      rotate 0 14.0 0
+      translate -0.0993 0.0114 -0.1283
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.316 0.042 0.0016
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0270
+      rotate 0 210.6 0
+      translate 0.2096 0.0108 -0.1772
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.186 0.024 0.0008
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0163
+      rotate 0 199.5 0
+      translate -0.0900 0.0065 -0.0134
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.609 0.082 0.0032
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0149
+      rotate 0 69.9 0
+      translate -0.1787 0.0060 0.1903
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.464 0.062 0.0024
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0235
+      rotate 0 224.7 0
+      translate 0.0641 0.0094 0.0031
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.071 0.009 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0240
+      rotate 0 18.0 0
+      translate -0.0415 0.0096 0.1562
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.469 0.063 0.0024
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0274
+      rotate 0 312.3 0
+      translate -0.1833 0.0109 0.0866
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.047 0.005 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0199
+      rotate 0 261.1 0
+      translate -0.1061 0.0079 0.1303
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.382 0.051 0.0019
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0187
+      rotate 0 310.8 0
+      translate -0.0981 0.0075 -0.2571
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.574 0.077 0.0030
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0278
+      rotate 0 293.5 0
+      translate -0.1908 0.0111 0.0697
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.516 0.069 0.0027
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0217
+      rotate 0 169.0 0
+      translate 0.2431 0.0087 -0.0508
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.031 0.003 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0267
+      rotate 0 216.4 0
+      translate -0.1724 0.0107 -0.2126
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.472 0.063 0.0024
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0274
+      rotate 0 142.9 0
+      translate -0.2217 0.0109 0.1226
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.107 0.014 0.0004
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0157
+      rotate 0 130.3 0
+      translate 0.0499 0.0063 0.0838
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.236 0.031 0.0011
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0181
+      rotate 0 274.5 0
+      translate 0.1000 0.0072 0.1393
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.636 0.086 0.0033
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0173
+      rotate 0 289.5 0
+      translate 0.1669 0.0069 0.0626
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.565 0.076 0.0029
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0225
+      rotate 0 225.3 0
+      translate 0.1433 0.0090 0.1291
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.054 0.006 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0134
+      rotate 0 202.7 0
+      translate 0.1186 0.0054 -0.0188
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.060 0.007 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0230
+      rotate 0 116.4 0
+      translate 0.1997 0.0092 0.0618
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.398 0.053 0.0020
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0218
+      rotate 0 119.1 0
+      translate 0.1766 0.0087 -0.0541
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.211 0.028 0.0010
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0269
+      rotate 0 291.4 0
+      translate 0.0799 0.0107 -0.1541
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.600 0.081 0.0031
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0133
+      rotate 0 303.9 0
+      translate 0.1109 0.0053 0.1772
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.285 0.038 0.0014
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0277
+      rotate 0 92.2 0
+      translate -0.1009 0.0111 0.2657
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.241 0.032 0.0011
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0190
+      rotate 0 251.9 0
+      translate 0.1752 0.0076 -0.0469
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.133 0.017 0.0006
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0174
+      rotate 0 69.0 0
+      translate -0.1119 0.0070 0.2531
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.548 0.074 0.0028
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0194
+      rotate 0 54.8 0
+      translate 0.1328 0.0077 -0.0411
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.620 0.083 0.0032
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0230
+      rotate 0 176.4 0
+      translate -0.0002 0.0092 0.0819
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.396 0.053 0.0020
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0180
+      rotate 0 352.0 0
+      translate 0.1210 0.0072 0.0997
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.066 0.008 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0237
+      rotate 0 192.5 0
+      translate -0.2429 0.0095 -0.1715
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.217 0.028 0.0010
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0171
+      rotate 0 320.8 0
+      translate -0.1044 0.0069 -0.1617
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.741 0.100 0.0039
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0283
+      rotate 0 340.8 0
+      translate 0.1927 0.0113 0.0954
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.030 0.003 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0228
+      rotate 0 31.5 0
+      translate -0.1502 0.0091 -0.0818
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.030 0.003 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0247
+      rotate 0 179.1 0
+      translate 0.2398 0.0099 0.1729
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.074 0.009 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0220
+      rotate 0 231.1 0
+      translate -0.1224 0.0088 -0.1081
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.051 0.006 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0283
+      rotate 0 4.9 0
+      translate -0.0263 0.0113 0.2243
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.373 0.050 0.0019
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0128
+      rotate 0 122.1 0
+      translate 0.1991 0.0051 0.2149
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.072 0.009 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0156
+      rotate 0 158.7 0
+      translate -0.1068 0.0062 -0.1160
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.605 0.081 0.0031
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0206
+      rotate 0 344.9 0
+      translate -0.0185 0.0082 0.2860
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.405 0.054 0.0020
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0226
+      rotate 0 221.0 0
+      translate -0.2101 0.0091 0.1920
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.043 0.005 0.0001
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0138
+      rotate 0 87.2 0
+      translate -0.2722 0.0055 0.0606
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.470 0.063 0.0024
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0229
+      rotate 0 190.2 0
+      translate 0.0697 0.0092 -0.1782
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.342 0.046 0.0017
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0210
+      rotate 0 223.2 0
+      translate -0.0140 0.0084 -0.1889
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.122 0.015 0.0005
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0140
+      rotate 0 33.8 0
+      translate 0.1120 0.0056 -0.1535
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.152 0.020 0.0007
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0236
+      rotate 0 331.2 0
+      translate 0.1995 0.0094 -0.1040
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.545 0.073 0.0028
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0165
+      rotate 0 275.1 0
+      translate -0.1319 0.0066 0.2496
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.268 0.035 0.0013
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0121
+      rotate 0 122.2 0
+      translate -0.0283 0.0048 0.1089
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.064 0.008 0.0002
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0299
+      rotate 0 263.0 0
+      translate 0.1996 0.0120 -0.2213
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.177 0.023 0.0008
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0294
+      rotate 0 116.2 0
+      translate 0.1672 0.0117 -0.1586
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.466 0.062 0.0024
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0231
+      rotate 0 37.0 0
+      translate 0.0604 0.0092 0.2036
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.111 0.014 0.0004
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0247
+      rotate 0 358.4 0
+      translate 0.1526 0.0099 0.0223
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.031 0.003 0.0000
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0252
+      rotate 0 341.6 0
+      translate 0.2717 0.0101 0.0066
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.142 0.018 0.0006
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0176
+      rotate 0 338.3 0
+      translate 0.0996 0.0070 0.1900
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.619 0.083 0.0032
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0255
+      rotate 0 5.2 0
+      translate 0.0825 0.0102 0.0179
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.582 0.078 0.0030
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0252
+      rotate 0 69.0 0
+      translate -0.0204 0.0101 0.0258
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.877 0.118 0.0046
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0129
+      rotate 0 267.5 0
+      translate 0.0309 0.0052 -0.2301
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.567 0.076 0.0029
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0271
+      rotate 0 288.0 0
+      translate 0.2669 0.0109 -0.0630
+      smooth 0
+      begin_material
+        color .035 .025 .02
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        emission 0.052 0.006 0.0001
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.1020
+      rotate 0 95.3 0
+      translate 0.6017 0.0387 -0.0071
+      smooth 0
       begin_material
         color 0.370 0.355 0.333
         ambient .1 .1 .1
         phong 20
-        specular .08
+        specular .06
       end_material
-    end_sphere
-    begin_sphere
-      position 0.3684 0.0228 -0.4619
-      radius 0.0761
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.1106
+      rotate 0 47.8 0
+      translate 0.6025 0.0420 0.2284
+      smooth 0
       begin_material
-        color 0.397 0.382 0.358
+        color 0.359 0.345 0.323
         ambient .1 .1 .1
         phong 20
-        specular .08
+        specular .06
       end_material
-    end_sphere
-    begin_sphere
-      position 0.5629 0.0173 -0.2711
-      radius 0.0576
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0866
+      rotate 0 277.6 0
+      translate 0.4056 0.0329 0.4373
+      smooth 0
       begin_material
-        color 0.300 0.288 0.270
+        color 0.375 0.360 0.338
         ambient .1 .1 .1
         phong 20
-        specular .08
+        specular .06
       end_material
-    end_sphere
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.1008
+      rotate 0 35.1 0
+      translate 0.2257 0.0383 0.5782
+      smooth 0
+      begin_material
+        color 0.423 0.406 0.381
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.1134
+      rotate 0 201.1 0
+      translate -0.0305 0.0431 0.6407
+      smooth 0
+      begin_material
+        color 0.451 0.433 0.406
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.1063
+      rotate 0 168.9 0
+      translate -0.2706 0.0404 0.5371
+      smooth 0
+      begin_material
+        color 0.355 0.340 0.319
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.1027
+      rotate 0 289.1 0
+      translate -0.4652 0.0390 0.3723
+      smooth 0
+      begin_material
+        color 0.437 0.419 0.393
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0803
+      rotate 0 33.2 0
+      translate -0.5858 0.0305 0.0974
+      smooth 0
+      begin_material
+        color 0.331 0.318 0.298
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0794
+      rotate 0 261.9 0
+      translate -0.6063 0.0302 -0.1376
+      smooth 0
+      begin_material
+        color 0.457 0.439 0.411
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0876
+      rotate 0 242.4 0
+      translate -0.4718 0.0333 -0.3810
+      smooth 0
+      begin_material
+        color 0.382 0.367 0.344
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0927
+      rotate 0 86.5 0
+      translate -0.3013 0.0352 -0.5365
+      smooth 0
+      begin_material
+        color 0.398 0.382 0.358
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0889
+      rotate 0 214.5 0
+      translate -0.0815 0.0338 -0.6388
+      smooth 0
+      begin_material
+        color 0.426 0.409 0.384
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.1060
+      rotate 0 80.1 0
+      translate 0.1990 0.0403 -0.5697
+      smooth 0
+      begin_material
+        color 0.356 0.342 0.321
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.1079
+      rotate 0 142.1 0
+      translate 0.4285 0.0410 -0.4371
+      smooth 0
+      begin_material
+        color 0.331 0.318 0.298
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.1139
+      rotate 0 333.8 0
+      translate 0.5707 0.0433 -0.2579
+      smooth 0
+      begin_material
+        color 0.344 0.331 0.310
+        ambient .1 .1 .1
+        phong 20
+        specular .06
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0269
+      rotate 0 230.1 0
+      translate 0.5601 0.0067 -1.1067
+      smooth 0
+      begin_material
+        color 0.309 0.278 0.248
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0171
+      rotate 0 281.7 0
+      translate -1.8051 0.0043 0.4589
+      smooth 0
+      begin_material
+        color 0.326 0.294 0.261
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0246
+      rotate 0 36.2 0
+      translate -0.8479 0.0062 -0.0912
+      smooth 0
+      begin_material
+        color 0.374 0.337 0.300
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0120
+      rotate 0 274.8 0
+      translate -1.4200 0.0030 -0.9694
+      smooth 0
+      begin_material
+        color 0.328 0.295 0.262
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0286
+      rotate 0 34.4 0
+      translate -0.7938 0.0072 0.5607
+      smooth 0
+      begin_material
+        color 0.252 0.227 0.202
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0116
+      rotate 0 176.0 0
+      translate 0.6639 0.0029 0.4743
+      smooth 0
+      begin_material
+        color 0.405 0.364 0.324
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0160
+      rotate 0 172.0 0
+      translate -1.3011 0.0040 -1.8600
+      smooth 0
+      begin_material
+        color 0.337 0.303 0.270
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0195
+      rotate 0 264.8 0
+      translate 0.4335 0.0049 1.5906
+      smooth 0
+      begin_material
+        color 0.346 0.311 0.277
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0099
+      rotate 0 130.2 0
+      translate 0.9580 0.0025 -1.3190
+      smooth 0
+      begin_material
+        color 0.338 0.304 0.271
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0188
+      rotate 0 8.8 0
+      translate 0.5648 0.0047 0.6663
+      smooth 0
+      begin_material
+        color 0.404 0.363 0.323
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0100
+      rotate 0 57.2 0
+      translate -1.3072 0.0025 -1.2826
+      smooth 0
+      begin_material
+        color 0.399 0.359 0.319
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0169
+      rotate 0 130.0 0
+      translate 0.1618 0.0042 -1.0307
+      smooth 0
+      begin_material
+        color 0.377 0.340 0.302
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0170
+      rotate 0 16.7 0
+      translate 1.8513 0.0043 -0.7606
+      smooth 0
+      begin_material
+        color 0.251 0.226 0.201
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0084
+      rotate 0 171.5 0
+      translate -0.3448 0.0021 0.7511
+      smooth 0
+      begin_material
+        color 0.296 0.266 0.236
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0085
+      rotate 0 227.1 0
+      translate 1.9176 0.0021 0.3804
+      smooth 0
+      begin_material
+        color 0.311 0.280 0.249
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0139
+      rotate 0 327.1 0
+      translate -0.8484 0.0035 -1.6619
+      smooth 0
+      begin_material
+        color 0.227 0.204 0.181
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0226
+      rotate 0 9.9 0
+      translate -0.5074 0.0057 -1.1721
+      smooth 0
+      begin_material
+        color 0.272 0.244 0.217
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0256
+      rotate 0 22.8 0
+      translate 0.7103 0.0064 1.6771
+      smooth 0
+      begin_material
+        color 0.401 0.360 0.320
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0254
+      rotate 0 258.7 0
+      translate 0.7173 0.0064 -0.2939
+      smooth 0
+      begin_material
+        color 0.321 0.289 0.257
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0104
+      rotate 0 18.4 0
+      translate 0.2973 0.0026 -1.8275
+      smooth 0
+      begin_material
+        color 0.261 0.235 0.209
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0228
+      rotate 0 281.5 0
+      translate 1.9027 0.0057 -0.0968
+      smooth 0
+      begin_material
+        color 0.232 0.209 0.186
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0127
+      rotate 0 317.3 0
+      translate -0.3707 0.0032 1.3469
+      smooth 0
+      begin_material
+        color 0.394 0.354 0.315
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0271
+      rotate 0 277.4 0
+      translate -0.3147 0.0068 -2.2081
+      smooth 0
+      begin_material
+        color 0.402 0.362 0.322
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0086
+      rotate 0 153.0 0
+      translate 0.3374 0.0022 -1.0134
+      smooth 0
+      begin_material
+        color 0.397 0.357 0.318
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0298
+      rotate 0 24.8 0
+      translate -0.7616 0.0075 0.8080
+      smooth 0
+      begin_material
+        color 0.341 0.307 0.273
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0259
+      rotate 0 347.4 0
+      translate 0.4184 0.0065 -0.9719
+      smooth 0
+      begin_material
+        color 0.271 0.244 0.217
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0273
+      rotate 0 205.7 0
+      translate -1.1458 0.0068 1.8831
+      smooth 0
+      begin_material
+        color 0.373 0.336 0.299
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0102
+      rotate 0 286.7 0
+      translate -1.1459 0.0026 0.1658
+      smooth 0
+      begin_material
+        color 0.327 0.294 0.261
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0133
+      rotate 0 337.8 0
+      translate 0.2001 0.0033 1.0693
+      smooth 0
+      begin_material
+        color 0.356 0.321 0.285
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0200
+      rotate 0 320.8 0
+      translate -0.1187 0.0050 -0.7471
+      smooth 0
+      begin_material
+        color 0.278 0.250 0.222
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0121
+      rotate 0 358.2 0
+      translate 0.1592 0.0030 -0.8502
+      smooth 0
+      begin_material
+        color 0.249 0.224 0.199
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0095
+      rotate 0 146.7 0
+      translate -0.8707 0.0024 1.5751
+      smooth 0
+      begin_material
+        color 0.257 0.232 0.206
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0204
+      rotate 0 298.3 0
+      translate -0.4903 0.0051 -1.6392
+      smooth 0
+      begin_material
+        color 0.273 0.246 0.218
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0247
+      rotate 0 85.3 0
+      translate -1.5718 0.0062 -1.6700
+      smooth 0
+      begin_material
+        color 0.250 0.225 0.200
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0161
+      rotate 0 68.6 0
+      translate -1.3017 0.0040 1.7111
+      smooth 0
+      begin_material
+        color 0.327 0.295 0.262
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0135
+      rotate 0 347.8 0
+      translate -1.0916 0.0034 -1.2211
+      smooth 0
+      begin_material
+        color 0.233 0.210 0.187
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0167
+      rotate 0 140.0 0
+      translate -1.2772 0.0042 -0.1941
+      smooth 0
+      begin_material
+        color 0.405 0.365 0.324
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0228
+      rotate 0 218.2 0
+      translate -0.0083 0.0057 -1.3785
+      smooth 0
+      begin_material
+        color 0.259 0.233 0.207
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0278
+      rotate 0 333.0 0
+      translate 1.4181 0.0069 0.4116
+      smooth 0
+      begin_material
+        color 0.259 0.233 0.207
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0277
+      rotate 0 153.9 0
+      translate -1.1807 0.0069 0.6164
+      smooth 0
+      begin_material
+        color 0.346 0.312 0.277
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0121
+      rotate 0 351.2 0
+      translate 1.0691 0.0030 -0.1264
+      smooth 0
+      begin_material
+        color 0.408 0.367 0.326
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0225
+      rotate 0 5.2 0
+      translate 0.0064 0.0056 0.9217
+      smooth 0
+      begin_material
+        color 0.388 0.349 0.311
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0226
+      rotate 0 67.8 0
+      translate -0.1931 0.0056 -1.1978
+      smooth 0
+      begin_material
+        color 0.294 0.265 0.235
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0202
+      rotate 0 37.8 0
+      translate 0.9906 0.0050 1.5395
+      smooth 0
+      begin_material
+        color 0.409 0.368 0.327
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0195
+      rotate 0 343.0 0
+      translate -1.3820 0.0049 -0.4947
+      smooth 0
+      begin_material
+        color 0.316 0.284 0.253
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0111
+      rotate 0 48.1 0
+      translate -1.9198 0.0028 -0.9470
+      smooth 0
+      begin_material
+        color 0.232 0.209 0.185
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0218
+      rotate 0 255.2 0
+      translate 1.8154 0.0054 0.4902
+      smooth 0
+      begin_material
+        color 0.262 0.236 0.210
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0133
+      rotate 0 345.3 0
+      translate -0.1598 0.0033 -0.7426
+      smooth 0
+      begin_material
+        color 0.286 0.257 0.228
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0144
+      rotate 0 47.5 0
+      translate -1.0503 0.0036 -0.7189
+      smooth 0
+      begin_material
+        color 0.361 0.325 0.289
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0199
+      rotate 0 347.3 0
+      translate -0.5402 0.0050 1.9955
+      smooth 0
+      begin_material
+        color 0.315 0.284 0.252
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0264
+      rotate 0 31.8 0
+      translate 0.9684 0.0066 -0.9847
+      smooth 0
+      begin_material
+        color 0.295 0.266 0.236
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0266
+      rotate 0 237.8 0
+      translate 0.4248 0.0067 1.4838
+      smooth 0
+      begin_material
+        color 0.372 0.335 0.298
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0137
+      rotate 0 304.8 0
+      translate 2.0635 0.0034 0.5578
+      smooth 0
+      begin_material
+        color 0.289 0.260 0.231
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0095
+      rotate 0 319.5 0
+      translate -1.1291 0.0024 -1.3815
+      smooth 0
+      begin_material
+        color 0.351 0.316 0.281
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0195
+      rotate 0 279.9 0
+      translate 1.3949 0.0049 0.3690
+      smooth 0
+      begin_material
+        color 0.277 0.249 0.222
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0276
+      rotate 0 15.1 0
+      translate -0.2414 0.0069 2.1486
+      smooth 0
+      begin_material
+        color 0.387 0.349 0.310
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0140
+      rotate 0 342.9 0
+      translate -1.6050 0.0035 -1.1689
+      smooth 0
+      begin_material
+        color 0.312 0.281 0.250
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0201
+      rotate 0 228.8 0
+      translate -1.5677 0.0050 -0.3897
+      smooth 0
+      begin_material
+        color 0.289 0.260 0.232
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0263
+      rotate 0 172.9 0
+      translate -0.1587 0.0066 0.7836
+      smooth 0
+      begin_material
+        color 0.310 0.279 0.248
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0089
+      rotate 0 222.7 0
+      translate 0.2568 0.0022 0.8252
+      smooth 0
+      begin_material
+        color 0.268 0.242 0.215
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0124
+      rotate 0 189.7 0
+      translate 1.6969 0.0031 1.0498
+      smooth 0
+      begin_material
+        color 0.399 0.360 0.320
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0247
+      rotate 0 332.8 0
+      translate -0.1266 0.0062 -1.4750
+      smooth 0
+      begin_material
+        color 0.319 0.287 0.255
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0283
+      rotate 0 223.5 0
+      translate 1.6076 0.0071 0.0530
+      smooth 0
+      begin_material
+        color 0.273 0.246 0.218
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0260
+      rotate 0 335.1 0
+      translate -1.1921 0.0065 1.2787
+      smooth 0
+      begin_material
+        color 0.388 0.349 0.311
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0222
+      rotate 0 189.6 0
+      translate -1.1685 0.0056 -1.1658
+      smooth 0
+      begin_material
+        color 0.267 0.241 0.214
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0142
+      rotate 0 355.0 0
+      translate -1.8767 0.0036 0.5601
+      smooth 0
+      begin_material
+        color 0.321 0.289 0.257
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0128
+      rotate 0 318.3 0
+      translate 0.7420 0.0032 0.2643
+      smooth 0
+      begin_material
+        color 0.329 0.296 0.263
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0208
+      rotate 0 317.2 0
+      translate 0.5798 0.0052 -0.6856
+      smooth 0
+      begin_material
+        color 0.274 0.246 0.219
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0292
+      rotate 0 21.5 0
+      translate 0.9447 0.0073 1.0117
+      smooth 0
+      begin_material
+        color 0.383 0.345 0.306
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0277
+      rotate 0 13.3 0
+      translate -0.7281 0.0069 -0.7092
+      smooth 0
+      begin_material
+        color 0.389 0.350 0.311
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0259
+      rotate 0 193.6 0
+      translate -1.5647 0.0065 0.9659
+      smooth 0
+      begin_material
+        color 0.254 0.229 0.203
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0152
+      rotate 0 174.9 0
+      translate -1.6376 0.0038 1.3009
+      smooth 0
+      begin_material
+        color 0.336 0.303 0.269
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0141
+      rotate 0 130.3 0
+      translate 0.9993 0.0035 2.0075
+      smooth 0
+      begin_material
+        color 0.358 0.322 0.286
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0085
+      rotate 0 39.1 0
+      translate -1.0131 0.0021 -0.2821
+      smooth 0
+      begin_material
+        color 0.259 0.233 0.207
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0084
+      rotate 0 206.7 0
+      translate 0.6433 0.0021 0.5310
+      smooth 0
+      begin_material
+        color 0.323 0.291 0.258
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0245
+      rotate 0 166.5 0
+      translate -1.0046 0.0061 2.0084
+      smooth 0
+      begin_material
+        color 0.237 0.213 0.189
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0296
+      rotate 0 306.7 0
+      translate 1.3065 0.0074 1.5669
+      smooth 0
+      begin_material
+        color 0.306 0.275 0.245
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0179
+      rotate 0 292.5 0
+      translate 0.9406 0.0045 2.0171
+      smooth 0
+      begin_material
+        color 0.278 0.250 0.222
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0271
+      rotate 0 186.0 0
+      translate 1.0002 0.0068 1.1277
+      smooth 0
+      begin_material
+        color 0.284 0.256 0.227
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0161
+      rotate 0 140.1 0
+      translate -1.4963 0.0040 -0.5883
+      smooth 0
+      begin_material
+        color 0.326 0.294 0.261
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0206
+      rotate 0 229.4 0
+      translate -0.8466 0.0052 1.9441
+      smooth 0
+      begin_material
+        color 0.341 0.307 0.273
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0259
+      rotate 0 182.1 0
+      translate 1.7260 0.0065 -1.3218
+      smooth 0
+      begin_material
+        color 0.371 0.334 0.297
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0157
+      rotate 0 190.6 0
+      translate -0.6413 0.0039 -0.6287
+      smooth 0
+      begin_material
+        color 0.325 0.292 0.260
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0128
+      rotate 0 201.9 0
+      translate -0.0974 0.0032 -0.8773
+      smooth 0
+      begin_material
+        color 0.371 0.334 0.297
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0140
+      rotate 0 69.0 0
+      translate 1.1897 0.0035 1.2059
+      smooth 0
+      begin_material
+        color 0.348 0.314 0.279
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0197
+      rotate 0 152.6 0
+      translate 1.0010 0.0049 -1.9004
+      smooth 0
+      begin_material
+        color 0.408 0.367 0.326
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0083
+      rotate 0 31.9 0
+      translate 1.6863 0.0021 0.2825
+      smooth 0
+      begin_material
+        color 0.383 0.345 0.306
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0216
+      rotate 0 98.2 0
+      translate 0.5684 0.0054 0.8060
+      smooth 0
+      begin_material
+        color 0.393 0.354 0.315
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0297
+      rotate 0 13.3 0
+      translate 1.2906 0.0074 -1.3645
+      smooth 0
+      begin_material
+        color 0.227 0.204 0.182
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0165
+      rotate 0 38.2 0
+      translate -0.0877 0.0041 0.9875
+      smooth 0
+      begin_material
+        color 0.309 0.278 0.247
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0144
+      rotate 0 235.4 0
+      translate -1.1209 0.0036 1.3111
+      smooth 0
+      begin_material
+        color 0.378 0.340 0.303
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0133
+      rotate 0 307.9 0
+      translate -1.9119 0.0033 -0.3273
+      smooth 0
+      begin_material
+        color 0.417 0.376 0.334
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0096
+      rotate 0 41.3 0
+      translate 1.4160 0.0024 -1.4026
+      smooth 0
+      begin_material
+        color 0.273 0.246 0.218
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0091
+      rotate 0 266.4 0
+      translate 0.8564 0.0023 -1.4472
+      smooth 0
+      begin_material
+        color 0.406 0.366 0.325
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0258
+      rotate 0 306.4 0
+      translate 0.9951 0.0064 -0.4670
+      smooth 0
+      begin_material
+        color 0.228 0.205 0.182
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0231
+      rotate 0 195.1 0
+      translate -0.9468 0.0058 2.0110
+      smooth 0
+      begin_material
+        color 0.282 0.253 0.225
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0185
+      rotate 0 0.0 0
+      translate 0.7343 0.0046 0.8513
+      smooth 0
+      begin_material
+        color 0.399 0.359 0.319
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0186
+      rotate 0 265.1 0
+      translate 0.3967 0.0047 -1.4384
+      smooth 0
+      begin_material
+        color 0.247 0.223 0.198
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0268
+      rotate 0 313.4 0
+      translate -0.7286 0.0067 1.6697
+      smooth 0
+      begin_material
+        color 0.410 0.369 0.328
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0184
+      rotate 0 41.8 0
+      translate -0.9014 0.0046 0.3134
+      smooth 0
+      begin_material
+        color 0.236 0.212 0.189
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0236
+      rotate 0 3.0 0
+      translate 0.7427 0.0059 -0.1424
+      smooth 0
+      begin_material
+        color 0.413 0.372 0.330
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0132
+      rotate 0 213.1 0
+      translate -0.3679 0.0033 -1.9730
+      smooth 0
+      begin_material
+        color 0.228 0.205 0.182
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0239
+      rotate 0 289.9 0
+      translate -1.7461 0.0060 -0.7711
+      smooth 0
+      begin_material
+        color 0.237 0.213 0.190
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0184
+      rotate 0 60.7 0
+      translate -0.8819 0.0046 0.7437
+      smooth 0
+      begin_material
+        color 0.301 0.271 0.241
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0124
+      rotate 0 90.6 0
+      translate -0.8264 0.0031 0.9895
+      smooth 0
+      begin_material
+        color 0.372 0.335 0.298
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0241
+      rotate 0 220.8 0
+      translate 0.0576 0.0060 0.9456
+      smooth 0
+      begin_material
+        color 0.368 0.331 0.295
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0149
+      rotate 0 16.1 0
+      translate 0.9106 0.0037 -0.0170
+      smooth 0
+      begin_material
+        color 0.410 0.369 0.328
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0298
+      rotate 0 126.2 0
+      translate -0.4770 0.0074 0.7002
+      smooth 0
+      begin_material
+        color 0.244 0.220 0.195
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0280
+      rotate 0 274.8 0
+      translate -0.4225 0.0070 0.7382
+      smooth 0
+      begin_material
+        color 0.281 0.253 0.225
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0138
+      rotate 0 219.3 0
+      translate -1.6164 0.0035 0.0247
+      smooth 0
+      begin_material
+        color 0.370 0.333 0.296
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0237
+      rotate 0 347.2 0
+      translate 0.1907 0.0059 1.0114
+      smooth 0
+      begin_material
+        color 0.372 0.335 0.298
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0253
+      rotate 0 272.0 0
+      translate -0.6611 0.0063 0.7839
+      smooth 0
+      begin_material
+        color 0.363 0.327 0.291
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0130
+      rotate 0 304.4 0
+      translate -0.5658 0.0033 0.5674
+      smooth 0
+      begin_material
+        color 0.258 0.232 0.206
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0120
+      rotate 0 209.5 0
+      translate -0.8150 0.0030 0.2474
+      smooth 0
+      begin_material
+        color 0.361 0.325 0.289
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0278
+      rotate 0 328.7 0
+      translate 1.5517 0.0070 -0.3495
+      smooth 0
+      begin_material
+        color 0.294 0.264 0.235
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0232
+      rotate 0 333.4 0
+      translate -1.5602 0.0058 -1.4045
+      smooth 0
+      begin_material
+        color 0.336 0.303 0.269
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0238
+      rotate 0 138.9 0
+      translate 0.0077 0.0059 1.1396
+      smooth 0
+      begin_material
+        color 0.349 0.314 0.279
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0269
+      rotate 0 339.7 0
+      translate -1.1796 0.0067 0.5394
+      smooth 0
+      begin_material
+        color 0.337 0.303 0.269
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0223
+      rotate 0 285.8 0
+      translate 1.8770 0.0056 -0.9248
+      smooth 0
+      begin_material
+        color 0.288 0.259 0.231
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0290
+      rotate 0 169.6 0
+      translate -0.0646 0.0072 0.8639
+      smooth 0
+      begin_material
+        color 0.270 0.243 0.216
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0106
+      rotate 0 147.3 0
+      translate 0.5245 0.0026 1.0773
+      smooth 0
+      begin_material
+        color 0.270 0.243 0.216
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0110
+      rotate 0 246.3 0
+      translate -1.6474 0.0028 1.6028
+      smooth 0
+      begin_material
+        color 0.419 0.377 0.336
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0221
+      rotate 0 256.9 0
+      translate -0.5324 0.0055 -0.9154
+      smooth 0
+      begin_material
+        color 0.408 0.368 0.327
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0204
+      rotate 0 302.5 0
+      translate -1.7822 0.0051 -0.7771
+      smooth 0
+      begin_material
+        color 0.335 0.301 0.268
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0091
+      rotate 0 325.7 0
+      translate 0.9634 0.0023 -1.2579
+      smooth 0
+      begin_material
+        color 0.240 0.216 0.192
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0232
+      rotate 0 351.5 0
+      translate 1.7708 0.0058 -0.3948
+      smooth 0
+      begin_material
+        color 0.371 0.334 0.297
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0127
+      rotate 0 193.7 0
+      translate 0.1629 0.0032 0.9603
+      smooth 0
+      begin_material
+        color 0.247 0.223 0.198
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0096
+      rotate 0 266.8 0
+      translate -0.0516 0.0024 -1.6888
+      smooth 0
+      begin_material
+        color 0.281 0.253 0.225
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0153
+      rotate 0 138.7 0
+      translate 0.5907 0.0038 -0.8182
+      smooth 0
+      begin_material
+        color 0.393 0.354 0.315
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0132
+      rotate 0 314.9 0
+      translate 1.8149 0.0033 -0.9288
+      smooth 0
+      begin_material
+        color 0.329 0.296 0.263
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0252
+      rotate 0 65.1 0
+      translate 0.2396 0.0063 1.9305
+      smooth 0
+      begin_material
+        color 0.364 0.327 0.291
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0110
+      rotate 0 115.3 0
+      translate 1.1545 0.0028 -1.2295
+      smooth 0
+      begin_material
+        color 0.244 0.220 0.195
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0162
+      rotate 0 145.6 0
+      translate -1.3728 0.0041 1.1806
+      smooth 0
+      begin_material
+        color 0.358 0.323 0.287
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0132
+      rotate 0 105.3 0
+      translate 0.9698 0.0033 1.7756
+      smooth 0
+      begin_material
+        color 0.299 0.269 0.239
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0289
+      rotate 0 343.1 0
+      translate 0.1531 0.0072 -2.0116
+      smooth 0
+      begin_material
+        color 0.223 0.200 0.178
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0105
+      rotate 0 56.0 0
+      translate -1.3814 0.0026 -1.3393
+      smooth 0
+      begin_material
+        color 0.418 0.376 0.334
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0148
+      rotate 0 208.4 0
+      translate 1.7597 0.0037 -1.3547
+      smooth 0
+      begin_material
+        color 0.241 0.217 0.193
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0273
+      rotate 0 348.2 0
+      translate -0.6381 0.0068 0.4045
+      smooth 0
+      begin_material
+        color 0.397 0.357 0.318
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0221
+      rotate 0 131.7 0
+      translate 0.8131 0.0055 1.1593
+      smooth 0
+      begin_material
+        color 0.365 0.328 0.292
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0115
+      rotate 0 152.0 0
+      translate -1.1438 0.0029 0.7508
+      smooth 0
+      begin_material
+        color 0.379 0.341 0.303
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0298
+      rotate 0 30.2 0
+      translate -1.2679 0.0074 1.4049
+      smooth 0
+      begin_material
+        color 0.268 0.242 0.215
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0264
+      rotate 0 64.7 0
+      translate 1.0403 0.0066 -1.4062
+      smooth 0
+      begin_material
+        color 0.240 0.216 0.192
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0235
+      rotate 0 319.3 0
+      translate 0.7907 0.0059 0.6566
+      smooth 0
+      begin_material
+        color 0.343 0.309 0.274
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0150
+      rotate 0 231.2 0
+      translate 0.9202 0.0037 1.0335
+      smooth 0
+      begin_material
+        color 0.314 0.283 0.251
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0207
+      rotate 0 172.4 0
+      translate -0.7831 0.0052 -0.0929
+      smooth 0
+      begin_material
+        color 0.234 0.211 0.187
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0215
+      rotate 0 35.7 0
+      translate 1.0804 0.0054 0.5564
+      smooth 0
+      begin_material
+        color 0.391 0.352 0.313
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0233
+      rotate 0 346.9 0
+      translate 0.5007 0.0058 -0.6048
+      smooth 0
+      begin_material
+        color 0.337 0.304 0.270
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0285
+      rotate 0 287.1 0
+      translate 0.8721 0.0071 -1.9135
+      smooth 0
+      begin_material
+        color 0.307 0.276 0.246
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0290
+      rotate 0 178.3 0
+      translate 0.7164 0.0073 -2.0599
+      smooth 0
+      begin_material
+        color 0.384 0.346 0.308
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0283
+      rotate 0 102.7 0
+      translate 0.7008 0.0071 -1.4106
+      smooth 0
+      begin_material
+        color 0.270 0.243 0.216
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0275
+      rotate 0 166.6 0
+      translate 0.0245 0.0069 -0.8347
+      smooth 0
+      begin_material
+        color 0.325 0.293 0.260
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0126
+      rotate 0 279.3 0
+      translate -0.6421 0.0032 1.1623
+      smooth 0
+      begin_material
+        color 0.292 0.263 0.234
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0165
+      rotate 0 288.2 0
+      translate -1.3008 0.0041 1.4515
+      smooth 0
+      begin_material
+        color 0.345 0.311 0.276
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0082
+      rotate 0 33.6 0
+      translate 1.5157 0.0020 -0.5085
+      smooth 0
+      begin_material
+        color 0.377 0.340 0.302
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0201
+      rotate 0 81.4 0
+      translate -2.0546 0.0050 1.0165
+      smooth 0
+      begin_material
+        color 0.221 0.199 0.177
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0186
+      rotate 0 142.7 0
+      translate 0.9972 0.0046 1.0328
+      smooth 0
+      begin_material
+        color 0.415 0.374 0.332
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock0.obj"
+      scale 0.0150
+      rotate 0 164.4 0
+      translate -0.3361 0.0038 -0.9576
+      smooth 0
+      begin_material
+        color 0.275 0.247 0.220
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock1.obj"
+      scale 0.0134
+      rotate 0 48.8 0
+      translate 1.2642 0.0033 -1.3796
+      smooth 0
+      begin_material
+        color 0.419 0.377 0.335
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock2.obj"
+      scale 0.0082
+      rotate 0 274.7 0
+      translate -0.6072 0.0021 -1.1039
+      smooth 0
+      begin_material
+        color 0.391 0.352 0.313
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/rock3.obj"
+      scale 0.0269
+      rotate 0 277.3 0
+      translate -1.6299 0.0067 -0.4989
+      smooth 0
+      begin_material
+        color 0.311 0.280 0.249
+        ambient .1 .1 .1
+        phong 10
+        specular .03
+      end_material
+    end_mesh
 
-    # the flames: hot (1900 K) at the logs, cooling to 500 K at the top of the box; the noise
-    #  pushes tongues of flame up (temperature_noise) and its threshold breaks them apart
+    # the flames: thin glowing sheets (flame_sheet: near a level set of the noise), the noise
+    #  drawn out upward (noise_stretch) so they stand as ribbons, folded by the turbulence;
+    #  yellow-white low down, orange, red where they tear off at the top
     begin_volume
-      box -0.34 0.0 -0.34  0.34 1.0 0.34
-      density 10
-      albedo .25 .22 .2
-      g 0.2
-      density_noise 4.5 4 1.1
-      density_threshold 0.12
-      offset 0 {-1.9*t} {0.15*sin(2*pi*t)}
+      box -0.42 0.07 -0.42  0.42 1.42 0.42
+      density 40
+      albedo 0 0 0
+      density_noise 7.4 2 0.85
+      noise_stretch 1 0.33 1
+      flame_sheet 0.58 0.045 0.004
+      density_threshold 0.30
+      offset 0 {-2.1*t} {0.45*t}
       edge_falloff 1
-      taper 0.15
-      temperature 1950 500
-      temperature_noise 0.3
-      emission 14 14 14
+      height_falloff 0.75
+      taper 0.05
+      taper_top 0.60
+      temperature 2400 1000
+      temperature_noise 0.4
+      emission 13 13 13
       light_proxy
     end_volume
 
-    # the smoke: dark (it absorbs more than it scatters), spreading and thinning as it rises,
-    #  lit from inside by the fire's light
+    # the dimmer body of the fire behind the ribbons, low among the logs
     begin_volume
-      box -0.6 0.35 -0.6  0.6 3.2 0.6
-      density 22
-      albedo .8 .77 .74
+      box -0.24 0.05 -0.24  0.24 0.72 0.24
+      density 16
+      albedo 0 0 0
+      density_noise 9 3 0.7
+      noise_stretch 1 0.45 1
+      flame_sheet 0.50 0.07 0.05
+      density_threshold 0.22
+      offset 3.1 {7.7-3.0*t} {1.9-0.4*t}
+      edge_falloff 1
+      taper_top 0.5
+      temperature 2100 1100
+      temperature_noise 0.2
+      emission 6 6 6
+      light_proxy
+    end_volume
+
+    # the smoke: thin, grey, drifting up from above the flames, lit by the fire
+    begin_volume
+      box -0.55 0.95 -0.55  0.65 2.9 0.55
+      density 14
+      albedo .82 .81 .82
       g 0.3
-      density_noise 1.8 5 1.3
-      density_threshold 0.25
-      offset 0 {-0.9*t} 0
-      edge_falloff 0.8
-      height_falloff 1.6
-      taper 0.65
+      density_noise 3 5 1.3
+      noise_stretch 1 0.6 1
+      density_threshold 0.28
+      offset 0 {-0.9*t} {0.15*t}
+      edge_falloff 0.9
+      height_falloff 0.9
+      taper 0.7
     end_volume
 
   end_scene
 
   begin_view
-    coi 0 0.8 0
-    eye 0 1.15 3.1
+    coi 0 0.62 0
+    eye 0 1.2 2.85
     focal 1.1
     vwidth 1
     aspect 1
-    xres 480
+    xres 320
     up 0 1 0
     n 8
   end_view

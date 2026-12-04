@@ -68,6 +68,15 @@ bool Volume::read( std::istream& ins ){
 		}
 		else if( cmd == "density_threshold" ){ ins >> threshold;  threshold = std::max( 0.0, std::min( 0.99, threshold ) ); }
 		else if( cmd == "offset" )			ins >> offset;
+		else if( cmd == "noise_stretch" ){
+			ins >> stretch;
+			for( int k = 0; k < 3; k++ ) stretch[k] = std::max( 0.0, stretch[k] );
+		}
+		else if( cmd == "flame_sheet" ){
+			ins >> sheetT >> sheetW >> sheetFill;
+			sheetW = std::max( 0.0, sheetW );  sheetFill = std::max( 0.0, std::min( 1.0, sheetFill ) );
+		}
+		else if( cmd == "taper_top" ){ ins >> taperTop;  taperTop = std::max( 0.0, std::min( 0.95, taperTop ) ); }
 		else if( cmd == "edge_falloff" ){ ins >> edge;  edge = std::max( 0.0, std::min( 1.0, edge ) ); }
 		else if( cmd == "height_falloff" ){ ins >> heightFalloff;  heightFalloff = std::max( 0.0, heightFalloff ); }
 		else if( cmd == "taper" ){ ins >> taper;  taper = std::max( 0.0, std::min( 0.95, taper ) ); }
@@ -150,7 +159,8 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 		// the fade is as wide on every side: edge x the smallest half-size (a tall
 		//  plume's base would otherwise fade over a third of its height)
 		const double fade = edge * 0.5 * std::min( hi[0] - lo[0], std::min( hi[1] - lo[1], hi[2] - lo[2] ) );
-		const double narrow = 1.0 - taper * ( 1.0 - h );		// the plume: narrower at the bottom
+		// the plume: narrower at the bottom (taper), at the top (taper_top)
+		const double narrow = ( 1.0 - taper * ( 1.0 - h ) ) * ( 1.0 - taperTop * h );
 		for( int k = 0; k < 3; k++ ){
 			const double c = 0.5 * ( lo[k] + hi[k] );
 			double half = 0.5 * ( hi[k] - lo[k] );
@@ -166,7 +176,9 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 	if( !noise )
 		return density * e;
 	// Perlin fBm about 0.5, its domain bent by a coarser fBm (turbulence)
-	gmVector3 q = p * noiseScale + offset;
+	gmVector3 q = p * noiseScale;
+	for( int k = 0; k < 3; k++ ) q[k] *= stretch[k];
+	q += offset;
 	if( turbulence > 0.0 ){
 		const gmVector3 w( perlinFbm( q + gmVector3( 17.3, 0, 0 ), 2 ),
 		                   perlinFbm( q + gmVector3( 0, 31.7, 0 ), 2 ),
@@ -175,6 +187,15 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 	}
 	double n = 0.5 + 0.75 * perlinFbm( q, octaves );		// mostly 0..1
 	nRaw = n = std::max( 0.0, std::min( 1.0, n ) );
+	if( sheetW > 0.0 ){
+		// flame sheets (volume.h): the gas near the level set n = sheetT, torn by m
+		const double m = std::max( 0.0, std::min( 1.0,
+			0.5 + 0.75 * perlinFbm( q * 0.5 + gmVector3( 41.7, 5.3, 23.9 ), 2 ) ) );
+		nRaw = m;
+		const double gate = smooth01( ( e + 0.8 * ( 2.0 * m - 1.0 ) - threshold ) / 0.25 ) * smooth01( 4.0 * e );
+		const double d = ( n - sheetT ) / sheetW;
+		return density * std::min( 1.0, gate * ( exp( -d * d ) + sheetFill ) );
+	}
 	n *= e;
 	// the threshold eats the thin parts first: the edges break up into wisps
 	if( threshold > 0.0 )
