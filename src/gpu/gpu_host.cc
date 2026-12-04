@@ -225,7 +225,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
-	if( m->hasThinFilm() )									note( "thin film / thin-walled sheets", "B" );
+	// a `thin_walled` pane needs no film to be a sheet on the CPU (path.cc: straight
+	//  through, shellReflectance, shadows pass); here it is still solid glass
+	if( m->hasThinFilm() || m->isThinWalled() )				note( "thin film / thin-walled sheets", "B" );
 	if( m->isSpectral() )									note( "spectral materials (fluorescence, reflectance, absorption)", "C" );
 	if( m->hasSubsurface() )								note( "subsurface scattering", "D" );
 
@@ -502,8 +504,12 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 	E.tc = make_float3( (float)tc[0], (float)tc[1], (float)tc[2] );
 	E.tr = (float)tr;  E.sceneR = (float)sceneR;
 	E.perSource = (unsigned long long)perSource;
-	// room for every photon stored once, and half as many again (mirror chains store more)
-	const size_t cap = (size_t)std::min( (long)( 1u << 30 ), perSource * numSources + perSource * numSources / 2 + 1024 );
+	// The store starts at a quarter of the photons (most never reach a diffuse surface
+	//  through a caster) and doubles whenever a batch overflows it; that batch is then
+	//  traced again (its photons are seeded by index: the same photons). Nothing is
+	//  dropped, so no light loses its caustic; only past MAX_STORED would one.
+	const size_t MAX_STORED = 1u << 30;
+	size_t cap = (size_t)std::min( (long)MAX_STORED, perSource * numSources / 4 + 65536 );
 	DevBuf dOut, dCount;
 	if( !dOut.alloc( cap * sizeof( GpuPhoton ) ) || !dCount.alloc( sizeof( unsigned ) ) ){
 		cerr << "gpu: out of device memory (photons)" << endl;
@@ -511,6 +517,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 	}
 	CUDA_CHECK( cudaMemset( dCount.p, 0, sizeof( unsigned ) ) );
 	E.out = dOut.as<GpuPhoton>();  E.count = dCount.as<unsigned>();  E.capacity = (unsigned)cap;
+	unsigned before = 0;		// photons stored before this batch
 	sbt.raygenRecord = dRgPhotons.dptr();
 	unsigned batch = 1u << 16;
 	for( int src = 0; src < numSources; src++ ){
@@ -523,6 +530,26 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, n, 1, 1 ) );
 			CUDA_CHECK( cudaDeviceSynchronize() );
 			const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - l0 ).count();
+			unsigned now = 0;
+			CUDA_CHECK( cudaMemcpy( &now, dCount.p, sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
+			if( now > cap && cap < MAX_STORED ){
+				// full: a store twice the size (at least this batch's need again), the
+				//  photons so far copied over, and the batch traced again
+				const size_t grown = std::min( MAX_STORED, std::max( 2 * cap, (size_t)now + ( (size_t)now - before ) ) );
+				DevBuf bigger;
+				if( !bigger.alloc( grown * sizeof( GpuPhoton ) ) ){
+					cerr << "gpu: out of device memory (photons: " << grown << ")" << endl;
+					return false;
+				}
+				CUDA_CHECK( cudaMemcpy( bigger.p, dOut.p, (size_t)before * sizeof( GpuPhoton ), cudaMemcpyDeviceToDevice ) );
+				std::swap( dOut.p, bigger.p );  std::swap( dOut.bytes, bigger.bytes );
+				cerr << "caustics: photon store full at " << cap << "; grown to " << grown << endl;
+				cap = grown;
+				E.out = dOut.as<GpuPhoton>();  E.capacity = (unsigned)cap;
+				CUDA_CHECK( cudaMemcpy( dCount.p, &before, sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+				continue;
+			}
+			before = std::min( now, (unsigned)cap );
 			first += n;
 			if( ms < 250.0 * BAND_SECONDS && n == batch && batch < ( 1u << 24 ) ) batch *= 2;
 			else if( ms > 1000.0 * BAND_SECONDS && batch > 1024 ) batch /= 2;
