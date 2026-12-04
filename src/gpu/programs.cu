@@ -47,18 +47,6 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 	return h;
 }
 
-// The closest hit, never on the sphere the ray leaves from (skip; HIT_MISS: none).
-//  On the CPU a ray from a sphere's surface never finds that sphere again:
-//  sphere::intersect calls the origin outside (gmFuzGEQ, 1e-10) and its near root,
-//  t ~ 0, is below t0, so a ray refracted into a glass sphere leaves through its back
-//  unrefracted. Kept, so the images match (task mrt-61)
-static __forceinline__ __device__ Hit traceFrom( float3 o, float3 d, unsigned skip ){
-	Hit h = traceClosest( o, d, 0.0f, INF );
-	if( skip != HIT_MISS && h.kind == HIT_SPHERE && h.prim == skip )
-		h = traceClosest( o, d, h.t * 1.00001f + 1e-7f, INF );
-	return h;
-}
-
 // true if nothing blocks o + t d for t in (0, tmax)
 static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax ){
 	unsigned occluded = 1;
@@ -164,10 +152,9 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	bool causticLooked = false, causticCovered = false;
 	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB
 	float lambda = 0.0f;
-	unsigned skipSphere = HIT_MISS;		// the sphere the ray leaves from (traceFrom)
 
 	for( int depth = 0; ; depth++ ){
-		const Hit h = traceFrom( o, d, skipSphere );
+		const Hit h = traceClosest( o, d, 0.0f, INF );
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
 
@@ -285,7 +272,6 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			pPrev = p;
 			d = normalize( wi );
 			o = leave( p, gn, d );
-			skipSphere = h.kind == HIT_SPHERE ? h.prim : HIT_MISS;
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 				const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
@@ -438,7 +424,6 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		pPrev = p;
 		o = leave( p, gn, b.wi );
 		d = b.wi;
-		skipSphere = h.kind == HIT_SPHERE ? h.prim : HIT_MISS;
 		// Russian roulette after bounce 3
 		if( depth >= 3 ){
 			const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
@@ -504,11 +489,9 @@ static __forceinline__ __device__ float3 sampleCone( float3 axis, float cosMax, 
 static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold, Rng& rng ){
 	int specularCount = 0;
 	float pathLen = 0.0f, lambda = 0.0f;
-	unsigned skipSphere = HIT_MISS;
 	d = normalize( d );
 	for( int depth = 0; depth < 24; depth++ ){
-		const Hit h = traceFrom( o, d, skipSphere );
-		skipSphere = h.kind == HIT_SPHERE ? h.prim : HIT_MISS;
+		const Hit h = traceClosest( o, d, 0.0f, INF );
 		if( h.kind == HIT_MISS ) return;
 		pathLen += h.t;
 		const Shade sh = decodeHit( h, o, d );
