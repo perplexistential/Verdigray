@@ -1,0 +1,75 @@
+# scenes/relief_bark.ray: surface relief (3): bark on a mesh (colour, normal map, displacement)
+# Written by scenes/make_surface_relief.py (edit that, not this). Needs make fetch-hdri and make fetch-textures.
+# Render (from the repo):  ./render.sh scenes/relief_bark.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  exposure 0
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 0.08
+  environment_visible off
+  denoise on
+
+  begin_scene
+    background .05 .05 .055
+    background2 .05 .05 .055
+
+    # the raking light: low, from the left, nearly along the surface
+    begin_light
+      direction -1 0.25 0.35
+      color 5 4.8 4.4
+    end_light
+
+    # floor
+    begin_poly
+      vertex -30 0 -30
+      vertex  30 0 -30
+      vertex  30 0  30
+      vertex -30 0  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .35 .35 .35
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # a log, bark texture: colour, normal map and displacement
+    begin_mesh
+      file "../models/relief/log.obj"
+      displace ../models/textures/bark_brown_02_disp_1k.png 0.05
+      subdivide 3
+      begin_material
+        color .3 .2 .15
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        uv_scale 2 1.6
+        texture_map ../models/textures/bark_brown_02_diff_1k.png
+        normal_map ../models/textures/bark_brown_02_nor_gl_1k.png strength 1
+      end_material
+    end_mesh
+
+  end_scene
+
+  begin_view
+    coi 0 1.1 0
+    eye 0 1.1 4.0
+    vwidth 1
+    aspect 1
+    xres 560
+    focal 1.6
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

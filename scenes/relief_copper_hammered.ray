@@ -1,0 +1,75 @@
+# scenes/relief_copper_hammered.ray: surface relief (2b): hammered copper (procedural noise bump)
+# Written by scenes/make_surface_relief.py (edit that, not this). Needs make fetch-hdri and make fetch-textures.
+# Render (from the repo):  ./render.sh scenes/relief_copper_hammered.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  exposure 0
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+  denoise on
+
+  begin_scene
+    background .05 .05 .055
+    background2 .05 .05 .055
+
+    # the raking light: low, from the left, nearly along the surface
+    begin_light
+      direction -1 0.35 0.3
+      color 2.4 2.3 2.1
+    end_light
+
+    # floor
+    begin_poly
+      vertex -30 0 -30
+      vertex  30 0 -30
+      vertex  30 0  30
+      vertex -30 0  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .35 .35 .35
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # copper (metals.ray's), on a little plinth
+    begin_sphere
+      position 0 0.75 0
+      radius 0.75
+      begin_material
+        metal copper
+        roughness 0.12
+        # hammered: blobby noise, only its slope used (bump); the colour is the metal's
+        begin_texture noise
+          scale 9
+          octaves 2
+          bump 0.35
+        end_texture
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 0.75 0
+    eye 0 1.3 4.2
+    vwidth 1
+    aspect 1
+    xres 560
+    focal 2.0
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

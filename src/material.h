@@ -18,6 +18,8 @@
 #include "principled.h"
 #include "procedural_texture.h"
 #include "spectrum.h"
+#include "image_texture.h"
+#include <memory>
 
 class material{
 	public:
@@ -99,6 +101,20 @@ class material{
 		bool isMetal( void ){ return metal.on; }
 		metal_params* getMetal( void ){ return &metal; }
 
+		// UV-mapped images (meshes with OBJ `vt`; image_texture.h):
+		//  texture_map FILE                 colour (replaces `color`)
+		//  normal_map FILE [strength S]     tangent-space normals, OpenGL
+		//                                   convention (green = +v); S scales
+		//                                   the tilt (default 1)
+		//  uv_scale SU [SV]                 the images repeat SU x SV times
+		//                                   over the UV square (default 1 1)
+		image_texture* getColorMap( void ){ return colorMap.get(); }
+		image_texture* getNormalMap( void ){ return normalMap.get(); }
+		double getNormalStrength( void ){ return normalStrength; }
+		double getUScale( void ){ return uvScaleU; }
+		double getVScale( void ){ return uvScaleV; }
+		bool usesUVs( void ){ return colorMap || normalMap; }
+
 		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
 		bool isLayered( void ){ return layers.on(); }
 		layer_params* getLayers( void ){ return &layers; }
@@ -139,6 +155,9 @@ class material{
 		layer_params layers;
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
+		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
+		double normalStrength;
+		double uvScaleU, uvScaleV;
 		
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object
