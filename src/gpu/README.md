@@ -71,7 +71,12 @@ the lights, emitters and sky are sampled with the phase function (fogInScatter) 
 bounce is drawn from Henyey-Greenstein; every shadow ray, from surfaces too, is dimmed by
 the fog and ratio-tracked through the volumes. The trackers draw from the sample's own
 random stream (the CPU's randDouble), so GPU and CPU volumes agree in expectation, not
-bit for bit.
+bit for bit. Scene fixes made for the sheet (each probed: as written CPU and GPU differ
+there; fixed, they agree): the didymium blocks and the water tank sat on the floor's plane
+(z-fighting, decided differently by Embree and OptiX; now 1 mm above it, as
+dispersion_prism), and the candle's top side ring was inside out and lay on the rim (a dark
+line round the rim on the GPU; make_fire.py now spaces the rings up to the rim). A closed
+glass mesh resting exactly on another surface is worth avoiding in new scenes.
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
