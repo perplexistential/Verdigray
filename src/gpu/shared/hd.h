@@ -22,8 +22,12 @@
 
 #if defined( __CUDACC__ )
 #  define MRT_HD __host__ __device__ __forceinline__
+// a big function called from many places (a thin film's reflectance): one copy, called,
+//  so the megakernel's compile time and register count don't grow with every call site
+#  define MRT_HD_CALL __host__ __device__ __noinline__
 #else
 #  define MRT_HD inline
+#  define MRT_HD_CALL inline
 #endif
 
 namespace mrt {
