@@ -65,6 +65,11 @@ struct GpuMaterial {
 	// the surface's object frame (surface_t::objectPoint at t = 0, an affine map):
 	//  object point = objO + objX p.x + objY p.y + objZ p.z
 	float3 objO, objX, objY, objZ;
+	// subsurface scattering (Scene::calcSubsurface): the share of the diffuse it takes,
+	//  the profile width per channel, probe samples per shading point
+	float  sss;
+	float3 sssRadius;
+	int    sssSamples;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
