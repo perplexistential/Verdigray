@@ -72,6 +72,13 @@ class hairSurface : public surface_t{
 		const double* boundsLo( void ) const { return lo; }
 		const double* boundsHi( void ) const { return hi; }
 
+		// the curves as built, read-only (mray --gpu copies them; gpu/gpu_host.cc):
+		//  control points x y z radius (B-spline, phantom ends included), and per
+		//  segment its first control point and its strand. NULL without Embree.
+		const std::vector<float>* curvePoints( void ) const;
+		const std::vector<unsigned>* curveSegments( void ) const;
+		const std::vector<int>* curveSegmentStrands( void ) const;
+
 	private:
 		struct Impl;
 		Impl* impl = NULL;

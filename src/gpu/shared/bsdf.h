@@ -19,6 +19,7 @@
 #include "hd.h"
 #include "sampling.h"
 #include "types.h"
+#include "hair.h"
 
 namespace mrt {
 
@@ -222,8 +223,28 @@ struct Bsdf {
 	float3 kd, R, f0;
 	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
 	principled::Layered lay;
+	hair::Bsdf hb;			// MAT_HAIR
+	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
 
 	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
+	MRT_HD float3 toHair( float3 v ) const { return f3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); }
+
+	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
+	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_ ){
+		kind = MAT_HAIR;  wo = wo_;  ns = n;
+		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
+		hX = length( T ) > 0.0f ? T : cross( n, wo );
+		hX = normalize( hX );
+		hZ = wo - hX * dot( wo, hX );
+		if( length( hZ ) < 1e-6f ){ float3 a, b;  frameAround( hX, a, b );  hZ = a; }
+		hZ = normalize( hZ );
+		hY = cross( hZ, hX );
+		const float3 nPerp = n - hX * dot( n, hX );
+		const float lp = length( nPerp );
+		const float h = lp > 0.0f ? dot( nPerp, hY ) / lp : 0.0f;
+		hb.init( h, m.hairSigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
+		hwo = toHair( wo );
+	}
 
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
 	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_ ){
@@ -250,6 +271,7 @@ struct Bsdf {
 	// BSDF x cos toward wi; diffuseShare: 1 - the subsurface share (always 1 on the GPU so far)
 	MRT_HD float3 evalF( float3 wi, float diffuseShare = 1.0f ) const {
 		switch( kind ){
+		case MAT_HAIR:    return hb.evalCos( hwo, toHair( wi ) );
 		case MAT_LAYERED: return lay.evalCos( toLocal( wi ) );
 		case MAT_METAL:   return ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
 		default:{
@@ -260,6 +282,7 @@ struct Bsdf {
 	}
 	MRT_HD float pdf( float3 wi ) const {
 		switch( kind ){
+		case MAT_HAIR:    return hb.pdf( hwo, toHair( wi ) );
 		case MAT_LAYERED: return lay.pdf( toLocal( wi ) );
 		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
 		default:{
@@ -283,6 +306,17 @@ struct Bsdf {
 		BounceSample b;
 		b.ok = false;  b.specular = false;  b.countsBounce = true;  b.pdf = 0.0f;
 		b.weight = f3( 0 );  b.wi = f3( 0 );
+		if( kind == MAT_HAIR ){
+			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
+			float3 wiL;
+			if( !hb.sample( hwo, c, u, v, wiL ) ) return b;
+			const float pdf = hb.pdf( hwo, wiL );
+			if( !( pdf > 0.0f ) ) return b;
+			b.weight = hb.evalCos( hwo, wiL ) / pdf;
+			b.wi = hX * wiL.x + hY * wiL.y + hZ * wiL.z;
+			b.pdf = pdf;  b.ok = true;
+			return b;
+		}
 		if( kind == MAT_LAYERED ){
 			float3 wiL;
 			if( !lay.valid() || !lay.sample( u, v, c, wiL ) ) return b;

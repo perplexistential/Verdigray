@@ -62,6 +62,10 @@ static void hairFilter( const RTCFilterFunctionNArguments* args ){
 }
 #endif
 
+const vector<float>* hairSurface::curvePoints( void ) const { return impl ? &impl->cp : NULL; }
+const vector<unsigned>* hairSurface::curveSegments( void ) const { return impl ? &impl->segFirst : NULL; }
+const vector<int>* hairSurface::curveSegmentStrands( void ) const { return impl ? &impl->segStrand : NULL; }
+
 hairSurface::hairSurface(){
 	changesWithTime = false;
 	timeTransform = gmMatrix4::identity();
