@@ -65,6 +65,8 @@ void Light::read( std::istream& ins ){
 	std::string cmd;        // Buffer to hold each command
 	bool   seen_end_tag  = false; // Stop reading at end of view block
 	int    samples = 0;            // shadow_samples; 0 = default
+	double spotAngle = 0.0, spotFalloff = 0.0;	// degrees; 0 = not a spot
+	bool   haveSpotDir = false;
 	
 	// Loop and read until we reach the end of the view construct
 	while( !ins.eof() && !seen_end_tag ){
@@ -106,6 +108,17 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "shadow_samples" ){
 			ins >> samples;
 		}
+		// a spotlight: the cone's axis, half-angle and soft edge (degrees)
+		else if( cmd == "spot_direction" ){
+			ins >> spotDir;
+			haveSpotDir = true;
+		}
+		else if( cmd == "spot_angle" ){
+			ins >> spotAngle;
+		}
+		else if( cmd == "spot_falloff" ){
+			ins >> spotFalloff;
+		}
 		else
 			warnLight( "unknown token '" + cmd + "' ignored" );
 
@@ -133,6 +146,21 @@ void Light::read( std::istream& ins ){
 		rectU = cross( ref, normal );
 		rectU.normalize();
 		rectV = cross( normal, rectU );
+	}
+	if( spotAngle > 0.0 ){
+		if( identity != POS_LIGHT )
+			warnLight( "spot_angle needs a position light; ignored" );
+		else{
+			// a rectangle's cone is about its normal unless spot_direction says otherwise
+			if( !haveSpotDir && shape == RECT ) spotDir = normal;
+			if( spotDir.length() <= gmEPSILON ) spotDir = gmVector3( 0, -1, 0 );
+			spotDir.normalize();
+			const double outer = std::min( 179.0, spotAngle ) * M_PI / 180.0;
+			const double inner = std::max( 0.0, std::min( 179.0, spotAngle ) - std::max( 0.0, spotFalloff ) ) * M_PI / 180.0;
+			spotCosOuter = cos( outer );
+			spotCosInner = std::max( cos( inner ), spotCosOuter + 1e-9 );
+			isSpot = true;
+		}
 	}
 	if( shape == POINT )
 		grid = 1;		// one ray hits a point light: extra samples would only cost
@@ -376,6 +404,11 @@ void Scene::read( istream& ins ){
 			else
 				delete surface;
 			surface = NULL;
+		}
+		else if( cmd == "begin_volume" ){
+			Volume vol;
+			if( vol.read( ins ) )
+				volumes.push_back( vol );
 		}
 		else if( cmd == "begin_light" ){
 			light = new Light();
