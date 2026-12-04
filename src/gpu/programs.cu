@@ -25,6 +25,8 @@
 #include "shared/glass.h"
 #include "shared/texture.h"
 #include "shared/photon.h"
+#include "shared/spectral_gpu.h"
+#include "shared/volume_gpu.h"
 
 using namespace mrt;
 
@@ -139,6 +141,89 @@ static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
 	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0;
 }
 
+//////////// group C: the fog and volumes (path.cc) ////////////
+
+// Scene::fogInScatter: at a point p in a medium, the ray having come along d, the
+//  light of the lights, emitters and environment scattered toward -d (phase x Le x Tr),
+//  before the albedo and the throughput. MIS with the phase-sampled bounce
+static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, float lambda, PixelSampler& ps ){
+	float3 direct = f3( 0 );
+	for( int li = 0; li < params.numLights; li++ ){
+		const GpuLight& Lt = params.lights[li];
+		float3 C = lightAt( params.spectral, Lt, li, lambda, lambda );
+		if( Lt.spot ){
+			const float sp = lightSpot( Lt, p );
+			if( sp <= 0.0f ) continue;
+			C = C * sp;
+		}
+		if( !lightIsArea( Lt ) ){
+			// point and directional lights: no falloff (irradiance pi C), as on surfaces
+			float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
+			float dist = length( wi );
+			if( dist <= 1e-10f ) continue;
+			wi = wi / dist;
+			if( Lt.directional ) dist = INF;
+			if( !visible( p, wi, Lt.directional ? INF : dist * ( 1.0f - 1e-4f ) ) ) continue;
+			direct += C * ( PI * phaseHG( dot( d, wi ), g ) * mediaTr( params.media, p, wi, dist, ps.rng ) );
+			continue;
+		}
+		// area light: one point, MIS with the phase function
+		if( !lightEmitsToward( Lt, p ) ) continue;
+		float u, v;
+		ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
+		float3 wi = lightPointAt( Lt, p, u, v ) - p;
+		const float dist = length( wi );
+		if( dist <= 1e-10f ) continue;
+		wi = wi / dist;
+		const float pl = lightPdfToward( Lt, p, wi, dist );
+		if( pl <= 0.0f ) continue;
+		if( !visible( p, wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
+		const float f = phaseHG( dot( d, wi ), g );
+		const float w = pl / ( pl + f );
+		direct += Le * ( f * mediaTr( params.media, p, wi, dist, ps.rng ) * w / pl );
+	}
+	// one point on the emissive surfaces
+	if( params.numEmitters > 0 ){
+		float u0, u1, u2, unused;
+		ps.sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+		ps.sample2D( depth, PSLOT_EMIT_B, u0, unused );
+		float3 y, ny;
+		float pA;
+		const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA );
+		float3 wi = y - p;
+		const float dist = length( wi );
+		if( dist > 1e-10f ){
+			wi = wi / dist;
+			const float cosY = -dot( ny, wi );		// one-sided: p must be in front
+			if( cosY > 1e-6f && visible( p, wi, dist * ( 1.0f - 1e-4f ) ) ){
+				const float pe = pA * dist * dist / cosY;
+				const float f = phaseHG( dot( d, wi ), g );
+				const float w = pe / ( pe + f );
+				direct += E * ( f * mediaTr( params.media, p, wi, dist, ps.rng ) * w / pe );
+			}
+		}
+	}
+	// one direction on the environment, MIS with the phase function
+	if( params.env.w > 0 ){
+		float u, v, pe;
+		ps.sample2D( depth, PSLOT_ENV, u, v );
+		float3 wi;
+		const float3 Le = envSample( params.env, u, v, wi, pe );
+		if( pe > 0.0f && visible( p, wi, INF ) ){
+			const float f = phaseHG( dot( d, wi ), g );
+			const float w = pe / ( pe + f );
+			direct += Le * ( f * mediaTr( params.media, p, wi, INF, ps.rng ) * w / pe );
+		}
+	}
+	return direct;
+}
+
+// the light a shadow ray from p toward wi keeps through the media (1 with none)
+static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float dist, PixelSampler& ps ){
+	return params.media.on ? mediaTr( params.media, p, wi, dist, ps.rng ) : 1.0f;
+}
+
 // Scene::tracePath, the GPU's part of it (see the top)
 static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& aov ){
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
@@ -150,8 +235,18 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
-	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB
+	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB.
+	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
+	//  as w(lambda) / pdf x k x W(lambda)
 	float lambda = 0.0f;
+	const GpuSpectral& S = params.spectral;
+	if( S.on ){
+		float ul, unused;
+		ps.sample2D( 0, PSLOT_LAMBDA, ul, unused );
+		lambda = cameraWavelength( S, params.lambdaW, params.lambdaCdf, ul, beta );
+	}
+	const GpuMedia& M = params.media;
+	bool prevFog = false;		// the last vertex was a scattering in a medium
 
 	for( int depth = 0; ; depth++ ){
 		const Hit h = traceClosest( o, d, 0.0f, INF );
@@ -159,28 +254,84 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		const float tHit = miss ? INF : h.t;
 
 		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		int hl = -1;
+		float tl = tHit;
 		if( depth > 0 ){
-			int hl = -1;
-			float tl = tHit;
 			for( int i = 0; i < params.numLights; i++ ){
 				float t;
 				const GpuLight& Lt = params.lights[i];
 				if( lightHitBy( Lt, pPrev, d, t ) && t < tl && lightEmitsToward( Lt, pPrev ) ){ tl = t;  hl = i; }
 			}
-			if( hl >= 0 ){
-				if( causticCovered && specular )
-					break;		// in the caustic map already
-				const GpuLight& Lt = params.lights[hl];
-				float3 Le = Lt.color * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
-				float w = 1.0f;
-				if( !specular ){
-					const int nL = depth == 1 ? Lt.grid * Lt.grid : 1;
-					const float pl = lightPdfToward( Lt, pPrev, d, tl );
-					w = pdfPrev / ( nL * pl + pdfPrev );
-				}
-				addRadiance( L, mul( beta, Le ) * w, depth );
-				break;
+		}
+
+		////////// the fog and volumes: does the ray scatter before what it reaches? //////////
+		if( M.on ){
+			float tc = INF;
+			int med = -2;		// -1: the fog; 0..: that volume
+			if( M.fog ){
+				float f0, f1, uf, unused;
+				ps.sample2D( depth, PSLOT_FOG, uf, unused );
+				const float tf = -logf( 1.0f - fminf_( uf, 0.99999994f ) ) / M.fogDensity;
+				if( boxSpan( M.fogLo, M.fogHi, o, d, tl, f0, f1 ) && f0 + tf < f1 ){ tc = f0 + tf;  med = -1; }
 			}
+			// each volume: delta tracking for its first real collision; the nearest of
+			//  them is the first collision in their sum
+			for( int vi = 0; vi < M.numVolumes; vi++ ){
+				float t;
+				if( volCollide( M.volumes[vi], o, d, fminf_( tl, tc ), ps.rng, t ) ){ tc = t;  med = vi; }
+			}
+			if( med > -2 ){
+				const float3 pm = o + d * tc;
+				const float g = med < 0 ? M.fogG : M.volumes[med].g;
+				const float3 albRGB = toLinear( med < 0 ? M.fogColor : M.volumes[med].albedo );
+				const float3 alb = ( S.on && lambda > 0.0f ) ? f3( specReflectance( S, albRGB, lambda ) ) : albRGB;
+				// a glowing volume: the collision estimator of its emission (per unit sigma_t);
+				//  with a light_proxy only where its light cannot stand in (volume.h)
+				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) )
+					addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
+				beta = mul( beta, alb );		// sigma_s / sigma_t; Tr / pdf = 1
+				if( depth == 0 ){				// the medium is what the denoiser sees here
+					aov.albedo = albRGB;
+					aov.normal = f3( 0 );
+				}
+				addRadiance( L, mul( beta, fogInScatter( pm, d, g, depth, lambda, ps ) ), depth );
+				if( bounces >= maxBounces || depth + 1 >= maxVertices || max3( beta ) <= 0.0f )
+					break;
+				float u, v, c, c2;
+				ps.sample2D( depth, PSLOT_BSDF, u, v );
+				ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+				const float3 wi = sampleHG( d, g, u, v );		// f / pdf = 1
+				pdfPrev = phaseHG( dot( d, wi ), g );
+				specular = false;
+				prevFog = true;
+				causticCovered = false;
+				bounces++;
+				pPrev = pm;
+				o = pm;
+				d = normalize( wi );
+				if( depth >= 3 ){
+					const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+					if( c2 < q ) break;
+					beta = beta / ( 1.0f - q );
+				}
+				continue;
+			}
+		}
+
+		if( hl >= 0 ){
+			if( causticCovered && specular )
+				break;		// in the caustic map already
+			const GpuLight& Lt = params.lights[hl];
+			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
+			float w = 1.0f;
+			if( !specular ){
+				// the previous vertex took nL samples of this light (a medium vertex: 1)
+				const int nL = ( depth == 1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
+				const float pl = lightPdfToward( Lt, pPrev, d, tl );
+				w = pdfPrev / ( nL * pl + pdfPrev );
+			}
+			addRadiance( L, mul( beta, Le ) * w, depth );
+			break;
 		}
 
 		if( miss ){
@@ -241,8 +392,12 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		////////// glass: Fresnel picks reflection or refraction (path.cc) //////////
 		if( m.glass.on ){
 			const bool entering = dot( d, n ) < 0.0f;
-			if( !entering )		// Beer: the ray crossed the inside
+			if( !entering ){	// Beer: the ray crossed the inside
 				beta = mul( beta, beer( m.glass.ext, tHit ) );
+				// `absorption` (spectral.h): Beer at the path's wavelength
+				if( S.on && lambda > 0.0f && S.mat[surf].absorb >= 0 )
+					beta = beta * expf( -curveAt( S.pool + S.mat[surf].absorb, lambda ) * tHit );
+			}
 			if( depth + 1 >= maxVertices )
 				break;
 			float ior = m.glass.ior;
@@ -270,6 +425,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			specular = true;
 			pdfPrev = 0.0f;
 			pPrev = p;
+			prevFog = false;
 			d = normalize( wi );
 			o = leave( p, gn, d );
 			// Russian roulette after bounce 3
@@ -289,8 +445,41 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		//  shadow terminator softened (path.cc); no relief: 1
 		const bool relief = n.x != ng.x || n.y != ng.y || n.z != ng.z;
 		const float cosNgNs = fmaxf_( 1e-6f, dot( ngs, ns ) );
+		// a spectral scene: the colour's and F0's reflectance at the path's wavelength (spectral.h)
+		const bool spec = S.on && lambda > 0.0f;
+		float3 albedo = toLinear( color ), f0Lin = toLinear( m.f0 );
+		if( spec ){
+			const int refl = S.mat[surf].refl;		// `reflectance` / `pigment`
+			albedo = f3( refl >= 0 ? curveAt( S.pool + refl, lambda ) : specReflectance( S, albedo, lambda ) );
+			f0Lin = f3( specReflectance( S, f0Lin, lambda ) );
+		}
 		Bsdf bs;
-		bs.init( m, toLinear( color ), toLinear( m.f0 ), p, ns, wo );
+		bs.init( m, albedo, f0Lin, p, ns, wo );
+		// a fluorescent dye on a diffuse surface (spectral.h): the base reflects 1 - a(lambda)
+		//  of the light (kd), and the dye gives out F(lambda) (kfl) of the light at shorter
+		//  wavelengths, read at lamS (one wavelength drawn for the light samples here)
+		const GpuFluor* fl = ( spec && m.kind == MAT_PHONG && S.mat[surf].fluor >= 0 ) ? &S.fluors[S.mat[surf].fluor] : nullptr;
+		float3 kfl = f3( 0 );
+		float lamS = 0.0f, flRatio = 0.0f;		// flRatio: an RGB source at lamS, W(lamS) / W(lambda)
+		if( fl ){
+			bs.kd = bs.kd * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
+			float u1, u2;
+			ps.sample2D( depth, PSLOT_FLUOR, u1, u2 );
+			lamS = fluorSampleSource( S, *fl, u1, lambda );
+			if( lamS > 0.0f ){
+				kfl = ( f3( 1 ) - bs.R ) * fluorReemission( S, *fl, lambda );
+				flRatio = specWhite( S, lamS ) / specWhite( S, lambda );
+			}
+			const float aR = mean3( bs.R );
+			bs.aD = mean3( bs.kd + kfl );
+			bs.pMirror = aR <= 0.0f ? 0.0f : bs.aD <= 0.0f ? 1.0f : clampf( aR / ( aR + bs.aD ), 0.05f, 0.95f );
+		}
+		auto evalFl = [&]( float3 wi ) -> float3 {
+			const float c = dot( ns, wi );
+			if( c <= 0.0f ) return f3( 0 );
+			const float3 f = kfl * ( c * INV_PI );
+			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+		};
 		auto evalF = [&]( float3 wi ) -> float3 {
 			const float3 f = bs.evalF( wi );
 			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
@@ -304,12 +493,15 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		float3 direct = f3( 0 );
 		for( int li = 0; li < params.numLights; li++ ){
 			const GpuLight& Lt = params.lights[li];
-			float3 C = Lt.color;
+			float3 C = lightAt( S, Lt, li, lambda, lambda );
+			float sp = 1.0f;
 			if( Lt.spot ){
-				const float sp = lightSpot( Lt, p );
+				sp = lightSpot( Lt, p );
 				if( sp <= 0.0f ) continue;
 				C = C * sp;
 			}
+			// the dye's share: this light at lamS
+			const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
 			if( !lightIsArea( Lt ) ){
 				float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
 				const float len = length( wi );
@@ -317,17 +509,21 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				wi = wi / len;
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
-				if( sum3( f ) + hl <= 0.0f ) continue;
+				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
+				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
 				if( !visible( leave( p, gn, wi ), wi, INF ) ) continue;
-				direct += mul( f, C ) * PI + C * hl;
+				// through the fog and volumes to the light (or the fog's side)
+				direct += ( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI )
+					* shadowMedia( p, wi, Lt.directional ? INF : len, ps );
 				continue;
 			}
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
 			const int nL = depth == 0 ? Lt.grid * Lt.grid : 1;
 			if( !lightEmitsToward( Lt, p ) ) continue;
 			const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
+			const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
 			float3 sum = f3( 0 );
 			for( int k = 0; k < nL; k++ ){
 				float u, v;
@@ -339,12 +535,14 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				wi = wi / dist;
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
-				if( sum3( f ) + hl <= 0.0f ) continue;
+				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
+				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
 				if( !visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
-				sum += mul( f, Le ) * ( w / pl ) + C * hl;
+				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hl + mul( ffl, LeS ) * ( w / pl );
+				sum += cl * shadowMedia( p, wi, dist, ps );
 			}
 			direct += sum / (float)nL;
 		}
@@ -361,12 +559,13 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			if( dist > 1e-10f ){
 				wi = wi / dist;
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
-				const float3 f = evalF( wi );
+				float3 f = evalF( wi );
+				if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
 						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( f, E ) * ( w / pe );
+					direct += mul( f, E ) * ( w / pe * shadowMedia( p, wi, dist, ps ) );
 				}
 			}
 		}
@@ -377,11 +576,12 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			float3 wi;
 			const float3 Le = envSample( params.env, u, v, wi, pe );
 			if( pe > 0.0f ){
-				const float3 f = evalF( wi );
+				float3 f = evalF( wi );
+				if( fl ) f += evalFl( wi ) * flRatio;		// the sky at lamS
 				const float hl = highlight( wi );
 				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) );
+					direct += ( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ) ) * shadowMedia( p, wi, INF, ps );
 				}
 			}
 		}
@@ -404,7 +604,25 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 		const BounceSample b = bs.sample( d, u, v, c );
 		if( !b.ok ) break;
-		beta = mul( beta, b.weight );
+		if( fl && !b.specular ){
+			// the diffuse bounce: the base's reflection or the dye's light, picked by their
+			//  albedos; the dye's comes from a shorter wavelength, where the path goes on
+			float ul, uw;
+			ps.sample2D( depth, PSLOT_FLUOR_B, ul, uw );
+			const float pE = mean3( bs.kd ) / ( mean3( bs.kd ) + mean3( kfl ) );
+			if( ul < pE )
+				beta = mul( beta, bs.kd ) / ( pE * ( 1.0f - bs.pMirror ) );
+			else{
+				const float ls = fluorSampleSource( S, *fl, uw, lambda );
+				if( ls <= 0.0f ) break;
+				beta = mul( beta, kfl ) * ( specWhite( S, ls ) / specWhite( S, lambda )
+					/ ( ( 1.0f - pE ) * ( 1.0f - bs.pMirror ) ) );
+				lambda = ls;
+			}
+		}
+		else
+			beta = mul( beta, b.weight );
+		prevFog = false;
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;

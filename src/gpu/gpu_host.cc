@@ -36,6 +36,8 @@
 #include "functions.h"
 #include "photon.h"
 #include "spectrum.h"
+#include "spectral.h"
+#include "volume.h"
 #include "image_texture.h"
 #include "procedural_texture.h"
 #include <array>
@@ -159,6 +161,17 @@ class GpuSceneBuilder {
 		double                           casterLo[3], casterHi[3], sceneLo[3], sceneHi[3];
 		int                              casters = 0;
 		bool                             spectral = false;		// Scene::spectralOn
+		// group C (groupc_types.h): the spectral pool and tables, the media
+		std::vector<float>               specPool;
+		std::vector<int>                 lightSpd;
+		std::vector<float3>              lightBase;
+		std::vector<GpuMatSpectral>      matSpec;
+		std::vector<GpuFluor>            fluors;
+		std::vector<GpuVolume>           volumes;
+		std::vector<float>               blackbody;
+		GpuSpectral                      spec{};		// pointers set by gpuRender
+		GpuMedia                         media{};
+		double                           clampScale = 1.0;	// Scene::spectralClampScale
 
 		void build( Scene& scene );
 
@@ -173,6 +186,8 @@ class GpuSceneBuilder {
 		int addProc( const procedural_texture& t );
 		void bound( double* lo, double* hi, const float3& a, float r );
 		GpuMaterial exportMaterial( surface_t* s, Scene& scene );
+		void exportGroupC( Scene& scene );
+		int addCurve( const float* v, int n );
 		void report( void );
 };
 
@@ -228,7 +243,6 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	// a `thin_walled` pane needs no film to be a sheet on the CPU (path.cc: straight
 	//  through, shellReflectance, shadows pass); here it is still solid glass
 	if( m->hasThinFilm() || m->isThinWalled() )				note( "thin film / thin-walled sheets", "B" );
-	if( m->isSpectral() )									note( "spectral materials (fluorescence, reflectance, absorption)", "C" );
 	if( m->hasSubsurface() )								note( "subsurface scattering", "D" );
 
 	g.color = F3( m->getColor() );
@@ -297,9 +311,6 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 }
 
 void GpuSceneBuilder::build( Scene& scene ){
-	const RenderSettings& rs = scene.settings;
-	if( rs.fogDensity > 0.0 || !scene.volumes.empty() )	note( "fog and volumes", "C" );
-	if( scene.spectralOn )								note( "spectral lamps and paths", "C" );
 	spectral = scene.spectralOn;
 
 	for( int a = 0; a < 3; a++ ){
@@ -425,7 +436,105 @@ void GpuSceneBuilder::build( Scene& scene ){
 		env.intensity = (float)E->intensity;
 		env.cosR = (float)E->cosR;  env.sinR = (float)E->sinR;
 	}
+	exportGroupC( scene );
 	report();
+}
+
+///////////// group C: spectra and media ///////////////////////////////////
+
+// a curve of n values into the pool; its offset
+int GpuSceneBuilder::addCurve( const float* v, int n ){
+	const int at = (int)specPool.size();
+	specPool.insert( specPool.end(), v, v + n );
+	return at;
+}
+
+void GpuSceneBuilder::exportGroupC( Scene& scene ){
+	const RenderSettings& rs = scene.settings;
+	// spectral.h: everything the CPU's spectral path reads, built by the CPU code itself
+	memset( &spec, 0, sizeof( spec ) );
+	spec.on = scene.spectralOn;
+	clampScale = scene.spectralOn ? scene.spectralClampScale : 1.0;
+	if( scene.spectralOn ){
+		static_assert( ::spectral::N == SPEC_N, "groupc_types.h's curve length is spectral.h's" );
+		const ::spectral::Reference& ref = ::spectral::reference();
+		spec.white = addCurve( ref.white.v, SPEC_N );
+		for( int c = 0; c < 3; c++ ) spec.k[c] = (float)ref.k[c];
+		const ::spectral::Upsampler up;		// the same as ::spectral::reflectance's
+		for( int c = 0; c < 3; c++ ) spec.band[c] = addCurve( up.b[c].v, SPEC_N );
+		for( int i = 0; i < 3; i++ )
+			for( int j = 0; j < 3; j++ ) spec.Minv[3 * i + j] = (float)up.Minv[i][j];
+		for( Light* l : *scene.getLightList() ){
+			const ::spectral::Curve* S = l->getSpectrum();
+			lightSpd.push_back( S ? addCurve( S->v, SPEC_N ) : -1 );
+			lightBase.push_back( F3( l->getBase() ) );
+		}
+		for( surface_t* s : *scene.getSurfaceList() ){
+			::material* m = s->getMaterial();
+			GpuMatSpectral g;
+			g.refl = m->getReflectance() ? addCurve( m->getReflectance()->v, SPEC_N ) : -1;
+			g.absorb = m->getAbsorption() ? addCurve( m->getAbsorption()->v, SPEC_N ) : -1;
+			g.fluor = -1;
+			if( const ::spectral::Fluorescence* F = m->getFluorescence() ){
+				GpuFluor f;
+				f.a = addCurve( F->a.v, SPEC_N );
+				f.e = addCurve( F->e.v, SPEC_N );
+				std::vector<float> seg( F->seg, F->seg + SPEC_N ), cum( F->cum, F->cum + SPEC_N + 1 );
+				f.seg = addCurve( seg.data(), SPEC_N );
+				f.cum = addCurve( cum.data(), SPEC_N + 1 );
+				f.yield = (float)F->yield;
+				g.fluor = (int)fluors.size();
+				fluors.push_back( f );
+			}
+			matSpec.push_back( g );
+		}
+		cerr << "gpu: spectral: " << specPool.size() << " curve values, " << fluors.size() << " dye(s); clamp_indirect x " << clampScale << endl;
+	}
+	// the fog and the volumes (Scene::buildFog chose the fog's box)
+	memset( &media, 0, sizeof( media ) );
+	media.on = scene.mediaOn;
+	media.fog = scene.fogOn;
+	if( scene.fogOn ){
+		media.fogDensity = (float)rs.fogDensity;
+		media.fogG = (float)rs.fogG;
+		media.fogColor = F3( rs.fogColor );
+		media.fogLo = make_float3( (float)scene.fogLo[0], (float)scene.fogLo[1], (float)scene.fogLo[2] );
+		media.fogHi = make_float3( (float)scene.fogHi[0], (float)scene.fogHi[1], (float)scene.fogHi[2] );
+	}
+	bool fire = false;
+	for( const Volume& v : scene.volumes ){
+		GpuVolume g;
+		memset( &g, 0, sizeof( g ) );
+		g.shape = v.shape == Volume::SPHERE ? VOL_SPHERE : v.shape == Volume::TEARDROP ? VOL_TEARDROP : VOL_BOX;
+		g.lo = F3( v.lo );  g.hi = F3( v.hi );  g.centre = F3( v.centre );
+		g.radius = (float)v.radius;  g.density = (float)v.density;
+		g.albedo = F3( v.albedo );  g.g = (float)v.g;
+		g.emission = F3( v.emission );  g.emits = v.emits;  g.lightProxy = v.lightProxy;
+		g.tBase = (float)v.tBase;  g.tTop = (float)v.tTop;  g.tNoise = (float)v.tNoise;
+		g.noise = v.noise;  g.octaves = v.octaves;
+		g.noiseScale = (float)v.noiseScale;  g.turbulence = (float)v.turbulence;  g.threshold = (float)v.threshold;
+		g.offset = F3( v.offset );  g.stretch = F3( v.stretch );
+		g.taperTop = (float)v.taperTop;
+		g.sheetT = (float)v.sheetT;  g.sheetW = (float)v.sheetW;  g.sheetFill = (float)v.sheetFill;
+		g.edge = (float)v.edge;  g.heightFalloff = (float)v.heightFalloff;  g.taper = (float)v.taper;
+		g.height = (float)v.height;  g.swayX = (float)v.swayX;  g.swayZ = (float)v.swayZ;  g.shell = (float)v.shell;
+		g.coneR = (float)v.coneR;  g.coneH = (float)v.coneH;  g.coneDim = (float)v.coneDim;
+		g.rim = F3( v.rim );
+		g.nGlow = std::min( (int)v.glowStops.size(), (int)VOL_GLOW_STOPS );
+		if( (int)v.glowStops.size() > VOL_GLOW_STOPS )
+			note( "a teardrop with more than 8 glow stops (the rest are dropped)", "C" );
+		for( int i = 0; i < g.nGlow; i++ ){ g.glowT[i] = (float)v.glowStops[i].first;  g.glowC[i] = F3( v.glowStops[i].second ); }
+		if( v.tBase > 0.0 ) fire = true;
+		volumes.push_back( g );
+	}
+	media.numVolumes = (int)volumes.size();
+	if( fire ){		// spectrum.h blackbodyRGB's table, as the CPU builds it
+		static const spectrum::BlackbodyTable bb;
+		static_assert( spectrum::BlackbodyTable::N == BLACKBODY_N, "groupc_types.h's table size is spectrum.h's" );
+		blackbody.assign( &bb.rgb[0][0], &bb.rgb[0][0] + 3 * BLACKBODY_N );
+	}
+	if( media.on )
+		cerr << "gpu: media: " << ( media.fog ? "fog, " : "" ) << volumes.size() << " volume(s)" << ( fire ? ", fire" : "" ) << endl;
 }
 
 void GpuSceneBuilder::report( void ){
@@ -839,6 +948,25 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.images = dImages.as<GpuImage>();
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
+	// group C: the spectral pool and tables, the media
+	DevBuf dSpecPool, dLightSpd, dLightBase, dMatSpec, dFluors, dVolumes, dBlackbody;
+	if( !dSpecPool.upload( B.specPool ) || !dLightSpd.upload( B.lightSpd ) || !dLightBase.upload( B.lightBase )
+			|| !dMatSpec.upload( B.matSpec ) || !dFluors.upload( B.fluors ) || !dVolumes.upload( B.volumes )
+			|| !dBlackbody.upload( B.blackbody ) ){
+		cerr << "gpu: out of device memory (spectra, volumes)" << endl;
+		return false;
+	}
+	P.spectral = B.spec;
+	P.spectral.pool = dSpecPool.as<float>();
+	P.spectral.lightSpd = dLightSpd.as<int>();
+	P.spectral.lightBase = dLightBase.as<float3>();
+	P.spectral.mat = dMatSpec.as<GpuMatSpectral>();
+	P.spectral.fluors = dFluors.as<GpuFluor>();
+	P.media = B.media;
+	P.media.volumes = dVolumes.as<GpuVolume>();
+	P.media.blackbody = dBlackbody.as<float>();
+	// a spectral scene's clamp is scaled as path.cc's (Scene::spectralClampScale)
+	P.clampIndirect = (float)( scene.settings.clampIndirect * B.clampScale );
 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
 	DevBuf dPhotons;
