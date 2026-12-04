@@ -162,7 +162,7 @@ MRT_HD float3 sensitivity( float opdNm, float shift ){
 }
 
 // the film's reflectance, RGB (thin_film.h reflectance)
-MRT_HD float3 reflectance( float cosTheta1, float n1, float nf, float dNm, float3 n3, float3 k3 ){
+MRT_HD_CALL float3 reflectance( float cosTheta1, float n1, float nf, float dNm, float3 n3, float3 k3 ){
 	cosTheta1 = clampf( cosTheta1, 1e-6f, 1.0f );
 	dNm = fmaxf_( 0.0f, dNm );
 	const float t = fminf_( 1.0f, dNm / 30.0f ), sm = t * t * ( 3.0f - 2.0f * t );
