@@ -3,7 +3,7 @@
 // but which looks different from that colour under another lamp.
 //
 //   g++ -O2 -std=gnu++17 -Isrc -Isrc/libgm tools/metamer_pair.cc src/libgm/*.cc -o /tmp/metamer_pair
-//   /tmp/metamer_pair R G B LAMP [STRENGTH]
+//   /tmp/metamer_pair R G B LAMP [STRENGTH [pair]]
 //
 // R G B is a linear colour. A is that colour as the renderer reads it in a
 // spectral scene: spectral::reflectance(), a smooth curve. B = A + t g, where g is
@@ -12,7 +12,10 @@
 // colour in daylight. g is the part of the camera's
 // response under LAMP (w_c x L) that daylight's responses cannot see (projected
 // off them), red minus green, so under LAMP B is redder and A greener. t is as
-// large as 0 < B < 1 allows, times STRENGTH (default 1). B is then sampled every
+// large as 0 < B < 1 allows, times STRENGTH (default 1). With `pair`, both
+// swatches are designed: B = A + t g and A2 = A - t g, so they part twice as far
+// under LAMP (two "identical" greys in a shop, one warmer and one cooler at
+// home); t is then as large as both allow. Each is sampled every
 // 10 nm, 380 - 730, and nudged (by a mix of the daylight responses) until its
 // daylight colour matches A's again after the sampling. Wyszecki & Stiles
 // ("Color Science", 2nd ed., section 3.8) and Cohen & Kappauf's matrix R
@@ -50,7 +53,8 @@ static void solve3( double G[3][3], const double b[3], double x[3] ){
 }
 
 int main( int argc, char** argv ){
-	if( argc < 5 ){ fprintf( stderr, "usage: metamer_pair R G B LAMP [STRENGTH]\n" ); return 1; }
+	if( argc < 5 ){ fprintf( stderr, "usage: metamer_pair R G B LAMP [STRENGTH [pair]]\n" ); return 1; }
+	const bool pair = argc > 6 && std::string( argv[6] ) == "pair";
 	const gmVector3 X( atof( argv[1] ), atof( argv[2] ), atof( argv[3] ) );
 	std::string err;
 	auto L = lamp( argv[4], 0.0, err );
@@ -89,47 +93,56 @@ int main( int argc, char** argv ){
 	// the largest t with 0.02 <= A + t g <= 0.98
 	double tmax = 1e9;
 	for( int i = 0; i < NB; i++ ){
-		if( g[i] > 1e-9 ) tmax = std::min( tmax, ( 0.98 - A[i] ) / g[i] );
-		if( g[i] < -1e-9 ) tmax = std::min( tmax, ( A[i] - 0.02 ) / -g[i] );
+		if( g[i] > 1e-9 || ( pair && g[i] < -1e-9 ) ) tmax = std::min( tmax, ( 0.98 - A[i] ) / fabs( g[i] ) );
+		if( g[i] < -1e-9 || ( pair && g[i] > 1e-9 ) ) tmax = std::min( tmax, ( A[i] - 0.02 ) / fabs( g[i] ) );
 	}
 	const double tt = std::max( 0.0, tmax ) * strength;
 
-	// B every 10 nm, nudged until its daylight colour is A's
+	// a swatch A + s g every 10 nm, nudged until its daylight colour is A's
 	const int NP = 36;
-	double lp[NP], vp[NP];
-	for( int j = 0; j < NP; j++ ){
-		lp[j] = 380 + 10 * j;
-		const int i = std::min( NB - 1, std::max( 0, (int)( lp[j] - spectrum::LAMBDA_MIN ) ) );
-		vp[j] = A[i] + tt * g[i];
-	}
 	const gmVector3 XA = colourOf( A, W );
-	std::vector<double> B( NB );
-	for( int it = 0; it < 6; it++ ){
-		auto c = fromPoints( lp, vp, NP, err );
-		for( int i = 0; i < NB; i++ ) B[i] = c->at( binL( i ) );
-		const gmVector3 d = XA - colourOf( B, W );
-		// a mix of r that adds d: (1/NB) G beta = d k^-1 ... in the scaled responses
-		double rhs[3], beta[3];
-		for( int k = 0; k < 3; k++ ) rhs[k] = d[k] * NB / reference().k[k];
-		solve3( G, rhs, beta );
+	auto design = [&]( double sgn, double* lp, double* vp, std::vector<double>& B ){
 		for( int j = 0; j < NP; j++ ){
+			lp[j] = 380 + 10 * j;
 			const int i = std::min( NB - 1, std::max( 0, (int)( lp[j] - spectrum::LAMBDA_MIN ) ) );
-			for( int a = 0; a < 3; a++ ) vp[j] += beta[a] * r[a][i];
-			vp[j] = std::min( 1.0, std::max( 0.0, vp[j] ) );
+			vp[j] = A[i] + sgn * tt * g[i];
 		}
-	}
-	auto c = fromPoints( lp, vp, NP, err );
-	for( int i = 0; i < NB; i++ ) B[i] = c->at( binL( i ) );
+		B.assign( NB, 0.0 );
+		for( int it = 0; it < 7; it++ ){
+			auto c = fromPoints( lp, vp, NP, err );
+			for( int i = 0; i < NB; i++ ) B[i] = c->at( binL( i ) );
+			if( it == 6 ) break;
+			const gmVector3 d = XA - colourOf( B, W );
+			// a mix of the r_c that adds d: (k_c / NB) (G beta)_c = d_c
+			double rhs[3], beta[3];
+			for( int k = 0; k < 3; k++ ) rhs[k] = d[k] * NB / reference().k[k];
+			solve3( G, rhs, beta );
+			for( int j = 0; j < NP; j++ ){
+				const int i = std::min( NB - 1, std::max( 0, (int)( lp[j] - spectrum::LAMBDA_MIN ) ) );
+				for( int a = 0; a < 3; a++ ) vp[j] += beta[a] * r[a][i];
+				vp[j] = std::min( 1.0, std::max( 0.0, vp[j] ) );
+			}
+		}
+	};
+	double lp[NP], vp[NP], lp2[NP], vp2[NP];
+	std::vector<double> B, A2;
+	design( 1.0, lp, vp, B );
+	if( pair ) design( -1.0, lp2, vp2, A2 );
+	else A2 = A;
 
 	auto show = [&]( const char* name, const Curve& S ){
-		const gmVector3 a = colourOf( A, S ), b = colourOf( B, S );
+		const gmVector3 a = colourOf( A2, S ), b = colourOf( B, S );
 		printf( "  %-12s A %.3f %.3f %.3f   B %.3f %.3f %.3f\n", name, a[0], a[1], a[2], b[0], b[1], b[2] );
 	};
 	printf( "# t = %.3f (of %.3f); linear colours under each lamp (equal power):\n", tt, tmax );
 	const char* lamps[] = { "daylight", "incandescent", "candle", "fluorescent", "sodium" };
 	for( const char* n : lamps ){ auto S = lamp( n, 0.0, err );  show( n, *S ); }
-	printf( "reflectance" );
-	for( int j = 0; j < NP; j++ ) printf( " %g %.3f", lp[j], vp[j] );
-	printf( "\n" );
+	auto line = [&]( const char* tag, const double* l, const double* v ){
+		printf( "%sreflectance", tag );
+		for( int j = 0; j < NP; j++ ) printf( " %g %.3f", l[j], v[j] );
+		printf( "\n" );
+	};
+	if( pair ) line( "# A:\n", lp2, vp2 );
+	line( pair ? "# B:\n" : "", lp, vp );
 	return 0;
 }
