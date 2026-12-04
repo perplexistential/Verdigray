@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Thin-film iridescence (thin_film, thin_film_noise, thin_walled in src/thin_film.h; the
 Belcour & Barla 2017 Airy Fresnel): writes the three scenes of docs/notes/iridescence.png,
-all under the studio HDRI (make fetch-hdri).
+under the studio HDRI, the bubbles under the sky HDRI (make fetch-hdri).
 
-  scenes/iridescence_bubbles.ray   (1) soap bubbles: thin-walled spheres, a swirling 1.33 film
+  scenes/iridescence_bubbles.ray   (1) soap bubbles against the sky HDRI: thin-walled spheres, a swirling 1.33 film
   scenes/iridescence_oil.ray       (2) an oil slick on a dark wet floor, tempered steel, anodised titanium
   scenes/iridescence_coat.ray      (3) a film on the clearcoat: chameleon car paint, a beetle shell
 
@@ -146,14 +146,17 @@ bubbles = [("-0.55 0.35 0.3", 0.95, 420, 1.3, 0.65),
            ("1.05 1.05 -0.6", 0.6, 520, 2.0, 0.6),
            ("0.95 -0.35 0.9", 0.38, 350, 2.4, 0.7),
            ("-1.35 1.35 -1.2", 0.42, 600, 1.8, 0.6)]
-scene1 = quad(-30, 30, -1.3, -30, 30, MATTE % {"g": ".1 .1 .11"}, "a dark floor")
-scene1 += panel(-4, 4, -1, 5, 7.5, 0.8, "a dim softbox behind the camera: a window in each bubble", back=True)
+# Real bubble photos are bright: the partly cloudy sky HDRI (kloofendal, CC0) is the
+#  visible backdrop, and a big softbox behind the camera puts a window in each bubble,
+#  so the swirls read as colour over light. No floor: they float in the sky.
+SKY = STUDIO.replace("studio_small_09_2k.hdr", "kloofendal_48d_partly_cloudy_puresky_2k.hdr")
+scene1 = panel(-5, 5, -2, 5, 7.5, 2.5, "a softbox behind the camera: a window in each bubble", back=True)
 for i, (pos, r, d, s, a) in enumerate(bubbles):
     scene1 += sphere(pos, r, BUBBLE % {"d": d, "s": s, "a": a}, "bubble %d: %s nm film" % (i + 1, d))
 write("iridescence_bubbles", frame(
-    "scenes/iridescence_bubbles.ray: soap bubbles (thin_walled on, thin_film 350-600 1.33, thin_film_noise)",
-    STUDIO % {"exposure": 0.8, "rotate": -100, "visible": "off"},
-    scene1, eye="0 0.6 5.4", coi="0 0.25 0", bg=".02 .02 .025", bg2=".04 .04 .05"))
+    "scenes/iridescence_bubbles.ray: soap bubbles against the sky (thin_walled on, thin_film 350-600 1.33, thin_film_noise)",
+    SKY % {"exposure": -0.3, "rotate": 40, "visible": "on"},
+    scene1, eye="0 -0.4 5.4", coi="0 0.45 0"))
 
 # (2) an oil slick: a ~450 nm oil film (1.47) on a dark wet patch (water, plastic_ior 1.33),
 #  on a dull floor; and two balls of metal under a thin oxide film: tempered steel (iron
