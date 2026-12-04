@@ -313,6 +313,11 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 // the box the fog fills: around every surface the accelerator sees
 void Scene::buildFog( void ){
 	fogOn = false;
+	mediaOn = !volumes.empty();
+	for( const Volume& v : volumes )
+		cerr << "volume: " << ( v.shape == Volume::SPHERE ? "sphere" : "box" ) << " (" << v.lo << ") - (" << v.hi
+			<< "), density " << v.density << ", albedo " << v.albedo << ", g " << v.g
+			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" ) << endl;
 	if( settings.fogDensity <= 0.0 )
 		return;
 	std::vector<AccelPrim> prims, shells;
@@ -328,6 +333,7 @@ void Scene::buildFog( void ){
 			fogHi[k] = std::max( fogHi[k], p.hi[k] );
 		}
 	fogOn = true;
+	mediaOn = true;
 	cerr << "fog: density " << settings.fogDensity << ", colour " << settings.fogColor
 		<< ", g " << settings.fogG << ", in the box (" << fogLo[0] << " " << fogLo[1] << " " << fogLo[2]
 		<< ") - (" << fogHi[0] << " " << fogHi[1] << " " << fogHi[2] << ")" << endl;
@@ -360,19 +366,51 @@ double Scene::fogTr( const gmVector3& o, const gmVector3& d, double tMax ){
 	return exp( -settings.fogDensity * ( t1 - t0 ) );
 }
 
+// the fraction of light that gets through the volumes from o to o + tMax d (d
+//  unit): ratio tracking (Cramer 1978; Novak et al. 2014, "Residual ratio
+//  tracking"; pbrt-v4's TraceTransmittance with a grey majorant): tentative
+//  collisions at the majorant's rate, each keeping 1 - sigma_t / majorant of the
+//  light. Unbiased, and never 0 where the medium is thin. Russian roulette once
+//  little is left (pbrt-v4: below 0.05, kill 3 in 4). Randoms from the sample's
+//  own stream (rng.h), so the Sobol dimensions of a scene without volumes are untouched.
+double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
+	double tr = 1.0;
+	for( const Volume& v : volumes ){
+		double t0, t1;
+		if( !v.span( o, d, tMax, t0, t1 ) ) continue;
+		const double inv = 1.0 / v.density;
+		double t = t0;
+		for( ;; ){
+			t -= log( 1.0 - randDouble() ) * inv;
+			if( t >= t1 ) break;
+			tr *= 1.0 - v.sigmaT( o + d * t ) * inv;
+			if( tr <= 0.0 ) return 0.0;
+			if( tr < 0.05 ){
+				if( randDouble() < 0.75 ) return 0.0;
+				tr /= 0.25;
+			}
+		}
+	}
+	return tr;
+}
+
 // next-event estimation at a point p in the fog, the ray having come along d:
 //  light from the lights and emitters scattered toward -d (phase x Le x Tr),
 //  before the albedo and the path's throughput. MIS with the phase-sampled bounce.
-gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time ){
+gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time ){
 	const double inf = std::numeric_limits<double>::infinity();
-	const double g = settings.fogG;
 	gmVector3 direct;
 	ray_t shadowRay;
 	shadowRay.set_origin( p );
 	int li = -1;
 	for( Light* light : lightsInScene ){
 		li++;
-		const gmVector3 C = light->getColor();
+		gmVector3 C = light->getColor();
+		if( light->getIsSpot() ){
+			const double sp = light->spot( p );
+			if( sp <= 0.0 ) continue;
+			C = C * sp;
+		}
 		if( !light->isArea() ){
 			// point and directional lights: no falloff (irradiance pi C), as on surfaces
 			const bool dir = light->getIdentity() == DIR_LIGHT;
@@ -383,7 +421,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 			if( dir ) dist = inf;
 			shadowRay.set_dir( wi );
 			if( occluded( shadowRay, gmEPSILON, dir ? inf : dist - gmEPSILON, time ) ) continue;
-			direct += C * ( M_PI * phaseHG( dot( d, wi ), g ) * fogTr( p, wi, dist ) );
+			direct += C * ( M_PI * phaseHG( dot( d, wi ), g ) * mediaTr( p, wi, dist ) );
 			continue;
 		}
 		// area light: one point, MIS with the phase function
@@ -401,7 +439,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 		const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
 		double f = phaseHG( dot( d, wi ), g );
 		double w = pl / ( pl + f );
-		direct += Le * ( f * fogTr( p, wi, dist ) * w / pl );
+		direct += Le * ( f * mediaTr( p, wi, dist ) * w / pl );
 	}
 	// one point on the emissive surfaces
 	if( !emitters.empty() ){
@@ -422,7 +460,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 					double pe = pA * dist * dist / cosY;
 					double f = phaseHG( dot( d, wi ), g );
 					double w = pe / ( pe + f );
-					direct += E * ( f * fogTr( p, wi, dist ) * w / pe );
+					direct += E * ( f * mediaTr( p, wi, dist ) * w / pe );
 				}
 			}
 		}
@@ -438,7 +476,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 			if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
 				double f = phaseHG( dot( d, wi ), g );
 				double w = pe / ( pe + f );
-				direct += Le * ( f * fogTr( p, wi, inf ) * w / pe );
+				direct += Le * ( f * mediaTr( p, wi, inf ) * w / pe );
 			}
 		}
 	}
@@ -489,31 +527,56 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 		}
 
-		////////// fog: does the ray scatter before what it reaches? //////////
-		if( sigmaT > 0.0 ){
+		////////// fog and volumes: does the ray scatter before what it reaches? //////////
+		if( mediaOn ){
 			const gmVector3 o = ray.get_origin();
-			double f0, f1, uf, unused;
-			sample2D( depth, PSLOT_FOG, uf, unused );
-			const double tf = -log( 1.0 - std::min( uf, 1.0 - 1e-12 ) ) / sigmaT;
-			if( fogSpan( o, d, tl, f0, f1 ) && f0 + tf < f1 ){
-				const gmVector3 pm = o + d * ( f0 + tf );
-				beta = mul( beta, fogAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
-				// the camera ray scattered first: the fog is what the denoiser sees here
+			double tc = inf;
+			int med = -2;		// -1: the fog; 0..: that volume
+			if( sigmaT > 0.0 ){
+				double f0, f1, uf, unused;
+				sample2D( depth, PSLOT_FOG, uf, unused );
+				const double tf = -log( 1.0 - std::min( uf, 1.0 - 1e-12 ) ) / sigmaT;
+				if( fogSpan( o, d, tl, f0, f1 ) && f0 + tf < f1 ){ tc = f0 + tf;  med = -1; }
+			}
+			// each volume: delta (Woodcock) tracking for its first real collision.
+			//  The media are independent, so the nearest of their first collisions is
+			//  the first collision in their sum (each search stops at the best so far)
+			for( size_t vi = 0; vi < volumes.size(); vi++ ){
+				const Volume& V = volumes[vi];
+				double v0, v1;
+				if( !V.span( o, d, std::min( tl, tc ), v0, v1 ) ) continue;
+				const double inv = 1.0 / V.density;
+				double t = v0;
+				for( ;; ){
+					t -= log( 1.0 - randDouble() ) * inv;
+					if( t >= v1 ) break;
+					if( randDouble() * V.density < V.sigmaT( o + d * t ) ){ tc = t;  med = (int)vi;  break; }
+				}
+			}
+			if( med > -2 ){
+				const gmVector3 pm = o + d * tc;
+				const double g = med < 0 ? settings.fogG : volumes[med].g;
+				const gmVector3 medAlbedo = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
+				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
+				if( med >= 0 && volumes[med].emits )
+					addRadiance( L, mul( beta, volumes[med].emission ), depth, clampMax );
+				beta = mul( beta, medAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
+				// the camera ray scattered first: the medium is what the denoiser sees here
 				if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
 					pixSamp.hit = true;
 					pixSamp.ink = false;
-					pixSamp.albedo = fogAlbedo;
+					pixSamp.albedo = medAlbedo;
 					pixSamp.normal = gmVector3();
 				}
-				addRadiance( L, mul( beta, fogInScatter( pm, d, depth, time ) ), depth, clampMax );
+				addRadiance( L, mul( beta, fogInScatter( pm, d, g, depth, time ) ), depth, clampMax );
 				pixSamp.primary = false;
 				if( bounces >= maxBounces || depth + 1 >= maxVertices || max3( beta ) <= 0.0 )
 					break;
 				double u, v, c, c2;
 				sample2D( depth, PSLOT_BSDF, u, v );
 				sample2D( depth, PSLOT_CHOICE, c, c2 );
-				gmVector3 wi = sampleHG( d, settings.fogG, u, v );		// f / pdf = 1
-				pdfPrev = phaseHG( dot( d, wi ), settings.fogG );
+				gmVector3 wi = sampleHG( d, g, u, v );		// f / pdf = 1
+				pdfPrev = phaseHG( dot( d, wi ), g );
 				specular = false;
 				prevFog = true;
 				causticCovered = false;
@@ -535,6 +598,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				if( causticCovered && specular )
 					break;		// in the caustic map already
 				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
+				if( hl->getIsSpot() )
+					Le = Le * hl->spot( pPrev );
 				double w = 1.0;
 				if( !specular ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
@@ -763,7 +828,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		int li = -1;
 		for( Light* light : lightsInScene ){
 			li++;
-			const gmVector3 C = light->getColor();
+			gmVector3 C = light->getColor();
+			if( light->getIsSpot() ){
+				const double sp = light->spot( p );
+				if( sp <= 0.0 ) continue;
+				C = C * sp;
+			}
 			if( !light->isArea() ){
 				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
 				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
@@ -774,8 +844,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
 				if( occluded( shadowRay, gmEPSILON, inf, time ) ) continue;
-				if( fogOn )		// through the fog to the light (or the fog's side)
-					direct += ( mul( f, C ) * M_PI + C * h ) * fogTr( p, wi, lightDist );
+				if( mediaOn )		// through the fog and volumes to the light (or the fog's side)
+					direct += ( mul( f, C ) * M_PI + C * h ) * mediaTr( p, wi, lightDist );
 				else
 					direct += mul( f, C ) * M_PI + C * h;
 				continue;
@@ -803,8 +873,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				shadowRay.set_dir( wi );
 				if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfB( wi ) );
-				if( fogOn )
-					sum += ( mul( f, Le ) * ( w / pl ) + C * h ) * fogTr( p, wi, dist );
+				if( mediaOn )
+					sum += ( mul( f, Le ) * ( w / pl ) + C * h ) * mediaTr( p, wi, dist );
 				else
 					sum += mul( f, Le ) * ( w / pl ) + C * h;
 			}
@@ -829,7 +899,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 					if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
 						double pe = pA * dist * dist / cosY;
 						double w = pe / ( pe + pdfB( wi ) );
-						direct += mul( f, E ) * ( w / pe * ( fogOn ? fogTr( p, wi, dist ) : 1.0 ) );
+						direct += mul( f, E ) * ( w / pe * ( mediaOn ? mediaTr( p, wi, dist ) : 1.0 ) );
 					}
 				}
 			}
@@ -849,7 +919,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 					if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
 						double w = pe / ( pe + pdfB( wi ) );
 						gmVector3 c = mul( f, Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
-						direct += fogOn ? c * fogTr( p, wi, inf ) : c;
+						direct += mediaOn ? c * mediaTr( p, wi, inf ) : c;
 					}
 				}
 			}

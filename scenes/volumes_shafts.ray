@@ -1,0 +1,292 @@
+# scenes/volumes_shafts.ray: sun through a slatted window into a hazy room (fog + slats)
+# Written by scenes/make_volumes.py (edit that, not this).
+# Render (from the repo):  ./render.sh scenes/volumes_shafts.ray out.png
+begin_frame
+
+  integrator path
+  tonemap agx
+  denoise on
+
+  max_bounces 4
+  clamp_indirect 3
+  exposure 0.6
+  fog density 0.22
+  fog_color .95 .95 .95
+  fog_g 0.65
+
+  begin_scene
+
+    background .55 .7 .95
+    background2 .55 .7 .95
+
+    # the sun, low, from beyond the window
+    begin_light
+      direction -1 0.55 -0.35
+      color 3.2 2.8 2.2
+    end_light
+
+    # the room: floor, ceiling and walls, a window hole in the left wall
+    begin_poly
+      vertex -3.1000 -0.1000 -5.1000
+      vertex 3.1000 -0.1000 -5.1000
+      vertex 3.1000 0.0000 -5.1000
+      vertex -3.1000 0.0000 -5.1000
+      vertex -3.1000 -0.1000 2.1000
+      vertex 3.1000 -0.1000 2.1000
+      vertex 3.1000 0.0000 2.1000
+      vertex -3.1000 0.0000 2.1000
+      vertex -3.1000 3.0000 -5.1000
+      vertex 3.1000 3.0000 -5.1000
+      vertex 3.1000 3.1000 -5.1000
+      vertex -3.1000 3.1000 -5.1000
+      vertex -3.1000 3.0000 2.1000
+      vertex 3.1000 3.0000 2.1000
+      vertex 3.1000 3.1000 2.1000
+      vertex -3.1000 3.1000 2.1000
+      vertex -3.1000 0.0000 -5.1000
+      vertex 3.1000 0.0000 -5.1000
+      vertex 3.1000 3.0000 -5.1000
+      vertex -3.1000 3.0000 -5.1000
+      vertex -3.1000 0.0000 -5.0000
+      vertex 3.1000 0.0000 -5.0000
+      vertex 3.1000 3.0000 -5.0000
+      vertex -3.1000 3.0000 -5.0000
+      vertex 3.0000 0.0000 -5.0000
+      vertex 3.1000 0.0000 -5.0000
+      vertex 3.1000 3.0000 -5.0000
+      vertex 3.0000 3.0000 -5.0000
+      vertex 3.0000 0.0000 2.0000
+      vertex 3.1000 0.0000 2.0000
+      vertex 3.1000 3.0000 2.0000
+      vertex 3.0000 3.0000 2.0000
+      vertex -3.1000 0.0000 2.0000
+      vertex 3.1000 0.0000 2.0000
+      vertex 3.1000 3.0000 2.0000
+      vertex -3.1000 3.0000 2.0000
+      vertex -3.1000 0.0000 2.1000
+      vertex 3.1000 0.0000 2.1000
+      vertex 3.1000 3.0000 2.1000
+      vertex -3.1000 3.0000 2.1000
+      vertex -3.1000 0.0000 -5.0000
+      vertex -3.0000 0.0000 -5.0000
+      vertex -3.0000 3.0000 -5.0000
+      vertex -3.1000 3.0000 -5.0000
+      vertex -3.1000 0.0000 -3.4000
+      vertex -3.0000 0.0000 -3.4000
+      vertex -3.0000 3.0000 -3.4000
+      vertex -3.1000 3.0000 -3.4000
+      vertex -3.1000 0.0000 -1.2000
+      vertex -3.0000 0.0000 -1.2000
+      vertex -3.0000 3.0000 -1.2000
+      vertex -3.1000 3.0000 -1.2000
+      vertex -3.1000 0.0000 2.0000
+      vertex -3.0000 0.0000 2.0000
+      vertex -3.0000 3.0000 2.0000
+      vertex -3.1000 3.0000 2.0000
+      vertex -3.1000 0.0000 -3.4000
+      vertex -3.0000 0.0000 -3.4000
+      vertex -3.0000 0.9000 -3.4000
+      vertex -3.1000 0.9000 -3.4000
+      vertex -3.1000 0.0000 -1.2000
+      vertex -3.0000 0.0000 -1.2000
+      vertex -3.0000 0.9000 -1.2000
+      vertex -3.1000 0.9000 -1.2000
+      vertex -3.1000 2.5000 -3.4000
+      vertex -3.0000 2.5000 -3.4000
+      vertex -3.0000 3.0000 -3.4000
+      vertex -3.1000 3.0000 -3.4000
+      vertex -3.1000 2.5000 -1.2000
+      vertex -3.0000 2.5000 -1.2000
+      vertex -3.0000 3.0000 -1.2000
+      vertex -3.1000 3.0000 -1.2000
+      poly 0 3 2 1
+      poly 4 5 6 7
+      poly 0 1 5 4
+      poly 3 7 6 2
+      poly 0 4 7 3
+      poly 1 2 6 5
+      poly 8 11 10 9
+      poly 12 13 14 15
+      poly 8 9 13 12
+      poly 11 15 14 10
+      poly 8 12 15 11
+      poly 9 10 14 13
+      poly 16 19 18 17
+      poly 20 21 22 23
+      poly 16 17 21 20
+      poly 19 23 22 18
+      poly 16 20 23 19
+      poly 17 18 22 21
+      poly 24 27 26 25
+      poly 28 29 30 31
+      poly 24 25 29 28
+      poly 27 31 30 26
+      poly 24 28 31 27
+      poly 25 26 30 29
+      poly 32 35 34 33
+      poly 36 37 38 39
+      poly 32 33 37 36
+      poly 35 39 38 34
+      poly 32 36 39 35
+      poly 33 34 38 37
+      poly 40 43 42 41
+      poly 44 45 46 47
+      poly 40 41 45 44
+      poly 43 47 46 42
+      poly 40 44 47 43
+      poly 41 42 46 45
+      poly 48 51 50 49
+      poly 52 53 54 55
+      poly 48 49 53 52
+      poly 51 55 54 50
+      poly 48 52 55 51
+      poly 49 50 54 53
+      poly 56 59 58 57
+      poly 60 61 62 63
+      poly 56 57 61 60
+      poly 59 63 62 58
+      poly 56 60 63 59
+      poly 57 58 62 61
+      poly 64 67 66 65
+      poly 68 69 70 71
+      poly 64 65 69 68
+      poly 67 71 70 66
+      poly 64 68 71 67
+      poly 65 66 70 69
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.620 0.580 0.520
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+    # the slats in the window
+    begin_poly
+      vertex -3.1000 0.9000 -3.1250
+      vertex -3.0000 0.9000 -3.1250
+      vertex -3.0000 2.5000 -3.1250
+      vertex -3.1000 2.5000 -3.1250
+      vertex -3.1000 0.9000 -3.0350
+      vertex -3.0000 0.9000 -3.0350
+      vertex -3.0000 2.5000 -3.0350
+      vertex -3.1000 2.5000 -3.0350
+      vertex -3.1000 0.9000 -2.8500
+      vertex -3.0000 0.9000 -2.8500
+      vertex -3.0000 2.5000 -2.8500
+      vertex -3.1000 2.5000 -2.8500
+      vertex -3.1000 0.9000 -2.7600
+      vertex -3.0000 0.9000 -2.7600
+      vertex -3.0000 2.5000 -2.7600
+      vertex -3.1000 2.5000 -2.7600
+      vertex -3.1000 0.9000 -2.5750
+      vertex -3.0000 0.9000 -2.5750
+      vertex -3.0000 2.5000 -2.5750
+      vertex -3.1000 2.5000 -2.5750
+      vertex -3.1000 0.9000 -2.4850
+      vertex -3.0000 0.9000 -2.4850
+      vertex -3.0000 2.5000 -2.4850
+      vertex -3.1000 2.5000 -2.4850
+      vertex -3.1000 0.9000 -2.3000
+      vertex -3.0000 0.9000 -2.3000
+      vertex -3.0000 2.5000 -2.3000
+      vertex -3.1000 2.5000 -2.3000
+      vertex -3.1000 0.9000 -2.2100
+      vertex -3.0000 0.9000 -2.2100
+      vertex -3.0000 2.5000 -2.2100
+      vertex -3.1000 2.5000 -2.2100
+      vertex -3.1000 0.9000 -2.0250
+      vertex -3.0000 0.9000 -2.0250
+      vertex -3.0000 2.5000 -2.0250
+      vertex -3.1000 2.5000 -2.0250
+      vertex -3.1000 0.9000 -1.9350
+      vertex -3.0000 0.9000 -1.9350
+      vertex -3.0000 2.5000 -1.9350
+      vertex -3.1000 2.5000 -1.9350
+      vertex -3.1000 0.9000 -1.7500
+      vertex -3.0000 0.9000 -1.7500
+      vertex -3.0000 2.5000 -1.7500
+      vertex -3.1000 2.5000 -1.7500
+      vertex -3.1000 0.9000 -1.6600
+      vertex -3.0000 0.9000 -1.6600
+      vertex -3.0000 2.5000 -1.6600
+      vertex -3.1000 2.5000 -1.6600
+      vertex -3.1000 0.9000 -1.4750
+      vertex -3.0000 0.9000 -1.4750
+      vertex -3.0000 2.5000 -1.4750
+      vertex -3.1000 2.5000 -1.4750
+      vertex -3.1000 0.9000 -1.3850
+      vertex -3.0000 0.9000 -1.3850
+      vertex -3.0000 2.5000 -1.3850
+      vertex -3.1000 2.5000 -1.3850
+      poly 0 3 2 1
+      poly 4 5 6 7
+      poly 0 1 5 4
+      poly 3 7 6 2
+      poly 0 4 7 3
+      poly 1 2 6 5
+      poly 8 11 10 9
+      poly 12 13 14 15
+      poly 8 9 13 12
+      poly 11 15 14 10
+      poly 8 12 15 11
+      poly 9 10 14 13
+      poly 16 19 18 17
+      poly 20 21 22 23
+      poly 16 17 21 20
+      poly 19 23 22 18
+      poly 16 20 23 19
+      poly 17 18 22 21
+      poly 24 27 26 25
+      poly 28 29 30 31
+      poly 24 25 29 28
+      poly 27 31 30 26
+      poly 24 28 31 27
+      poly 25 26 30 29
+      poly 32 35 34 33
+      poly 36 37 38 39
+      poly 32 33 37 36
+      poly 35 39 38 34
+      poly 32 36 39 35
+      poly 33 34 38 37
+      poly 40 43 42 41
+      poly 44 45 46 47
+      poly 40 41 45 44
+      poly 43 47 46 42
+      poly 40 44 47 43
+      poly 41 42 46 45
+      poly 48 51 50 49
+      poly 52 53 54 55
+      poly 48 49 53 52
+      poly 51 55 54 50
+      poly 48 52 55 51
+      poly 49 50 54 53
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.350 0.250 0.180
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi -2 1.5 -2.6
+    eye 2.6 1.1 1.2
+    focal 0.75
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 16
+  end_view
+
+end_frame
