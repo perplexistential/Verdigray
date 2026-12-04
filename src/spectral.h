@@ -180,7 +180,7 @@ struct Upsampler {
 			const double a = Minv[c][0] * A[0] + Minv[c][1] * A[1] + Minv[c][2] * A[2];
 			if( a > 0.0 ) rho += a * b[c].at( l );
 		}
-		return rho;
+		return std::min( rho, 1.0 );		// a colour past the bands' reach: no energy gain
 	}
 };
 // an RGB colour's reflectance at lambda, as a grey (the throughput is mul()'d by it)

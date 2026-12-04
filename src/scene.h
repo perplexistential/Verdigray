@@ -307,6 +307,10 @@ class Scene{
 		// lamps with spectra or fluorescent materials (spectral.h): every camera
 		//  path then picks its wavelength; none: paths stay RGB, as before
 		bool   spectralOn = false;
+		// clamp_indirect is scaled by this in a spectral scene: one wavelength of a
+		//  lamp with sharp lines (sodium) carries many times its mean, and the clamp
+		//  would cut most of its light (buildEmitters)
+		double spectralClampScale = 1.0;
 		gmVector3 shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time );
 		bool   shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr );
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)

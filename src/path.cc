@@ -269,8 +269,24 @@ void Scene::buildEmitters( void ){
 	for( Light* l : lightsInScene )
 		if( l->getSpectrum() )
 			spectralOn = true;
-	if( spectralOn )
-		cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)" << endl;
+	spectralClampScale = 1.0;
+	if( spectralOn ){
+		// the largest S(lambda) / W(lambda) of any lamp (1 for RGB light), times 3 for
+		//  the camera's per-channel weights and 4 for a dye's glow
+		double peak = 1.0;
+		bool dye = false;
+		for( Light* l : lightsInScene )
+			if( const spectral::Curve* S = l->getSpectrum() )
+				for( int i = 0; i < spectral::N; i++ )
+					peak = std::max( peak, S->v[i] / std::max( 1e-6, (double)spectral::reference().white.v[i] ) );
+		for( surface_t* s : surfacesInScene )
+			if( s->getMaterial()->getFluorescence() ) dye = true;
+		spectralClampScale = 3.0 * peak * ( dye ? 4.0 : 1.0 );
+		cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)";
+		if( settings.clampIndirect > 0.0 )
+			cerr << "; clamp_indirect scaled by " << spectralClampScale << " to " << settings.clampIndirect * spectralClampScale;
+		cerr << endl;
+	}
 	int skippedMoving = 0;
 	for( surface_t* s : surfacesInScene ){
 		material* m = s->getMaterial();
@@ -583,7 +599,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
-	const double clampMax = settings.clampIndirect;
+	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
 
 	gmVector3 L, beta( 1.0, 1.0, 1.0 );
 	ray_t ray = camRay;
