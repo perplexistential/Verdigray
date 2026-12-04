@@ -18,7 +18,7 @@ panel() {	# scene, title[, mray flags]
 threads=$1
 args=""
 panel fire_campfire "(1) a campfire at dusk: flames, smoke, firelight"
-panel fire_candle "(2) a candle on a dark table"
+panel fire_candle "(2) a candle in a dark room" "--sampling fixed"
 eval magick montage $args -tile 2x1 -geometry +6+6 -pointsize 18 -background white docs/notes/fire.png
-echo "wrote docs/notes/fire.png ($(nproc) threads, ${1:-all}; 480 x 480 each, denoised; up to 64 samples a pixel)"
+echo "wrote docs/notes/fire.png ($(nproc) threads, ${1:-all}; 480 x 480 each, denoised; campfire up to 64 samples a pixel, candle 256)"
 rm -rf "$tmp"

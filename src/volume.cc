@@ -42,6 +42,24 @@ bool Volume::read( std::istream& ins ){
 			shape = SPHERE;
 			seenBounds = true;
 		}
+		else if( cmd == "teardrop" ){
+			ins >> centre >> radius >> height;
+			radius = std::max( 0.0, radius );  height = std::max( 0.0, height );
+			shape = TEARDROP;
+			seenBounds = true;
+		}
+		else if( cmd == "sway" )			ins >> swayX >> swayZ;
+		else if( cmd == "shell" ){ ins >> shell;  shell = std::max( 0.0, std::min( 1.0, shell ) ); }
+		else if( cmd == "inner_cone" ){
+			ins >> coneR >> coneH >> coneDim;
+			coneDim = std::max( 0.0, std::min( 1.0, coneDim ) );
+		}
+		else if( cmd == "rim" )				ins >> rim;
+		else if( cmd == "glow" ){
+			double t;  gmVector3 k;
+			ins >> t >> k;
+			glowStops.push_back( std::make_pair( t, k ) );
+		}
 		else if( cmd == "density" ){ ins >> density;  density = std::max( 0.0, density ); }
 		else if( cmd == "albedo" ){
 			ins >> albedo;
@@ -92,6 +110,11 @@ bool Volume::read( std::istream& ins ){
 	}
 	if( !seenEnd ){ warnVolume( "no end_volume before the end of the file; ignored" );  return false; }
 	if( !seenBounds ){ warnVolume( "no 'box' or 'sphere' bounds; ignored" );  return false; }
+	if( shape == TEARDROP ){		// after the loop: sway may follow teardrop
+		const double rx = radius + fabs( swayX ), rz = radius + fabs( swayZ );
+		lo = centre - gmVector3( rx, 0, rz );
+		hi = centre + gmVector3( rx, height, rz );
+	}
 	for( int k = 0; k < 3; k++ )
 		if( !( hi[k] > lo[k] ) ){ warnVolume( "empty bounds; ignored" );  return false; }
 	if( density <= 0.0 ){ warnVolume( "density 0; ignored" );  return false; }
@@ -100,8 +123,12 @@ bool Volume::read( std::istream& ins ){
 		if( !haveEmission ){ emission = gmVector3( 1, 1, 1 );  emits = true; }
 		if( tBase < 1000.0 ) warnVolume( "temperature: a base under 1000 K hardly glows" );
 	}
-	else if( lightProxy )
+	else if( lightProxy && !emits )
 		warnVolume( "light_proxy without temperature or emission does nothing" );
+	if( tBase > 0.0 && !glowStops.empty() )
+		warnVolume( "glow and rim are ignored with temperature (it sets the colour)" );
+	if( shape != TEARDROP && ( !glowStops.empty() || shell > 0.0 || coneDim > 0.0 ) )
+		warnVolume( "glow, rim, shell and inner_cone only work on a teardrop; ignored" );
 	if( density * ( hi - lo ).length() > 1e5 )
 		warnVolume( "density x size over 1e5: tracking takes that many steps per ray (slow)" );
 	return true;
@@ -139,6 +166,19 @@ static inline double smooth01( double x ){
 	return x * x * ( 3.0 - 2.0 * x );
 }
 
+// a teardrop's half-width (0..1) at the height h (0..1): an elliptic bottom, then
+//  a long taper to a point
+static inline double dropWidth( double h ){
+	const double widest = 0.26;
+	if( h <= 0.0 || h >= 1.0 ) return 0.0;
+	if( h < widest ){
+		const double s = 1.0 - h / widest;
+		return sqrt( 1.0 - s * s );
+	}
+	const double s = ( h - widest ) / ( 1.0 - widest );
+	return pow( 1.0 - s * s, 1.15 );
+}
+
 double Volume::sigmaT( const gmVector3& p ) const {
 	double h, n, e;
 	return field( p, h, n, e );
@@ -150,7 +190,24 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 	h = std::max( 0.0, std::min( 1.0, ( p[1] - lo[1] ) / ( hi[1] - lo[1] ) ) );
 	// edge: fades to 0 at the bounds over `edge` of the radius / half-size
 	double e = 1.0;
-	if( shape == SPHERE ){
+	if( shape == TEARDROP ){
+		h = std::max( 0.0, std::min( 1.0, ( p[1] - centre[1] ) / height ) );
+		const double w = radius * dropWidth( ( p[1] - centre[1] ) / height );
+		const double dx = p[0] - centre[0] - swayX * h * h, dz = p[2] - centre[2] - swayZ * h * h;
+		const double r = sqrt( dx * dx + dz * dz );
+		if( r >= w ) return 0.0;
+		const double q = r / w;
+		if( edge > 0.0 ) e = smooth01( ( 1.0 - q ) / edge );
+		if( shell > 0.0 ){
+			const double d = ( q - ( 1.0 - shell ) ) / ( 0.7 * shell );
+			e *= exp( -d * d );
+		}
+		if( coneDim > 0.0 && coneH > 0.0 ){
+			const double wi = radius * coneR * dropWidth( h / coneH );
+			if( r < wi ) e *= 1.0 - coneDim * smooth01( ( 1.0 - r / wi ) / 0.5 );
+		}
+	}
+	else if( shape == SPHERE ){
 		const double r = ( p - centre ).length();
 		if( r >= radius ) return 0.0;
 		if( edge > 0.0 ) e = smooth01( ( radius - r ) / ( edge * radius ) );
@@ -211,8 +268,28 @@ double Volume::temperature( const gmVector3& p ) const {
 }
 
 gmVector3 Volume::emissionAt( const gmVector3& p ) const {
-	if( tBase <= 0.0 )
-		return emission;
+	if( tBase <= 0.0 ){
+		if( shape != TEARDROP )
+			return emission;
+		const double h = std::max( 0.0, std::min( 1.0, ( p[1] - centre[1] ) / height ) );
+		gmVector3 k( 1, 1, 1 );
+		if( !glowStops.empty() ){
+			size_t i = 0;
+			while( i < glowStops.size() && glowStops[i].first <= h ) i++;
+			if( i == 0 )						k = glowStops.front().second;
+			else if( i == glowStops.size() )	k = glowStops.back().second;
+			else{
+				const double a = ( h - glowStops[i-1].first ) / ( glowStops[i].first - glowStops[i-1].first );
+				k = glowStops[i-1].second * ( 1.0 - a ) + glowStops[i].second * a;
+			}
+		}
+		// the outline: how near p is to it, 0 on the axis, 1 at the edge
+		const double w = radius * dropWidth( h );
+		const double dx = p[0] - centre[0] - swayX * h * h, dz = p[2] - centre[2] - swayZ * h * h;
+		const double q = w > 0.0 ? smooth01( sqrt( dx * dx + dz * dz ) / w ) : 1.0;
+		const gmVector3 tint = gmVector3( 1, 1, 1 ) * ( 1.0 - q ) + rim * q;
+		return gmVector3( emission[0] * k[0] * tint[0], emission[1] * k[1] * tint[1], emission[2] * k[2] * tint[2] );
+	}
 	const double T = temperature( p );
 	const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
 	if( glow <= 0.0 )
