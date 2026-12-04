@@ -311,6 +311,11 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 	const long N = settings.causticPhotons;
 	if( N <= 0 )
 		return;
+	if( spectralOn ){		// photons are RGB: they would skip `absorption`, dyes and lamp spectra
+		cerr << "caustics: off in a scene with lamp spectra or spectral materials (spectral.h; path tracing finds"
+			" those caustics, more noisily)" << endl;
+		return;
+	}
 	auto t0 = std::chrono::steady_clock::now();
 
 	// what to aim at: the bounding sphere of the glass, liquid and mirror surfaces
