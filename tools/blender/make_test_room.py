@@ -252,4 +252,5 @@ scene.cycles.use_denoising = True
 scene.cycles.max_bounces = 8
 scene.view_settings.view_transform = "AgX"
 
+bpy.context.preferences.filepaths.save_version = 0       # no .blend1 beside it
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "test_room.blend"), compress=True)
