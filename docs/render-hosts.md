@@ -79,8 +79,13 @@ ssh nellie 'wsl -d Ubuntu -u root -- install -m 755 /mnt/c/Users/janel/render-jo
 Tested so far: the job started, and a second SSH session saw it rendering (frames 1 and 2 of 24,
 about 2.6 s each). It was **not** seen to finish, because the PC dropped off the network.
 
-The PC's power plan (Balanced) sleeps after 60 minutes idle on AC. Whether a running render holds it
-awake has not been tested. Don't change the plan; split long renders or ask the owner.
+The PC's power plan (Balanced) sleeps after 60 minutes idle on AC. Don't change the plan. Instead,
+`render-job.sh` holds a keep-awake request while the job runs (a PowerShell process calling
+`SetThreadExecutionState`). Checked on 2026-12-04 with a WMI-launched job: `powercfg /requests` listed
+that process under `SYSTEM` during the render and nothing after it; `/root/keep-awake.log` shows the
+call's return value (0 = refused). Whether it carries a render past the 60 minutes has not been watched.
+The event log for 2026-12-03 shows a restart requested through WMI at 19:50 and sleep from 21:24 to
+00:04, with no crash events.
 
 ### Copy results back
 
