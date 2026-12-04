@@ -42,9 +42,14 @@ procedural textures, bump and normal maps, the relief terminator; displacement i
 made at load time, so it needs nothing here. Known difference: a ray refracted into a
 *sphere* — the CPU starts it at the hit point with no offset, so it finds that sphere again
 at t ~ 0 or not at all, at random (speckles, and glass that looks see-through:
-a4_refract_tex, ass3_original); the GPU offsets the ray and refracts as intended. And a
-glass face lying exactly on another surface (dispersion_prism's base on the table) is
-z-fighting, decided differently by Embree and OptiX; 1 mm apart, the two match.
+a4_refract_tex, ass3_original); the GPU offsets the ray and refracts as intended (a CPU
+bug, on the effects queue). dispersion_prism's base lay on the table's plane (z-fighting,
+decided differently by Embree and OptiX); the scene now lifts it 1 mm. The beam and its
+caustic then match; the prism body is still speckled on the CPU only, likely the same
+unoffset restart on its faces (not verified). Not done here (review, mrt-61): `checker`
+and procedural bump with a large `seed` offset in float (|q| > ~16) may flicker on cell
+walls / grain where the CPU's double does not; ramps past 16 stops are cut; the AOV albedo
+of a dielectric with `refract_index 0` is its colour (CPU: 1).
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
