@@ -196,7 +196,8 @@ def water():
     b = light("1 6 6", "7 5", "0 -.7 -.7", "daylight", 1.4)
     b += floor(-1, mat(".9 .9 .9")) + wall(-4.5, mat(".9 .9 .9"))
     b += sphere("0 -.35 -2.3", .65, mat(".85 .1 .08", phong=30, spec=.1), "a red ball behind the tank, seen through the water")
-    b += box((-1, -1, -1), (1, 3, 1), GLASS % ("1.33", "water 8"), "the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth)")
+    # 1 mm above the floor (z-fighting at its base otherwise, as the didymium block)
+    b += box((-1, -.999, -1), (1, 3, 1), GLASS % ("1.33", "water 8"), "the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth), 1 mm above the floor")
     b += sphere("2.3 -.3 .5", .7, mat(".9 .9 .9"), "a white ball beside it, for comparison")
     b += sphere("-2.3 -.35 .7", .65, mat(".95 .8 .05", phong=30, spec=.1), "a yellow ball beside it")
     head = ("scenes/spectral_water.ray: row 4, light absorbed by wavelength. A tall tank, 2 x 4 x 2 units of pure water (absorption water 8: 8 m per\n"
