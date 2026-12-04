@@ -23,6 +23,7 @@
 #include "shared/bsdf.h"
 #include "shared/lights.h"
 #include "shared/hair.h"
+#include "shared/sss.h"
 
 using namespace mrt;
 
@@ -220,6 +221,140 @@ extern "C" __global__ void __anyhit__sphere(){
 	shadowAnyHit( S.surface, normalize( p - S.center ) );
 }
 
+////////// subsurface scattering (scene.cc: Scene::directIrradiance, calcSubsurface) //////////
+
+// the direct light reaching p with normal n: each light's colour x n.l, one shadow
+//  ray per light (an area light: a point in grid cell stratum % cells, or random).
+//  As the CPU: no spot cone, no MIS, the plain light colour
+static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, int stratum, PixelSampler& ps ){
+	float3 E = f3( 0 );
+	for( int li = 0; li < params.numLights; li++ ){
+		const GpuLight& Lt = params.lights[li];
+		float3 l;
+		float tMax = INF;
+		if( Lt.directional )
+			l = Lt.direction;
+		else{
+			float3 target = Lt.position;
+			if( lightIsArea( Lt ) ){
+				const int g = Lt.grid, cells = g * g;
+				const int k = stratum >= 0 ? stratum % cells : min( (int)( ps.rng.uniform() * cells ), cells - 1 );
+				const float u = ( k % g + ps.rng.uniform() ) / g, v = ( k / g + ps.rng.uniform() ) / g;
+				target = lightPointAt( Lt, p, u, v );
+			}
+			l = target - p;
+			const float dist = length( l );
+			if( dist <= 1e-10f ) continue;
+			l = l / dist;
+			if( lightIsArea( Lt ) ) tMax = dist * ( 1.0f - 1e-4f );
+		}
+		const float ndotl = dot( n, l );
+		if( ndotl <= 0.0f ) continue;		// facing away: no shadow ray needed
+		float3 tr = f3( 1 );
+		if( !visible( offsetRay( p, n ), l, tMax, -1, tr ) ) continue;
+		E += Lt.color * ndotl;
+	}
+	return E;
+}
+
+// the diffuse light that enters surface surf near po and leaves at po
+//  (Christensen-Burley profile; probe rays as pbrt: an axis, a channel, a radius,
+//  a segment through the disc point; any hit on the same surface is an entry point)
+static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 po, float3 nIn, float3 albedo,
+		PixelSampler& ps, bool strata ){
+	const float3 ns = normalize( nIn );
+	const float3 ref = fabsf( ns.x ) < 0.9f ? f3( 1, 0, 0 ) : f3( 0, 1, 0 );
+	const float3 ss = normalize( cross( ref, ns ) );
+	const float3 ts = cross( ns, ss );
+	const float3 d = m.sssRadius;
+	const int N = m.sssSamples;
+	const float dMin = fminf_( d.x, fminf_( d.y, d.z ) );
+	enum { MAX_HITS = 8 };
+
+	sss::Strata st;
+	if( strata ){
+		const int S = (int)nextPow2( (uint32_t)ps.count );
+		const uint64_t h = ps.hash( DIM_SSS );
+		const int s = (int)( (uint32_t)ps.k ^ ( (uint32_t)( h >> 40 ) & (uint32_t)( S - 1 ) ) );	// shuffledK
+		st.fromHash( h, s, S );
+	}
+	else{
+		st.s = 0;  st.S = 1;  st.lightOff = -1;
+		st.axisOff = min( (int)( ps.rng.uniform() * 4 ), 3 );
+		st.chOff = min( (int)( ps.rng.uniform() * 3 ), 2 );
+		st.rOff = ps.rng.uniform();  st.phiOff = ps.rng.uniform();
+	}
+	float3 sum = f3( 0 );
+	for( int k = 0; k < N; k++ ){
+		const int ax = ( k + st.axisOff ) % 4;
+		float3 vx, vy, vz;
+		if( ax == 0 || ax == 2 ){ vx = ss;  vy = ts;  vz = ns; }
+		else if( ax == 1 ){ vx = ts;  vy = ns;  vz = ss; }
+		else{ vx = ns;  vy = ss;  vz = ts; }
+
+		const int ch = ( k + st.chOff ) % 3;
+		const float dc = comp( d, ch );
+		const float ur = fmodf( ( k + ( st.s + ps.rng.uniform() ) / st.S ) / N + st.rOff, 1.0f );
+		const float r = sss::sampleR( dc, ur ), rMax = sss::rMax( dc );
+		if( r >= rMax ) continue;
+		const float phi = 2.0f * PI * fmodf( st.phiOff + k * 0.6180339887498949f
+				+ ( st.s + ps.rng.uniform() ) / ( N * st.S ), 1.0f );
+		const float l = 2.0f * sqrtf( rMax * rMax - r * r );
+		const float3 base = po + ( vx * cosf( phi ) + vy * sinf( phi ) ) * r - vz * ( 0.5f * l );
+
+		// every hit on this surface along the segment; each step restarts just past
+		//  the last hit (a few ULPs along the probe: floats can't take the CPU's 1e-4 d)
+		float3 hitP[MAX_HITS], hitN[MAX_HITS];
+		int nFound = 0;
+		float3 from = base;
+		float left = l;
+		for( int guard = 0; guard < 4 * MAX_HITS && nFound < MAX_HITS && left > 0.0f; guard++ ){
+			const Hit hh = traceClosest( from, vz, 0.0f, left, -1 );
+			if( hh.kind == HIT_MISS ) break;
+			const float3 at = from + vz * hh.t;
+			float3 gn2, n2, t2;
+			if( hitGeometry( hh, at, vz, gn2, n2, t2 ) == surf ){
+				hitP[nFound] = at;
+				hitN[nFound] = n2;
+				nFound++;
+			}
+			const float3 next = offsetRay( at, vz );
+			left -= length( next - from );
+			from = next;
+		}
+		if( nFound == 0 ) continue;
+		const int pick = min( (int)( ps.rng.uniform() * nFound ), nFound - 1 );
+		const float3 pi = hitP[pick], ni = normalize( hitN[pick] );
+
+		// pdf of pi over all 3 axes x 3 channels (pbrt's Pdf_Sp)
+		const float3 dv = po - pi;
+		const float dl[3] = { dot( dv, ss ), dot( dv, ts ), dot( dv, ns ) };
+		const float nl[3] = { dot( ni, ss ), dot( ni, ts ), dot( ni, ns ) };
+		const float rProj[3] = { sqrtf( dl[1] * dl[1] + dl[2] * dl[2] ),
+		                         sqrtf( dl[2] * dl[2] + dl[0] * dl[0] ),
+		                         sqrtf( dl[0] * dl[0] + dl[1] * dl[1] ) };
+		const float axisProb[3] = { 0.25f, 0.25f, 0.5f };
+		float pdf = 0.0f;
+		for( int a = 0; a < 3; a++ ){
+			const float rp = fmaxf_( rProj[a], 1e-6f * dMin );
+			for( int c = 0; c < 3; c++ )
+				if( rp < sss::rMax( comp( d, c ) ) )
+					pdf += sss::pdfArea( rp, comp( d, c ) ) * fabsf( nl[a] ) * axisProb[a] / 3.0f;
+		}
+		pdf /= nFound;
+		if( pdf <= 0.0f ) continue;
+
+		const float3 E = directIrradiance( pi, ni, st.lightOff >= 0 ? st.lightOff + st.s * N + k : -1, ps );
+		if( sum3( E ) <= 0.0f ) continue;
+
+		// the profile at the true 3D distance (pbrt's Sp)
+		const float rr = fmaxf_( length( dv ), 1e-6f * dMin );
+		sum += f3( albedo.x * sss::pdfArea( rr, d.x ) * E.x, albedo.y * sss::pdfArea( rr, d.y ) * E.y,
+		           albedo.z * sss::pdfArea( rr, d.z ) * E.z ) / pdf;
+	}
+	return sum / (float)N;
+}
+
 struct Aov { float3 albedo, normal; };
 
 // Scene::tracePath, the GPU's part of it (see the top)
@@ -376,6 +511,10 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
 		else                     bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo, hasFilm ? &film : nullptr );
 
+		// subsurface takes its share of the first hit's direct light
+		const float sssShare = ( rdepth == 0 && m.sss > 0.0f && m.kind != MAT_LAYERED && m.kind != MAT_HAIR ) ? m.sss : 0.0f;
+		const float dShare = 1.0f - sssShare;
+
 		////////// direct light //////////
 		float3 direct = f3( 0 );
 		for( int li = 0; li < params.numLights; li++ ){
@@ -391,7 +530,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				const float len = length( wi );
 				if( len <= 1e-10f ) continue;
 				wi = wi / len;
-				const float3 f = bs.evalF( wi );
+				const float3 f = bs.evalF( wi, dShare );
 				const float hl = bs.highlight( wi );
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
@@ -415,7 +554,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				const float dist = length( wi );
 				if( dist <= 1e-10f ) continue;
 				wi = wi / dist;
-				const float3 f = bs.evalF( wi );
+				const float3 f = bs.evalF( wi, dShare );
 				const float hl = bs.highlight( wi );
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
@@ -440,7 +579,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			if( dist > 1e-10f ){
 				wi = wi / dist;
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
-				const float3 f = bs.evalF( wi );
+				const float3 f = bs.evalF( wi, dShare );
 				float3 tr = f3( 1 );
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
 						&& shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr ) ){
@@ -457,7 +596,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			float3 wi;
 			const float3 Le = envSample( params.env, u, v, wi, pe );
 			if( pe > 0.0f ){
-				const float3 f = bs.evalF( wi );
+				const float3 f = bs.evalF( wi, dShare );
 				const float hl = bs.highlight( wi );
 				float3 tr = f3( 1 );
 				if( sum3( f ) + hl > 0.0f && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr ) ){
@@ -466,6 +605,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				}
 			}
 		}
+		if( sssShare > 0.0f )
+			direct += calcSubsurface( m, surf, p, n, toLinear( m.color ), ps, ps.stratify && depth == 0 ) * sssShare;
 		addRadiance( L, mul( beta, direct ), rdepth );
 
 		////////// the bounce //////////

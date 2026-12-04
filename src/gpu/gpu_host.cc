@@ -181,7 +181,6 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	}
 	if( m->isDispersive() && !sheet )						note( "dispersion", "A" );
 	if( m->isSpectral() )									note( "spectral materials (fluorescence, reflectance, absorption)", "C" );
-	if( m->hasSubsurface() )								note( "subsurface scattering", "D" );
 	if( m->isTextureMapped() || m->hasProcTexture() || m->getColorMap() )
 		note( "textures (texture_map, begin_texture, image maps)", "D" );
 	if( m->getNormalMap() || ( m->hasProcTexture() && m->getProcTexture()->getBump() != 0.0 ) )
@@ -231,6 +230,11 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.objY = F3( s->objectPoint( gmVector3( 0, 1, 0 ), 0.0 ) - o );
 	g.objZ = F3( s->objectPoint( gmVector3( 0, 0, 1 ), 0.0 ) - o );
 	if( sheet ) thinShells = 1;
+	if( m->hasSubsurface() ){
+		g.sss = (float)m->getSubsurfaceStrength();
+		g.sssRadius = F3( m->getSubsurfaceRadius() );
+		g.sssSamples = m->getSubsurfaceSamples();
+	}
 	return g;
 }
 
