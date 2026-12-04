@@ -831,6 +831,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				// Beer: the ray crossed the inside (refract_extinct is per unit length)
 				gmVector3 ext = m->getRefractExtinction();
 				beta = mul( beta, gmVector3( exp( -ext[0] * tHit ), exp( -ext[1] * tHit ), exp( -ext[2] * tHit ) ) );
+				// `absorption` (spectral.h): Beer at the path's wavelength
+				if( spectralOn && lambda > 0.0 && m->getAbsorption() )
+					beta = beta * exp( -m->getAbsorption()->at( lambda ) * tHit );
 			}
 			if( depth + 1 >= maxVertices )
 				break;

@@ -211,6 +211,81 @@ inline std::shared_ptr<Curve> fromPoints( const double* l, const double* v, int 
 	return c;
 }
 
+///////////// absorption in glass and liquids (`absorption` in begin_material) //
+
+// The absorption coefficient sigma_a(lambda), per scene unit, of a preset
+// (Beer-Lambert per wavelength: light crossing a distance x keeps exp(-sigma_a x)):
+//   water M     pure water, a scene unit being M metres: Pope & Fry, "Absorption
+//               spectrum (380-700 nm) of pure water. II. Integrating cavity
+//               measurements", Applied Optics 36(33), 1997, every 10 nm from
+//               380 to 727.5 nm (their table as omlc.org/spectra/water lists it),
+//               flat past the ends. Water takes red out first: blue-green depths
+//   didymium D  neodymium-praseodymium ("didymium") glass, the glassblower's
+//               goggles that cut sodium's yellow flare: Gaussian bands at the
+//               places Nd3+ and Pr3+ absorb (strongest at 584 nm, 18 nm wide,
+//               then 527, 512, 740 and 800 nm, Pr's three blue lines at 445,
+//               470 and 482 nm). A model of where the bands are, not a
+//               measured curve; D is sigma_a at 584 nm. It looks lavender in
+//               daylight and turns black under a sodium lamp
+// NULL and a message for an unknown name.
+inline std::shared_ptr<Curve> absorptionPreset( const std::string& name, double x, std::string& err ){
+	if( !( x > 0.0 ) ){ err = "needs a positive number after the name"; return nullptr; }
+	if( name == "water" ){
+		static const double l[] = { 380, 390, 400, 410, 420, 430, 440, 450, 460, 470, 480, 490, 500, 510,
+			520, 530, 540, 550, 560, 570, 580, 590, 600, 610, 620, 630, 640, 650, 660, 670, 680, 690, 700,
+			710, 720, 727.5 };
+		static const double a[] = { 0.01137, 0.00851, 0.00663, 0.00473, 0.00454, 0.00495, 0.00635, 0.00922,
+			0.00979, 0.0106, 0.0127, 0.015, 0.0204, 0.0325, 0.0409, 0.0434, 0.0474, 0.0565, 0.0619, 0.0695,
+			0.0896, 0.1351, 0.2224, 0.2644, 0.2755, 0.2916, 0.3108, 0.34, 0.41, 0.439, 0.465, 0.516, 0.624,
+			0.827, 1.231, 1.678 };		// per metre
+		auto c = fromPoints( l, a, 36, err );
+		if( c ) c->scale( x );
+		return c;
+	}
+	if( name == "didymium" ){
+		auto c = std::make_shared<Curve>();
+		// centre nm, width nm (FWHM), peak relative to the 584 nm band
+		static const double b[][3] = { { 584, 18, 1.0 }, { 527, 12, 0.45 }, { 512, 10, 0.3 }, { 740, 18, 0.6 },
+			{ 800, 20, 0.7 }, { 445, 8, 0.25 }, { 470, 8, 0.2 }, { 482, 8, 0.25 }, { 354, 10, 0.4 }, { 680, 10, 0.15 } };
+		for( const auto& band : b ){
+			const double s = band[1] / 2.354820045;
+			for( int i = 0; i < N; i++ ){
+				const double t = ( LMIN + i - band[0] ) / s;
+				c->v[i] = (float)( c->v[i] + x * band[2] * exp( -0.5 * t * t ) );
+			}
+		}
+		return c;
+	}
+	err = "unknown absorption '" + name + "' (water M, didymium D, or wavelength-value pairs)";
+	return nullptr;
+}
+
+///////////// mixing paints (`pigment` in begin_material) ///////////////////////
+
+// Kubelka-Munk, one constant: each paint's reflectance rho gives K/S =
+// (1 - rho)^2 / (2 rho), a mix's K/S is the concentration-weighted sum, and back
+// to rho = 1 + K/S - sqrt((K/S)^2 + 2 K/S) (Kubelka & Munk 1931; the one-constant
+// form as in Duncan 1940 and Haase & Meyer 1992). Done per wavelength, blue and
+// yellow make green, as paint does: blue paint reflects some green, yellow paint
+// reflects green and red, and only the green survives both. (Averaging the RGB
+// colours gives grey.) Each paint is an RGB colour (linear), read as a
+// reflectance spectrum by reflectance(); weights are normalised.
+inline std::shared_ptr<Curve> mixPaints( const double* weight, const gmVector3* rgb, int n ){
+	double total = 0.0;
+	for( int k = 0; k < n; k++ ) total += weight[k];
+	if( n < 1 || !( total > 0.0 ) ) return nullptr;
+	auto c = std::make_shared<Curve>();
+	for( int i = 0; i < N; i++ ){
+		double ks = 0.0;
+		for( int k = 0; k < n; k++ ){
+			const double r = std::min( 0.999, std::max( 0.001, reflectance( rgb[k], LMIN + i )[0] ) );
+			ks += weight[k] / total * ( 1.0 - r ) * ( 1.0 - r ) / ( 2.0 * r );
+		}
+		c->v[i] = (float)( 1.0 + ks - sqrt( ks * ks + 2.0 * ks ) );
+	}
+	return c;
+}
+
 ///////////// lamps (`spectrum NAME` in begin_light) /////////////////////////
 
 // A lamp's spectrum, scaled to give off as much power from 300 to 830 nm as the
