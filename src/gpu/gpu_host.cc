@@ -382,6 +382,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OptixDeviceContext ctx = nullptr;
 	OPTIX_CHECK( optixDeviceContextCreate( 0, &ctxOpt, &ctx ) );
 	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ optixDeviceContextDestroy( c ); } } ctxGuard{ ctx };
+	const double tInit = ms( t0 );		// scene export + CUDA and OptiX start-up (seconds under WSL2 at times)
 
 	// geometry: a triangle GAS and a sphere GAS under one IAS (instance 0, 1 -> SBT records 0, 1)
 	DevBuf dTriVerts, dSphereCenters, dSphereRadii, gasTri, gasSph, dInstances, ias;
@@ -438,7 +439,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.instanceArray.numInstances = (unsigned)inst.size();
 		if( !buildGas( ctx, in, ias, hTop ) ) return false;
 	}
-	const double tBuild = ms( t0 );
+	const double tBuild = ms( t0 ) - tInit;
 
 	// module, program groups, pipeline
 	OptixModuleCompileOptions modOpt = {};
@@ -512,7 +513,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordBase = dHg.dptr();
 	sbt.hitgroupRecordStrideInBytes = sizeof( SbtRecord<Empty> );
 	sbt.hitgroupRecordCount = 2;
-	const double tPipeline = ms( t0 ) - tBuild;
+	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data and outputs
 	DevBuf dMat, dTri, dSph, dLights, dEmit, dCdf, dEnvRgb, dEnvFunc, dEnvCond, dEnvMarg, dAccum, dAlb, dNor, dParams;
@@ -562,7 +563,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.bgBottom = F3( scene.backgroundToward( gmVector3( 0, -1, 0 ) ) );
 	P.bgTop = F3( scene.backgroundToward( gmVector3( 0, 1, 0 ) ) );
 
-	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; accel " << (int)tBuild
+	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
 		<< " ms, pipeline " << (int)tPipeline << " ms; " << P.sampleCount << " samples per pixel (fixed)" << endl;
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog

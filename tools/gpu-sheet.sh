@@ -6,7 +6,8 @@
 # For each scene it renders NAME_cpu.png and/or NAME_gpu.png into OUTDIR (each with a
 # NAME_{cpu,gpu}.log holding mray's stderr and the wall time), skipping an image that is
 # already there, then writes OUTDIR/sheet.png: CPU | GPU | |CPU - GPU| x 4, labelled with
-# both wall times, the speed-up, and two numbers to catch a mismatch the eye might miss:
+# both wall times (GPU: also its tracing time alone, without CUDA start-up, OptiX
+# compile and denoise), the wall-time speed-up, and two numbers to catch a mismatch the eye might miss:
 #   bias  = the largest per-channel difference of the two images blurred to 1/16 size, in
 #           8-bit levels (noise averages out at that size, a wrong light or BSDF does not;
 #           a matching pair is a few levels, a real mismatch is tens);
@@ -64,18 +65,19 @@ for s in "$@"; do
 	if [ ! -s "$c" ] || [ ! -s "$g" ]; then echo "gpu-sheet: $name: missing $( [ -s "$c" ] || echo cpu ) $( [ -s "$g" ] || echo gpu ); not on the sheet" >&2; continue; fi
 	tc=$(awk '/^wall_seconds/{print $2}' "$out/${name}_cpu.log" 2>/dev/null | tail -1); tc=${tc:-?}
 	tg=$(awk '/^wall_seconds/{print $2}' "$out/${name}_gpu.log" 2>/dev/null | tail -1); tg=${tg:-?}
+	tr=$(grep -a -oE "traced in [0-9.]+ ms" "$out/${name}_gpu.log" 2>/dev/null | awk '{printf "%.2f", $3 / 1000}' | tail -1); tr=${tr:-?}
 	sp=$( [ "$tc" != "?" ] && [ "$tg" != "?" ] && echo "scale=1; $tc / $tg" | bc || echo "?" )
 	bias=$(magick "$c" "$g" -alpha off -resize 6.25% -compose difference -composite -format "%[fx:255*maxima]" info:)
 	mean=$(magick "$g" "$c" -alpha off -colorspace gray -format "%[fx:mean]\n" info: | paste -sd' ' | awk '{ printf "%.3f", ($2 > 0 ? $1 / $2 : 0) }')
 	diff=$out/${name}_diff.png
 	magick "$c" "$g" -alpha off -compose difference -composite -evaluate multiply 4 "$diff"
-	printf '%-28s cpu %8ss  gpu %7ss  x%-6s bias %5.1f  mean %s\n' "$name" "$tc" "$tg" "$sp" "$bias" "$mean" | tee -a "$out/sheet.txt"
+	printf '%-28s cpu %8ss  gpu %7ss (trace %ss)  x%-6s bias %5.1f  mean %s\n' "$name" "$tc" "$tg" "$tr" "$sp" "$bias" "$mean" | tee -a "$out/sheet.txt"
 	row=$out/.row_$name.png
 	magick \( "$c" -resize ${tile}x${tile} -background '#111' -gravity center -extent ${tile}x${tile} \) \
 		\( "$g" -resize ${tile}x${tile} -background '#111' -gravity center -extent ${tile}x${tile} \) \
 		\( "$diff" -resize ${tile}x${tile} -background '#111' -gravity center -extent ${tile}x${tile} \) +append \
 		-background '#222' -fill '#eee' -font DejaVu-Sans -pointsize 16 -gravity northwest \
-		-splice 0x26 -annotate +8+4 "$name    CPU ${tc}s    GPU ${tg}s    (x$sp)    bias $(printf %.1f "$bias")/255    mean ratio $mean" "$row"
+		-splice 0x26 -annotate +8+4 "$name    CPU ${tc}s    GPU ${tg}s (tracing ${tr}s)    (x$sp)    bias $(printf %.1f "$bias")/255    mean ratio $mean" "$row"
 	rows+=("$row")
 done
 [ ${#rows[@]} -gt 0 ] || { echo "gpu-sheet: nothing to compose" >&2; exit 1; }
