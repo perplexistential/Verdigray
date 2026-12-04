@@ -434,6 +434,8 @@ void material::read( std::istream& ins ){
 
 		// Thin-film iridescence, thin-walled glass (thin_film.h) ////
 		else if( film.read( cmd, ins ) ){}
+		// acoustic absorption and scattering (acoustics.h)
+		else if( acoustic.read( cmd, ins ) ){}
 
 		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
 		//  The rest of the line holds the arguments, so `strength` can be left out.

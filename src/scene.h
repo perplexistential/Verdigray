@@ -18,6 +18,7 @@
 #include "bloom.h"
 #include "volume.h"
 #include "spectral.h"
+#include "acoustics.h"
 #include <memory>
 #include <cstdint>
 
@@ -210,6 +211,10 @@ class Scene{
 
 		// how to render (integrator, tone map): see RenderSettings
 		RenderSettings settings;
+
+		// sound sources, the listener and units (acoustics.h); only
+		//  mray --impulse-response uses them
+		acoustics::SoundScene sound;
 
 		// what a ray that leaves the scene sees. Whitted (as it always was): the
 		//  flat background (background2 is ignored). Path: background at the

@@ -1,0 +1,246 @@
+# scenes/acoustics_carpet_room.ray: a small carpeted living room, for the "hear the room" demo (acoustics.h).
+# 4 x 3.5 x 2.6 m (x -2..2, z -1.75..1.75). Floor: `acoustic carpet`. Walls and ceiling: plasterboard,
+# which absorbs low end the way a real home does: acoustic_absorption 0.15 0.10 0.06 0.04 0.04 0.05 0.05
+# (pyroomacoustics "plasterboard"). The sofa (three boxes along the far wall) uses
+# acoustic_absorption 0.10 0.25 0.45 0.60 0.65 0.65 0.65 with scattering 0.5: an upholstered-furniture
+# GUESS, not a measured value. The camera and listener stand at z = 1.5 (1.6 m up) looking down -z;
+# the warm sphere (z = -0.2, 1.4 m up, 1.7 m away) marks the clap; the source is 0.3 m in front of it.
+# Scene units are metres.
+# Image (from scenes/):  ../mray --threads 4 < acoustics_carpet_room.ray | magick - -flip out.png
+# Sound:                 ../mray --threads 4 --impulse-response carpet_ir.wav < acoustics_carpet_room.ray
+begin_frame
+  begin_view
+    coi 0 1.2 -0.2
+    eye 0 1.6 1.5
+    vwidth 1
+    aspect 1.6
+    xres 480
+    focal 0.7
+    up 0 1 0
+    n 2
+  end_view
+  begin_scene
+    background 0 0 0
+    sound_scale 1
+    begin_sound_source position 0 1.4 0.1 end_sound_source
+    begin_listener position 0 1.6 1.5 facing 0 0 -1 stereo end_listener
+    begin_light
+      position 0 2.55 0
+      size 1.5 1.2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.6 0.55 0.48
+    end_light
+    begin_light
+      position -1 2.55 -1
+      size 1 1
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.3 0.27 0.22
+    end_light
+    begin_poly
+      vertex -2 0 -1.75
+      vertex 2 0 -1.75
+      vertex 2 0 1.75
+      vertex -2 0 1.75
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .35 .38 .42
+        ambient .25 .27 .3
+        phong 4
+        specular 0.05
+        acoustic carpet
+      end_material
+    end_poly
+    begin_poly
+      vertex -2 2.6 -1.75
+      vertex 2 2.6 -1.75
+      vertex 2 2.6 1.75
+      vertex -2 2.6 1.75
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .85 .83 .78
+        ambient .25 .24 .22
+        phong 4
+        specular 0.05
+        acoustic_absorption 0.15 0.10 0.06 0.04 0.04 0.05 0.05
+        acoustic_scattering 0.1
+      end_material
+    end_poly
+    begin_poly
+      vertex -2 0 -1.75
+      vertex -2 0 1.75
+      vertex -2 2.6 1.75
+      vertex -2 2.6 -1.75
+      vertex 2 0 -1.75
+      vertex 2 0 1.75
+      vertex 2 2.6 1.75
+      vertex 2 2.6 -1.75
+      vertex -2 0 -1.75
+      vertex 2 0 -1.75
+      vertex 2 2.6 -1.75
+      vertex -2 2.6 -1.75
+      vertex -2 0 1.75
+      vertex 2 0 1.75
+      vertex 2 2.6 1.75
+      vertex -2 2.6 1.75
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .8 .76 .68
+        ambient .2 .19 .17
+        phong 4
+        specular 0.05
+        acoustic_absorption 0.15 0.10 0.06 0.04 0.04 0.05 0.05
+        acoustic_scattering 0.1
+      end_material
+    end_poly
+    # sofa: upholstered-furniture absorption is a guess (mid/high-frequency absorbers)
+    begin_poly
+      vertex -1 0 -1.7
+      vertex 1 0 -1.7
+      vertex 1 0 -0.9
+      vertex -1 0 -0.9
+      vertex -1 0.4 -1.7
+      vertex 1 0.4 -1.7
+      vertex 1 0.4 -0.9
+      vertex -1 0.4 -0.9
+      vertex -1 0 -1.7
+      vertex 1 0 -1.7
+      vertex 1 0.4 -1.7
+      vertex -1 0.4 -1.7
+      vertex -1 0 -0.9
+      vertex 1 0 -0.9
+      vertex 1 0.4 -0.9
+      vertex -1 0.4 -0.9
+      vertex -1 0 -1.7
+      vertex -1 0 -0.9
+      vertex -1 0.4 -0.9
+      vertex -1 0.4 -1.7
+      vertex 1 0 -1.7
+      vertex 1 0 -0.9
+      vertex 1 0.4 -0.9
+      vertex 1 0.4 -1.7
+      vertex -1 0.4 -1.7
+      vertex 1 0.4 -1.7
+      vertex 1 0.4 -1.4
+      vertex -1 0.4 -1.4
+      vertex -1 0.9 -1.7
+      vertex 1 0.9 -1.7
+      vertex 1 0.9 -1.4
+      vertex -1 0.9 -1.4
+      vertex -1 0.4 -1.7
+      vertex 1 0.4 -1.7
+      vertex 1 0.9 -1.7
+      vertex -1 0.9 -1.7
+      vertex -1 0.4 -1.4
+      vertex 1 0.4 -1.4
+      vertex 1 0.9 -1.4
+      vertex -1 0.9 -1.4
+      vertex -1 0.4 -1.7
+      vertex -1 0.4 -1.4
+      vertex -1 0.9 -1.4
+      vertex -1 0.9 -1.7
+      vertex 1 0.4 -1.7
+      vertex 1 0.4 -1.4
+      vertex 1 0.9 -1.4
+      vertex 1 0.9 -1.7
+      vertex -1 0.4 -1.4
+      vertex -0.8 0.4 -1.4
+      vertex -0.8 0.4 -0.9
+      vertex -1 0.4 -0.9
+      vertex -1 0.6 -1.4
+      vertex -0.8 0.6 -1.4
+      vertex -0.8 0.6 -0.9
+      vertex -1 0.6 -0.9
+      vertex -1 0.4 -1.4
+      vertex -0.8 0.4 -1.4
+      vertex -0.8 0.6 -1.4
+      vertex -1 0.6 -1.4
+      vertex -1 0.4 -0.9
+      vertex -0.8 0.4 -0.9
+      vertex -0.8 0.6 -0.9
+      vertex -1 0.6 -0.9
+      vertex -1 0.4 -1.4
+      vertex -1 0.4 -0.9
+      vertex -1 0.6 -0.9
+      vertex -1 0.6 -1.4
+      vertex -0.8 0.4 -1.4
+      vertex -0.8 0.4 -0.9
+      vertex -0.8 0.6 -0.9
+      vertex -0.8 0.6 -1.4
+      vertex 0.8 0.4 -1.4
+      vertex 1 0.4 -1.4
+      vertex 1 0.4 -0.9
+      vertex 0.8 0.4 -0.9
+      vertex 0.8 0.6 -1.4
+      vertex 1 0.6 -1.4
+      vertex 1 0.6 -0.9
+      vertex 0.8 0.6 -0.9
+      vertex 0.8 0.4 -1.4
+      vertex 1 0.4 -1.4
+      vertex 1 0.6 -1.4
+      vertex 0.8 0.6 -1.4
+      vertex 0.8 0.4 -0.9
+      vertex 1 0.4 -0.9
+      vertex 1 0.6 -0.9
+      vertex 0.8 0.6 -0.9
+      vertex 0.8 0.4 -1.4
+      vertex 0.8 0.4 -0.9
+      vertex 0.8 0.6 -0.9
+      vertex 0.8 0.6 -1.4
+      vertex 1 0.4 -1.4
+      vertex 1 0.4 -0.9
+      vertex 1 0.6 -0.9
+      vertex 1 0.6 -1.4
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      poly 24 25 26 27
+      poly 28 29 30 31
+      poly 32 33 34 35
+      poly 36 37 38 39
+      poly 40 41 42 43
+      poly 44 45 46 47
+      poly 48 49 50 51
+      poly 52 53 54 55
+      poly 56 57 58 59
+      poly 60 61 62 63
+      poly 64 65 66 67
+      poly 68 69 70 71
+      poly 72 73 74 75
+      poly 76 77 78 79
+      poly 80 81 82 83
+      poly 84 85 86 87
+      poly 88 89 90 91
+      poly 92 93 94 95
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .5 .22 .2
+        ambient .25 .12 .1
+        phong 4
+        specular 0.05
+        acoustic_absorption 0.10 0.25 0.45 0.60 0.65 0.65 0.65
+        acoustic_scattering 0.5
+      end_material
+    end_poly
+    begin_sphere
+      position 0 1.4 -0.2
+      radius 0.1
+      begin_material
+        color 1 .55 .12
+        ambient .9 .45 .1
+        phong 20
+        specular 0.4
+      end_material
+    end_sphere
+  end_scene
+end_frame

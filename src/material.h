@@ -22,6 +22,7 @@
 #include "spectrum.h"
 #include "spectral.h"
 #include "image_texture.h"
+#include "acoustics.h"
 #include <memory>
 
 class material{
@@ -143,6 +144,10 @@ class material{
 		bool hasThinFilm( void ){ return film.on; }
 		bool isThinWalled( void ){ return film.thinWalled && bIsDielectric; }
 		thin_film_params* getThinFilm( void ){ return &film; }
+
+		// how the surface treats sound (`acoustic stone`...; acoustics.h).
+		//  Only mray --impulse-response reads it; images ignore it
+		acoustics::Absorption* getAcoustic( void ){ return &acoustic; }
 	
 	private:
 		// the color vector
@@ -181,6 +186,7 @@ class material{
 		hair_params hair;
 		thin_film_params film;
 		procedural_texture procTex;
+		acoustics::Absorption acoustic;
 		gmVector3 emission;		// `emission R G B` (0 = none)
 		std::shared_ptr<spectral::Fluorescence> fluor;	// `fluorescence` (NULL = none)
 		std::shared_ptr<spectral::Curve> refl;			// `reflectance` or `pigment`s (NULL = none)
