@@ -1,7 +1,7 @@
 # scenes/absorption_paints.ray: light absorbed by wavelength (spectral.h). Left: a 1 m block of pure
 # water seen end-on through 10 m (absorption water 10: blue-green). Middle: a ball of didymium glass
 # (lavender in daylight; black under a sodium lamp). Right: paint balls: a blue, a yellow, the two
-# mixed as paint (pigment lines, Kubelka-Munk: green) and the two RGB colours averaged (grey).
+# mixed as paint (pigment lines, Kubelka-Munk: green) and the two RGB colours averaged (beige).
 begin_frame
   integrator path
   max_bounces 8
