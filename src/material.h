@@ -107,8 +107,11 @@ class material{
 		// `reflectance L1 R1 L2 R2 ...` (spectral.h): a measured or designed
 		//  reflectance spectrum in place of `color` (path mode); NULL = none
 		const spectral::Curve* getReflectance( void ){ return refl.get(); }
+		// `absorption ...` (spectral.h): sigma_a per scene unit by wavelength, inside
+		//  a glass or liquid (path mode); NULL = none
+		const spectral::Curve* getAbsorption( void ){ return absorb.get(); }
 		// uses wavelengths (spectral.h): the scene's paths then carry one each
-		bool isSpectral( void ){ return fluor || refl; }
+		bool isSpectral( void ){ return fluor || refl || absorb; }
 
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
@@ -180,7 +183,11 @@ class material{
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
 		std::shared_ptr<spectral::Fluorescence> fluor;	// `fluorescence` (NULL = none)
-		std::shared_ptr<spectral::Curve> refl;			// `reflectance` (NULL = none)
+		std::shared_ptr<spectral::Curve> refl;			// `reflectance` or `pigment`s (NULL = none)
+		std::shared_ptr<spectral::Curve> absorb;		// `absorption` (NULL = none)
+		std::vector<double> paintWeight;				// `pigment C R G B` so far
+		std::vector<gmVector3> paintRGB;
+		void setReflectance( std::shared_ptr<spectral::Curve> c );
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
 		double normalStrength;
 		double uvScaleU, uvScaleV;

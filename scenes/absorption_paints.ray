@@ -1,0 +1,143 @@
+# scenes/absorption_paints.ray: light absorbed by wavelength (spectral.h). Left: a 1 m block of pure
+# water seen end-on through 10 m (absorption water 10: blue-green). Middle: a ball of didymium glass
+# (lavender in daylight; black under a sodium lamp). Right: paint balls: a blue, a yellow, the two
+# mixed as paint (pigment lines, Kubelka-Munk: green) and the two RGB colours averaged (grey).
+begin_frame
+  integrator path
+  max_bounces 8
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background .3 .3 .32
+
+    begin_light
+      position 0 6 6
+      size 6 4
+      normal 0 -.7 -.7
+      shadow_samples 4
+      spectrum daylight
+      color 1.2 1.2 1.2
+    end_light
+
+    begin_poly
+      vertex -30 -1 -30
+      vertex 30 -1 -30
+      vertex 30 -1 30
+      vertex -30 -1 30
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .85 .85 .85
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # the water: a 1.6-unit cube, 10 m per unit
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.8 0 0 -4.2  0 0.8 0 -0.2  0 0 0.8 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 200
+        specular 1
+        reflectivity .04 .04 .04
+        refract_extinct 1 1 1
+        refract_index 1.33
+        absorption water 10
+      end_material
+    end_poly
+
+    # didymium glass
+    begin_sphere
+      position -1.6 -0.1 0
+      radius 0.9
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 200
+        specular 1
+        reflectivity .04 .04 .04
+        refract_extinct 1 1 1
+        refract_index 1.55
+        absorption didymium 3
+      end_material
+    end_sphere
+
+    # paint: phthalo-like blue
+    begin_sphere
+      position 0.8 -0.55 0.2
+      radius 0.45
+      begin_material
+        ambient .1 .1 .1
+        phong 20
+        specular .1
+        color .0 .45 .7
+      end_material
+    end_sphere
+
+    # paint: yellow
+    begin_sphere
+      position 1.9 -0.55 0.2
+      radius 0.45
+      begin_material
+        ambient .1 .1 .1
+        phong 20
+        specular .1
+        color .98 .85 .1
+      end_material
+    end_sphere
+
+    # the two mixed as paint (green)
+    begin_sphere
+      position 3 -0.55 0.2
+      radius 0.45
+      begin_material
+        ambient .1 .1 .1
+        phong 20
+        specular .1
+        pigment 1 .0 .45 .7
+        pigment 1 .98 .85 .1
+      end_material
+    end_sphere
+
+    # the two colours averaged in RGB (linear light, written back as sRGB): beige, not green
+    begin_sphere
+      position 4.1 -0.55 0.2
+      radius 0.45
+      begin_material
+        ambient .1 .1 .1
+        phong 20
+        specular .1
+        color .72 .69 .52
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0 -.2 0
+    eye 0 2.5 26
+    vwidth 1
+    aspect 2.4
+    xres 480
+    focal 1.45
+    up 0 1 0
+    n 6
+  end_view
+end_frame
