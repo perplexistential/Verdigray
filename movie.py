@@ -3,6 +3,7 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
+               [--shutter S] [--shutter-steps K]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -26,8 +27,14 @@ The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray
 
 Each frame is expanded to a plain .ray, rendered by ./mray (from scenes/, so textures
 resolve) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
-Motion blur: mray's shutter still works inside each frame for objects with time_xform,
-but the script does not derive time_xform from the tracks.
+Motion blur: `shutter S` in the animation block (or --shutter S) keeps the shutter open for the
+fraction S of the frame interval, from the frame's time on (0.5 = a "180 degree" film shutter;
+default 0 = off, and then the frames are exactly what they were). The scene is expanded at K + 1
+times across the shutter (`shutter_steps K` / --shutter-steps, default 4), and every sphere whose
+position or radius moves, and every polygon whose transform moves, gets those later states as
+`motion_sphere x y z r` / `motion_transform <4x4>` lines. mray moves them in straight lines
+between the states (so a turning blade follows its arc in K chords). NOT blurred: the camera,
+lights, meshes, volumes, materials and vertex lists; the script names any of those that move.
 Frames are rendered with mray --denoise (Open Image Denoise, when mray was built with it),
 so low sample counts come out clean; --no-denoise renders them as sampled.
 """
@@ -79,7 +86,7 @@ def parse_animation(text):
             if not vals:
                 die(f"animation line {n}: key has no value: {raw.strip()}")
             cur.append((time_, vals, ease))
-        elif w[0] in ("duration", "fps", "seed"):
+        elif w[0] in ("duration", "fps", "seed", "shutter", "shutter_steps"):
             settings[w[0]] = float(w[1])
         else:
             die(f"animation line {n}: unknown word '{w[0]}'")
@@ -120,6 +127,67 @@ def expand(scene, tracks, t, u, frame):
                    for l in scene.splitlines(keepends=True))
 
 
+def numbers(code, keyword, count):
+    """The `count` numbers after the last `keyword` in a block's text (materials and comments removed)."""
+    code = re.sub(r"^[ \t]*#.*$|[ \t]#[ \t].*$", "", code, flags=re.M)
+    w = re.sub(r"\bbegin_material\b.*?\bend_material\b", " ", code, flags=re.S).split()
+    for i in range(len(w) - 1, -1, -1):
+        if w[i] == keyword:
+            try:
+                v = [float(x) for x in w[i + 1:i + 1 + count]]
+            except ValueError:
+                return None
+            return v if len(v) == count else None
+    return None
+
+
+BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
+
+
+def motion_lines(kind, code):
+    """The movable state of a sphere / polygon block, as numbers (None if unreadable)."""
+    if kind == "sphere":
+        p, r = numbers(code, "position", 3), numbers(code, "radius", 1)
+        return None if p is None or r is None else p + r
+    return numbers(code, "transform", 16)
+
+
+def add_motion(states):
+    """states: the expanded scene at equally spaced times across the shutter. Returns the first,
+    with the later positions of every moving sphere and polygon added as motion_* lines, and the
+    names of the blocks that also change but are not blurred."""
+    blocks = [list(BLOCK.finditer(s)) for s in states]
+    base, out, last = states[0], [], 0
+    for n, m in enumerate(blocks[0]):
+        kind = m.group(1)
+        keys = [motion_lines(kind, b[n].group(0)) for b in blocks]
+        if None in keys or all(k == keys[0] for k in keys):
+            continue
+        word = "motion_sphere" if kind == "sphere" else "motion_transform"
+        out.append(base[last:m.end()])
+        out.extend(f"      {word} " + " ".join(f"{x:.9g}" for x in k) + "\n" for k in keys[1:])
+        last = m.end()
+    out.append(base[last:])
+
+    still, stack = set(), []            # changed lines that motion_* lines do not cover
+    others = [s.splitlines() for s in states[1:]]
+    word, inside = None, 0
+    for i, line in enumerate(base.splitlines()):
+        w = line.split()
+        if w and w[0].startswith("begin_"):
+            stack.append(w[0][6:])
+        if w and not w[0].startswith("#"):
+            if w[0][0].isalpha():
+                word = w[0]
+            if any(o[i] != line for o in others):
+                top = stack[-1] if stack else "frame"
+                if not (top == "sphere" and word in ("position", "radius") or top == "poly" and word == "transform"):
+                    still.add(f"{top} {word}")
+        if w and w[0].startswith("end_") and stack:
+            stack.pop()
+    return "".join(out), sorted(still)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("scene")
@@ -130,6 +198,8 @@ def main():
     ap.add_argument("--out", help="mp4 path (default renders/movies/<scene>.mp4)")
     ap.add_argument("--still", type=float, metavar="SECONDS", help="render only the frame at this time, to <out>.png")
     ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
+    ap.add_argument("--shutter", type=float, help="motion blur: shutter open for this fraction of a frame (default 0 = off)")
+    ap.add_argument("--shutter-steps", type=int, help="straight segments per shutter (default 4, at most 128)")
     ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
     a = ap.parse_args()
 
@@ -138,6 +208,10 @@ def main():
     fps = a.fps or st.get("fps", 24)
     frames = a.frames or max(1, round(st.get("duration", 4) * fps))
     seed = a.seed if a.seed is not None else int(st.get("seed", 1))
+    shutter = a.shutter if a.shutter is not None else st.get("shutter", 0.0)
+    steps = a.shutter_steps if a.shutter_steps is not None else int(st.get("shutter_steps", 4))
+    if shutter < 0 or not 1 <= steps <= 128:
+        die("shutter must be >= 0 and shutter_steps 1..128")
     out = os.path.abspath(a.out or os.path.join(ROOT, "renders", "movies", name + ".mp4"))
     fdir = os.path.splitext(out)[0] + "_frames"
 
@@ -151,10 +225,21 @@ def main():
     # Frame i is at t = i/fps, so the last frame is at duration - 1/fps: a movie whose tracks
     # end where they started (a full orbit) loops without a repeated frame.
     span = max(1, frames - 1) / fps
-    warned = []
+    warned, warned_still = [], []
 
     def render(i, t, png):
         ray = expand(scene, tracks, t, min(1.0, t / span), i)
+        if shutter > 0:
+            states = [ray]
+            for j in range(1, steps + 1):
+                dt = shutter * j / steps            # in frames
+                tj = t + dt / fps
+                states.append(expand(scene, tracks, tj, min(1.0, tj / span), i + dt))
+            ray, still = add_motion(states)
+            if still and not warned_still:
+                warned_still.append(1)
+                print(f"movie: shutter: these move but are not blurred (frame {i}, shown once): "
+                      + ", ".join(still), file=sys.stderr)
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
         cmd = [mray, "--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \

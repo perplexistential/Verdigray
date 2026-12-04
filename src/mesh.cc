@@ -129,6 +129,8 @@ void meshSurface::read( std::istream& ins ){
 	transformMatrix = gmMatrix4::identity();
 	edgePoly = NULL;
 	changesWithTime = false;
+	motion.clear();
+	motionTurns = false;
 
 	while( !ins.eof() && !seen_end_tag ){
 		ins >> cmd;

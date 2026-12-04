@@ -16,6 +16,7 @@
 #define SURFACE_H
 
 #include <iostream>
+#include <vector>
 #include "ray.h"
 #include "hit.h"
 #include "material.h"
@@ -67,6 +68,18 @@ public:
   // true if the object has a time_xform (motion blur)
 
   gmVector3 objectPoint( gmVector3 p, double time );
+
+  // Motion over the shutter [0,1]: a list of "time matrices" at equally spaced
+  //  keys, applied to the object's t = 0 geometry; between two keys the matrix
+  //  is blended linearly (so every point moves in a straight line per segment).
+  //  Key 0 is the identity. `time_xform` (2007) is two keys {I, T};
+  //  `motion_sphere` / `motion_transform` may give many, so turns follow arcs.
+  int numTimeKeys( void ){ return changesWithTime ? (int)motion.size() + 1 : 1; }
+  gmMatrix4 timeKey( int k ){ return k == 0 ? gmMatrix4::identity() : motion[k-1]; }
+  gmMatrix4 matrixAtTime( double time );
+  // true for motion_* keys: face normals follow the moved vertices (time_xform
+  //  keeps the t = 0 normal, as it did in 2007)
+  bool turnsNormals( void ){ return motionTurns; }
   // the world point p in this object's own frame, in world units: undoes
   //  the time_xform at 'time', then objectFrame (set by each surface's
   //  read(): the sphere's centre, the polygon's transform, the mesh's
@@ -77,6 +90,10 @@ protected:
   material mat;
   gmMatrix4 timeTransform;
   bool changesWithTime;
+  std::vector<gmMatrix4> motion;	// time matrices of keys 1.. (see above)
+  bool motionTurns = false;
+  // end of read(): turn time_xform, or the motion_* keys (which win), into `motion`
+  void setMotion( const std::vector<gmMatrix4>& keys );
   gmMatrix4 objectFrame = gmMatrix4::identity();	// world -> object (world units)
 };
 

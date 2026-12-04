@@ -1,0 +1,615 @@
+# scenes/movie_propeller.ray: motion blur demo: a three-bladed propeller spinning at 5 turns a second.
+# Sharp:    ./movie.py scenes/movie_propeller.ray --still 0
+# Blurred:  ./movie.py scenes/movie_propeller.ray --still 0 --shutter 0.5     (sweeps 37.5 degrees)
+begin_animation
+  duration 1
+  fps 24
+  seed 5
+  track angle
+    key 0 0
+    key 1 1800
+  end_track
+end_animation
+
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 8
+  tonemap agx
+  exposure 0.3
+  denoise on
+
+  begin_scene
+    background .55 .65 .8
+    background2 .2 .25 .35
+
+    begin_light
+      position -6 7 8
+      size 3 3
+      normal .5 -.55 -.66
+      shadow_samples 4
+      color 2.4 2.2 1.9
+    end_light
+
+    # floor
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 12 0 0 0  0 0.1 0 -3.3  0 0 8 0  0 0 0 1
+      begin_material
+        color .35 .3 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -6.3  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -5.4  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -4.5  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -3.6  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -2.7  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -1.8  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 -0.9  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 0.0  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 0.9  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 1.8  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 2.7  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 3.6  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 4.5  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 5.4  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .16 .2 .26
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.3 0 0 6.3  0 5 0 1.6  0 0 0.1 -3.5  0 0 0 1
+      begin_material
+        color .62 .6 .55
+        ambient 0 0 0
+        phong 20
+        specular .1
+      end_material
+    end_poly
+    # post and motor housing
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.22 0 0 0  0 1.8 0 -1.5  0 0 0.2 -0.55  0 0 0 1
+      begin_material
+        color .25 .27 .3
+        ambient 0 0 0
+        phong 80
+        metal .45 .47 .5
+        roughness .3
+      end_material
+    end_poly
+    # blades, each with a coloured tip
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+0))*0.225526+-sin(rad(angle+0))*0}  {cos(rad(angle+0))*0+-sin(rad(angle+0))*0.95}  {cos(rad(angle+0))*0.0136808+-sin(rad(angle+0))*0}  {-sin(rad(angle+0))*1.25}
+                {sin(rad(angle+0))*0.225526+cos(rad(angle+0))*0}  {sin(rad(angle+0))*0+cos(rad(angle+0))*0.95}  {sin(rad(angle+0))*0.0136808+cos(rad(angle+0))*0}  {0.3+cos(rad(angle+0))*1.25}
+                -0.0820848  0  0.0375877  0
+                0 0 0 1
+      begin_material
+        color .75 .77 .8
+        ambient 0 0 0
+        phong 80
+        metal .75 .77 .8
+        roughness .3
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+0))*0.234923+-sin(rad(angle+0))*0}  {cos(rad(angle+0))*0+-sin(rad(angle+0))*0.2}  {cos(rad(angle+0))*0.0153909+-sin(rad(angle+0))*0}  {-sin(rad(angle+0))*2.4}
+                {sin(rad(angle+0))*0.234923+cos(rad(angle+0))*0}  {sin(rad(angle+0))*0+cos(rad(angle+0))*0.2}  {sin(rad(angle+0))*0.0153909+cos(rad(angle+0))*0}  {0.3+cos(rad(angle+0))*2.4}
+                -0.085505  0  0.0422862  0
+                0 0 0 1
+      begin_material
+        color .85 .08 .05
+        ambient 0 0 0
+        phong 30
+        specular .2
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+120))*0.225526+-sin(rad(angle+120))*0}  {cos(rad(angle+120))*0+-sin(rad(angle+120))*0.95}  {cos(rad(angle+120))*0.0136808+-sin(rad(angle+120))*0}  {-sin(rad(angle+120))*1.25}
+                {sin(rad(angle+120))*0.225526+cos(rad(angle+120))*0}  {sin(rad(angle+120))*0+cos(rad(angle+120))*0.95}  {sin(rad(angle+120))*0.0136808+cos(rad(angle+120))*0}  {0.3+cos(rad(angle+120))*1.25}
+                -0.0820848  0  0.0375877  0
+                0 0 0 1
+      begin_material
+        color .75 .77 .8
+        ambient 0 0 0
+        phong 80
+        metal .75 .77 .8
+        roughness .3
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+120))*0.234923+-sin(rad(angle+120))*0}  {cos(rad(angle+120))*0+-sin(rad(angle+120))*0.2}  {cos(rad(angle+120))*0.0153909+-sin(rad(angle+120))*0}  {-sin(rad(angle+120))*2.4}
+                {sin(rad(angle+120))*0.234923+cos(rad(angle+120))*0}  {sin(rad(angle+120))*0+cos(rad(angle+120))*0.2}  {sin(rad(angle+120))*0.0153909+cos(rad(angle+120))*0}  {0.3+cos(rad(angle+120))*2.4}
+                -0.085505  0  0.0422862  0
+                0 0 0 1
+      begin_material
+        color .95 .7 .05
+        ambient 0 0 0
+        phong 30
+        specular .2
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+240))*0.225526+-sin(rad(angle+240))*0}  {cos(rad(angle+240))*0+-sin(rad(angle+240))*0.95}  {cos(rad(angle+240))*0.0136808+-sin(rad(angle+240))*0}  {-sin(rad(angle+240))*1.25}
+                {sin(rad(angle+240))*0.225526+cos(rad(angle+240))*0}  {sin(rad(angle+240))*0+cos(rad(angle+240))*0.95}  {sin(rad(angle+240))*0.0136808+cos(rad(angle+240))*0}  {0.3+cos(rad(angle+240))*1.25}
+                -0.0820848  0  0.0375877  0
+                0 0 0 1
+      begin_material
+        color .75 .77 .8
+        ambient 0 0 0
+        phong 80
+        metal .75 .77 .8
+        roughness .3
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform {cos(rad(angle+240))*0.234923+-sin(rad(angle+240))*0}  {cos(rad(angle+240))*0+-sin(rad(angle+240))*0.2}  {cos(rad(angle+240))*0.0153909+-sin(rad(angle+240))*0}  {-sin(rad(angle+240))*2.4}
+                {sin(rad(angle+240))*0.234923+cos(rad(angle+240))*0}  {sin(rad(angle+240))*0+cos(rad(angle+240))*0.2}  {sin(rad(angle+240))*0.0153909+cos(rad(angle+240))*0}  {0.3+cos(rad(angle+240))*2.4}
+                -0.085505  0  0.0422862  0
+                0 0 0 1
+      begin_material
+        color .05 .45 .85
+        ambient 0 0 0
+        phong 30
+        specular .2
+      end_material
+    end_poly
+    # hub (does not move)
+    begin_sphere
+      position 0 0.3 0.05
+      radius 0.42
+      begin_material
+        color .7 .45 .2
+        ambient 0 0 0
+        phong 80
+        metal .85 .55 .3
+        roughness .3
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi    0 0 0
+    eye    2.2 1.2 10
+    vwidth 1
+    aspect 1.0
+    xres   480
+    focal  1.55
+    up     0 1 0
+    n      12
+  end_view
+
+end_frame

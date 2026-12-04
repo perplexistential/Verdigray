@@ -112,7 +112,7 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - Spheres and polygons, Phong shading, point and directional lights, shadows; soft shadows from area lights (`radius`, `size`); subsurface scattering (`subsurface`)
 - Mirror reflection, glossy reflection, refraction through dielectrics (Shirley)
 - Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
-- Motion blur: per-ray time and `time_xform` object motion
+- Motion blur, in Whitted and path mode: per-ray time, moving spheres and polygons (below)
 - OBJ meshes (`begin_mesh`, tinyobjloader): 250k triangles load in about 0.25 s; see `scenes/marble_bust.ray` and `src/mesh.h`
 - Texture-mapped spheres (`.ppm` textures)
 - Tone shading and silhouette edges
@@ -121,6 +121,13 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - Multi-threaded rendering (16x16 pixel tiles on a work queue across all cores; per-thread random numbers, so renders are reproducible with `--seed`)
 
 The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `scenes/desert_1.ray` for annotated examples.
+
+**Motion blur:** every camera sample gets a time in the shutter interval, and moving objects are intersected where they are at that time, so shadows, reflections and refractions of a moving thing smear too. The 2007 renderer had this already (`time_xform`, a 4x4 matrix for where a sphere or polygon has got to at time 1; [gallery](docs/gallery/03-supersampling-and-motion-blur.md)), and path mode uses it as well.
+- **In movies:** `shutter S` in the animation block, or `./movie.py ... --shutter S`: the shutter stays open for the fraction S of the frame interval, from the frame's time on (0.5 is a film camera's 180 degree shutter). Default 0 = off: frames are exactly what they were. The script expands the scene at `shutter_steps K` + 1 times across the shutter (default 4) and passes each moving sphere and polygon its later states.
+- **In a `.ray` file:** `motion_sphere x y z r` (centre and radius at the next time key) or `motion_transform <16 numbers>` (like `transform`, at the next key), repeated for more keys, equally spaced over the shutter. Points move in straight lines between keys, so a few keys make a turning blade follow its arc. Face normals turn with the object (with the old `time_xform` they stay as at time 0, as in 2007).
+- Embree gets moving objects as motion-blurred geometry (one time step per key); `bvh` and `brute` give the same image. In path mode the times come from the per-pixel Sobol sampler (Owen-scrambled), so even the adaptive pass's first 4 samples cover the whole shutter; Whitted keeps its 2007-style shuffled time slices.
+- Demo: `tools/motion_blur_sheet.sh` → [docs/notes/motion-blur.png](docs/notes/motion-blur.png): a propeller (`scenes/movie_propeller.ray`) sharp | blurred, and a frame of the Dave's eye orbit. At 24 fps the eye's bob moves under a pixel in half a frame, so the sheet also shows an exaggerated shutter. Propeller 15 s sharp, 22 s blurred (480 px, n 12); Dave's eye 12 s sharp, 19 s with `--shutter 0.5` (640 px, n 6); 8 threads, denoised.
+- Not blurred: the camera (so the orbit itself stays sharp), lights, meshes, volumes, materials. `movie.py` names what moves but is not blurred. Moving emissive surfaces are not sampled as lights, and caustic photons see moving objects at time 0. An image texture on a moving sphere is still mapped about its time-0 centre.
 
 **Soft shadows:** give a `position` light a size inside `begin_light`: `radius R` (a sphere), or `size W H` with `normal x y z` (a rectangle, default normal `0 -1 0`).
 Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
