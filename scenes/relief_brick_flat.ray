@@ -1,0 +1,72 @@
+# scenes/relief_brick_flat.ray: surface relief (1a): brick panel, colour map only
+# Written by scenes/make_surface_relief.py (edit that, not this). Needs make fetch-hdri and make fetch-textures.
+# Render (from the repo):  ./render.sh scenes/relief_brick_flat.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  exposure 0
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 0.08
+  environment_visible off
+  denoise on
+
+  begin_scene
+    background .05 .05 .055
+    background2 .05 .05 .055
+
+    # the raking light: low, from the left, nearly along the surface
+    begin_light
+      direction -1 0.3 0.22
+      color 5 4.8 4.4
+    end_light
+
+    # floor
+    begin_poly
+      vertex -30 0 -30
+      vertex  30 0 -30
+      vertex  30 0  30
+      vertex -30 0  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .35 .35 .35
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # a brick wall panel, 2 x 2 m, standing on the floor
+    begin_mesh
+      file "../models/relief/panel.obj"
+      translate 0 1 0
+      begin_material
+        color .6 .3 .2
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+        texture_map ../models/textures/red_brick_03_diff_1k.png
+      end_material
+    end_mesh
+
+  end_scene
+
+  begin_view
+    coi 0 1 0
+    eye 0.9 1.15 3.6
+    vwidth 1
+    aspect 1
+    xres 560
+    focal 1.65
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

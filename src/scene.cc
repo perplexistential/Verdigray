@@ -1457,6 +1457,35 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	else{
 		matColor  = surfaceMat->getColor();
 	}
+	// UV images (meshes with OBJ vt; material.h): colour, then the normal map
+	//  tilts the normal in the corner-interpolated tangent frame (mesh.h)
+	if( surfaceMat->usesUVs() && hit.hasUV() ){
+		const double u = hit.getU() * surfaceMat->getUScale(), v = hit.getV() * surfaceMat->getVScale();
+		if( image_texture* cm = surfaceMat->getColorMap() )
+			matColor = cm->sample( u, v );
+		image_texture* nm = surfaceMat->getNormalMap();
+		if( nm && hit.hasTangent() ){
+			gmVector3 n = hit.getNormal();
+			double nl = n.length();
+			gmVector3 t = hit.getTangent();
+			if( nl > 1e-12 ){
+				n = n * ( 1.0 / nl );
+				t = t - n * dot( t, n );
+				double tl = t.length();
+				if( tl > 1e-12 ){
+					t = t * ( 1.0 / tl );
+					gmVector3 b = cross( n, t ) * hit.getTangentSign();
+					gmVector3 c = nm->sample( u, v );		// OpenGL: x = +u, y = +v
+					const double S = surfaceMat->getNormalStrength();
+					// z kept off the surface so the normal never turns past it
+					gmVector3 nb = t * ( ( 2.0 * c[0] - 1.0 ) * S ) + b * ( ( 2.0 * c[1] - 1.0 ) * S )
+						+ n * std::max( 0.1, 2.0 * c[2] - 1.0 );
+					double bl = nb.length();
+					if( bl > 1e-12 ) hit.setNormal( nb * ( 1.0 / bl ) );
+				}
+			}
+		}
+	}
 	// a solid procedural texture (procedural_texture.h), in the object's own
 	//  frame so it sticks to moving objects; its bump tilts the normal that
 	//  shading, subsurface and reflection all see from here on

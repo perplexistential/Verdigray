@@ -13,8 +13,25 @@
 //     translate 0 -1 0                 # applied last
 //     smooth 1                         # 1 (default): smooth normals (the file's
 //                                      #   vn, else computed); 0: flat faces
+//     displace FILE AMOUNT             # optional: move the surface along its normal
+//                                      #   by (height - 0.5) x AMOUNT world units,
+//                                      #   height = the image's red channel 0..1 at
+//                                      #   the vertex's UV (x the material's uv_scale);
+//                                      #   needs OBJ `vt`. Done once, at load.
+//     subdivide N                      # with displace: split every triangle into 4,
+//                                      #   N times (default 6), so the relief has
+//                                      #   vertices to move; normals then recomputed
 //     begin_material ... end_material  # required, as in begin_poly
 //   end_mesh
+//
+// With OBJ texture coordinates (`vt`) the faces carry UVs for the material's
+// texture_map / normal_map (material.h); a normal map also gets a tangent per
+// corner: the face's dP/du (Lengyel's method), summed over the faces sharing a
+// vertex and its UV, then made orthogonal to the corner normal, with the
+// bitangent's sign per face. That is the MikkTSpace idea (Mikkelsen 2008,
+// "Simulation of wrinkled surfaces revisited", mikktspace.com) without its
+// splitting and angle weighting, so a map baked by MikkTSpace on a curved,
+// low-poly mesh can show small seams here.
 //
 // Prints the triangle count, the world bounding box and the load time to stderr.
 // A mesh does not support edge lines or time_xform (motion blur).
@@ -32,6 +49,8 @@ class meshSurface : public polygon{
 		void read( std::istream& ins );
 	private:
 		std::vector<gmVector3> cornerNormals;	// 3 per face; planes point into this
+		std::vector<double> cornerUVs;			// 6 per face (with UVs)
+		std::vector<gmVector3> cornerTangents;	// 3 per face (with a normal map)
 };
 
 #endif
