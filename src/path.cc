@@ -380,7 +380,7 @@ void Scene::buildFog( void ){
 	fogOn = false;
 	mediaOn = !volumes.empty();
 	for( const Volume& v : volumes ){
-		cerr << "volume: " << ( v.shape == Volume::SPHERE ? "sphere" : "box" ) << " (" << v.lo << ") - (" << v.hi
+		cerr << "volume: " << ( v.shape == Volume::SPHERE ? "sphere" : v.shape == Volume::TEARDROP ? "teardrop" : "box" ) << " (" << v.lo << ") - (" << v.hi
 			<< "), density " << v.density << ", albedo " << v.albedo << ", g " << v.g
 			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" );
 		if( v.tBase > 0.0 )
