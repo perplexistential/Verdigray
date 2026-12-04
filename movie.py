@@ -2,7 +2,7 @@
 """Render a movie from one .ray scene plus a description of how things move.
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
-               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
+               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise] [--resume]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -131,6 +131,8 @@ def main():
     ap.add_argument("--still", type=float, metavar="SECONDS", help="render only the frame at this time, to <out>.png")
     ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
     ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
+    ap.add_argument("--resume", action="store_true",
+                    help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
 
     name = os.path.splitext(os.path.basename(a.scene))[0]
@@ -179,14 +181,22 @@ def main():
         return
 
     os.makedirs(fdir, exist_ok=True)
-    for old in os.listdir(fdir):
-        if old.startswith("frame_"):
-            os.remove(os.path.join(fdir, old))
+    if not a.resume:
+        for old in os.listdir(fdir):
+            if old.startswith("frame_"):
+                os.remove(os.path.join(fdir, old))
     t0 = time.time()
+    done = 0                                  # frames rendered by this run
     for i in range(frames):
-        render(i, i / fps, os.path.join(fdir, f"frame_{i:04d}.png"))
+        png = os.path.join(fdir, f"frame_{i:04d}.png")
+        if os.path.exists(png):               # only with --resume
+            continue
+        part = os.path.join(fdir, f"part_{i:04d}.png")
+        render(i, i / fps, part)
+        os.replace(part, png)                 # a frame on disk is always a whole one
+        done += 1
         el = time.time() - t0
-        print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / (i + 1) * (frames - i - 1):4.0f}s left",
+        print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / done * (frames - i - 1):4.0f}s left",
               end="", file=sys.stderr, flush=True)
     print(file=sys.stderr)
 
