@@ -60,6 +60,9 @@ class EnvMap {
 		int width( void ) const { return w; }
 		int height( void ) const { return h; }
 
+		// mray --gpu copies the scene from here (gpu/gpu_host.cc); reads only
+		friend class GpuSceneBuilder;
+
 	private:
 		int w = 0, h = 0;
 		std::vector<float>  rgb;		// w x h x 3, top row first, linear radiance

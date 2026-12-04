@@ -1,0 +1,358 @@
+// *****************************************************************************
+//    file: gpu/programs.cu
+// purpose: The OptiX programs of mray --gpu: one camera sample per pixel per launch,
+//          path-traced by a port of Scene::tracePath (path.cc) in the ray-generation
+//          program (a "megakernel"). Closest-hit programs only report what was hit;
+//          shadow rays end at their first hit and run no closest-hit.
+//
+// The path loop follows path.cc line for line in what it does: next-event
+// estimation at every vertex (each light, with its shadow_samples grid at the
+// first hit; one emitter point; one environment direction), MIS by the balance
+// heuristic with the bounce, Russian roulette after bounce 3, clamp_indirect, and
+// the same sample dimensions. What is not on the GPU yet (gpu/README.md: glass,
+// fog and volumes, thin sheets, spectra, caustics, hair, textures and relief,
+// subsurface, motion, the lens) is not here; gpu_host.cc warns about it.
+//
+// Compiled by nvcc to OptiX-IR, embedded in mray (Makefile, GPU=1).
+// *****************************************************************************
+
+#include <optix.h>
+#include "shared/hd.h"
+#include "shared/sampling.h"
+#include "shared/types.h"
+#include "shared/bsdf.h"
+#include "shared/lights.h"
+
+using namespace mrt;
+
+extern "C" { __constant__ LaunchParams params; }
+
+enum { HIT_TRIANGLE = 0, HIT_SPHERE = 1, HIT_MISS = 0xffffffffu };
+
+struct Hit {
+	unsigned kind, prim;
+	float t, b1, b2;
+};
+
+static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax ){
+	unsigned p0 = 0, p1 = 0, p2 = HIT_MISS, p3 = 0, p4 = 0;
+	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( 255 ),
+		OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3, p4 );
+	Hit h;
+	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
+	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	return h;
+}
+
+// true if nothing blocks o + t d for t in (0, tmax)
+static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax ){
+	unsigned occluded = 1;
+	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 255 ),
+		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+		0, 1, 1, occluded );
+	return occluded == 0;
+}
+
+extern "C" __global__ void __closesthit__triangle(){
+	const float2 b = optixGetTriangleBarycentrics();
+	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
+	optixSetPayload_1( optixGetPrimitiveIndex() );
+	optixSetPayload_2( HIT_TRIANGLE );
+	optixSetPayload_3( __float_as_uint( b.x ) );
+	optixSetPayload_4( __float_as_uint( b.y ) );
+}
+
+extern "C" __global__ void __closesthit__sphere(){
+	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
+	optixSetPayload_1( optixGetPrimitiveIndex() );
+	optixSetPayload_2( HIT_SPHERE );
+}
+
+extern "C" __global__ void __miss__radiance(){ optixSetPayload_2( HIT_MISS ); }
+extern "C" __global__ void __miss__shadow(){ optixSetPayload_0( 0 ); }
+
+// path.cc addRadiance: NaN dropped; past the first vertex, clamped to clampIndirect
+static __forceinline__ __device__ void addRadiance( float3& L, float3 c, int depth ){
+	if( !finite3( c ) ) return;
+	if( depth > 0 && params.clampIndirect > 0.0f ){
+		float m = max3( c );
+		if( m > params.clampIndirect ) c = c * ( params.clampIndirect / m );
+	}
+	L += c;
+}
+
+static __forceinline__ __device__ float3 toLinear( float3 c ){ return params.linear ? srgbDecode( c ) : c; }
+
+// Scene::backgroundToward (path): bottom colour at -y to top colour at +y
+static __forceinline__ __device__ float3 background( float3 d ){
+	float t = 0.5f * ( 1.0f + d.y );
+	return params.bgBottom * ( 1.0f - t ) + params.bgTop * t;
+}
+
+// the side of the true surface a ray toward w leaves from
+static __forceinline__ __device__ float3 leave( float3 p, float3 gn, float3 w ){
+	return offsetRay( p, dot( gn, w ) >= 0.0f ? gn : -gn );
+}
+
+struct Aov { float3 albedo, normal; };
+
+// Scene::tracePath, the GPU's part of it (see the top)
+static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& aov ){
+	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
+	float3 L = f3( 0 ), beta = f3( 1 );
+	int bounces = 0;
+	bool specular = true;		// the last bounce was a mirror (the camera counts)
+	float pdfPrev = 0.0f;
+	float3 pPrev = o;
+
+	for( int depth = 0; ; depth++ ){
+		const Hit h = traceClosest( o, d, 0.0f, INF );
+		const bool miss = h.kind == HIT_MISS;
+		const float tHit = miss ? INF : h.t;
+
+		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		if( depth > 0 ){
+			int hl = -1;
+			float tl = tHit;
+			for( int i = 0; i < params.numLights; i++ ){
+				float t;
+				const GpuLight& Lt = params.lights[i];
+				if( lightHitBy( Lt, pPrev, d, t ) && t < tl && lightEmitsToward( Lt, pPrev ) ){ tl = t;  hl = i; }
+			}
+			if( hl >= 0 ){
+				const GpuLight& Lt = params.lights[hl];
+				float3 Le = Lt.color * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
+				float w = 1.0f;
+				if( !specular ){
+					const int nL = depth == 1 ? Lt.grid * Lt.grid : 1;
+					const float pl = lightPdfToward( Lt, pPrev, d, tl );
+					w = pdfPrev / ( nL * pl + pdfPrev );
+				}
+				addRadiance( L, mul( beta, Le ) * w, depth );
+				break;
+			}
+		}
+
+		if( miss ){
+			if( params.env.w > 0 && ( depth > 0 || params.envVisible ) ){
+				const float3 Le = envLe( params.env, d );
+				float w = 1.0f;
+				if( !specular ){
+					const float pe = envPdf( params.env, d );
+					w = pdfPrev / ( pdfPrev + pe );
+				}
+				if( depth == 0 ) aov.albedo = clamp01( Le );
+				addRadiance( L, mul( beta, Le ) * w, depth );
+				break;
+			}
+			const float3 bg = toLinear( background( d ) );
+			if( depth == 0 ) aov.albedo = bg;
+			addRadiance( L, mul( beta, bg ), depth );
+			break;
+		}
+
+		// the hit: its point, the true (geometric) normal and the shading normal
+		const float3 p = o + d * h.t;
+		float3 gn, n;
+		int surf;
+		if( h.kind == HIT_TRIANGLE ){
+			const GpuTriangle& T = params.triangles[h.prim];
+			gn = T.n;
+			n = T.n;
+			if( T.smooth ){
+				const float b0 = 1.0f - h.b1 - h.b2;
+				float3 sn = T.n0 * b0 + T.n1 * h.b1 + T.n2 * h.b2;
+				if( length( sn ) > 1e-12f ){
+					sn = normalize( sn );
+					n = dot( sn, T.n ) < 0.0f ? -sn : sn;	// keep the face's side
+				}
+			}
+			surf = T.surface;
+		}
+		else{
+			const GpuSphere& S = params.spheres[h.prim];
+			gn = n = normalize( p - S.center );
+			surf = S.surface;
+		}
+		const GpuMaterial& m = params.materials[surf];
+		const float3 wo = -d;
+
+		// the camera ray's first hit: the denoiser's guides
+		if( depth == 0 ){
+			aov.normal = n;
+			aov.albedo = m.kind == MAT_METAL ? toLinear( m.f0 ) : toLinear( m.color );
+		}
+
+		// no shading: its colour, and the path ends (path.cc's Whitted branch)
+		if( m.kind == MAT_FLAT ){
+			addRadiance( L, mul( beta, toLinear( clamp01( m.color ) ) ), depth );
+			break;
+		}
+
+		// a glowing surface (its front only)
+		if( m.emits && dot( n, wo ) > 0.0f ){
+			float w = 1.0f;
+			if( !specular && depth > 0 && m.emitPdfA > 0.0f ){
+				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
+				const float pe = m.emitPdfA * tHit * tHit / cosY;
+				w = pdfPrev / ( pdfPrev + pe );
+			}
+			addRadiance( L, mul( beta, m.emission ) * w, depth );
+		}
+
+		const bool ngFront = dot( n, wo ) >= 0.0f;
+		const float3 ns = ngFront ? n : -n;
+		Bsdf bs;
+		bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo );
+
+		////////// direct light //////////
+		float3 direct = f3( 0 );
+		for( int li = 0; li < params.numLights; li++ ){
+			const GpuLight& Lt = params.lights[li];
+			float3 C = Lt.color;
+			if( Lt.spot ){
+				const float sp = lightSpot( Lt, p );
+				if( sp <= 0.0f ) continue;
+				C = C * sp;
+			}
+			if( !lightIsArea( Lt ) ){
+				float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
+				const float len = length( wi );
+				if( len <= 1e-10f ) continue;
+				wi = wi / len;
+				const float3 f = bs.evalF( wi );
+				const float hl = bs.highlight( wi );
+				if( sum3( f ) + hl <= 0.0f ) continue;
+				// path.cc tests the whole ray (t up to inf) for a point light too: what
+				//  stands beyond the light also shadows it. Kept, so the images match
+				if( !visible( leave( p, gn, wi ), wi, INF ) ) continue;
+				direct += mul( f, C ) * PI + C * hl;
+				continue;
+			}
+			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+			const int nL = depth == 0 ? Lt.grid * Lt.grid : 1;
+			if( !lightEmitsToward( Lt, p ) ) continue;
+			const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
+			float3 sum = f3( 0 );
+			for( int k = 0; k < nL; k++ ){
+				float u, v;
+				if( depth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
+				else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
+				float3 wi = lightPointAt( Lt, p, u, v ) - p;
+				const float dist = length( wi );
+				if( dist <= 1e-10f ) continue;
+				wi = wi / dist;
+				const float3 f = bs.evalF( wi );
+				const float hl = bs.highlight( wi );
+				if( sum3( f ) + hl <= 0.0f ) continue;
+				const float pl = lightPdfToward( Lt, p, wi, dist );
+				if( pl <= 0.0f ) continue;
+				if( !visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
+				sum += mul( f, Le ) * ( w / pl ) + C * hl;
+			}
+			direct += sum / (float)nL;
+		}
+		// one point on the emissive surfaces
+		if( params.numEmitters > 0 ){
+			float u0, u1, u2, unused;
+			ps.sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+			ps.sample2D( depth, PSLOT_EMIT_B, u0, unused );
+			float3 y, ny;
+			float pA;
+			const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA );
+			float3 wi = y - p;
+			const float dist = length( wi );
+			if( dist > 1e-10f ){
+				wi = wi / dist;
+				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
+				const float3 f = bs.evalF( wi );
+				if( cosY > 1e-6f && sum3( f ) > 0.0f
+						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ){
+					const float pe = pA * dist * dist / cosY;
+					const float w = pe / ( pe + bs.pdf( wi ) );
+					direct += mul( f, E ) * ( w / pe );
+				}
+			}
+		}
+		// one direction on the environment, MIS with the bounce
+		if( params.env.w > 0 ){
+			float u, v, pe;
+			ps.sample2D( depth, PSLOT_ENV, u, v );
+			float3 wi;
+			const float3 Le = envSample( params.env, u, v, wi, pe );
+			if( pe > 0.0f ){
+				const float3 f = bs.evalF( wi );
+				const float hl = bs.highlight( wi );
+				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF ) ){
+					const float w = pe / ( pe + bs.pdf( wi ) );
+					direct += mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) );
+				}
+			}
+		}
+		addRadiance( L, mul( beta, direct ), depth );
+
+		////////// the bounce //////////
+		if( bounces >= maxBounces || depth + 1 >= maxVertices )
+			break;
+		float u, v, c, c2;
+		ps.sample2D( depth, PSLOT_BSDF, u, v );
+		ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+		const BounceSample b = bs.sample( d, u, v, c );
+		if( !b.ok ) break;
+		beta = mul( beta, b.weight );
+		pdfPrev = b.pdf;
+		specular = b.specular;
+		if( b.countsBounce ) bounces++;
+		if( max3( beta ) <= 0.0f ) break;
+		pPrev = p;
+		o = leave( p, gn, b.wi );
+		d = b.wi;
+		// Russian roulette after bounce 3
+		if( depth >= 3 ){
+			const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+			if( c2 < q ) break;
+			beta = beta / ( 1.0f - q );
+		}
+	}
+	return L;
+}
+
+extern "C" __global__ void __raygen__render(){
+	const uint3 idx = optixGetLaunchIndex();
+	const GpuCamera& cam = params.cam;
+	const unsigned px = idx.x, py = params.rowStart + idx.y;
+	if( px >= cam.numX || py >= cam.numY ) return;
+	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
+
+	// mray.cc samplePixel: this sample's own stream and Sobol points
+	PixelSampler ps;
+	ps.stratify = params.stratify != 0;
+	ps.seed = params.seed;  ps.pixel = pixel;
+	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
+	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );
+
+	float su, sv;
+	if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, su, sv );
+	else{ su = ps.rng.uniform();  sv = ps.rng.uniform(); }
+	float ur = cam.llu + ( px + su ) * cam.ru, vr = cam.llv + ( py + sv ) * cam.rv;
+	if( cam.distortion != 0.0f ){
+		const float fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
+		const float s = 1.0f + cam.distortion * ( fx * fx + fy * fy );
+		ur *= s;  vr *= s;
+	}
+	const float3 dir = normalize( cam.U * ur + cam.V * vr + cam.W * cam.wr );
+
+	Aov aov;
+	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );
+	const float3 c = tracePath( cam.eye, dir, ps, aov );
+
+	float4& a = params.accum[pixel];
+	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
+	if( params.wantAov ){
+		float4& al = params.aovAlbedo[pixel];
+		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
+		float4& nn = params.aovNormal[pixel];
+		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
+	}
+}

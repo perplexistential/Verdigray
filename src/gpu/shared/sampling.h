@@ -1,0 +1,122 @@
+// *****************************************************************************
+//    file: gpu/shared/sampling.h
+// purpose: The CPU's sample sequences on the GPU: rng.h's xoshiro256** stream and
+//          sampler.h's per-pixel scrambled Sobol (0,2) points, bit for bit (the
+//          integer parts; the final float is rounded once). A GPU sample k of
+//          pixel p draws the same Sobol point in every path dimension (path.cc's
+//          PDIM_*) as the CPU's sample k, so the noise has the same structure.
+//
+// One difference: the CPU picks each sample's sub-pixel cell from a per-pixel
+// Fisher-Yates order (mray.cc pixelPlan) and jitters it with the random stream.
+// The GPU takes the sub-pixel point from its own Sobol dimension (DIM_PIXEL), which
+// is as well stratified and needs no per-pixel table.
+// *****************************************************************************
+
+#ifndef MRT_GPU_SAMPLING_H
+#define MRT_GPU_SAMPLING_H
+
+#include "hd.h"
+
+namespace mrt {
+
+// sampler.h's dimensions, and the GPU's sub-pixel position
+enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_LIGHT = 16 };
+// path.cc's: dimension PDIM_BASE + depth * PDIM_PER_DEPTH + slot
+enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
+	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
+	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8,
+	PSLOT_LIGHT = 16 };
+
+MRT_HD uint64_t splitmix64( uint64_t& x ){
+	uint64_t z = ( x += 0x9e3779b97f4a7c15ULL );
+	z = ( z ^ ( z >> 30 ) ) * 0xbf58476d1ce4e5b9ULL;
+	z = ( z ^ ( z >> 27 ) ) * 0x94d049bb133111ebULL;
+	return z ^ ( z >> 31 );
+}
+
+// rng.h: one sample's own random stream (xoshiro256**), seeded as mray.cc seeds it
+struct Rng {
+	uint64_t s[4];
+	MRT_HD void seed( uint64_t a, uint64_t b = 0, uint64_t c = 0 ){
+		uint64_t x = a;
+		x = splitmix64( x ) ^ ( b * 0xd6e8feb86659fd93ULL );
+		x = splitmix64( x ) ^ ( c * 0xa0761d6478bd642fULL );
+		for( int i = 0; i < 4; i++ ) s[i] = splitmix64( x );
+	}
+	MRT_HD uint64_t next( void ){
+		const uint64_t result = ( ( s[1] * 5 ) << 7 | ( s[1] * 5 ) >> 57 ) * 9;
+		const uint64_t t = s[1] << 17;
+		s[2] ^= s[0];  s[3] ^= s[1];  s[1] ^= s[2];  s[0] ^= s[3];
+		s[2] ^= t;
+		s[3] = ( s[3] << 45 ) | ( s[3] >> 19 );
+		return result;
+	}
+	// [0,1): 24 bits, so the float never rounds up to 1
+	MRT_HD float uniform( void ){ return (float)( next() >> 40 ) * ( 1.0f / 16777216.0f ); }
+};
+
+MRT_HD uint32_t nextPow2( uint32_t x ){
+	uint32_t p = 1;
+	while( p < x ) p <<= 1;
+	return p;
+}
+
+// a float in [0,1) from 32 bits plus a half (sampler.h's (a + 0.5) / 2^32, kept below 1)
+MRT_HD float unit32( uint32_t a ){
+	float u = ( (float)( a >> 8 ) + 0.5f ) * ( 1.0f / 16777216.0f );
+	return u < 1.0f ? u : 0.99999994f;
+}
+
+// sampler.h's PixelSampler, per GPU thread
+struct PixelSampler {
+	bool     stratify = true;
+	uint64_t seed = 0, pixel = 0;
+	int      k = 0, count = 1;
+	Rng      rng;
+
+	// 64 bits hashed from (seed, pixel, dim)
+	MRT_HD uint64_t hash( int dim ) const {
+		uint64_t x = seed ^ 0x5851f42d4c957f2dULL;
+		x = splitmix64( x ) ^ ( pixel * 0xd6e8feb86659fd93ULL );
+		x = splitmix64( x ) ^ ( (uint64_t)dim * 0xa0761d6478bd642fULL );
+		return splitmix64( x );
+	}
+	static MRT_HD void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
+		a = 0;  b = 0;
+		for( uint32_t v = 1u << 31, w = 1u << 31; i; i >>= 1, v >>= 1, w ^= w >> 1 )
+			if( i & 1 ){ a ^= v;  b ^= w; }
+	}
+	// point j (of m) for this camera sample in dimension dim (sampler.h stratified2D)
+	MRT_HD void stratified2D( int dim, int j, int m, float& u, float& v ) const {
+		uint64_t h = hash( dim );
+		uint32_t P = nextPow2( (uint32_t)count ), M = nextPow2( (uint32_t)m );
+		uint32_t kk = (uint32_t)k ^ ( (uint32_t)( h >> 40 ) & ( P - 1 ) );
+		uint32_t a, b;
+		sobol2D( kk * M + (uint32_t)j, a, b );
+		a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
+		u = unit32( a );
+		v = unit32( b );
+	}
+	// path.cc sample2D: a 2D point for this decision of the path
+	MRT_HD void sample2D( int depth, int slot, float& u, float& v ){
+		if( stratify )
+			stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + slot, 0, 1, u, v );
+		else{
+			u = rng.uniform();  v = rng.uniform();
+		}
+	}
+};
+
+// the unit square onto the unit disc, keeping strata compact (Shirley and Chiu 1997)
+MRT_HD void concentricDisc( float u, float v, float& x, float& y ){
+	float a = 2.0f * u - 1.0f, b = 2.0f * v - 1.0f;
+	if( a == 0.0f && b == 0.0f ){ x = y = 0.0f; return; }
+	float r, th;
+	if( fabsf( a ) > fabsf( b ) ){ r = a; th = ( PI / 4.0f ) * ( b / a ); }
+	else                         { r = b; th = PI / 2.0f - ( PI / 4.0f ) * ( a / b ); }
+	x = r * cosf( th );   y = r * sinf( th );
+}
+
+} // namespace mrt
+
+#endif

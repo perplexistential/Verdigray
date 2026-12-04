@@ -84,6 +84,8 @@ class plane{
 		// the unit dP/du at the corners and the bitangent's sign.
 		void setCornerUVs( const double* uv ){ cornerUVs = uv; }
 		void setCornerTangents( const gmVector3* t, double sign ){ cornerTangents = t; tangentSign = sign; }
+		// the corner normals, or NULL (mray --gpu reads them; gpu/gpu_host.cc)
+		const gmVector3* getCornerNormals( void ) const { return cornerNormals; }
 	private:
 		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
 		const double* cornerUVs = NULL;			// 6 values, or NULL = none
