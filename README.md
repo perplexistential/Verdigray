@@ -109,6 +109,51 @@ The default build is `-O3 -march=native -flto`, tuned to the machine it is built
 
 All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) shows the difference.
 
+## From Blender
+
+Lay a scene out in Blender, render it in Verdigray. One command exports the active camera's scene (Blender 5.2, here the flatpak; headless):
+
+```sh
+flatpak run --command=/app/blender/blender org.blender.Blender -b room.blend \
+    --python tools/blender/export_verdigray.py -- out/room
+cd out/room && ../../mray < scene.ray | magick - -flip ../room.png    # render from inside the export
+```
+
+(`--command=/app/blender/blender` matters: the flatpak's own launcher changes directory, so relative paths would not be found. With another Blender, just call `blender`.) Add `--samples N` or `--width PX` after the output directory to override the render settings.
+
+![Blender Cycles and Verdigray, the same test room](docs/notes/blender-bridge.png)
+
+The test room is `tools/blender/test_room.blend`, built by `tools/blender/make_test_room.py`; 960 x 640 on a shared 8-thread laptop with other work running (Cycles' time includes Blender starting up).
+
+**What comes across**
+
+| Blender | Verdigray |
+|---|---|
+| active camera: place, aim, field of view, resolution; depth of field (f-stop, focus distance or object, blades) | view block with `aperture`, `focus_distance` |
+| meshes, curves, text, instances, with render-level modifiers | one OBJ per object and material, transforms baked, Y up, triangulated, Blender's corner normals and the active UVs |
+| Principled BSDF: base colour or image texture (Mapping scale becomes `uv_scale`), roughness, IOR, specular level | `plastic` |
+| metallic >= 0.5 | `metal R G B` |
+| transmission weight >= 0.5 (and the Glass BSDF) | glass: `refract_index`, Beer absorption that leaves the base colour after the object's thinnest dimension, `blur` if rough |
+| coat, sheen, emission (and the Emission shader), tangent-space normal map, Diffuse BSDF | `clearcoat`, `sheen`, `emission`, `normal_map`, matte |
+| point and spot lights (power, radius, cone, blend) | sphere lights with 1/d² `falloff`, spot cone |
+| area lights (square, rectangle, disk, ellipse) | a one-sided glowing polygon with Cycles' radiance, P / (π A) |
+| sun | `direction` light (hard shadows) |
+| world: equirectangular environment texture with Z rotation and strength, or a flat colour | `environment` (`.hdr` copied, other formats converted), or `background` |
+| Cycles samples (up to 256), bounces (up to 8), indirect clamp, exposure | `n`, `max_bounces`, `clamp_indirect`, `exposure`, `integrator path`, `denoise on`, `tonemap agx` |
+
+Any other surface shader (and a missing material) becomes a grey plastic, and any other node driving an input uses a constant instead; the exporter prints a `WARNING:` for each.
+
+**What does not**
+
+- Node maths: mix shaders, node groups, procedural textures, roughness or metallic maps, bump and displacement. Bake them to images first, as far as the table allows.
+- Alpha, subsurface, anisotropy, thin film, partial transmission or metallic (rounded at 0.5), textures on metal or glass.
+- Hair, particles, volumes, point clouds; orthographic or shifted cameras; motion blur and animation (one frame: the saved one).
+- Per-object ray visibility, light linking, light node trees, area-light spread, a sun's angular size.
+- Area lights are geometry here: one in view shows as a glowing panel (Cycles hides it; the exporter warns), and it blocks light from behind it.
+- The picture is not pixel-identical. Verdigray's AgX is AgX-style, with more contrast than Blender's: a linear 0.01 / 0.03 / 0.18 / 1.0 comes out as 6 / 26 / 118 / 227 of 255 here and 18 / 42 / 118 / 197 in Blender 5.2, so shadows are deeper, highlights brighter and colours stronger.
+
+The structure and unit conversions (walk the evaluated depsgraph, triangulate with corner normals, bake world matrices, point intensity P / 4π, area radiance P / πA, lens radius = focal length / 2N) follow the [Mitsuba 3 Blender add-on](https://github.com/mitsuba-renderer/mitsuba-blender) (`mitsuba_blender/convert/export/`); the code is written for Verdigray, not copied.
+
 ## Features
 
 - Spheres and polygons, Phong shading, point and directional lights, shadows; soft shadows from area lights (`radius`, `size`); subsurface scattering (`subsurface`)
