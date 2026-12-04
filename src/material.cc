@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <sstream>
+#include <vector>
+#include <cmath>
 #include "material.h"
 #include "input_line.h"
 
@@ -279,6 +281,32 @@ void material::read( std::istream& ins ){
 			else{
 				f->build();
 				fluor = f;
+			}
+		}
+		//  reflectance L1 R1 L2 R2 ...   a reflectance spectrum (spectral.h): pairs
+		//   of wavelength (nm, increasing) and reflectance (0 to 1) on one line,
+		//   linear between them and flat past the ends. It takes the place of
+		//   `color` in path mode; `color` becomes its colour under daylight (sRGB
+		//   encoded, as written colours are), which Whitted and the denoiser use.
+		else if( cmd == "reflectance" ){
+			std::string rest, err;
+			std::getline( ins, rest );
+			std::istringstream ls( rest.substr( 0, rest.find( '#' ) ) );
+			std::vector<double> l, v;
+			double a, b;
+			while( ls >> a >> b ){ l.push_back( a );  v.push_back( b ); }
+			auto c = spectral::fromPoints( l.data(), v.data(), (int)l.size(), err );
+			if( !c )
+				std::cerr << "material: 'reflectance L1 R1 L2 R2 ...' " << err << "; ignored" << std::endl;
+			else{
+				refl = c;
+				spectral::Curve t;
+				for( int i = 0; i < spectral::N; i++ ) t.v[i] = c->v[i] * spectral::reference().white.v[i];
+				const gmVector3 lin = spectral::rgbOf( t );
+				for( int k = 0; k < 3; k++ ){
+					const double x = std::min( 1.0, std::max( 0.0, lin[k] ) );
+					color[k] = x <= 0.0031308 ? 12.92 * x : 1.055 * pow( x, 1.0 / 2.4 ) - 0.055;
+				}
 			}
 		}
 		////

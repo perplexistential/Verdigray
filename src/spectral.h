@@ -190,6 +190,27 @@ inline gmVector3 reflectance( const gmVector3& A, double l ){
 	return gmVector3( r, r, r );
 }
 
+// a spectrum through points (nm, value), nm increasing: linear between them,
+//  held flat before the first and after the last (a measured reflectance, or one
+//  designed in tools/metamer_pair.cc). NULL and a message if the list is bad
+inline std::shared_ptr<Curve> fromPoints( const double* l, const double* v, int n, std::string& err ){
+	if( n < 2 ){ err = "needs at least two wavelength-value pairs"; return nullptr; }
+	for( int k = 0; k < n; k++ ){
+		if( !( v[k] >= 0.0 ) ){ err = "values must be 0 or more"; return nullptr; }
+		if( k > 0 && !( l[k] > l[k - 1] ) ){ err = "wavelengths must increase"; return nullptr; }
+	}
+	auto c = std::make_shared<Curve>();
+	int k = 0;
+	for( int i = 0; i < N; i++ ){
+		const double x = LMIN + i;
+		while( k + 2 < n && x > l[k + 1] ) k++;
+		double t = ( x - l[k] ) / ( l[k + 1] - l[k] );
+		t = std::min( 1.0, std::max( 0.0, t ) );
+		c->v[i] = (float)( v[k] * ( 1.0 - t ) + v[k + 1] * t );
+	}
+	return c;
+}
+
 ///////////// lamps (`spectrum NAME` in begin_light) /////////////////////////
 
 // A lamp's spectrum, scaled to give off as much power from 300 to 830 nm as the

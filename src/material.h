@@ -104,8 +104,11 @@ class material{
 		//  surface takes in light shorter than ABSORB nm and gives it out at EMIT nm
 		//  (path mode)
 		const spectral::Fluorescence* getFluorescence( void ){ return fluor.get(); }
+		// `reflectance L1 R1 L2 R2 ...` (spectral.h): a measured or designed
+		//  reflectance spectrum in place of `color` (path mode); NULL = none
+		const spectral::Curve* getReflectance( void ){ return refl.get(); }
 		// uses wavelengths (spectral.h): the scene's paths then carry one each
-		bool isSpectral( void ){ return (bool)fluor; }
+		bool isSpectral( void ){ return fluor || refl; }
 
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
@@ -177,6 +180,7 @@ class material{
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
 		std::shared_ptr<spectral::Fluorescence> fluor;	// `fluorescence` (NULL = none)
+		std::shared_ptr<spectral::Curve> refl;			// `reflectance` (NULL = none)
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
 		double normalStrength;
 		double uvScaleU, uvScaleV;

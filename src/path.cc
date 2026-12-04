@@ -776,7 +776,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		const gmVector3 albedoRGB = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
 		// a spectral scene: the colour's reflectance at the path's wavelength (spectral.h)
 		const bool spec = spectralOn && lambda > 0.0;
-		const gmVector3 albedo = spec ? spectral::reflectance( albedoRGB, lambda ) : albedoRGB;
+		const spectral::Curve* refl = spec ? m->getReflectance() : nullptr;	// `reflectance`
+		const gmVector3 albedo = !spec ? albedoRGB
+			: refl ? gmVector3( 1, 1, 1 ) * refl->at( lambda ) : spectral::reflectance( albedoRGB, lambda );
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		const gmVector3 wo = -d;
