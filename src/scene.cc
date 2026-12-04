@@ -104,6 +104,17 @@ void Light::read( std::istream& ins ){
 			if( !ins.fail() )
 				color = spectrum::blackbodyRGB( K ) * S;
 		}
+		// a lamp with a real spectrum (spectral.h): `color` scales it
+		else if( cmd == "spectrum" ){
+			std::string name, err;
+			ins >> name;
+			double K = 0.0;
+			if( name == "blackbody" ) ins >> K;
+			if( !ins.fail() ){
+				spd = spectral::lamp( name, K, err );
+				if( !spd ) warnLight( err + "; ignored" );
+			}
+		}
 		else if( cmd == "radius" ){
 			ins >> radius;
 			shape = radius > 0.0 ? SPHERE : POINT;
@@ -149,6 +160,11 @@ void Light::read( std::istream& ins ){
 		}
 	}
 
+	base = color;
+	if( spd ){
+		const gmVector3 rgb = spectral::rgbOf( *spd );
+		color = gmVector3( base[0] * rgb[0], base[1] * rgb[1], base[2] * rgb[2] );
+	}
 	if( falloffDist > 0.0 && shape == POINT ){
 		warnLight( "falloff needs a radius or size; ignored" );
 		falloffDist = 0.0;

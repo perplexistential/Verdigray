@@ -1,0 +1,123 @@
+# scenes/spectral_water.ray: row 4, light absorbed by wavelength. A tall tank, 2 x 4 x 2 units of pure water (absorption water 8: 8 m per
+# unit, refract_index 1.33), on white. Red goes first: the red ball behind it dims, and the water turns blue-green with the path length.
+begin_frame
+  integrator path
+  max_bounces 8
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    begin_light
+      position 1 6 6
+      size 7 5
+      normal 0 -.7 -.7
+      shadow_samples 16
+      spectrum daylight
+      color 1.400 1.400 1.400
+    end_light
+    # floor
+    begin_poly
+      vertex -30 -1 -30
+      vertex 30 -1 -30
+      vertex 30 -1 30
+      vertex -30 -1 30
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # back wall
+    begin_poly
+      vertex -30 8 -4.5
+      vertex 30 8 -4.5
+      vertex 30 -1 -4.5
+      vertex -30 -1 -4.5
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # a red ball behind the tank, seen through the water
+    begin_sphere
+      position 0 -.35 -2.3
+      radius 0.65
+      begin_material
+        color .85 .1 .08
+        ambient .1 .1 .1
+        phong 30
+        specular 0.1
+      end_material
+    end_sphere
+    # the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth)
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1 0 0 0  0 2 0 1  0 0 1 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 200
+        specular 1
+        reflectivity .04 .04 .04
+        refract_extinct 1 1 1
+        refract_index 1.33
+        absorption water 8
+      end_material
+    end_poly
+    # a white ball beside it, for comparison
+    begin_sphere
+      position 2.3 -.3 .5
+      radius 0.7
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_sphere
+    # a yellow ball beside it
+    begin_sphere
+      position -2.3 -.35 .7
+      radius 0.65
+      begin_material
+        color .95 .8 .05
+        ambient .1 .1 .1
+        phong 30
+        specular 0.1
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0 .9 0
+    eye 0 1.3 11
+    vwidth 1
+    aspect 1.5
+    xres 640
+    focal 1.3
+    up 0 1 0
+    n 16
+  end_view
+end_frame
