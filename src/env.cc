@@ -10,7 +10,8 @@
 #include <iostream>
 
 // stb_image (Sean Barrett, public domain / MIT; third_party/stb): the Radiance
-//  .hdr reader only. Its own warnings are not ours.
+//  .hdr reader, and PNG and JPEG for the image textures (image_texture.cc).
+//  Its own warnings are not ours.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wall"
 #pragma GCC diagnostic ignored "-Wextra"
@@ -18,6 +19,8 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_HDR
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
 #define STBI_FAILURE_USERMSG
 #include "stb_image.h"
 #pragma GCC diagnostic pop

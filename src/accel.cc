@@ -6,6 +6,7 @@
 
 #include "accel.h"
 #include "functions.h"
+#include "hair.h"
 #include <cmath>
 #include <limits>
 
@@ -106,26 +107,39 @@ static void padBox( AccelPrim& p ){
 	}
 }
 
-// the object's time_xform at time s (s in [0,1]); the same blend as intersect()
-static gmMatrix4 matrixAtTime( surface_t* s, double time ){
-	return ( time * (*s->getTimeMatrix()) ) + (1.0 - time) * gmMatrix4::identity();
+// a moving prim's box at one key: padded and kept for Embree, and added to the union
+static void addKeyBox( AccelPrim& p, AccelPrim& k ){
+	for( int a=0; a < 3; a++ ){
+		p.lo[a] = min( p.lo[a], k.lo[a] );
+		p.hi[a] = max( p.hi[a], k.hi[a] );
+	}
+	padBox( k );
+	p.keyBox.insert( p.keyBox.end(), k.lo, k.lo + 3 );
+	p.keyBox.insert( p.keyBox.end(), k.hi, k.hi + 3 );
 }
 
 static void sphereBounds( sphere* s, AccelPrim& p ){
 	initBox( p );
-	int steps = s->movesWithTime() ? 2 : 1;
-	for( int k=0; k < steps; k++ ){
+	p.keyBox.clear();
+	const int keys = s->numTimeKeys();
+	for( int k=0; k < keys; k++ ){
 		gmVector3 c = s->getCenter();
 		double r = s->getRadius();
-		if( k == 1 ){
-			gmMatrix4 M = matrixAtTime( s, 1.0 );
+		if( k > 0 ){
+			gmMatrix4 M = s->timeKey( k );
 			gmVector4 c4 = M * ThreeToFour( &c );
 			c = FourToThree( &c4 );
 			r = M[0][0] * r;	// intersect() scales the radius by [0][0]
 		}
 		r = fabs( r );
-		growBox( p, c - gmVector3(r, r, r) );
-		growBox( p, c + gmVector3(r, r, r) );
+		AccelPrim box;
+		initBox( box );
+		growBox( box, c - gmVector3(r, r, r) );
+		growBox( box, c + gmVector3(r, r, r) );
+		if( keys > 1 )
+			addKeyBox( p, box );
+		else
+			for( int a=0; a < 3; a++ ){ p.lo[a] = box.lo[a];  p.hi[a] = box.hi[a]; }
 	}
 	padBox( p );
 }
@@ -135,31 +149,39 @@ static void sphereBounds( sphere* s, AccelPrim& p ){
 // point lies on that plane, which can leave the box of the vertices alone.
 static void faceBounds( polygon* poly, int f, AccelPrim& p ){
 	initBox( p );
+	p.keyBox.clear();
 	plane* face = poly->getFacePtr( f );
-	gmVector3 n = face->getNormal();
-	int w;
-	if( fabs(n[2]) > fabs(n[0]) && fabs(n[2]) > fabs(n[1]) ) w = 2;
-	else if( fabs(n[1]) > fabs(n[0]) ) w = 1;
-	else w = 0;
-	int u = (w == 0) ? 1 : 0,
-		v = (w == 2) ? 1 : 2;
 
-	int steps = poly->movesWithTime() ? 2 : 1;
-	for( int k=0; k < steps; k++ ){
-		gmMatrix4 M = matrixAtTime( poly, (double)k );
+	const int keys = poly->numTimeKeys();
+	for( int k=0; k < keys; k++ ){
+		gmMatrix4 M = poly->timeKey( k );
+		gmVector3 n = ( k > 0 && poly->turnsNormals() ) ? face->normalAt( M ) : face->getNormal();
+		int w;
+		if( fabs(n[2]) > fabs(n[0]) && fabs(n[2]) > fabs(n[1]) ) w = 2;
+		else if( fabs(n[1]) > fabs(n[0]) ) w = 1;
+		else w = 0;
+		int u = (w == 0) ? 1 : 0,
+			v = (w == 2) ? 1 : 2;
+
+		AccelPrim box;
+		initBox( box );
 		vertexPtrList* verts = face->getVertices();
 		gmVector4 p04 = M * (*(*verts)[0]);
 		gmVector3 p0 = FourToThree( &p04 );
 		for( gmVector4* vp : *verts ){
 			gmVector4 v4 = M * (*vp);
 			gmVector3 q = FourToThree( &v4 );
-			growBox( p, q );
+			growBox( box, q );
 			if( fabs(n[w]) > 0 && std::isfinite(n[w]) ){
 				q[w] = p0[w] - ( n[u]*(q[u]-p0[u]) + n[v]*(q[v]-p0[v]) ) / n[w];
 				if( std::isfinite(q[w]) )
-					growBox( p, q );
+					growBox( box, q );
 			}
 		}
+		if( keys > 1 )
+			addKeyBox( p, box );
+		else
+			for( int a=0; a < 3; a++ ){ p.lo[a] = box.lo[a];  p.hi[a] = box.hi[a]; }
 	}
 	padBox( p );
 }
@@ -177,6 +199,18 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 			p.face = -1;
 			p.order = order++;
 			sphereBounds( sp, p );
+			mainPrims.push_back( p );
+			continue;
+		}
+		if( hairSurface* hs = dynamic_cast<hairSurface*>( s ) ){
+			// a whole hair block is one prim: it queries its own curves (hair.h)
+			p.surf = hs;
+			p.owner = hs;
+			p.face = -1;
+			p.order = order++;
+			p.keyBox.clear();
+			for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
+			padBox( p );
 			mainPrims.push_back( p );
 			continue;
 		}

@@ -1,0 +1,94 @@
+# scenes/volumes_steam.ray: steam rising from a cup of tea (begin_volume)
+# Written by scenes/make_volumes.py (edit that, not this).
+# Render (from the repo):  ./render.sh scenes/volumes_steam.ray out.png
+begin_frame
+
+  integrator path
+  tonemap agx
+  denoise on
+
+  max_bounces 6
+  exposure 0.3
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 0.155
+  environment_visible off
+
+  begin_scene
+
+    background .02 .02 .025
+    background2 .03 .03 .035
+
+    # the back light the steam glows against (it scatters forward, g 0.45)
+    begin_light
+      direction -0.35 0.55 -1
+      color 1.6 1.5 1.35
+    end_light
+
+    # the table
+    begin_poly
+      vertex -30 0 -30
+      vertex  30 0 -30
+      vertex  30 0  30
+      vertex -30 0  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.300 0.220 0.160
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file "../models/volumes/cup.obj"
+      begin_material
+        color .92 .91 .88
+        ambient .1 .1 .1
+        phong 60
+        specular .35
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/volumes/tea.obj"
+      begin_material
+        color .32 .14 .04
+        ambient .1 .1 .1
+        phong 120
+        specular .6
+      end_material
+    end_mesh
+
+    # the steam: a plume over the cup, narrow at the tea and spreading as it rises,
+    #  thinning with height, broken into wisps by the noise and its threshold
+    begin_volume
+      box -1.0 0.6 -1.0  1.0 4.2 1.0
+      density 20
+      albedo .97 .97 .97
+      g 0.45
+      density_noise 2.4 5 1.3
+      density_threshold 0.2
+      offset 0 -1.3 0
+      edge_falloff 0.8
+      height_falloff 2.2
+      taper 0.6
+    end_volume
+
+  end_scene
+
+  begin_view
+    coi 0 1.35 0
+    eye 0 2.0 5.6
+    focal 1.4
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

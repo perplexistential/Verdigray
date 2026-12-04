@@ -29,6 +29,8 @@ void sphere::read( std::istream& ins ){
 	bool   seen_radius   = false;
 	bool   seen_mat		 = false;
 
+	vector< pair<gmVector3,double> > keys;	// motion_sphere: centre, radius
+
 	// init the vars
 	mat = material();
 	timeTransform = gmMatrix4::identity();
@@ -72,12 +74,29 @@ void sphere::read( std::istream& ins ){
 			ins >> timeTransform;
 			changesWithTime = true;
 		}
+		else if( cmd == "motion_sphere" ){	// x y z r at the next shutter key
+			gmVector3 c;
+			double r = 0;
+			ins >> c >> r;
+			if( ins )
+				keys.push_back( make_pair( c, r ) );
+		}
 		recoverBadNumber( ins, "begin_sphere", cmd );
     }
 
 	if(!(seen_end_tag && seen_position && seen_radius && seen_mat)){
 		cerr << "Error reading surfaces" << endl;
 	}
+
+	// each key as a time matrix: scale about the centre, then move it
+	vector<gmMatrix4> mats;
+	for( auto& k : keys ){
+		double g = sphereRadius != 0 ? k.second / sphereRadius : 1.0;
+		mats.push_back( gmMatrix4::translate( k.first[0], k.first[1], k.first[2] )
+				* gmMatrix4::scale( g, g, g )
+				* gmMatrix4::translate( -sphereCenter[0], -sphereCenter[1], -sphereCenter[2] ) );
+	}
+	setMotion( mats );
 
 	// object frame (stippling): the centre is the origin
 	objectFrame = gmMatrix4::translate( -sphereCenter[0], -sphereCenter[1], -sphereCenter[2] );
@@ -95,7 +114,7 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 	// 	...move the sphere ...
 	if( changesWithTime && time > 0 ){
 		// Calculate the time_xform at time
-		gmMatrix4 transAtTime = gmMatrix4 ( time*timeTransform ) + ( (1.0 - time) * gmMatrix4::identity() ) ;
+		gmMatrix4 transAtTime = matrixAtTime( time );
 
 		// Apply the time transformation
 		// to the radius
@@ -185,6 +204,7 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 	
 	// store the normal in the hit
 	hit.setNormal( vec );
+	hit.clearUV();
 
 	return (surface_t*)this;
 }
@@ -200,14 +220,27 @@ void sphere::print( std::ostream& os ){
 plane::plane( void ){}
 plane::~plane( void ){}
 
+// the normal of the face moved by T, computed as polygon::read() does
+gmVector3 plane::normalAt( const gmMatrix4& T ){
+	gmVector4 q0 = T * (*(vertices[0])), q1 = T * (*(vertices[1])), q2 = T * (*(vertices[2]));
+	gmVector3 p0 = FourToThree( &q0 ), p1 = FourToThree( &q1 ), p2 = FourToThree( &q2 );
+	gmVector3 n = cross( (p2 - p1), (p0 - p1) );
+	n.normalize();
+	return n;
+}
+
 // Ray/face test: hit the face's plane, then a 2D even-odd point-in-polygon
 // test with the face flattened onto the axis plane its normal is most
 // aligned with. No heap allocation: the moved vertices (time_xform) are
 // computed on the fly, in the same order and arithmetic as before.
-bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T){
+bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T,
+		bool turnNormal){
 
 	gmVector3 dirNorm = ray.get_dir_norm(),
 			  origin = ray.get_origin();
+
+	// a face that turns (motion_transform): its normal at this time
+	const gmVector3 normal = turnNormal ? normalAt( T ) : this->normal;
 
 	double denom = dot( dirNorm, normal );
 	
@@ -310,6 +343,26 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 	if( (nc % 2) != 0 ){
 		ray.set_p(t);
 		hit.setT(t);
+		hit.clearUV();
+		if( cornerUVs && numVerts == 3 && !doTransform ){
+			// the same barycentric weights as the normals below
+			gmVector3 q1 = FourToThree( vertices[1] ),
+					  q2 = FourToThree( vertices[2] );
+			gmVector3 e1 = q1 - p0, e2 = q2 - p0, ep = p - p0;
+			double d11 = dot(e1,e1), d12 = dot(e1,e2), d22 = dot(e2,e2),
+				   dp1 = dot(ep,e1), dp2 = dot(ep,e2),
+				   den = d11*d22 - d12*d12;
+			if( fabs(den) > 1e-300 ){
+				double w1 = ( d22*dp1 - d12*dp2 ) / den,
+					   w2 = ( d11*dp2 - d12*dp1 ) / den,
+					   w0 = 1.0 - w1 - w2;
+				hit.setUV( w0*cornerUVs[0] + w1*cornerUVs[2] + w2*cornerUVs[4],
+						   w0*cornerUVs[1] + w1*cornerUVs[3] + w2*cornerUVs[5] );
+				if( cornerTangents )
+					hit.setTangent( w0*cornerTangents[0] + w1*cornerTangents[1] + w2*cornerTangents[2],
+						tangentSign );
+			}
+		}
 		if( cornerNormals && numVerts == 3 && !doTransform ){
 			// barycentric weights of p in the triangle, blend the corner normals
 			gmVector3 q1 = FourToThree( vertices[1] ),
@@ -374,6 +427,7 @@ void polygon::read( std::istream& ins ){
 	bool	seen_transform = false;
 	bool    seen_mat = false;
 	gmVector4* vertex = NULL;
+	vector<gmMatrix4> keys;	// motion_transform: the transform at later shutter keys
 
 	// init the vars
 	mat = material();
@@ -463,6 +517,12 @@ void polygon::read( std::istream& ins ){
 			ins >> timeTransform;
 			changesWithTime = true;
 		}
+		else if( cmd == "motion_transform" ){	// like transform, at the next shutter key
+			gmMatrix4 M;
+			ins >> M;
+			if( ins )
+				keys.push_back( M );
+		}
 		else if( cmd == "begin_material" ){		// material
 			// call the material's parsing func.
 			material* m = new material();
@@ -492,6 +552,15 @@ void polygon::read( std::istream& ins ){
 		else
 			objectFrame = gmMatrix4::identity();
 	}
+
+	// each key as a time matrix over the transformed (t = 0) vertices
+	if( !keys.empty() && fabs( transformMatrix.determinant() ) <= 1e-12 ){
+		cerr << "begin_poly: motion_transform ignored (the transform is singular)" << endl;
+		keys.clear();
+	}
+	for( auto& M : keys )
+		M = M * transformMatrix.inverse();
+	setMotion( keys );
 
 	// apply the transformation to the vertices
 	vertexPtrList::iterator vertexIter;
@@ -574,6 +643,11 @@ void polygon::read( std::istream& ins ){
 			// set the normal
 			edgePoly->polyList[n].setNormal( normal );
 		}
+		if( motionTurns ){
+			edgePoly->motion = motion;
+			edgePoly->motionTurns = true;
+			edgePoly->changesWithTime = true;
+		}
 	}	
 }
 
@@ -585,7 +659,7 @@ surface_t* polygon::intersect( ray_t& ray, double t0, double t1, hit_t& hit, dou
 
 	if( changesWithTime && time > 0 ){
 		// Calculate the time_xform at time
-		transAtTime = ( time*timeTransform ) + (1.0 - time) * gmMatrix4::identity();
+		transAtTime = matrixAtTime( time );
 		doTransform = true;
 	}
 
@@ -597,7 +671,8 @@ surface_t* polygon::intersect( ray_t& ray, double t0, double t1, hit_t& hit, dou
 			poly++)
 	{
 		// call the intersect function
-		if( (polyList[poly]).intersect(ray, t0, t1, hit, doTransform, transAtTime) ){
+		if( (polyList[poly]).intersect(ray, t0, t1, hit, doTransform, transAtTime,
+					doTransform && motionTurns) ){
 			intersected = true;
 
 			t1 = hit.getT();
@@ -630,11 +705,12 @@ bool polygon::intersectFace( int f, ray_t& ray, double t0, double t1, hit_t& hit
 
 	// the same time_xform as intersect()
 	if( changesWithTime && time > 0 ){
-		transAtTime = ( time*timeTransform ) + (1.0 - time) * gmMatrix4::identity();
+		transAtTime = matrixAtTime( time );
 		doTransform = true;
 	}
 
-	if( polyList[f].intersect(ray, t0, t1, hit, doTransform, transAtTime) ){
+	if( polyList[f].intersect(ray, t0, t1, hit, doTransform, transAtTime,
+			doTransform && motionTurns) ){
 		hit.setHitFaceIndex(f);
 		return true;
 	}

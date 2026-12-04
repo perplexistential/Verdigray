@@ -65,12 +65,16 @@ bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
 	return q.length() <= radius;
 }
 
-// solid angle the light covers from p (its centre's projected area / d^2)
+// solid angle the light covers from p (its centre's projected area / d^2); the
+//  light's radiance is getColor() pi / solidAngle(p): the same light from any distance
 double Light::solidAngle( const gmVector3& p ){
 	gmVector3 w = position - p;
 	double d2 = dot( w, w );
 	if( d2 <= 1e-12 ) return 2.0 * M_PI;
 	double c = fabs( dot( sampleNormal( p ), w ) ) / sqrt( d2 );
+	// `falloff D`: the solid angle it would cover from D away, so its radiance is
+	//  fixed and the light it gives falls off as 1 / d^2 (a fire's glow on the ground)
+	if( falloffDist > 0.0 ) d2 = falloffDist * falloffDist;
 	return std::min( 2.0 * M_PI, std::max( 1e-6, sampleArea() * c / d2 ) );
 }
 

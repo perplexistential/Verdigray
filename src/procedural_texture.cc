@@ -250,3 +250,13 @@ bool procedural_texture::read( std::istream& ins ){
 		_ramp = { { 0.0, gmVector3( 0, 0, 0 ) }, { 1.0, gmVector3( 1, 1, 1 ) } };
 	return true;
 }
+
+double perlinFbm( const gmVector3& q, int octaves ){
+	double sum = 0, amp = 1, norm = 0, f = 1;
+	for( int i = 0; i < octaves; i++ ){
+		sum += amp * noise( q * f );
+		norm += amp;
+		amp *= 0.5; f *= 2.0;
+	}
+	return norm > 0 ? sum / norm : 0;
+}

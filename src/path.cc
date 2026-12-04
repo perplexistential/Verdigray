@@ -31,6 +31,16 @@
 //       refracted ray. Delta lobes: no light sampling through them.
 //       `dispersion ABBE`: the first such surface a path meets picks one
 //       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
+//       `thin_film D N` (thin_film.h): the Fresnel becomes the film's RGB
+//       reflectance (Belcour & Barla 2017); Fresnel picks by its mean, and the
+//       throughput takes R / mean or (1 - R) / (1 - mean). `thin_walled on`: a
+//       sheet with no inside (a soap bubble): what is not reflected goes straight
+//       through, and the crossing is not a vertex for MIS (pPrev, pdfPrev and
+//       `specular` are kept, the distance adds up in tShell), so lights and the
+//       sky seen through a bubble are weighted as from the last real vertex.
+//       Shadow rays pass such sheets, times 1 - R (Scene::shadowThrough).
+//   thin_film on metal, plastic, clearcoat: the GGX Fresnel is the film's
+//       (thin_film.h; principled.h says which layer it is on).
 //   hatching, stippling, edges, tone shading, and materials without shading:
 //       shaded by Whitted (Scene::calcPointColor), and the path stops there.
 //   emission R G B (any material)  radiance from the surface's front (the side
@@ -115,6 +125,7 @@
 #include "photon.h"
 #include "env.h"
 #include "spectrum.h"
+#include "hair.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -174,12 +185,66 @@ static inline double fresnelDielectric( double cosI, double cosT, double eta ){
 	return 0.5 * ( rs * rs + rp * rp );
 }
 
+///////////// thin films and thin-walled sheets (thin_film.h) //////////////
+
+// the film at point p of surface s: light arriving in index n1, over a base of
+//  index n3 + i k3 (per channel), its thickness varied by thin_film_noise
+static thinfilm::Film filmAt( surface_t* s, material* m, const gmVector3& p, double time,
+		double n1, const gmVector3& n3, const gmVector3& k3 ){
+	const thin_film_params* tf = m->getThinFilm();
+	thinfilm::Film f;
+	f.n1 = n1;  f.nf = tf->ior;  f.n3 = n3;  f.k3 = k3;
+	f.d = tf->noiseAmount > 0.0 ? tf->thicknessAt( s->objectPoint( p, time ) ) : tf->thickness;
+	return f;
+}
+
+// a thin-walled sheet's reflectance at cos theta; it transmits 1 - R, straight on
+gmVector3 Scene::shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time ){
+	if( m->hasThinFilm() )		// the sheet is the film: air | film | air
+		return filmAt( s, m, p, time, 1.0, gmVector3( 1, 1, 1 ), gmVector3( 0, 0, 0 ) ).R( cosI );
+	// a pane of index n: its two faces, the reflections between them added incoherently
+	const double n = m->getRefractIndex();
+	const double sin2T = ( 1.0 - cosI * cosI ) / ( n * n );
+	const double r = fresnelDielectric( cosI, sqrt( std::max( 0.0, 1.0 - sin2T ) ), 1.0 / n );
+	const double R = 2.0 * r / ( 1.0 + r );
+	return gmVector3( R, R, R );
+}
+
+// a shadow ray: true if light gets through [t0, t1]. Thin-walled sheets let it
+//  through, tr *= 1 - R at each; with none in the scene, just !occluded().
+bool Scene::shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr ){
+	if( !thinShells )
+		return !occluded( ray, t0, t1, time );
+	const gmVector3 d = ray.get_dir_norm(), o = ray.get_origin();
+	for( int k = 0; k < 32; k++ ){
+		hit_t hit;
+		surface_t* s = checkIntersections( ray, t0, t1, hit, time );
+		if( s == NULL )
+			return true;
+		material* m = s->getMaterial();
+		if( !m->isThinWalled() )
+			return false;
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+		const double t = hit.getT();
+		tr = mul( tr, gmVector3( 1, 1, 1 ) - shellReflectance( s, m, o + d * t, fabs( dot( d, n ) ), time ) );
+		t0 = t + gmEPSILON;
+		if( t0 >= t1 || max3( tr ) <= 0.0 )
+			return max3( tr ) > 0.0;
+	}
+	return false;		// a pile of sheets: call it dark
+}
+
 ///////////// emissive surfaces ////////////////////////////////////////////
 
 void Scene::buildEmitters( void ){
 	emitters.clear();
 	emitterCdf.clear();
 	emitterPower = 0.0;
+	thinShells = false;		// (not emitters, but the same once-per-scene pass)
+	for( surface_t* s : surfacesInScene )
+		if( s->getMaterial()->isThinWalled() )
+			thinShells = true;
 	int skippedMoving = 0;
 	for( surface_t* s : surfacesInScene ){
 		material* m = s->getMaterial();
@@ -313,6 +378,15 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 // the box the fog fills: around every surface the accelerator sees
 void Scene::buildFog( void ){
 	fogOn = false;
+	mediaOn = !volumes.empty();
+	for( const Volume& v : volumes ){
+		cerr << "volume: " << ( v.shape == Volume::SPHERE ? "sphere" : "box" ) << " (" << v.lo << ") - (" << v.hi
+			<< "), density " << v.density << ", albedo " << v.albedo << ", g " << v.g
+			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" );
+		if( v.tBase > 0.0 )
+			cerr << ", fire " << v.tBase << " K to " << v.tTop << " K" << ( v.lightProxy ? ", light_proxy" : "" );
+		cerr << endl;
+	}
 	if( settings.fogDensity <= 0.0 )
 		return;
 	std::vector<AccelPrim> prims, shells;
@@ -328,6 +402,7 @@ void Scene::buildFog( void ){
 			fogHi[k] = std::max( fogHi[k], p.hi[k] );
 		}
 	fogOn = true;
+	mediaOn = true;
 	cerr << "fog: density " << settings.fogDensity << ", colour " << settings.fogColor
 		<< ", g " << settings.fogG << ", in the box (" << fogLo[0] << " " << fogLo[1] << " " << fogLo[2]
 		<< ") - (" << fogHi[0] << " " << fogHi[1] << " " << fogHi[2] << ")" << endl;
@@ -360,19 +435,51 @@ double Scene::fogTr( const gmVector3& o, const gmVector3& d, double tMax ){
 	return exp( -settings.fogDensity * ( t1 - t0 ) );
 }
 
+// the fraction of light that gets through the volumes from o to o + tMax d (d
+//  unit): ratio tracking (Cramer 1978; Novak et al. 2014, "Residual ratio
+//  tracking"; pbrt-v4's TraceTransmittance with a grey majorant): tentative
+//  collisions at the majorant's rate, each keeping 1 - sigma_t / majorant of the
+//  light. Unbiased, and never 0 where the medium is thin. Russian roulette once
+//  little is left (pbrt-v4: below 0.05, kill 3 in 4). Randoms from the sample's
+//  own stream (rng.h), so the Sobol dimensions of a scene without volumes are untouched.
+double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
+	double tr = 1.0;
+	for( const Volume& v : volumes ){
+		double t0, t1;
+		if( !v.span( o, d, tMax, t0, t1 ) ) continue;
+		const double inv = 1.0 / v.density;
+		double t = t0;
+		for( ;; ){
+			t -= log( 1.0 - randDouble() ) * inv;
+			if( t >= t1 ) break;
+			tr *= 1.0 - v.sigmaT( o + d * t ) * inv;
+			if( tr <= 0.0 ) return 0.0;
+			if( tr < 0.05 ){
+				if( randDouble() < 0.75 ) return 0.0;
+				tr /= 0.25;
+			}
+		}
+	}
+	return tr;
+}
+
 // next-event estimation at a point p in the fog, the ray having come along d:
 //  light from the lights and emitters scattered toward -d (phase x Le x Tr),
 //  before the albedo and the path's throughput. MIS with the phase-sampled bounce.
-gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time ){
+gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time ){
 	const double inf = std::numeric_limits<double>::infinity();
-	const double g = settings.fogG;
 	gmVector3 direct;
 	ray_t shadowRay;
 	shadowRay.set_origin( p );
 	int li = -1;
 	for( Light* light : lightsInScene ){
 		li++;
-		const gmVector3 C = light->getColor();
+		gmVector3 C = light->getColor();
+		if( light->getIsSpot() ){
+			const double sp = light->spot( p );
+			if( sp <= 0.0 ) continue;
+			C = C * sp;
+		}
 		if( !light->isArea() ){
 			// point and directional lights: no falloff (irradiance pi C), as on surfaces
 			const bool dir = light->getIdentity() == DIR_LIGHT;
@@ -383,7 +490,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 			if( dir ) dist = inf;
 			shadowRay.set_dir( wi );
 			if( occluded( shadowRay, gmEPSILON, dir ? inf : dist - gmEPSILON, time ) ) continue;
-			direct += C * ( M_PI * phaseHG( dot( d, wi ), g ) * fogTr( p, wi, dist ) );
+			direct += C * ( M_PI * phaseHG( dot( d, wi ), g ) * mediaTr( p, wi, dist ) );
 			continue;
 		}
 		// area light: one point, MIS with the phase function
@@ -401,7 +508,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 		const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
 		double f = phaseHG( dot( d, wi ), g );
 		double w = pl / ( pl + f );
-		direct += Le * ( f * fogTr( p, wi, dist ) * w / pl );
+		direct += Le * ( f * mediaTr( p, wi, dist ) * w / pl );
 	}
 	// one point on the emissive surfaces
 	if( !emitters.empty() ){
@@ -422,7 +529,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 					double pe = pA * dist * dist / cosY;
 					double f = phaseHG( dot( d, wi ), g );
 					double w = pe / ( pe + f );
-					direct += E * ( f * fogTr( p, wi, dist ) * w / pe );
+					direct += E * ( f * mediaTr( p, wi, dist ) * w / pe );
 				}
 			}
 		}
@@ -438,7 +545,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, int depth
 			if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
 				double f = phaseHG( dot( d, wi ), g );
 				double w = pe / ( pe + f );
-				direct += Le * ( f * fogTr( p, wi, inf ) * w / pe );
+				direct += Le * ( f * mediaTr( p, wi, inf ) * w / pe );
 			}
 		}
 	}
@@ -458,6 +565,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
 	gmVector3 pPrev = ray.get_origin();
+	// thin-walled sheets (thin_film.h): the distance crossed since pPrev through
+	//  them, and how many the path has crossed (each took a `depth`)
+	double tShell = 0.0;
+	int shellHops = 0;
 	// tone mapped: surface and background colours are decoded from sRGB (see the top).
 	//  Light colours and `emission` are intensities and stay as written.
 	const bool linear = settings.tonemap != TONEMAP_NONE;
@@ -471,17 +582,28 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	bool causticLooked = false, causticCovered = false;
 	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB
 	double lambda = 0.0;
+	// hair: rays leaving a strand skip the segment they left (hair.h)
+	hairSkip::clear();
+	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
 
 	for( int depth = 0; ; depth++ ){
+		// the depth without the thin-walled sheets crossed (thin_film.h): what the
+		//  camera sees through a bubble is still seen directly
+		const int rdepth = depth - shellHops;
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
+		const bool onHair = s && s->getMaterial()->isHair() && !strcmp( s->name(), "hair" );
+		if( onHair )
+			hairSkip::set( s, hit.getHitFaceIndex() );
+		else
+			hairSkip::clear();
 		const gmVector3 d = ray.get_dir_norm();
 
 		// a light on the way (invisible to the camera ray itself, as in Whitted)
 		Light* hl = NULL;
 		double tl = tHit;
-		if( depth > 0 ){
+		if( rdepth > 0 ){
 			for( Light* l : lightsInScene ){
 				double t;
 				// a rectangle light's back emits nothing; the ray goes on past it
@@ -489,36 +611,64 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 		}
 
-		////////// fog: does the ray scatter before what it reaches? //////////
-		if( sigmaT > 0.0 ){
+		////////// fog and volumes: does the ray scatter before what it reaches? //////////
+		if( mediaOn ){
 			const gmVector3 o = ray.get_origin();
-			double f0, f1, uf, unused;
-			sample2D( depth, PSLOT_FOG, uf, unused );
-			const double tf = -log( 1.0 - std::min( uf, 1.0 - 1e-12 ) ) / sigmaT;
-			if( fogSpan( o, d, tl, f0, f1 ) && f0 + tf < f1 ){
-				const gmVector3 pm = o + d * ( f0 + tf );
-				beta = mul( beta, fogAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
-				// the camera ray scattered first: the fog is what the denoiser sees here
+			double tc = inf;
+			int med = -2;		// -1: the fog; 0..: that volume
+			if( sigmaT > 0.0 ){
+				double f0, f1, uf, unused;
+				sample2D( depth, PSLOT_FOG, uf, unused );
+				const double tf = -log( 1.0 - std::min( uf, 1.0 - 1e-12 ) ) / sigmaT;
+				if( fogSpan( o, d, tl, f0, f1 ) && f0 + tf < f1 ){ tc = f0 + tf;  med = -1; }
+			}
+			// each volume: delta (Woodcock) tracking for its first real collision.
+			//  The media are independent, so the nearest of their first collisions is
+			//  the first collision in their sum (each search stops at the best so far)
+			for( size_t vi = 0; vi < volumes.size(); vi++ ){
+				const Volume& V = volumes[vi];
+				double v0, v1;
+				if( !V.span( o, d, std::min( tl, tc ), v0, v1 ) ) continue;
+				const double inv = 1.0 / V.density;
+				double t = v0;
+				for( ;; ){
+					t -= log( 1.0 - randDouble() ) * inv;
+					if( t >= v1 ) break;
+					if( randDouble() * V.density < V.sigmaT( o + d * t ) ){ tc = t;  med = (int)vi;  break; }
+				}
+			}
+			if( med > -2 ){
+				const gmVector3 pm = o + d * tc;
+				hairSkip::clear();		// scattering in the medium, not on the strand
+				const double g = med < 0 ? settings.fogG : volumes[med].g;
+				const gmVector3 medAlbedo = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
+				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
+				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
+				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
+					addRadiance( L, mul( beta, volumes[med].emissionAt( pm ) ), depth, clampMax );
+				beta = mul( beta, medAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
+				// the camera ray scattered first: the medium is what the denoiser sees here
 				if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
 					pixSamp.hit = true;
 					pixSamp.ink = false;
-					pixSamp.albedo = fogAlbedo;
+					pixSamp.albedo = medAlbedo;
 					pixSamp.normal = gmVector3();
 				}
-				addRadiance( L, mul( beta, fogInScatter( pm, d, depth, time ) ), depth, clampMax );
+				addRadiance( L, mul( beta, fogInScatter( pm, d, g, depth, time ) ), depth, clampMax );
 				pixSamp.primary = false;
 				if( bounces >= maxBounces || depth + 1 >= maxVertices || max3( beta ) <= 0.0 )
 					break;
 				double u, v, c, c2;
 				sample2D( depth, PSLOT_BSDF, u, v );
 				sample2D( depth, PSLOT_CHOICE, c, c2 );
-				gmVector3 wi = sampleHG( d, settings.fogG, u, v );		// f / pdf = 1
-				pdfPrev = phaseHG( dot( d, wi ), settings.fogG );
+				gmVector3 wi = sampleHG( d, g, u, v );		// f / pdf = 1
+				pdfPrev = phaseHG( dot( d, wi ), g );
 				specular = false;
 				prevFog = true;
 				causticCovered = false;
 				bounces++;
 				pPrev = pm;
+				tShell = 0.0;
 				ray.set_origin( pm );
 				ray.set_dir( wi );
 				if( depth >= 3 ){
@@ -530,25 +680,27 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 		}
 
-		if( depth > 0 ){
+		if( rdepth > 0 ){
 			if( hl ){
 				if( causticCovered && specular )
 					break;		// in the caustic map already
 				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
+				if( hl->getIsSpot() )
+					Le = Le * hl->spot( pPrev );
 				double w = 1.0;
 				if( !specular ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
-					int nL = ( depth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
-					double pl = hl->pdfToward( pPrev, d, tl );
+					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
+					double pl = hl->pdfToward( pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
-				addRadiance( L, mul( beta, Le ) * w, depth, clampMax );
+				addRadiance( L, mul( beta, Le ) * w, rdepth, clampMax );
 				break;
 			}
 		}
 
 		if( s == NULL ){
-			if( env && ( depth > 0 || settings.envVisible ) ){
+			if( env && ( rdepth > 0 || settings.envVisible ) ){
 				// the environment; MIS with the light sample taken at the last vertex
 				const gmVector3 Le = env->Le( d );
 				double w = 1.0;
@@ -556,66 +708,85 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 					const double pe = env->pdf( d );
 					w = pdfPrev / ( pdfPrev + pe );
 				}
-				if( depth == 0 ){
+				if( rdepth == 0 ){
 					gmVector3 a = Le;
 					a.clamp( 0.0, 1.0 );
 					pixSamp.albedo = a;
 				}
-				addRadiance( L, mul( beta, Le ) * w, depth, clampMax );
+				addRadiance( L, mul( beta, Le ) * w, rdepth, clampMax );
 				break;
 			}
 			gmVector3 bg = toLinear( backgroundToward( d ) );
-			if( depth == 0 )
+			if( rdepth == 0 )
 				pixSamp.albedo = bg;
-			addRadiance( L, mul( beta, bg ), depth, clampMax );
+			addRadiance( L, mul( beta, bg ), rdepth, clampMax );
 			break;
 		}
 
 		material* m = s->getMaterial();
 		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
-		if( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ){
+		if( !onHair && ( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) ){
 			// Whitted shades it, and the path ends (calcPointColor notes the AOVs)
-			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), depth, time );
+			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), rdepth, time );
 			c.clamp( 0.0, 1.0 );
 			c = toLinear( c );
-			addRadiance( L, mul( beta, c ), depth, clampMax );
+			addRadiance( L, mul( beta, c ), rdepth, clampMax );
 			break;
 		}
 
 		const gmVector3 p = ray.get_p();
+		gmVector3 ng = hit.getNormal();		// before any bump or normal map
+		ng.normalize();
 		const gmVector3 albedo = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		const gmVector3 wo = -d;
-		const gmVector3 ns = dot( n, wo ) >= 0.0 ? n : -n;		// the side the ray arrived on
+		// the side the ray arrived on, read from the surface, not the bumped normal
+		const bool ngFront = dot( ng, wo ) >= 0.0;
+		const gmVector3 ns = ngFront ? n : -n;
+		const gmVector3 ngs = ngFront ? ng : -ng;
+		// relief (bump, normal map): light from below the true surface is dropped, and
+		//  the shadow terminator softened (Chiang, Li & Burley, "Taming the Shadow
+		//  Terminator", SIGGRAPH 2019 talk; Cycles does the same). No relief: 1.
+		const bool relief = n[0] != ng[0] || n[1] != ng[1] || n[2] != ng[2];
+		const double cosNgNs = std::max( 1e-6, dot( ngs, ns ) );
+		auto terminator = [&]( const gmVector3& wi ) -> double {
+			if( !relief ) return 1.0;
+			const double cg = dot( ngs, wi ), cs = dot( ns, wi );
+			if( cg <= 0.0 || cs <= 0.0 ) return 0.0;
+			const double g = std::min( 1.0, cg / ( cs * cosNgNs ) );
+			return g * ( 1.0 + g - g * g );		// -g^3 + g^2 + g
+		};
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
 			pixSamp.hit = true;
 			pixSamp.ink = false;
 			pixSamp.normal = n;
-			pixSamp.albedo = m->isMetal() ? toLinear( m->getMetal()->f0 )
+			pixSamp.albedo = onHair ? m->getHair()->albedo()
+				: m->isMetal() ? toLinear( m->getMetal()->f0 )
 				: m->isDielectric() ? gmVector3( 1.0, 1.0, 1.0 ) : albedo;
 		}
 
 		// a glowing surface (its front only: the side its normal points to)
 		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticCovered && specular && emitterPdfArea( s ) > 0.0 ) ){
 			double w = 1.0;
-			if( !specular && depth > 0 ){
+			if( !specular && rdepth > 0 ){
 				double pA = emitterPdfArea( s );
 				if( pA > 0.0 ){
 					double cosY = std::max( fabs( dot( n, d ) ), 1e-9 );
-					double pe = pA * tHit * tHit / cosY;
+					double pe = pA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 					w = pdfPrev / ( pdfPrev + pe );
 				}
 			}
-			addRadiance( L, mul( beta, m->getEmission() ) * w, depth, clampMax );
+			addRadiance( L, mul( beta, m->getEmission() ) * w, rdepth, clampMax );
 		}
 
 		////////// glass: Fresnel picks reflection or refraction //////////
-		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
+		if( !onHair && m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			const bool entering = dot( d, n ) < 0.0;
-			if( !entering ){
+			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
+			if( !entering && !sheet ){
 				// Beer: the ray crossed the inside (refract_extinct is per unit length)
 				gmVector3 ext = m->getRefractExtinction();
 				beta = mul( beta, gmVector3( exp( -ext[0] * tHit ), exp( -ext[1] * tHit ), exp( -ext[2] * tHit ) ) );
@@ -623,7 +794,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			if( depth + 1 >= maxVertices )
 				break;
 			double ior = m->getRefractIndex();
-			if( m->isDispersive() ){
+			if( m->isDispersive() && !sheet ){
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
 				if( lambda <= 0.0 ){
@@ -644,12 +815,46 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				cosT = sqrt( 1.0 - sin2T );
 				F = fresnelDielectric( cosI, cosT, eta );
 			}
+			// a thin film or a thin-walled sheet: the reflectance is RGB. Fresnel picks
+			//  by its mean; the throughput takes Fc / F or (1 - Fc) / (1 - F)
+			gmVector3 Fc;
+			bool coloured = false;
+			if( sheet ){
+				Fc = shellReflectance( s, m, p, cosI, time );
+				coloured = true;
+			}
+			else if( m->hasThinFilm() && sin2T < 1.0 ){
+				const double n1 = entering ? 1.0 : ior, n3 = entering ? ior : 1.0;
+				Fc = filmAt( s, m, p, time, n1, gmVector3( n3, n3, n3 ), gmVector3( 0, 0, 0 ) ).R( cosI );
+				coloured = true;
+			}
+			if( coloured )
+				F = std::min( 0.999, std::max( 0.001, mean3( Fc ) ) );
 			double u, v, c, c2;
 			sample2D( depth, PSLOT_BSDF, u, v );
 			sample2D( depth, PSLOT_CHOICE, c, c2 );
 			gmVector3 wi;
-			if( c < F )
+			const bool reflected = c < F;
+			if( coloured )
+				beta = reflected ? mul( beta, Fc ) / F : mul( beta, gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
+			if( reflected )
 				wi = d + nn * ( 2.0 * cosI );
+			else if( sheet ){
+				// straight through: not a vertex for MIS (see the top); only the
+				//  distance and the vertex count are noted
+				tShell += tHit;
+				shellHops++;
+				ray.set_origin( p );
+				pixSamp.primary = false;
+				if( depth >= 3 ){
+					double q = std::max( 0.05, 1.0 - max3( beta ) );
+					if( c2 < q ) break;
+					beta = beta / ( 1.0 - q );
+				}
+				if( max3( beta ) <= 0.0 )
+					break;
+				continue;
+			}
 			else{
 				wi = d * eta + nn * ( eta * cosI - cosT );
 				double blur = m->getBlur();
@@ -667,6 +872,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			specular = true;
 			pdfPrev = 0.0;
 			pPrev = p;
+			tShell = 0.0;
 			prevFog = false;
 			ray.set_origin( p );
 			ray.set_dir( wi );
@@ -681,16 +887,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		////////// direct light: evalF(wi) = BSDF x cos, pdfB(wi) = the bounce's pdf //////////
-		const bool isMetal = m->isMetal();
-		const bool layered = m->isLayered();	// principled layers (principled.h)
-		gmVector3 R = ( !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
+		const bool isMetal = !onHair && m->isMetal();
+		const bool layered = !onHair && m->isLayered();	// principled layers (principled.h)
+		gmVector3 R = ( !onHair && !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
 		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
-		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+		const gmVector3 kd = onHair ? gmVector3()
+			: mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aR = mean3( R ), aD = mean3( kd );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
 			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
 		// subsurface takes its share of the first hit's direct light
-		const double sss = ( depth == 0 && m->hasSubsurface() && !layered ) ? m->getSubsurfaceStrength() : 0.0;
+		const double sss = ( rdepth == 0 && m->hasSubsurface() && !layered && !onHair ) ? m->getSubsurfaceStrength() : 0.0;
 
 		// metal frame
 		metal_params* mp = m->getMetal();
@@ -704,19 +911,63 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 		auto toLocal = [&]( const gmVector3& v ){
 			return gmVector3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); };
+		// thin film (thin_film.h): over the bare metal, or the layers' top interface
+		std::optional<thinfilm::Film> film;
+		if( ( isMetal || layered ) && m->hasThinFilm() ){
+			const layer_params* lp = m->getLayers();
+			gmVector3 n3( 1.5, 1.5, 1.5 ), k3( 0, 0, 0 );		// the clearcoat's index
+			if( !( layered && lp->coat > 0.0 ) ){
+				if( isMetal ) thinfilm::metalIndex( f0, n3, k3 );
+				else n3 = gmVector3( lp->ior, lp->ior, lp->ior );	// the plastic
+			}
+			film = filmAt( s, m, p, time, 1.0, n3, k3 );
+		}
 		std::optional<principled::Layered> lay;
 		if( layered )
-			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL );
+			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL, film ? &*film : nullptr );
 
-		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
+		//  across the fibre's width the ray struck (the tube's normal on y)
+		std::optional<hairbsdf::BSDF> hb;
+		gmVector3 hX, hY, hZ, hwo;
+		if( onHair ){
+			hX = hit.getTangent();
+			if( hX.length() <= 0.0 ) hX = cross( n, wo );
+			hX.normalize();
+			hZ = wo - hX * dot( wo, hX );
+			if( hZ.length() < 1e-9 ){ gmVector3 a, b;  frameAround( hX, a, b );  hZ = a; }
+			hZ.normalize();
+			hY = cross( hZ, hX );
+			gmVector3 nPerp = n - hX * dot( n, hX );
+			const double hval = nPerp.length() > 0.0 ? dot( nPerp, hY ) / nPerp.length() : 0.0;
+			hb.emplace( hval, *m->getHair() );
+			hwo = gmVector3( dot( wo, hX ), dot( wo, hY ), dot( wo, hZ ) );
+		}
+		auto toHair = [&]( const gmVector3& v ){
+			return gmVector3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); };
+
+		auto evalF0 = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			if( hb )
+				return hb->evalCos( hwo, toHair( wi ) );
 			if( lay )
 				return lay->evalCos( toLocal( wi ) );
+			if( isMetal && film ){
+				double cosH;
+				const double k = ggx::evalCosNoF( woL, toLocal( wi ), mp->ax, mp->ay, cosH );
+				return k > 0.0 ? film->R( cosH ) * k : gmVector3();
+			}
 			if( isMetal )
 				return ggx::evalCos( f0, woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
 			return c > 0.0 ? kd * ( diffuseShare * c / M_PI ) : gmVector3();
 		};
+		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			const gmVector3 f = evalF0( wi, diffuseShare );
+			return relief ? f * terminator( wi ) : f;
+		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
+			if( hb )
+				return hb->pdf( hwo, toHair( wi ) );
 			if( lay )
 				return lay->pdf( toLocal( wi ) );
 			if( isMetal )
@@ -725,10 +976,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			return c > 0.0 ? ( 1.0 - pMirror ) * c / M_PI : 0.0;
 		};
 		// the Phong highlight (not for metals), as Whitted draws it
-		const double ks = ( isMetal || layered ) ? 0.0 : m->getSpecularStrength();
+		const double ks = ( isMetal || layered || onHair ) ? 0.0 : m->getSpecularStrength();
 		const int phongN = m->getPhongExponent();
 		auto highlight = [&]( const gmVector3& wi ) -> double {
 			if( ks <= 0.0 ) return 0.0;
+			if( relief && terminator( wi ) <= 0.0 ) return 0.0;
 			double c = dot( ns, wi );
 			if( c <= 0.0 ) return 0.0;
 			gmVector3 r = ns * ( 2.0 * c ) - wi;
@@ -741,7 +993,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		int li = -1;
 		for( Light* light : lightsInScene ){
 			li++;
-			const gmVector3 C = light->getColor();
+			gmVector3 C = light->getColor();
+			if( light->getIsSpot() ){
+				const double sp = light->spot( p );
+				if( sp <= 0.0 ) continue;
+				C = C * sp;
+			}
 			if( !light->isArea() ){
 				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
 				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
@@ -751,20 +1008,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				double h = highlight( wi );
 				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
-				if( occluded( shadowRay, gmEPSILON, inf, time ) ) continue;
-				if( fogOn )		// through the fog to the light (or the fog's side)
-					direct += ( mul( f, C ) * M_PI + C * h ) * fogTr( p, wi, lightDist );
+				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
+				if( !shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ) continue;
+				const gmVector3 Ct = thinShells ? mul( C, tr ) : C;
+				if( mediaOn )		// through the fog and volumes to the light (or the fog's side)
+					direct += ( mul( f, Ct ) * M_PI + Ct * h ) * mediaTr( p, wi, lightDist );
 				else
-					direct += mul( f, C ) * M_PI + C * h;
+					direct += mul( f, Ct ) * M_PI + Ct * h;
 				continue;
 			}
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
-			const int nL = depth == 0 ? light->gridN() * light->gridN() : 1;
+			const int nL = rdepth == 0 ? light->gridN() * light->gridN() : 1;
 			const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
 			gmVector3 sum;
 			for( int k = 0; k < nL; k++ ){
 				double u, v;
-				if( depth == 0 && pixSamp.stratify )
+				if( rdepth == 0 && pixSamp.stratify )
 					stratified2D( DIM_LIGHT + li, k, nL, u, v );
 				else
 					sample2D( depth, PSLOT_LIGHT + li, u, v );
@@ -779,12 +1038,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				double pl = light->pdfToward( p, wi, dist );
 				if( pl <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
-				if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
+				gmVector3 tr( 1, 1, 1 );
+				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfB( wi ) );
-				if( fogOn )
-					sum += ( mul( f, Le ) * ( w / pl ) + C * h ) * fogTr( p, wi, dist );
+				gmVector3 cl = mul( f, Le ) * ( w / pl ) + C * h;
+				if( thinShells ) cl = mul( cl, tr );
+				if( mediaOn )
+					sum += cl * mediaTr( p, wi, dist );
 				else
-					sum += mul( f, Le ) * ( w / pl ) + C * h;
+					sum += cl;
 			}
 			direct += sum / (double)nL;
 		}
@@ -804,10 +1066,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				gmVector3 f = evalF( wi, 1.0 - sss );
 				if( cosY > 1e-6 && f[0] + f[1] + f[2] > 0.0 ){
 					shadowRay.set_dir( wi );
-					if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
+					gmVector3 tr( 1, 1, 1 );
+					if( shadowThrough( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr ) ){
 						double pe = pA * dist * dist / cosY;
 						double w = pe / ( pe + pdfB( wi ) );
-						direct += mul( f, E ) * ( w / pe * ( fogOn ? fogTr( p, wi, dist ) : 1.0 ) );
+						const gmVector3 ce = mul( f, E ) * ( w / pe * ( mediaOn ? mediaTr( p, wi, dist ) : 1.0 ) );
+						direct += thinShells ? mul( ce, tr ) : ce;
 					}
 				}
 			}
@@ -824,17 +1088,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				double h = highlight( wi );
 				if( f[0] + f[1] + f[2] + h > 0.0 ){
 					shadowRay.set_dir( wi );
-					if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
+					gmVector3 tr( 1, 1, 1 );
+					if( shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ){
 						double w = pe / ( pe + pdfB( wi ) );
 						gmVector3 c = mul( f, Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
-						direct += fogOn ? c * fogTr( p, wi, inf ) : c;
+						if( thinShells ) c = mul( c, tr );
+						direct += mediaOn ? c * mediaTr( p, wi, inf ) : c;
 					}
 				}
 			}
 		}
 		if( sss > 0.0 )
 			direct += calcSubsurface( s, m, ray, hit, albedo, time ) * sss;
-		addRadiance( L, mul( beta, direct ), depth, clampMax );
+		addRadiance( L, mul( beta, direct ), rdepth, clampMax );
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
@@ -854,7 +1120,20 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
 		gmVector3 wi;
-		if( lay ){
+		if( hb ){
+			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
+			gmVector3 wiL;
+			if( !hb->sample( hwo, c, u, v, wiL ) ) break;
+			const double pdf = hb->pdf( hwo, wiL );
+			if( !( pdf > 0.0 ) ) break;
+			beta = mul( beta, hb->evalCos( hwo, wiL ) ) / pdf;
+			wi = hX * wiL[0] + hY * wiL[1] + hZ * wiL[2];
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
+		else if( lay ){
 			// one lobe, picked by c; the weight is the whole f cos over the mixture pdf
 			gmVector3 wiL;
 			if( !lay->valid() || !lay->sample( u, v, c, wiL ) ) break;
@@ -871,7 +1150,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			gmVector3 wm = ggx::sampleVNDF( woL, mp->ax, mp->ay, u, v );
 			gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
 			if( wiL[2] <= 0.0 ) break;		// scattered below the surface: lost
-			beta = mul( beta, ggx::schlick( f0, dot( woL, wm ) ) )
+			beta = mul( beta, film ? film->R( dot( woL, wm ) ) : ggx::schlick( f0, dot( woL, wm ) ) )
 				* ( ggx::G2( woL, wiL, mp->ax, mp->ay ) / ggx::G1( woL, mp->ax, mp->ay ) );
 			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
 			pdfPrev = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
@@ -912,9 +1191,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			causticCovered = causticHere;
 			bounces++;
 		}
+		if( relief ){
+			const double g = terminator( wi );
+			if( g <= 0.0 ) break;		// into the surface: lost
+			beta = beta * g;
+		}
 		if( max3( beta ) <= 0.0 )
 			break;
 		pPrev = p;
+		tShell = 0.0;
 		prevFog = false;
 		ray.set_origin( p );
 		ray.set_dir( wi );
