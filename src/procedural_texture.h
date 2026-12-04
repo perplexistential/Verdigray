@@ -101,4 +101,8 @@ class procedural_texture{
 		double turb( const gmVector3& q ) const;	// sum of |octaves|, 0..about 1
 };
 
+// Perlin fBm at q: `octaves` layers, each twice as fine and half as strong,
+//  about -1..1 (mostly -0.6..0.6). Used for volume densities (volume.h).
+double perlinFbm( const gmVector3& q, int octaves );
+
 #endif

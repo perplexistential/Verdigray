@@ -524,6 +524,10 @@ int main( int argc, char* argv[] )
 	else{
 		if( rs.fogDensity > 0.0 )
 			cerr << "fog: ignored (it needs `integrator path`)" << endl;
+		if( scene.numVolumes() > 0 )
+			cerr << "begin_volume: ignored (it needs `integrator path`)" << endl;
+		for( Light* l : *scene.getLightList() )
+			if( l->getIsSpot() ){ cerr << "spot_angle: ignored (it needs `integrator path`)" << endl;  break; }
 		if( !rs.envPath.empty() )
 			cerr << "environment: ignored (it needs `integrator path`)" << endl;
 	}
