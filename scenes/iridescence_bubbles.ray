@@ -1,0 +1,118 @@
+# scenes/iridescence_bubbles.ray: soap bubbles against the sky (thin_walled on, thin_film 350-600 1.33, thin_film_noise)
+# Written by scenes/make_iridescence.py (edit that, not this). Needs make fetch-hdri.
+# Render (from the repo):  ./render.sh scenes/<this>.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure -0.3
+  environment ../models/hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr
+  environment_rotate 40
+  environment_intensity 1
+  environment_visible on
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    # a softbox behind the camera: a window in each bubble
+    begin_poly
+      vertex -5 -2 7.5
+      vertex 5 -2 7.5
+      vertex 5 5 7.5
+      vertex -5 5 7.5
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 2.5 2.5 2.5
+      end_material
+    end_poly
+    # bubble 1: 420 nm film
+    begin_sphere
+      position -0.55 0.35 0.3
+      radius 0.95
+      begin_material
+        color 1 1 1
+        ambient 0 0 0
+        phong 300
+        specular 0
+        refract_index 1.33
+        refract_extinct 0 0 0
+        thin_walled on
+        thin_film 420 1.33
+        thin_film_noise 1.3 0.65
+      end_material
+    end_sphere
+    # bubble 2: 520 nm film
+    begin_sphere
+      position 1.05 1.05 -0.6
+      radius 0.6
+      begin_material
+        color 1 1 1
+        ambient 0 0 0
+        phong 300
+        specular 0
+        refract_index 1.33
+        refract_extinct 0 0 0
+        thin_walled on
+        thin_film 520 1.33
+        thin_film_noise 2.0 0.6
+      end_material
+    end_sphere
+    # bubble 3: 350 nm film
+    begin_sphere
+      position 0.95 -0.35 0.9
+      radius 0.38
+      begin_material
+        color 1 1 1
+        ambient 0 0 0
+        phong 300
+        specular 0
+        refract_index 1.33
+        refract_extinct 0 0 0
+        thin_walled on
+        thin_film 350 1.33
+        thin_film_noise 2.4 0.7
+      end_material
+    end_sphere
+    # bubble 4: 600 nm film
+    begin_sphere
+      position -1.35 1.35 -1.2
+      radius 0.42
+      begin_material
+        color 1 1 1
+        ambient 0 0 0
+        phong 300
+        specular 0
+        refract_index 1.33
+        refract_extinct 0 0 0
+        thin_walled on
+        thin_film 600 1.33
+        thin_film_noise 1.8 0.6
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 0.45 0
+    eye 0 -0.4 5.4
+    focal 1.4
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

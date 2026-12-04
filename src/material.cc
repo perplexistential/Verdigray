@@ -342,6 +342,9 @@ void material::read( std::istream& ins ){
 		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
 		else if( hair.read( cmd, ins ) ){}
 
+		// Thin-film iridescence, thin-walled glass (thin_film.h) ////
+		else if( film.read( cmd, ins ) ){}
+
 		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
 		//  The rest of the line holds the arguments, so `strength` can be left out.
 		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale" ){
