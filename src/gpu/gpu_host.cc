@@ -32,6 +32,7 @@
 #include "env.h"
 #include "hair.h"
 #include "functions.h"
+#include <array>
 
 #include <algorithm>
 #include <chrono>
@@ -80,6 +81,54 @@ struct DevBuf {
 };
 
 ///////////// the scene, flattened /////////////////////////////////////////
+
+// a face's triangles: a fan when it is convex (as plane::intersect, the CPU tests a point
+//  against the whole polygon, so a concave face must be ear-clipped, not fanned)
+static std::vector<std::array<int, 3>> triangulate( const std::vector<gmVector3>& v, const gmVector3& n ){
+	const int nv = (int)v.size();
+	std::vector<std::array<int, 3>> out;
+	auto turn = [&]( int a, int b, int c ){ return dot( cross( v[b] - v[a], v[c] - v[b] ), n ); };
+	double sign = 0.0;
+	bool convex = true;
+	for( int k = 0; k < nv && convex; k++ ){
+		const double t = turn( k, ( k + 1 ) % nv, ( k + 2 ) % nv );
+		if( fabs( t ) < 1e-14 ) continue;
+		if( sign == 0.0 ) sign = t;
+		else if( ( t > 0 ) != ( sign > 0 ) ) convex = false;
+	}
+	if( convex ){
+		for( int k = 1; k + 1 < nv; k++ ) out.push_back( { 0, k, k + 1 } );
+		return out;
+	}
+	// ear clipping, in the polygon's own winding (the sign of its area along n)
+	double area = 0.0;
+	for( int k = 0; k < nv; k++ ) area += dot( cross( v[k], v[( k + 1 ) % nv] ), n );
+	const double wind = area >= 0.0 ? 1.0 : -1.0;
+	std::vector<int> idx( nv );
+	for( int k = 0; k < nv; k++ ) idx[k] = k;
+	auto inside = [&]( int p, int a, int b, int c ){
+		return wind * turn( a, b, p ) >= 0 && wind * turn( b, c, p ) >= 0 && wind * turn( c, a, p ) >= 0;
+	};
+	int guard = 0;
+	while( idx.size() > 3 && guard++ < 4 * nv * nv ){
+		const int m = (int)idx.size();
+		bool clipped = false;
+		for( int k = 0; k < m && !clipped; k++ ){
+			const int a = idx[( k + m - 1 ) % m], b = idx[k], c = idx[( k + 1 ) % m];
+			if( wind * turn( a, b, c ) <= 0 ) continue;		// reflex corner
+			bool ear = true;
+			for( int j : idx )
+				if( j != a && j != b && j != c && inside( j, a, b, c ) ){ ear = false;  break; }
+			if( !ear ) continue;
+			out.push_back( { a, b, c } );
+			idx.erase( idx.begin() + k );
+			clipped = true;
+		}
+		if( !clipped ) break;		// degenerate: fan what is left
+	}
+	for( size_t k = 1; k + 1 < idx.size(); k++ ) out.push_back( { idx[0], idx[k], idx[k + 1] } );
+	return out;
+}
 
 class GpuSceneBuilder {
 	public:
@@ -185,14 +234,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 				plane* face = poly->getFacePtr( f );
 				const int nv = face->getNumVertices();
 				if( nv < 3 ) continue;
-				gmVector4 v0 = face->getVertex( 0 );
 				const gmVector3 n = face->getNormal();
 				const gmVector3* cn = nv == 3 ? face->getCornerNormals() : nullptr;
-				for( int k = 1; k + 1 < nv; k++ ){		// a fan: the faces are convex
-					gmVector4 v1 = face->getVertex( k ), v2 = face->getVertex( k + 1 );
+				std::vector<gmVector3> vs( nv );
+				for( int k = 0; k < nv; k++ ){ gmVector4 v = face->getVertex( k );  vs[k] = FourToThree( &v ); }
+				for( const std::array<int, 3>& tri : triangulate( vs, n ) ){
 					GpuTriangle t;
 					memset( &t, 0, sizeof( t ) );
-					t.v0 = F3( FourToThree( &v0 ) );  t.v1 = F3( FourToThree( &v1 ) );  t.v2 = F3( FourToThree( &v2 ) );
+					t.v0 = F3( vs[tri[0]] );  t.v1 = F3( vs[tri[1]] );  t.v2 = F3( vs[tri[2]] );
 					t.n = F3( n );
 					if( cn ){
 						t.smooth = 1;
@@ -411,6 +460,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		log, &logSize, &module ) );
 	OptixBuiltinISOptions isOpt = {};
 	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
+	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
 	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &sphereModule ) );
 
 	OptixProgramGroupDesc desc[5] = {};
@@ -517,7 +567,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog
 	const auto tRender = clock::now();
-	unsigned band = camIn.numY;
+	// the first launch is small (a long first launch could already trip the watchdog)
+	unsigned band = std::min( camIn.numY, std::max( 8u, 32768u / std::max( 1u, camIn.numX ) ) );
 	cudaEvent_t e0, e1;
 	CUDA_CHECK( cudaEventCreate( &e0 ) );
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
@@ -537,6 +588,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			row += P.rowCount;
 			if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
 				band = std::max( 8u, band / 2 );
+			else if( launchMs < 250.0 * BAND_SECONDS && P.rowCount == band && band < camIn.numY )
+				band = std::min( camIn.numY, band * 2 );
 		}
 		int pct = 100 * ( k + 1 ) / P.sampleCount;
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }

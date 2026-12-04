@@ -274,7 +274,8 @@ struct Bsdf {
 		float c = dot( ns, wi );
 		if( c <= 0.0f ) return 0.0f;
 		float3 r = ns * ( 2.0f * c ) - wi;
-		return ks * powf( fmaxf_( 0.0f, dot( wo, r ) ), phongExp );
+		// pow( x, 0 ) is 1 on the CPU; __powf (fast math) gives NaN for 0^0
+		return phongExp == 0.0f ? ks : ks * powf( fmaxf_( 0.0f, dot( wo, r ) ), phongExp );
 	}
 
 	// the bounce from direction d (= -wo); u, v the BSDF point, c the lobe choice
