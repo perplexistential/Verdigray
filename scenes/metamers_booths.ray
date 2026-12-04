@@ -1,0 +1,287 @@
+# scenes/metamers_booths.ray: two grey balls that match in daylight and don't under other lamps.
+# Left ball in each booth: plain grey (`color`, read as a flat 50% reflectance). Right ball: a metamer
+# designed by tools/metamer_pair.cc (0.5 0.5 0.5 incandescent), the same grey in daylight,
+# pinker under a tungsten bulb and darker under a sodium lamp (spectral.h).
+begin_frame
+  integrator path
+  max_bounces 4
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    # booth 1: daylight
+    begin_light
+      position -3 3.3 0.6
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 4
+      spectrum daylight
+      color 1.000 1.000 1.000
+    end_light
+
+    # booth 2: incandescent
+    begin_light
+      position 0 3.3 0.6
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 4
+      spectrum incandescent
+      color 1.370 1.370 1.370
+    end_light
+
+    # booth 3: sodium
+    begin_light
+      position 3 3.3 0.6
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 4
+      spectrum sodium
+      color 0.381 0.381 0.381
+    end_light
+
+    # floor
+    begin_poly
+      vertex -5 -1 -2
+      vertex 5 -1 -2
+      vertex 5 -1 3
+      vertex -5 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .3 .3 .3
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # back wall
+    begin_poly
+      vertex -5 3.5 -2
+      vertex 5 3.5 -2
+      vertex 5 -1 -2
+      vertex -5 -1 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .3 .3 .3
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 0 (left face)
+    begin_poly
+      vertex -4.5 3.5 3
+      vertex -4.5 3.5 -2
+      vertex -4.5 -1 -2
+      vertex -4.5 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 0 (right face)
+    begin_poly
+      vertex -4.5 -1 3
+      vertex -4.5 -1 -2
+      vertex -4.5 3.5 -2
+      vertex -4.5 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 1 (left face)
+    begin_poly
+      vertex -1.5 3.5 3
+      vertex -1.5 3.5 -2
+      vertex -1.5 -1 -2
+      vertex -1.5 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 1 (right face)
+    begin_poly
+      vertex -1.5 -1 3
+      vertex -1.5 -1 -2
+      vertex -1.5 3.5 -2
+      vertex -1.5 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 2 (left face)
+    begin_poly
+      vertex 1.5 3.5 3
+      vertex 1.5 3.5 -2
+      vertex 1.5 -1 -2
+      vertex 1.5 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 2 (right face)
+    begin_poly
+      vertex 1.5 -1 3
+      vertex 1.5 -1 -2
+      vertex 1.5 3.5 -2
+      vertex 1.5 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 3 (left face)
+    begin_poly
+      vertex 4.5 3.5 3
+      vertex 4.5 3.5 -2
+      vertex 4.5 -1 -2
+      vertex 4.5 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 3 (right face)
+    begin_poly
+      vertex 4.5 -1 3
+      vertex 4.5 -1 -2
+      vertex 4.5 3.5 -2
+      vertex 4.5 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # booth 1: plain grey
+    begin_sphere
+      position -3.62 -0.4 0.3
+      radius 0.58
+      begin_material
+        color .7354 .7354 .7354
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+    # booth 1: its metamer
+    begin_sphere
+      position -2.38 -0.4 0.3
+      radius 0.58
+      begin_material
+        reflectance 380 0.501 390 0.501 400 0.497 410 0.457 420 0.417 430 0.406 440 0.350 450 0.449 460 0.588 470 0.593 480 0.650 490 0.706 500 0.757 510 0.794 520 0.787 530 0.705 540 0.574 550 0.438 560 0.201 570 0.043 580 0.034 590 0.179 600 0.434 610 0.691 620 0.822 630 0.871 640 0.841 650 0.762 660 0.673 670 0.599 680 0.549 690 0.517 700 0.504 710 0.500 720 0.499 730 0.499
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+    # booth 2: plain grey
+    begin_sphere
+      position -0.62 -0.4 0.3
+      radius 0.58
+      begin_material
+        color .7354 .7354 .7354
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+    # booth 2: its metamer
+    begin_sphere
+      position 0.62 -0.4 0.3
+      radius 0.58
+      begin_material
+        reflectance 380 0.501 390 0.501 400 0.497 410 0.457 420 0.417 430 0.406 440 0.350 450 0.449 460 0.588 470 0.593 480 0.650 490 0.706 500 0.757 510 0.794 520 0.787 530 0.705 540 0.574 550 0.438 560 0.201 570 0.043 580 0.034 590 0.179 600 0.434 610 0.691 620 0.822 630 0.871 640 0.841 650 0.762 660 0.673 670 0.599 680 0.549 690 0.517 700 0.504 710 0.500 720 0.499 730 0.499
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+    # booth 3: plain grey
+    begin_sphere
+      position 2.38 -0.4 0.3
+      radius 0.58
+      begin_material
+        color .7354 .7354 .7354
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+    # booth 3: its metamer
+    begin_sphere
+      position 3.62 -0.4 0.3
+      radius 0.58
+      begin_material
+        reflectance 380 0.501 390 0.501 400 0.497 410 0.457 420 0.417 430 0.406 440 0.350 450 0.449 460 0.588 470 0.593 480 0.650 490 0.706 500 0.757 510 0.794 520 0.787 530 0.705 540 0.574 550 0.438 560 0.201 570 0.043 580 0.034 590 0.179 600 0.434 610 0.691 620 0.822 630 0.871 640 0.841 650 0.762 660 0.673 670 0.599 680 0.549 690 0.517 700 0.504 710 0.500 720 0.499 730 0.499
+        ambient .1 .1 .1
+        phong 30
+        specular .1
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0 .5 0
+    eye 0 1.6 22
+    vwidth 1
+    aspect 2.2
+    xres 480
+    focal 1.45
+    up 0 1 0
+    n 6
+  end_view
+end_frame
