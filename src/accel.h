@@ -21,8 +21,9 @@
 //    the polygon's own faces were not hit nearer than the best hit of the
 //    objects listed BEFORE it. PrimAccel::closest() reproduces exactly that.
 //  - occluded(): any hit in [t0, t1], shells included (shadow rays).
-//  - Moving objects (time_xform): positions are linear in time over [0,1],
-//    so bounds are the union of the t=0 and t=1 bounds.
+//  - Moving objects (surface.h): positions are linear in time between equally
+//    spaced keys over [0,1], so bounds are the union of the keys' bounds
+//    (bvh), or the keys' own bounds as Embree time steps (embree).
 // *************************************************************************
 
 #ifndef ACCEL_H
@@ -69,6 +70,7 @@ struct AccelPrim{
 	int object;			// owner's position in the scene file
 	int order;			// position in (object, face) order
 	double lo[3], hi[3];	// bounds over the whole shutter interval [0,1]
+	std::vector<double> keyBox;	// moving prims: lo[3], hi[3] at each time key
 };
 
 // Splits the scene into prims: main (spheres + polygon faces) and shell

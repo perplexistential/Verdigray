@@ -47,7 +47,7 @@ struct PixelSampler {
 extern thread_local PixelSampler pixSamp;
 
 // sample dimensions: each gets its own scramble
-enum { DIM_LENS = 1, DIM_SSS = 2, DIM_LIGHT = 16 /* + light index */ };
+enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){
 	uint32_t p = 1;
@@ -89,6 +89,29 @@ inline void stratified2D( int dim, int j, int m, double& u, double& v ){
 	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
 	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
 	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );
+}
+
+inline uint32_t reverseBits32( uint32_t x ){
+	x = ( x << 16 ) | ( x >> 16 );
+	x = ( ( x & 0x00ff00ffu ) << 8 ) | ( ( x & 0xff00ff00u ) >> 8 );
+	x = ( ( x & 0x0f0f0f0fu ) << 4 ) | ( ( x & 0xf0f0f0f0u ) >> 4 );
+	x = ( ( x & 0x33333333u ) << 2 ) | ( ( x & 0xccccccccu ) >> 2 );
+	return ( ( x & 0x55555555u ) << 1 ) | ( ( x & 0xaaaaaaaau ) >> 1 );
+}
+
+// This camera sample's shutter time in [0,1): its stratum from the van der Corput
+// sequence, jitter r in [0,1) inside it. The index is Owen-scrambled (hash-based,
+// Burley 2020, with the Laine-Karras permutation), not just XORed like shuffledK:
+// an XOR would tie the time stratum to the lens and light strata.
+inline double shutterTimeStratified( double r ){
+	uint64_t h = pixelHash( DIM_TIME );
+	uint32_t P = nextPow2( (uint32_t)pixSamp.count ), seed = (uint32_t)h;
+	uint32_t x = reverseBits32( (uint32_t)pixSamp.k );
+	x += seed;           x ^= x * 0x6c50b47cu;
+	x ^= x * 0xb82f1e52u;  x ^= x * 0xc7afe638u;  x ^= x * 0x8d22f6e6u;
+	uint32_t k = reverseBits32( x ) & ( P - 1 );
+	uint32_t s = ( reverseBits32( k ) ^ (uint32_t)( h >> 32 ) ) / ( (uint32_t)( 0x100000000ull / P ) );
+	return ( s + r ) / P;
 }
 
 // the unit square onto the unit disc, keeping strata compact (Shirley and Chiu 1997)
