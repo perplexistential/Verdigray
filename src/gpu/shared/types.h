@@ -24,6 +24,8 @@ enum MatKind : int {
 	MAT_METAL = 2,		// GGX conductor (microfacet.h)
 	MAT_LAYERED = 3,	// plastic / clearcoat / sheen over a diffuse or metal base (principled.h)
 	MAT_HAIR = 8,		// a hair fibre (hair_bsdf.h; gpu/shared/hair.h): begin_hair strands only
+	MAT_SHEET = 9,		// a thin-walled sheet (`thin_walled on` glass; thin_film.h): reflects or
+						//  lets light straight through, no inside (soap bubbles, panes)
 };
 
 enum { SHEEN_E_N = 32 };
@@ -56,6 +58,13 @@ struct GpuMaterial {
 	float3 hairSigmaA;		// per unit fibre radius, linear
 	float3 hairAlbedo;		// the denoiser's guide
 	float  hairEta, hairBetaM, hairBetaN, hairAlpha;
+	// thin film (thin_film.h's thin_film_params): on metal / layered, or the sheet itself
+	int    film;
+	float  filmD, filmIor, filmNoiseScale, filmNoiseAmount;
+	float  refractIndex;	// a sheet without a film: a pane of this index
+	// the surface's object frame (surface_t::objectPoint at t = 0, an affine map):
+	//  object point = objO + objX p.x + objY p.y + objZ p.z
+	float3 objO, objX, objY, objZ;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -159,6 +168,8 @@ struct LaunchParams {
 	float  clampIndirect;
 	int    linear;			// tone mapped: colours are decoded from sRGB
 	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y
+	int    thinShells;		// the scene has thin-walled sheets: shadow rays pass them
+	const int* perm;		// procedural_texture.cc's Perlin permutation table (512)
 };
 
 } // namespace mrt

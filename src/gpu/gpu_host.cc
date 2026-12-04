@@ -31,6 +31,7 @@
 #include "scene.h"
 #include "env.h"
 #include "hair.h"
+#include "procedural_texture.h"
 #include "functions.h"
 #include <array>
 
@@ -141,6 +142,7 @@ class GpuSceneBuilder {
 		std::vector<GpuEmitter>  emitters;
 		std::vector<float>       emitterCdf;
 		float                    emitterPower = 0.0f;
+		int                      thinShells = 0;	// any thin-walled sheet (Scene::thinShells)
 		// the environment's arrays (pointers into them go to the device)
 		GpuEnv                   env{};
 		std::vector<float>       envRgb, envFunc, envCond, envMarg;
@@ -169,9 +171,15 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
-	if( m->isDielectric() && m->getRefractIndex() > 0.0 )	note( "glass (refract_index)", "A" );
-	if( m->isDispersive() )									note( "dispersion", "A" );
-	if( m->hasThinFilm() )									note( "thin film / thin-walled sheets", "B" );
+	// a thin-walled sheet (path.cc's glass branch with `sheet`): reflect or straight through
+	const bool sheet = g.kind != MAT_FLAT && !onHair && !npr && m->isDielectric() && m->getRefractIndex() > 0.0
+		&& m->isThinWalled();
+	if( sheet ) g.kind = MAT_SHEET;
+	if( !sheet && m->isDielectric() && m->getRefractIndex() > 0.0 ){
+		note( "glass (refract_index)", "A" );
+		if( m->hasThinFilm() ) note( "thin film on solid glass (thin_film without thin_walled): A's glass + B's film", "A" );
+	}
+	if( m->isDispersive() && !sheet )						note( "dispersion", "A" );
 	if( m->isSpectral() )									note( "spectral materials (fluorescence, reflectance, absorption)", "C" );
 	if( m->hasSubsurface() )								note( "subsurface scattering", "D" );
 	if( m->isTextureMapped() || m->hasProcTexture() || m->getColorMap() )
@@ -211,6 +219,18 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.hairAlbedo = F3( hp->albedo() );
 	g.hairEta = (float)hp->eta;  g.hairBetaM = (float)hp->beta_m;
 	g.hairBetaN = (float)hp->beta_n;  g.hairAlpha = (float)hp->alpha;
+	const thin_film_params* tf = m->getThinFilm();
+	g.film = m->hasThinFilm() ? 1 : 0;
+	g.filmD = (float)tf->thickness;  g.filmIor = (float)tf->ior;
+	g.filmNoiseScale = (float)tf->noiseScale;  g.filmNoiseAmount = (float)tf->noiseAmount;
+	g.refractIndex = (float)m->getRefractIndex();
+	// surface_t::objectPoint (t = 0) is affine: its origin and the images of the axes
+	const gmVector3 o = s->objectPoint( gmVector3( 0, 0, 0 ), 0.0 );
+	g.objO = F3( o );
+	g.objX = F3( s->objectPoint( gmVector3( 1, 0, 0 ), 0.0 ) - o );
+	g.objY = F3( s->objectPoint( gmVector3( 0, 1, 0 ), 0.0 ) - o );
+	g.objZ = F3( s->objectPoint( gmVector3( 0, 0, 1 ), 0.0 ) - o );
+	if( sheet ) thinShells = 1;
 	return g;
 }
 
@@ -595,8 +615,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data and outputs
-	DevBuf dCurveSegs, dCurvePts;
-	if( !dCurveSegs.upload( B.curveSegs ) || !dCurvePts.upload( B.curvePoints ) ){
+	DevBuf dCurveSegs, dCurvePts, dPerm;
+	const int* perm = perlinPermutation();
+	if( !dCurveSegs.upload( B.curveSegs ) || !dCurvePts.upload( B.curvePoints )
+			|| !dPerm.upload( std::vector<int>( perm, perm + 512 ) ) ){
 		cerr << "gpu: out of device memory (hair data)" << endl;
 		return false;
 	}
@@ -636,6 +658,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.spheres = dSph.as<GpuSphere>();
 	P.curveSegs = dCurveSegs.as<GpuCurveSeg>();
 	P.curvePoints = dCurvePts.as<float4>();
+	P.perm = dPerm.as<int>();
+	P.thinShells = B.thinShells;
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;

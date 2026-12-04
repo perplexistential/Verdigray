@@ -251,6 +251,8 @@ bool procedural_texture::read( std::istream& ins ){
 	return true;
 }
 
+const int* perlinPermutation( void ){ return P.p; }
+
 double perlinFbm( const gmVector3& q, int octaves ){
 	double sum = 0, amp = 1, norm = 0, f = 1;
 	for( int i = 0; i < octaves; i++ ){
