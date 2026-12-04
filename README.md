@@ -94,6 +94,7 @@ The seed is fixed per movie, so frames don't flicker. Needs `ffmpeg` and `magick
 | `--integrator I` | `whitted` (default) or `path` (path tracing); overrides the scene. `--max-bounces N`, `--clamp-indirect X` likewise |
 | `--tonemap T` | `none` (default), `aces` or `agx`; `--exposure EV`. Override the scene |
 | `--bloom S` | glow around bright pixels (0 = off); `--bloom-radius R`, `--bloom-threshold T`, `--glare S`, `--glare-streaks N`. Override the scene |
+| `--grain-frame N` | which frame the `film_grain` is for (with `--seed`); `movie.py` passes it |
 
 The default build is `-O3 -march=native -flto`, tuned to the machine it is built on. For a portable binary: `make CXXFLAGS=-O2 LDFLAGS=`.
 
@@ -114,6 +115,7 @@ All three give the same image. `scenes/heavy_field.ray` (about 4000 polygons) sh
 - Stochastic super-sampling (`n` x `n` jittered samples per pixel, `n` set in the view block). Adaptive: 4 samples per pixel first, the full `n` x `n` only where samples or neighbouring pixels differ
 - Motion blur, in Whitted and path mode: per-ray time, moving spheres and polygons (below)
 - Hair and fur in path mode (`begin_hair`: Embree curves, the Chiang 2016 hair BSDF; below)
+- Lens character: polygonal and cat's-eye bokeh, chromatic aberration, vignetting, film grain, distortion (below)
 - Thin-film iridescence in path mode (`thin_film`: soap bubbles, oil slicks, tempered and anodised metal, iridescent clearcoat; Belcour & Barla 2017; below)
 - OBJ meshes (`begin_mesh`, tinyobjloader): 250k triangles load in about 0.25 s; see `scenes/marble_bust.ray` and `src/mesh.h`
 - Texture-mapped spheres (`.ppm` textures)
@@ -147,6 +149,15 @@ The scene format is plain text; see `scenes/ass4_refract.ray` (engraving) and `s
 - `thin_walled on`, on a glass: a sheet with no inside. A soap bubble is one sphere with `refract_index 1.33`, `refract_extinct 0 0 0`, `thin_walled on` and `thin_film 400 1.33`: the sheet is the film (air, film, air), and what it doesn't reflect goes straight through, unbent and unabsorbed. Without `thin_film`, a thin pane of the glass's index (both faces). Shadow rays pass thin-walled sheets, dimmed by their transmission, and what the camera sees through a bubble is still seen directly (lights and the environment keep their camera visibility and MIS weights). I chose one sheet over two concentric spheres because a real bubble wall is far thinner than any gap two spheres could leave, and two spheres would refract twice and add a second film.
 - Demo: `tools/iridescence_sheet.sh` (it runs `scenes/make_iridescence.py`; `make fetch-hdri` first) → [docs/notes/iridescence.png](docs/notes/iridescence.png), soap bubbles against the partly cloudy sky HDRI with a softbox behind the camera (3 s); under the studio HDRI, an oil slick on a dark wet floor with a tempered-steel and an anodised-titanium ball (8 s), chameleon car paint and a beetle shell, both a film on the clearcoat (8 s); 480 px, up to 64 samples a pixel, 8 threads, denoised. All three add white softboxes: a film shows its colours only where it reflects something bright, and the studio map is mostly dark.
 - Not done: Whitted mode and the caustic photon map ignore the film (the photon map treats a thin-walled sheet as plain glass; the fog's in-scatter shadow rays treat it as opaque), a film on a Phong material, thickness drainage under gravity, multilayer stacks. Materials without these words render byte for byte as before.
+
+**Lens character:** words in the view block that make a picture look filmed. All off by default; old scenes render byte for byte as before (`src/lens.h`).
+- Bokeh: `aperture_blades N` makes out-of-focus highlights N-gons, `aperture_rotation D` turns them (degrees), `bokeh_cat_eye C` (0 to 1) clips the aperture toward the frame's edges into cat's eyes. All three need `aperture` and `focus_distance`.
+- `chromatic_aberration S`: red magnified by 1 + S, blue by 1 - S (try 0.003). Lateral colour only, done on the finished linear image across a spread of wavelengths: that is exactly what a wavelength-dependent magnification does, and tracing it would cost three rays a sample or add colour noise. No longitudinal (focus) colour.
+- `vignette S` (0 to 1): artistic cos^4 darkening, S = 1 leaving the corners 25%. `natural_vignette S`: the physical cos^4 law at the view's real field angle. Both before the tone map.
+- `film_grain S [size]`: grain after the tone map, strongest in the mid tones; S about 0.02, `size` in pixels (default 1.5; use about 2 at 4K). Fixed by `--seed` and `--grain-frame N`; `movie.py` passes the frame number, so the grain moves while the sampling noise stays put.
+- `lens_distortion K`: K > 0 barrel, K < 0 pincushion.
+- Small bright lights far out of focus need `--sampling fixed`: adaptive sampling's 4 first samples mostly miss them, and the bokeh disc comes out blotchy.
+- Demo: `tools/lens_sheet.sh` (it runs `scenes/make_lens.py`) → [docs/notes/lens.png](docs/notes/lens.png): the penumbra wine still life with small lamps behind it, clean pinhole | lens character, with enlarged crops.
 
 **Soft shadows:** give a `position` light a size inside `begin_light`: `radius R` (a sphere), or `size W H` with `normal x y z` (a rectangle, default normal `0 -1 0`).
 Shadow rays then go to jittered points on the light; `shadow_samples N` per light (default 16, rounded to an n x n grid) sets how many per shading point, and the fraction that gets through dims the light.
