@@ -2,6 +2,7 @@
 # One movie render on a render host, logging to ~/render.log (see docs/render-hosts.md).
 #   render-job.sh scenes/x.ray [movie.py flags]
 # Runs in the foreground: whoever launches it has to detach it.
+# RENDER_AFTER, if set, is a shell command run after a movie that succeeded (encodes), logged the same way.
 # Under WSL it keeps the PC awake while it runs: a PowerShell process asks Windows not to sleep
 # (SetThreadExecutionState, a request that ends with that process; no power setting is changed).
 cd "${VERDIGRAY:-/root/Verdigray}" || exit 1
@@ -22,7 +23,12 @@ $null = [Console]::In.ReadToEnd()'
 }
 
 rcfile=$(mktemp) || exit 1
-{ ./movie.py "$@" > "$HOME/render.log" 2>&1; echo $? > "$rcfile"; } | keep_awake
+{
+  ./movie.py "$@" > "$HOME/render.log" 2>&1
+  r=$?
+  if [ "$r" -eq 0 ] && [ -n "$RENDER_AFTER" ]; then sh -c "$RENDER_AFTER" >> "$HOME/render.log" 2>&1; r=$?; fi
+  echo "$r" > "$rcfile"
+} | keep_awake
 rc=$(cat "$rcfile"); rm -f "$rcfile"
 rc=${rc:-1}
 echo "render-job: movie.py exit $rc" >> "$HOME/render.log"
