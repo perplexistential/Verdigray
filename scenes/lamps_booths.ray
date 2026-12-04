@@ -1,0 +1,448 @@
+# scenes/lamps_booths.ray: the same four balls (red, green, yellow, blue) in four booths, each lit by one
+# lamp with a real spectrum: daylight, a candle, a low-pressure sodium street lamp and an old fluorescent
+# tube (spectral.h). Each lamp's colour is scaled to equal brightness, so only the colours change.
+begin_frame
+  integrator path
+  max_bounces 4
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    # booth 1: daylight
+    begin_light
+      position -4.5 3.3 0.3
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 16
+      spectrum daylight
+      color 1.000 1.000 1.000
+    end_light
+
+    # booth 2: candle
+    begin_light
+      position -1.5 3.3 0.3
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 16
+      spectrum candle
+      color 3.300 3.300 3.300
+    end_light
+
+    # booth 3: sodium
+    begin_light
+      position 1.5 3.3 0.3
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 16
+      spectrum sodium
+      color 0.381 0.381 0.381
+    end_light
+
+    # booth 4: fluorescent
+    begin_light
+      position 4.5 3.3 0.3
+      size 2.2 1.6
+      normal 0 -1 0
+      shadow_samples 16
+      spectrum fluorescent
+      color 0.508 0.508 0.508
+    end_light
+
+    # floor
+    begin_poly
+      vertex -7 -1 -2
+      vertex 7 -1 -2
+      vertex 7 -1 3
+      vertex -7 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .7 .7 .7
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # back wall
+    begin_poly
+      vertex -7 3.5 -2
+      vertex 7 3.5 -2
+      vertex 7 -1 -2
+      vertex -7 -1 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .8 .8 .8
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 0 (left face)
+    begin_poly
+      vertex -6 3.5 3
+      vertex -6 3.5 -2
+      vertex -6 -1 -2
+      vertex -6 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 0 (right face)
+    begin_poly
+      vertex -6 -1 3
+      vertex -6 -1 -2
+      vertex -6 3.5 -2
+      vertex -6 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 1 (left face)
+    begin_poly
+      vertex -3 3.5 3
+      vertex -3 3.5 -2
+      vertex -3 -1 -2
+      vertex -3 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 1 (right face)
+    begin_poly
+      vertex -3 -1 3
+      vertex -3 -1 -2
+      vertex -3 3.5 -2
+      vertex -3 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 2 (left face)
+    begin_poly
+      vertex 0 3.5 3
+      vertex 0 3.5 -2
+      vertex 0 -1 -2
+      vertex 0 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 2 (right face)
+    begin_poly
+      vertex 0 -1 3
+      vertex 0 -1 -2
+      vertex 0 3.5 -2
+      vertex 0 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 3 (left face)
+    begin_poly
+      vertex 3 3.5 3
+      vertex 3 3.5 -2
+      vertex 3 -1 -2
+      vertex 3 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 3 (right face)
+    begin_poly
+      vertex 3 -1 3
+      vertex 3 -1 -2
+      vertex 3 3.5 -2
+      vertex 3 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 4 (left face)
+    begin_poly
+      vertex 6 3.5 3
+      vertex 6 3.5 -2
+      vertex 6 -1 -2
+      vertex 6 -1 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # divider 4 (right face)
+    begin_poly
+      vertex 6 -1 3
+      vertex 6 -1 -2
+      vertex 6 3.5 -2
+      vertex 6 3.5 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .05 .05 .05
+        ambient .1 .1 .1
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # booth 1, red
+    begin_sphere
+      position -5.55 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .65 .06 .05
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 1, green
+    begin_sphere
+      position -4.85 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .12 .45 .15
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 1, yellow
+    begin_sphere
+      position -4.15 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .8 .6 .08
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 1, blue
+    begin_sphere
+      position -3.45 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .08 .15 .6
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 2, red
+    begin_sphere
+      position -2.55 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .65 .06 .05
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 2, green
+    begin_sphere
+      position -1.85 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .12 .45 .15
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 2, yellow
+    begin_sphere
+      position -1.15 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .8 .6 .08
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 2, blue
+    begin_sphere
+      position -0.45 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .08 .15 .6
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 3, red
+    begin_sphere
+      position 0.45 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .65 .06 .05
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 3, green
+    begin_sphere
+      position 1.15 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .12 .45 .15
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 3, yellow
+    begin_sphere
+      position 1.85 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .8 .6 .08
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 3, blue
+    begin_sphere
+      position 2.55 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .08 .15 .6
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 4, red
+    begin_sphere
+      position 3.45 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .65 .06 .05
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 4, green
+    begin_sphere
+      position 4.15 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .12 .45 .15
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 4, yellow
+    begin_sphere
+      position 4.85 -0.68 0.2
+      radius 0.32
+      begin_material
+        color .8 .6 .08
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+    # booth 4, blue
+    begin_sphere
+      position 5.55 -0.68 0.55
+      radius 0.32
+      begin_material
+        color .08 .15 .6
+        ambient .1 .1 .1
+        phong 40
+        specular .2
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0 .4 0
+    eye 0 1.6 16
+    vwidth 1
+    aspect 2.4
+    xres 480
+    focal 1.45
+    up 0 1 0
+    n 16
+  end_view
+end_frame

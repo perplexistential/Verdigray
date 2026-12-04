@@ -20,6 +20,7 @@
 #include "thin_film.h"
 #include "procedural_texture.h"
 #include "spectrum.h"
+#include "spectral.h"
 #include "image_texture.h"
 #include <memory>
 
@@ -99,6 +100,19 @@ class material{
 		bool hasEmission( void ){ return bHasEmission; }
 		gmVector3 getEmission( void ){ return emission; }
 
+		// `fluorescence ABSORB EMIT [YIELD [WIDTH]]` (spectral.h): a dye on a diffuse
+		//  surface takes in light shorter than ABSORB nm and gives it out at EMIT nm
+		//  (path mode)
+		const spectral::Fluorescence* getFluorescence( void ){ return fluor.get(); }
+		// `reflectance L1 R1 L2 R2 ...` (spectral.h): a measured or designed
+		//  reflectance spectrum in place of `color` (path mode); NULL = none
+		const spectral::Curve* getReflectance( void ){ return refl.get(); }
+		// `absorption ...` (spectral.h): sigma_a per scene unit by wavelength, inside
+		//  a glass or liquid (path mode); NULL = none
+		const spectral::Curve* getAbsorption( void ){ return absorb.get(); }
+		// uses wavelengths (spectral.h): the scene's paths then carry one each
+		bool isSpectral( void ){ return fluor || refl || absorb; }
+
 		// physically based metal (`metal`, `roughness`...; microfacet.h)
 		bool isMetal( void ){ return metal.on; }
 		metal_params* getMetal( void ){ return &metal; }
@@ -168,6 +182,12 @@ class material{
 		thin_film_params film;
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
+		std::shared_ptr<spectral::Fluorescence> fluor;	// `fluorescence` (NULL = none)
+		std::shared_ptr<spectral::Curve> refl;			// `reflectance` or `pigment`s (NULL = none)
+		std::shared_ptr<spectral::Curve> absorb;		// `absorption` (NULL = none)
+		std::vector<double> paintWeight;				// `pigment C R G B` so far
+		std::vector<gmVector3> paintRGB;
+		void setReflectance( std::shared_ptr<spectral::Curve> c );
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
 		double normalStrength;
 		double uvScaleU, uvScaleV;

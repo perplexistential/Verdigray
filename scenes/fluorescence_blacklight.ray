@@ -1,0 +1,138 @@
+# scenes/fluorescence_blacklight.ray: five balls under a blacklight tube, with a faint daylight fill.
+# Left to right: plain white (no dye), yellow highlighter, pink highlighter, white paper with an optical
+# brightener, a calcite-like mineral. The dyes take in the UV and glow (spectral.h; path mode only).
+begin_frame
+  integrator path
+  max_bounces 4
+  tonemap agx
+  denoise on
+  exposure 0
+
+  begin_scene
+    background 0 0 0
+
+    # the blacklight: a tube-sized panel above, mostly UV-A
+    begin_light
+      position 0 3.2 1.5
+      size 6 .5
+      normal 0 -1 -.3
+      shadow_samples 16
+      spectrum blacklight
+      color 6 6 6
+    end_light
+
+    # a faint daylight fill, so the balls without a dye still show
+    begin_light
+      position -2 4 6
+      size 3 3
+      normal 0 -.6 -1
+      shadow_samples 9
+      spectrum daylight
+      color .05 .05 .05
+    end_light
+
+    begin_poly
+      vertex -20 -1 -20
+      vertex 20 -1 -20
+      vertex 20 -1 20
+      vertex -20 -1 20
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .25 .25 .27
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+      end_material
+    end_poly
+    begin_poly
+      vertex -20 6 -3
+      vertex 20 6 -3
+      vertex 20 -1 -3
+      vertex -20 -1 -3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .2 .2 .22
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+      end_material
+    end_poly
+
+    # plain white (no dye)
+    begin_sphere
+      position -4.40 0 0
+      radius 1
+      begin_material
+        color .85 .85 .85
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+      end_material
+    end_sphere
+
+    # yellow highlighter
+    begin_sphere
+      position -2.20 0 0
+      radius 1
+      begin_material
+        color .9 .9 .88
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+        fluorescence 470 520 0.9 40
+      end_material
+    end_sphere
+
+    # pink highlighter
+    begin_sphere
+      position 0.00 0 0
+      radius 1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+        fluorescence 560 595 0.8 45
+      end_material
+    end_sphere
+
+    # optical brightener (white paper)
+    begin_sphere
+      position 2.20 0 0
+      radius 1
+      begin_material
+        color .85 .85 .85
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+        fluorescence 390 440 0.8 50
+      end_material
+    end_sphere
+
+    # calcite-red mineral
+    begin_sphere
+      position 4.40 0 0
+      radius 1
+      begin_material
+        color .55 .52 .48
+        ambient .1 .1 .1
+        phong 20
+        specular .15
+        fluorescence 380 615 0.5 60
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0 0.2 0
+    eye 0 2.2 13
+    vwidth 1
+    aspect 2
+    xres 480
+    focal 1.3
+    up 0 1 0
+    n 32
+  end_view
+end_frame

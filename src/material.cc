@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <sstream>
+#include <vector>
+#include <cmath>
 #include "material.h"
 #include "input_line.h"
 
@@ -258,6 +260,94 @@ void material::read( std::istream& ins ){
 				bHasEmission = emission[0] + emission[1] + emission[2] > 0.0;
 			}
 		}
+		//  fluorescence ABSORB EMIT [YIELD [WIDTH]]   a dye (spectral.h): takes in
+		//   light shorter than ABSORB nm, gives it out as a band at EMIT nm (WIDTH nm
+		//   across, default 40), YIELD photons out per photon in (default 0.9).
+		//   Path mode; Whitted shows the base `color` only.
+		else if( cmd == "fluorescence" ){
+			std::string rest;
+			std::getline( ins, rest );
+			std::istringstream ls( rest.substr( 0, rest.find( '#' ) ) );
+			auto f = std::make_shared<spectral::Fluorescence>();
+			ls >> f->absorbNm >> f->emitNm;
+			const bool ok = !ls.fail();
+			double y, w;
+			if( ok && ( ls >> y ) ){ f->yield = y;  if( ls >> w ) f->widthNm = w; }
+			if( !ok || f->absorbNm < spectral::LMIN || f->absorbNm > spectral::LMAX
+					|| f->emitNm < spectral::LMIN || f->emitNm > spectral::LMAX
+					|| !( f->yield >= 0.0 && f->yield <= 1.0 ) || !( f->widthNm > 0.0 ) )
+				std::cerr << "material: 'fluorescence ABSORB EMIT [YIELD [WIDTH]]' needs wavelengths from 300"
+					" to 830 nm, a yield from 0 to 1 and a positive width; ignored" << std::endl;
+			else{
+				f->build();
+				fluor = f;
+			}
+		}
+		//  reflectance L1 R1 L2 R2 ...   a reflectance spectrum (spectral.h): pairs
+		//   of wavelength (nm, increasing) and reflectance (0 to 1) on one line,
+		//   linear between them and flat past the ends. It takes the place of
+		//   `color` in path mode; `color` becomes its colour under daylight (sRGB
+		//   encoded, as written colours are), which Whitted and the denoiser use.
+		else if( cmd == "reflectance" ){
+			std::string rest, err;
+			std::getline( ins, rest );
+			std::istringstream ls( rest.substr( 0, rest.find( '#' ) ) );
+			std::vector<double> l, v;
+			double a, b;
+			while( ls >> a >> b ){ l.push_back( a );  v.push_back( b ); }
+			auto c = spectral::fromPoints( l.data(), v.data(), (int)l.size(), err );
+			if( !c )
+				std::cerr << "material: 'reflectance L1 R1 L2 R2 ...' " << err << "; ignored" << std::endl;
+			else
+				setReflectance( c );
+		}
+		//  pigment C R G B   (repeat it) mix paints: concentration C of a paint whose
+		//   own colour is R G B (sRGB, as written colours are), mixed by Kubelka-Munk
+		//   per wavelength (spectral.h). The mix is the surface's reflectance, as
+		//   with `reflectance`: blue and yellow make green.
+		else if( cmd == "pigment" ){
+			double c;
+			gmVector3 rgb;
+			ins >> c >> rgb;
+			if( !ins.fail() ){
+				if( !( c > 0.0 ) )
+					std::cerr << "material: 'pigment C R G B' needs C > 0; ignored" << std::endl;
+				else{
+					for( int k = 0; k < 3; k++ ){		// sRGB -> linear
+						const double v = std::min( 1.0, std::max( 0.0, rgb[k] ) );
+						rgb[k] = v <= 0.04045 ? v / 12.92 : pow( ( v + 0.055 ) / 1.055, 2.4 );
+					}
+					paintWeight.push_back( c );
+					paintRGB.push_back( rgb );
+					setReflectance( spectral::mixPaints( paintWeight.data(), paintRGB.data(), (int)paintWeight.size() ) );
+				}
+			}
+		}
+		//  absorption water M | didymium D | L1 A1 L2 A2 ...   light absorbed inside
+		//   a glass or liquid by wavelength (spectral.h; Beer-Lambert, per scene
+		//   unit). Path mode; with refract_extinct both apply.
+		else if( cmd == "absorption" ){
+			std::string rest, err, name;
+			std::getline( ins, rest );
+			std::istringstream ls( rest.substr( 0, rest.find( '#' ) ) );
+			std::shared_ptr<spectral::Curve> c;
+			if( ( ls >> name ) && ( name == "water" || name == "didymium" ) ){
+				double x = 0.0;
+				ls >> x;
+				c = spectral::absorptionPreset( name, x, err );
+			}
+			else{
+				std::istringstream ls2( rest.substr( 0, rest.find( '#' ) ) );
+				std::vector<double> l, v;
+				double a, b;
+				while( ls2 >> a >> b ){ l.push_back( a );  v.push_back( b ); }
+				c = spectral::fromPoints( l.data(), v.data(), (int)l.size(), err );
+			}
+			if( !c )
+				std::cerr << "material: 'absorption' " << err << "; ignored" << std::endl;
+			else
+				absorb = c;
+		}
 		////
 
 		// Refractivity ////
@@ -475,4 +565,18 @@ gmVector3 material::getColor(double x, double y){
 		mappedY= (int)( y * (texHeight-1) );
 	
 	return texMap[mappedX + (mappedY*texWidth)];
+}
+
+// a reflectance spectrum for the surface (`reflectance`, `pigment`): `color`
+//  becomes its colour under daylight, sRGB encoded as written colours are
+void material::setReflectance( std::shared_ptr<spectral::Curve> c ){
+	if( !c ) return;
+	refl = c;
+	spectral::Curve t;
+	for( int i = 0; i < spectral::N; i++ ) t.v[i] = c->v[i] * spectral::reference().white.v[i];
+	const gmVector3 lin = spectral::rgbOf( t );
+	for( int k = 0; k < 3; k++ ){
+		const double x = std::min( 1.0, std::max( 0.0, lin[k] ) );
+		color[k] = x <= 0.0031308 ? 12.92 * x : 1.055 * pow( x, 1.0 / 2.4 ) - 0.055;
+	}
 }

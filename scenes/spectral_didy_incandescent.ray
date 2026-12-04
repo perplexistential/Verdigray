@@ -1,0 +1,90 @@
+# scenes/spectral_didy_incandescent.ray: row 4, didymium glass. A thick glass block (refract_index 1.55, absorption didymium 3) on white under one incandescent
+# lamp, a large soft light. Didymium absorbs a narrow yellow band: lavender in daylight, pinker under tungsten, nearly black under sodium.
+begin_frame
+  integrator path
+  max_bounces 8
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    begin_light
+      position 0 7 5
+      size 7 5
+      normal 0 -.8 -.6
+      shadow_samples 25
+      spectrum incandescent
+      color 1.233 1.233 1.233
+    end_light
+    # floor
+    begin_poly
+      vertex -30 -1 -30
+      vertex 30 -1 -30
+      vertex 30 -1 30
+      vertex -30 -1 30
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .9 .9 .9
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # back wall
+    begin_poly
+      vertex -30 8 -4
+      vertex 30 8 -4
+      vertex 30 -1 -4
+      vertex -30 -1 -4
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .45 .45 .47
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # a thick block of didymium glass (absorption didymium 3), turned 30 degrees
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.12583 0 0.375 0  0 0.95 0 -0.05  -0.65 0 0.649519 0  0 0 0 1
+      begin_material
+        color .02 .02 .02
+        ambient 0 0 0
+        phong 200
+        specular 1
+        reflectivity .04 .04 .04
+        refract_extinct 1 1 1
+        refract_index 1.55
+        absorption didymium 3
+      end_material
+    end_poly
+
+  end_scene
+  begin_view
+    coi 0 .2 0
+    eye 0 1.4 8.5
+    vwidth 1
+    aspect 1.5
+    xres 640
+    focal 1.5
+    up 0 1 0
+    n 16
+  end_view
+end_frame
