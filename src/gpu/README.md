@@ -19,6 +19,9 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/lights.h` | lights (scene.h, metal.cc), emitter sampling (path.cc), environment lookup and importance sampling (env.cc) |
 | `shared/glass.h` | group A: dielectric Fresnel, `glassScatter` (path.cc's glass branch: reflect or refract, `blur`), Beer, Cauchy IOR and the hero-wavelength pick (spectrum.h's table) |
 | `shared/texture.h` | group A: `surfaceAlbedo` (Scene::surfaceAlbedo): legacy `texture` PPMs, UV colour and normal maps (bilinear, wrapped), procedural textures and their bump (procedural_texture.h, the same Perlin table); the relief shadow terminator |
+| `shared/hair.h` | group B: hair_bsdf.h (Chiang 2016 / pbrt-v4) in floats; hair.cc's B-spline centre, tangent and radius; `tubeDistance` for the strand-inside query |
+| `shared/thin_film.h` | group B: thin_film.h (Belcour-Barla 2017 in RGB, the swirled-noise thickness with procedural_texture.cc's Perlin table), conductor Fresnel, a metal's n, k from F0 |
+| `shared/sss.h` | group B: the Christensen-Burley profile and calcSubsurface's strata (the probe rays are `calcSubsurface` in programs.cu) |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
 The shared headers compile on the host too, so they can be checked against the CPU's
@@ -50,6 +53,29 @@ unoffset restart on its faces (not verified). Not done here (review, mrt-61): `c
 and procedural bump with a large `seed` offset in float (|q| > ~16) may flicker on cell
 walls / grain where the CPU's double does not; ramps past 16 stops are cut; the AOV albedo
 of a dielectric with `refract_index 0` is its colour (CPU: 1).
+
+Group B (task mrt-62): hair and fur, thin film / iridescence, thin-walled sheets (bubbles),
+subsurface scattering.
+- **Hair:** hair.cc's own control points and radii as an OptiX `ROUND_CUBIC_BSPLINE` GAS
+  (round end caps); `__anyhit__curve` is hair.cc's hairFilter (a ray leaving a strand skips
+  the segment and its two neighbours; bounce and shadow rays). OptiX's curves never report
+  the strand a ray *starts inside*, Embree's report its far wall; in dense fur (overlapping
+  strands) that made the GPU 3-8% brighter. So every ray in a hair scene also makes a point
+  query (a ray of length 1e-20 on visibility mask 2) into a custom-primitive GAS of one box
+  per segment: `__intersection__curveInside` tests whether the origin is inside that tube
+  and marches out to its wall (steps of the depth inside, then bisection), and the nearest
+  such wall competes with the ordinary hit. It costs 1-3x the hair trace time.
+  Test scene: a camera inside a thick strand sees its wall on both (CPU 10.98, GPU 10.97).
+- **Thin film:** on metal, plastic and clearcoat (the Layered top interface), as principled.h;
+  the thickness swirl uses procedural_texture.cc's Perlin table (`params.perm`; texture.h has
+  group A's copy of the same noise; merging them is a follow-up). Film on *solid* glass
+  (thin_film without thin_walled) is not on the GPU yet (noted).
+- **Thin-walled sheets:** reflect (by the mean RGB reflectance) or pass straight through; a
+  pass-through is not an MIS vertex (`rdepth`, `tShell`, as path.cc). Shadow rays pass sheets
+  x (1 - R) in `__anyhit__triangle` / `__anyhit__sphere` (built with any-hit only when the
+  scene has sheets, once per primitive).
+- **Subsurface:** Scene::calcSubsurface, not a random walk: Christensen-Burley probe rays,
+  the first hit's direct light only (path.cc), same strata as the CPU.
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
