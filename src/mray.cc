@@ -36,6 +36,8 @@ using namespace std;
 #include "denoise.h"
 #include "tonemap.h"
 #include "bloom.h"
+#include "lens.h"
+#include <memory>
 
 // pixel isolating bool
 bool testPixel = false;
@@ -94,6 +96,8 @@ struct Camera {
 	// thin lens: aperture radius, distance of the focus plane, polygon blades (0 = round)
 	double    aperture, focusDist, bladeRot;
 	int       blades;
+	LensSettings lens;
+	double    halfDiag;		// of the viewport, at the focal length
 };
 static Camera cam;
 
@@ -107,6 +111,8 @@ static void cameraInit( void ){
 	cam.eye = view.getEye();
 	cam.U = view.getVectorU();   cam.V = view.getVectorV();   cam.W = view.getVectorW();
 	cam.aperture = view.getAperture();   cam.focusDist = view.getFocusDistance();
+	cam.lens = view.getLens();
+	cam.halfDiag = 0.5 * sqrt( view.getVPu() * view.getVPu() + view.getVPv() * view.getVPv() );
 	cam.blades = view.getApertureBlades();   cam.bladeRot = view.getApertureRotation() * M_PI / 180.0;
 }
 
@@ -238,6 +244,13 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	double ur = cam.llu + x * cam.ru,
 		   vr = cam.llv + y * cam.rv;
 
+	// where this pixel is in the frame (length 1 at the corners)
+	const double fx = ur / cam.halfDiag,  fy = vr / cam.halfDiag;
+	if( cam.lens.distortion != 0.0 ){
+		const double s = 1.0 + cam.lens.distortion * ( fx*fx + fy*fy );
+		ur *= s;   vr *= s;
+	}
+
 	ray_t thisRay;
 	thisRay.set_origin( cam.eye );
 	thisRay.set_dir( ur*cam.U + vr*cam.V + cam.wr*cam.W );
@@ -257,6 +270,16 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		double lx, ly;
 		if( stratify ) lensPointStratified( lx, ly );
 		else           lensPoint( lx, ly );
+		// cat's eye: the point must also pass the barrel, a circle shifted toward the
+		// pixel's side; redrawn until it does (shape only: darkening is `vignette`'s)
+		if( cam.lens.catEye > 0.0 ){
+			const double ox = cam.lens.catEye * fx,  oy = cam.lens.catEye * fy;
+			int tries = 0;
+			while( ( lx-ox )*( lx-ox ) + ( ly-oy )*( ly-oy ) > 1.0 ){
+				if( ++tries > 32 ){ lx = 0.5 * ox;  ly = 0.5 * oy;  break; }
+				lensPoint( lx, ly );
+			}
+		}
 		gmVector3 focusPt = cam.eye + thisRay.get_dir() * ( cam.focusDist / cam.wr * -1.0 );
 		gmVector3 o = cam.eye + ( lx * cam.aperture ) * cam.U + ( ly * cam.aperture ) * cam.V;
 		thisRay.set_origin( o );
@@ -431,6 +454,8 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --bloom S      glow around bright pixels (0 = off, the default);
 //                  --bloom-radius R, --bloom-threshold T. --glare S: aperture
 //                  spikes, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --grain-frame N  the frame number the film grain is hashed from (with --seed);
+//                  movie.py passes it (lens.h)
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -440,6 +465,7 @@ int main( int argc, char* argv[] )
 	double cliExposure = NAN, cliClamp = NAN;
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0;
+	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
 		string a = argv[i];
@@ -484,6 +510,7 @@ int main( int argc, char* argv[] )
 			if( cliGlareStreaks != 4 && cliGlareStreaks != 6 && cliGlareStreaks != 8 ){
 				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
 		}
+		else if( a == "--grain-frame" && i+1 < argc )	grainFrame = strtoull( argv[++i], NULL, 10 );
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
@@ -494,6 +521,7 @@ int main( int argc, char* argv[] )
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
+				"            [--grain-frame N]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
@@ -617,6 +645,14 @@ int main( int argc, char* argv[] )
 		for( gmVector3& c : finalImage )
 			c = tonemap::srgbDecode( c );
 
+	// lateral chromatic aberration (lens.h): in the lens, so before bloom
+	if( cam.lens.chromatic != 0.0 ){
+		auto t0 = std::chrono::steady_clock::now();
+		applyChromaticAberration( finalImage, cam.numX, cam.numY, cam.lens.chromatic, numThreads );
+		cerr << "chromatic aberration: " << std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+	}
+
 	// bloom and glare (bloom.h): after the denoiser, before the tone map
 	if( rs.post.on() ){
 		auto t0 = std::chrono::steady_clock::now();
@@ -625,14 +661,22 @@ int main( int argc, char* argv[] )
 				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 	}
 
+	if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
+		applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
+
+	std::unique_ptr<FilmGrain> grain;
+	if( cam.lens.grain > 0.0 )
+		grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
+
 	// .ppm header, then the pixels in order
 	std::string out;
 	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
 	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
 	// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
 	//  to [0,1] that Whitted's colours (clamped per sample) never needed
-	for( const gmVector3& linear : finalImage ){
-		const gmVector3 c = tonemap::apply( linear, rs.tonemap, rs.exposure );
+	for( size_t i = 0; i < finalImage.size(); i++ ){
+		gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
+		if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
 		for( int ch = 0; ch < 3; ch++ ){
 			out += std::to_string( (int)( 255 * c[ch] ) );
 			out += ' ';

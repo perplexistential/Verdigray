@@ -242,7 +242,7 @@ def main():
                       + ", ".join(still), file=sys.stderr)
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
-        cmd = [mray, "--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \
+        cmd = [mray, "--seed", str(seed), "--grain-frame", str(i), "--no-denoise" if a.no_denoise else "--denoise"] + \
               (["--threads", str(a.threads)] if a.threads else [])
         r = subprocess.run(cmd, input=ray.encode(), cwd=os.path.join(ROOT, "scenes"),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)

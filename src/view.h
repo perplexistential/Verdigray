@@ -10,6 +10,7 @@
 
 #include <iostream>
 #include <gmVec3.h>
+#include "lens.h"
 
 class view_t 
 {
@@ -49,6 +50,8 @@ public:
   double getFocusDistance( void ){ return focus_distance; }
   int getApertureBlades( void ){ return aperture_blades; }
   double getApertureRotation( void ){ return aperture_rotation; }
+  // lens character (lens.h)
+  const LensSettings& getLens( void ){ return lens; }
 
 private:
   // Parameters calculated from public items
@@ -70,6 +73,7 @@ private:
   double    focus_distance;// distance from eye to the plane that is in focus, along the view axis
   int       aperture_blades; // 0 = round lens, >= 3 = regular polygon with this many sides
   double    aperture_rotation; // polygon rotation, degrees
+  LensSettings lens;           // cat's-eye bokeh, distortion, colour, vignette, grain
 
 };
 
