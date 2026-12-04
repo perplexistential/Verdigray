@@ -39,13 +39,33 @@ struct Hit {
 // skip: the hair segment the ray leaves (hair.h's hairSkip; -1: none). It goes in
 //  payload 1, where __anyhit__curve reads it; closest-hit then overwrites it with the prim.
 //  Only the curves run any-hit (triangles and spheres are built without it)
+// a strand the ray starts inside (OptiX's curves never report it; hair.cc's Embree
+//  curves report its far wall): a point query at o on mask 2, the segment boxes, whose
+//  __intersection__curveInside leaves the nearest far wall in payloads 0, 3, 4
+//  (t, prim, u). INF: o is in no strand (or only in the one it leaves)
+static __forceinline__ __device__ float insideStrand( float3 o, float3 d, int skip, unsigned& prim, float& u ){
+	unsigned q0 = __float_as_uint( INF ), q1 = (unsigned)skip, q2 = 0, q3 = 0, q4 = 0;
+	optixTrace( params.handle, o, d, 0.0f, 1e-20f, 0.0f, OptixVisibilityMask( 2 ),
+		OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, q0, q1, q2, q3, q4 );
+	prim = q3;  u = __uint_as_float( q4 );
+	return __uint_as_float( q0 );
+}
+
 static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1 ){
 	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
-	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( 255 ),
+	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( 1 ),
 		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
 	Hit h;
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	if( params.curveInside ){
+		unsigned prim;
+		float u;
+		const float te = insideStrand( o, d, skip, prim, u );
+		if( te > tmin && te < tmax && ( h.kind == HIT_MISS || te < h.t ) ){
+			h.t = te;  h.prim = prim;  h.kind = HIT_CURVE;  h.b1 = u;  h.b2 = 0.0f;
+		}
+	}
 	return h;
 }
 
@@ -56,10 +76,15 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr ){
 	unsigned occluded = 1, sk = (unsigned)skip;
 	unsigned t0 = __float_as_uint( tr.x ), t1 = __float_as_uint( tr.y ), t2 = __float_as_uint( tr.z );
-	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 255 ),
+	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 1 ),
 		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
 		0, 1, 1, occluded, sk, t0, t1, t2 );
 	tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
+	if( occluded == 0 && params.curveInside ){
+		unsigned prim;
+		float u;
+		if( insideStrand( o, d, skip, prim, u ) < tmax ) occluded = 1;
+	}
 	return occluded == 0;
 }
 
@@ -84,6 +109,47 @@ extern "C" __global__ void __closesthit__curve(){
 	optixSetPayload_1( optixGetPrimitiveIndex() );
 	optixSetPayload_2( HIT_CURVE );
 	optixSetPayload_3( __float_as_uint( optixGetCurveParameter() ) );
+}
+
+// the inside query (insideStrand): o + t d starts inside this segment's tube (and the
+//  self-hit rule doesn't skip it): march out to its wall, keep the nearest in the payload.
+//  Steps of the depth inside (the wall is at least that far), at least 2% of the
+//  radius, then bisection; a ray along the strand's axis that's still inside after 64
+//  steps is let go
+extern "C" __global__ void __intersection__curveInside(){
+	const int prim = (int)optixGetPrimitiveIndex();
+	const int skip = (int)optixGetPayload_1();
+	if( skip >= 0 && abs( prim - skip ) <= 1 && params.curveSegs[prim].strand == params.curveSegs[skip].strand )
+		return;
+	const float3 o = optixGetWorldRayOrigin(), dRaw = optixGetWorldRayDirection();
+	const float dl = length( dRaw );
+	if( !( dl > 0.0f ) ) return;
+	const float3 d = dRaw / dl;
+	const float4* P = params.curvePoints + params.curveSegs[prim].first;
+	float u;
+	float g = hair::tubeDistance( P, o, u );
+	if( !( g < 0.0f ) ) return;
+	const float minStep = 0.02f * fmaxf_( 1e-7f, fminf_( fminf_( P[0].w, P[1].w ), fminf_( P[2].w, P[3].w ) ) );
+	float tIn = 0.0f, t = 0.0f;
+	for( int i = 0; i < 64 && g < 0.0f; i++ ){
+		tIn = t;
+		t += fmaxf_( -g, minStep );
+		g = hair::tubeDistance( P, o + d * t, u );
+	}
+	if( g < 0.0f ) return;
+	float tOut = t;
+	for( int k = 0; k < 20; k++ ){
+		const float tm = 0.5f * ( tIn + tOut );
+		if( hair::tubeDistance( P, o + d * tm, u ) < 0.0f ) tIn = tm;
+		else tOut = tm;
+	}
+	hair::tubeDistance( P, o + d * tOut, u );
+	const float tw = tOut / dl;		// in the ray's own units
+	if( tw < __uint_as_float( optixGetPayload_0() ) ){
+		optixSetPayload_0( __float_as_uint( tw ) );
+		optixSetPayload_3( (unsigned)prim );
+		optixSetPayload_4( __float_as_uint( u ) );
+	}
 }
 
 // hair.cc's hairFilter: a ray leaving a strand ignores the segment it left and that

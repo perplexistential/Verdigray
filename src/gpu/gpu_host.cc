@@ -436,11 +436,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ optixDeviceContextDestroy( c ); } } ctxGuard{ ctx };
 	const double tInit = ms( t0 );		// scene export + CUDA and OptiX start-up (seconds under WSL2 at times)
 
-	// geometry: a triangle GAS, a sphere GAS and a hair-curve GAS under one IAS
-	//  (instance 0, 1, 2 -> SBT records 0, 1, 2)
+	// geometry: a triangle GAS, a sphere GAS, a hair-curve GAS and the hair's inside
+	//  query (a box per curve segment) under one IAS (instance 0-3 -> SBT records 0-3)
 	DevBuf dTriVerts, dSphereCenters, dSphereRadii, gasTri, gasSph, dInstances, ias;
-	DevBuf dCurveVerts, dCurveWidths, dCurveIndex, gasCurve;
-	OptixTraversableHandle hTri = 0, hSph = 0, hCurve = 0, hTop = 0;
+	DevBuf dCurveVerts, dCurveWidths, dCurveIndex, gasCurve, dCurveBoxes, gasCurveIn;
+	OptixTraversableHandle hTri = 0, hSph = 0, hCurve = 0, hCurveIn = 0, hTop = 0;
 	const bool hasCurves = !B.curveSegs.empty();
 	// hair.cc's curves are Embree round B-splines, swept spheres with round ends
 	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
@@ -507,6 +507,40 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.curveArray.flag = OPTIX_GEOMETRY_FLAG_NONE;
 		in.curveArray.endcapFlags = curveEndcaps;
 		if( !buildGas( ctx, in, gasCurve, hCurve ) ) return false;
+
+		// the inside query: OptiX's curves never report the strand a ray starts inside,
+		//  Embree's report its far wall (hair.cc). A box per segment (its 4 control points
+		//  grown by their widest radius: the B-spline stays in their hull), and
+		//  __intersection__curveInside finds that wall (programs.cu insideStrand)
+		std::vector<OptixAabb> boxes;
+		boxes.reserve( B.curveSegs.size() );
+		for( const GpuCurveSeg& c : B.curveSegs ){
+			OptixAabb b = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
+			float r = 0.0f;
+			for( int k = 0; k < 4; k++ ) r = std::max( r, B.curvePoints[c.first + k].w );
+			r *= 1.01f;
+			for( int k = 0; k < 4; k++ ){
+				const float4& q = B.curvePoints[c.first + k];
+				b.minX = std::min( b.minX, q.x - r );  b.maxX = std::max( b.maxX, q.x + r );
+				b.minY = std::min( b.minY, q.y - r );  b.maxY = std::max( b.maxY, q.y + r );
+				b.minZ = std::min( b.minZ, q.z - r );  b.maxZ = std::max( b.maxZ, q.z + r );
+			}
+			boxes.push_back( b );
+		}
+		if( !dCurveBoxes.upload( boxes ) ){
+			cerr << "gpu: out of device memory (hair)" << endl;
+			return false;
+		}
+		CUdeviceptr bb = dCurveBoxes.dptr();
+		const unsigned boxFlag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+		OptixBuildInput bin = {};
+		bin.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+		bin.customPrimitiveArray.aabbBuffers = &bb;
+		bin.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
+		bin.customPrimitiveArray.strideInBytes = sizeof( OptixAabb );
+		bin.customPrimitiveArray.flags = &boxFlag;
+		bin.customPrimitiveArray.numSbtRecords = 1;
+		if( !buildGas( ctx, bin, gasCurveIn, hCurveIn ) ) return false;
 	}
 	{
 		std::vector<OptixInstance> inst;
@@ -514,7 +548,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		auto add = [&]( OptixTraversableHandle h, unsigned id ){
 			OptixInstance I = {};
 			memcpy( I.transform, identity, sizeof( identity ) );
-			I.instanceId = id;  I.sbtOffset = id;  I.visibilityMask = 255;
+			// mask 1: the scene; mask 2: the hair's inside query alone (its own trace)
+			I.instanceId = id;  I.sbtOffset = id;  I.visibilityMask = id == 3 ? 2 : 1;
 			I.flags = OPTIX_INSTANCE_FLAG_NONE;
 			I.traversableHandle = h;
 			inst.push_back( I );
@@ -522,6 +557,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( hTri ) add( hTri, 0 );
 		if( hSph ) add( hSph, 1 );
 		if( hCurve ) add( hCurve, 2 );
+		if( hCurveIn ) add( hCurveIn, 3 );
 		if( !dInstances.upload( inst ) ) return false;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
@@ -544,7 +580,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
 	pipeOpt.pipelineLaunchParamsVariableName = "params";
 	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
-		| ( hasCurves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE : 0 );
+		| ( hasCurves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM : 0 );
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
@@ -562,8 +598,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &curveModule ) );
 	}
 
-	const unsigned numGroups = hasCurves ? 6 : 5;
-	OptixProgramGroupDesc desc[6] = {};
+	const unsigned numGroups = hasCurves ? 7 : 5;
+	OptixProgramGroupDesc desc[7] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = module;  desc[0].raygen.entryFunctionName = "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -581,8 +617,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	desc[5].hitgroup.moduleCH = module;  desc[5].hitgroup.entryFunctionNameCH = "__closesthit__curve";
 	desc[5].hitgroup.moduleAH = module;  desc[5].hitgroup.entryFunctionNameAH = "__anyhit__curve";
 	desc[5].hitgroup.moduleIS = curveModule;  desc[5].hitgroup.entryFunctionNameIS = nullptr;
+	desc[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;		// the hair's inside query: intersection only
+	desc[6].hitgroup.moduleIS = module;  desc[6].hitgroup.entryFunctionNameIS = "__intersection__curveInside";
 	OptixProgramGroupOptions pgOpt = {};
-	OptixProgramGroup groups[6] = {};
+	OptixProgramGroup groups[7] = {};
 	logSize = sizeof( log );
 	OPTIX_CHECK( optixProgramGroupCreate( ctx, desc, numGroups, &pgOpt, log, &logSize, groups ) );
 
@@ -600,15 +638,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 
 	// the shader binding table: no per-record data (everything is in LaunchParams)
-	SbtRecord<Empty> rg, ms2[2], hg[3];
+	SbtRecord<Empty> rg, ms2[2], hg[4];
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[0], &rg ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms2[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms2[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[3], &hg[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[4], &hg[1] ) );
-	if( hasCurves ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &hg[2] ) );
+	if( hasCurves ){
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &hg[2] ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[6], &hg[3] ) );
+	}
 	std::vector<SbtRecord<Empty>> hitRecords{ hg[0], hg[1] };
-	if( hasCurves ) hitRecords.push_back( hg[2] );
+	if( hasCurves ){ hitRecords.push_back( hg[2] );  hitRecords.push_back( hg[3] ); }
 	DevBuf dRg, dMs, dHg;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dMs.upload( std::vector<SbtRecord<Empty>>{ ms2[0], ms2[1] } )
 			|| !dHg.upload( hitRecords ) )
@@ -669,6 +710,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.curvePoints = dCurvePts.as<float4>();
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
+	P.curveInside = hCurveIn ? 1 : 0;
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
