@@ -9,6 +9,7 @@
 #include "scene.h"
 #include "surfaces.h"
 #include "mesh.h"
+#include "hair.h"
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
@@ -404,6 +405,18 @@ void Scene::read( istream& ins ){
 			else
 				delete surface;
 			surface = NULL;
+		}
+		else if( cmd == "begin_hair" ){
+			// strands as Embree curves, grown on a sphere, a rectangle or the
+			//  surface listed before (hair.h)
+			hairSurface* h = new hairSurface();
+			h->read( ins, surfacesInScene.empty() ? NULL : surfacesInScene.back() );
+			if( h->numStrands() > 0 ){
+				surfacesInScene.push_back( h );
+				seen_a_surface = true;
+			}
+			else
+				delete h;
 		}
 		else if( cmd == "begin_volume" ){
 			Volume vol;
