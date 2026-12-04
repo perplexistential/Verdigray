@@ -37,6 +37,7 @@ using namespace std;
 #include "tonemap.h"
 #include "bloom.h"
 #include "lens.h"
+#include "acoustics.h"
 #include <memory>
 
 // pixel isolating bool
@@ -461,6 +462,7 @@ int main( int argc, char* argv[] )
 {
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
+	acoustics::IROptions ir;
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
 	double cliExposure = NAN, cliClamp = NAN;
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
@@ -514,6 +516,12 @@ int main( int argc, char* argv[] )
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
+		// sound instead of an image (acoustics.h)
+		else if( a == "--impulse-response" && i+1 < argc )	ir.path = argv[++i];
+		else if( a == "--ir-rays" && i+1 < argc )		ir.rays = std::max( 1L, atol( argv[++i] ) );
+		else if( a == "--ir-seconds" && i+1 < argc )	ir.seconds = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--ir-order" && i+1 < argc )		ir.order = std::max( 0, std::min( atoi( argv[++i] ), 8 ) );
+		else if( a == "--ir-radius" && i+1 < argc )		ir.receiverRadius = std::max( 0.0, atof( argv[++i] ) );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
@@ -522,6 +530,7 @@ int main( int argc, char* argv[] )
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--grain-frame N]\n"
+				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
@@ -578,6 +587,15 @@ int main( int argc, char* argv[] )
 		<< std::chrono::duration<double, std::milli>(
 				std::chrono::steady_clock::now() - buildStart ).count()
 		<< " ms" << endl;
+
+	// --impulse-response: trace the scene's sound and write a WAV, no image
+	if( !ir.path.empty() ){
+		ir.threads = std::max( 1, numThreads );
+		ir.seed = seed;
+		int rc = acoustics::writeImpulseResponse( scene, ir );
+		delete accel;
+		return rc;
+	}
 	// the caustic photon map traces photons through the accelerator
 	if( rs.integrator == INTEGRATOR_PATH )
 		scene.buildCausticMap( std::max( 1, numThreads ), seed );

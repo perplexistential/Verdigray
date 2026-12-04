@@ -449,6 +449,8 @@ void Scene::read( istream& ins ){
 		}
 		// integrator / max_bounces / tonemap / exposure (RenderSettings)
 		else if( readRenderSetting( cmd, ins, settings ) ){}
+		// sound source, listener, sound_scale, sound_air (acoustics.h)
+		else if( sound.read( cmd, ins ) ){}
 		recoverBadNumber( ins, "scene", cmd );
 	}
 
