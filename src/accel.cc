@@ -6,6 +6,7 @@
 
 #include "accel.h"
 #include "functions.h"
+#include "hair.h"
 #include <cmath>
 #include <limits>
 
@@ -198,6 +199,18 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 			p.face = -1;
 			p.order = order++;
 			sphereBounds( sp, p );
+			mainPrims.push_back( p );
+			continue;
+		}
+		if( hairSurface* hs = dynamic_cast<hairSurface*>( s ) ){
+			// a whole hair block is one prim: it queries its own curves (hair.h)
+			p.surf = hs;
+			p.owner = hs;
+			p.face = -1;
+			p.order = order++;
+			p.keyBox.clear();
+			for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
+			padBox( p );
 			mainPrims.push_back( p );
 			continue;
 		}
