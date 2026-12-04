@@ -4,6 +4,8 @@
 #   make EMBREE=0   build without Embree even if it is installed (OIDN=0: same for Open Image Denoise)
 #   make debug      -O0 -g build    -> ./mray
 #   make clean
+#   make GPU=1 OPTIX_DIR=DIR [CUDA_DIR=DIR]   also build mray --gpu (NVIDIA OptiX path tracing;
+#                   src/gpu/README.md). Needs the CUDA toolkit and the OptiX SDK headers
 #   make fetch-models     re-download the scans in models/ and convert them to OBJ (models/README.md)
 #   make fetch-hdri       download the two CC0 HDR environment maps into models/hdri/ (models/README.md)
 #   make fetch-textures   download the CC0 brick and bark texture sets into models/textures/ (models/README.md)
@@ -38,14 +40,38 @@ else
   $(info mray: Open Image Denoise not found (or OIDN=0): --denoise unavailable. Install oidn-devel for it.)
 endif
 
+# NVIDIA GPU (mray --gpu; src/gpu/README.md). Off by default: the CPU build needs no CUDA.
+#   CUDA_DIR   the CUDA toolkit (nvcc, include/, lib64/ or lib/)
+#   OPTIX_DIR  the OptiX SDK (only its include/ is used; OptiX itself ships in the driver)
+GPU ?= 0
 SRCS := $(wildcard src/*.cc) $(wildcard src/libgm/*.cc)
+ifeq ($(GPU),1)
+  CUDA_DIR  ?= /usr/local/cuda
+  OPTIX_DIR ?= /usr/local/optix
+  NVCC      ?= $(CUDA_DIR)/bin/nvcc
+  # device code only (OptiX-IR), so the host compiler is just the preprocessor here:
+  #  -allow-unsupported-compiler lets a newer g++ than nvcc lists do that
+  NVCCFLAGS ?= -optix-ir -arch=compute_75 -m64 --std=c++17 -use_fast_math -lineinfo -allow-unsupported-compiler
+  override CXXFLAGS += -DMRAY_HAVE_GPU -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include
+  LDLIBS   += -L$(CUDA_DIR)/lib64 -L$(CUDA_DIR)/lib -lcudart_static -ldl -lrt
+  SRCS     += src/gpu/gpu_host.cc
+  $(info mray: GPU=1: building mray --gpu (CUDA $(CUDA_DIR), OptiX $(OPTIX_DIR)))
+endif
 OBJS := $(SRCS:%.cc=build/%.o)
+ifeq ($(GPU),1)
+  OBJS += build/gpu/programs_ir.o
+endif
 
 # switching EMBREE on/off rebuilds everything; switching OIDN, just denoise.o
 EMBREE_STAMP := build/embree.$(EMBREE)
 $(OBJS): $(EMBREE_STAMP)
 $(EMBREE_STAMP):
 	@mkdir -p build && rm -f build/embree.* && touch $@
+# switching GPU on/off: just mray.o (the only file that asks MRAY_HAVE_GPU)
+GPU_STAMP := build/gpu.$(GPU)
+build/src/mray.o: $(GPU_STAMP)
+$(GPU_STAMP):
+	@mkdir -p build && rm -f build/gpu.* && touch $@
 OIDN_STAMP := build/oidn.$(OIDN)
 build/src/denoise.o: $(OIDN_STAMP)
 $(OIDN_STAMP):
@@ -53,6 +79,15 @@ $(OIDN_STAMP):
 
 mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+# GPU=1: programs.cu -> OptiX-IR -> a C array linked into mray (no file to ship beside it)
+build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/shared/*.h)
+	@mkdir -p $(dir $@)
+	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $<
+build/gpu/programs_ir.c: build/gpu/programs.optixir
+	cd build/gpu && xxd -i -n mrt_programs_ir programs.optixir > programs_ir.c
+build/gpu/programs_ir.o: build/gpu/programs_ir.c
+	$(CC) -c -o $@ $<
 
 build/%.o: %.cc
 	@mkdir -p $(dir $@)

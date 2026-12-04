@@ -39,6 +39,9 @@ using namespace std;
 #include "lens.h"
 #include "acoustics.h"
 #include <memory>
+#ifdef MRAY_HAVE_GPU
+#include "gpu/gpu_render.h"
+#endif
 
 // pixel isolating bool
 bool testPixel = false;
@@ -83,6 +86,8 @@ static std::atomic<long>   refinedPixels(0);
 // over each pixel's samples; pixels whose first hit is ink (hatching, stippling,
 // edges) keep their own colour (see denoise.cc).
 static bool                stratify = true;
+// --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
+static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
@@ -455,6 +460,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --bloom S      glow around bright pixels (0 = off, the default);
 //                  --bloom-radius R, --bloom-threshold T. --glare S: aperture
 //                  spikes, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --gpu          path-trace on an NVIDIA GPU with OptiX (built with make GPU=1;
+//                  src/gpu/README.md); n x n samples in every pixel. Denoise and
+//                  post-processing run on the CPU as before
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
 //                  movie.py passes it (lens.h)
 //         (a bare number as the first argument is the thread count, as before)
@@ -481,6 +489,14 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
 		else if( a == "--denoise" )		denoiseOpt = 1;
+		else if( a == "--gpu" ){
+#ifdef MRAY_HAVE_GPU
+			useGpu = true;
+#else
+			cerr << "--gpu: this mray was built without GPU support (make GPU=1 OPTIX_DIR=...; src/gpu/README.md)" << endl;
+			return 1;
+#endif
+		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
 		else if( a == "--stratify" && i+1 < argc ){
 			string m = argv[++i];
@@ -529,7 +545,7 @@ int main( int argc, char* argv[] )
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--grain-frame N]\n"
+				"            [--grain-frame N] [--gpu]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
@@ -574,19 +590,25 @@ int main( int argc, char* argv[] )
 			cerr << "environment: ignored (it needs `integrator path`)" << endl;
 	}
 
+	// --gpu renders the image on the GPU, which builds its own accelerator
+	const bool gpuImage = useGpu && ir.path.empty();
+
 	// build the ray-query accelerator over the scene's surfaces
-	auto buildStart = std::chrono::steady_clock::now();
-	Accel* accel = makeAccel( accelName, *scene.getSurfaceList() );
-	if( !accel ){
-		cerr << "unknown or unavailable --accel '" << accelName << "'; use "
-			<< availableAccelNames() << endl;
-		return 2;
+	Accel* accel = NULL;
+	if( !gpuImage ){
+		auto buildStart = std::chrono::steady_clock::now();
+		accel = makeAccel( accelName, *scene.getSurfaceList() );
+		if( !accel ){
+			cerr << "unknown or unavailable --accel '" << accelName << "'; use "
+				<< availableAccelNames() << endl;
+			return 2;
+		}
+		scene.setAccel( accel );
+		cerr << "accel: " << accel->name() << ", built in "
+			<< std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - buildStart ).count()
+			<< " ms" << endl;
 	}
-	scene.setAccel( accel );
-	cerr << "accel: " << accel->name() << ", built in "
-		<< std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - buildStart ).count()
-		<< " ms" << endl;
 
 	// --impulse-response: trace the scene's sound and write a WAV, no image
 	if( !ir.path.empty() ){
@@ -597,7 +619,7 @@ int main( int argc, char* argv[] )
 		return rc;
 	}
 	// the caustic photon map traces photons through the accelerator
-	if( rs.integrator == INTEGRATOR_PATH )
+	if( rs.integrator == INTEGRATOR_PATH && !gpuImage )
 		scene.buildCausticMap( std::max( 1, numThreads ), seed );
 	else if( rs.causticPhotons > 0 )
 		cerr << "caustics: ignored (they need `integrator path`)" << endl;
@@ -635,6 +657,25 @@ int main( int argc, char* argv[] )
 		refineFlag.assign( finalImage.size(), 0 );
 	}
 
+#ifdef MRAY_HAVE_GPU
+	if( gpuImage ){
+		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
+		GpuCameraIn gc;
+		gc.numX = cam.numX;  gc.numY = cam.numY;
+		gc.ru = cam.ru;  gc.rv = cam.rv;  gc.llu = cam.llu;  gc.llv = cam.llv;  gc.wr = cam.wr;
+		gc.halfDiag = cam.halfDiag;  gc.distortion = cam.lens.distortion;
+		gc.eye = cam.eye;  gc.U = cam.U;  gc.V = cam.V;  gc.W = cam.W;
+		gc.aperture = cam.aperture;  gc.catEye = cam.lens.catEye;
+		GpuRenderOptions go;
+		go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
+		if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
+			cerr << "gpu: no image (see above)" << endl;
+			return 2;
+		}
+	}
+	else
+#endif
+	{
 	cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << nSqrd
 		<< " samples per pixel (" << ( adaptive ? "adaptive" : "fixed" ) << ") on "
 		<< numThreads << " threads (" << numTiles << " tiles)." << endl;
@@ -646,6 +687,7 @@ int main( int argc, char* argv[] )
 		double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
 		cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
 			<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
+	}
 	}
 
 	if( wantAov ){

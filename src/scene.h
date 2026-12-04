@@ -99,6 +99,9 @@ class Light{
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
+		// mray --gpu copies the scene from here (gpu/gpu_host.cc); reads only
+		friend class GpuSceneBuilder;
+
 	protected:
 		enum Shape { POINT, SPHERE, RECT };
 
@@ -299,6 +302,9 @@ class Scene{
 		// returns the list of surfaces/lights in the scene
 		surfaceList* getSurfaceList() { return &surfacesInScene; }
 		lightList* getLightList() { return &lightsInScene; }
+
+		// mray --gpu copies the scene from here (gpu/gpu_host.cc); reads only
+		friend class GpuSceneBuilder;
 
 	private:
 		// path.cc helpers
