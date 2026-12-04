@@ -96,6 +96,7 @@ class Light{
 		gmVector3 position;
 		gmVector3 direction;
 		gmVector3 color;
+		double falloffDist = 0.0;		// `falloff D` (metal.cc solidAngle); 0 = none
 
 		int identity = 0;
 

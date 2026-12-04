@@ -13,6 +13,7 @@
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
+#include "spectrum.h"
 #include "sampler.h"
 #include <algorithm>
 #include <cmath>
@@ -95,6 +96,14 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "color" ){			// color
 			ins >> color;
 		}
+		// a fire's light: the colour of a blackbody at K kelvin (largest channel 1;
+		//  spectrum.h) times S. Matches a volume's `temperature` (volume.h)
+		else if( cmd == "blackbody" ){
+			double K, S;
+			ins >> K >> S;
+			if( !ins.fail() )
+				color = spectrum::blackbodyRGB( K ) * S;
+		}
 		else if( cmd == "radius" ){
 			ins >> radius;
 			shape = radius > 0.0 ? SPHERE : POINT;
@@ -105,6 +114,12 @@ void Light::read( std::istream& ins ){
 		}
 		else if( cmd == "normal" ){
 			ins >> normal;
+		}
+		// a sphere or rectangle light whose light falls off as 1 / d^2: `color` is
+		//  what it gives D away (by default every distance gets the same)
+		else if( cmd == "falloff" ){
+			ins >> falloffDist;
+			falloffDist = std::max( 0.0, falloffDist );
 		}
 		else if( cmd == "shadow_samples" ){
 			ins >> samples;
@@ -134,6 +149,10 @@ void Light::read( std::istream& ins ){
 		}
 	}
 
+	if( falloffDist > 0.0 && shape == POINT ){
+		warnLight( "falloff needs a radius or size; ignored" );
+		falloffDist = 0.0;
+	}
 	if( shape != POINT && identity != POS_LIGHT ){
 		warnLight( "radius/size need a position light; ignored" );
 		shape = POINT;

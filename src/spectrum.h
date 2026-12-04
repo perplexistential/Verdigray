@@ -119,6 +119,56 @@ inline double sampleWavelength( double u, gmVector3& factor ){
 	return LAMBDA_MIN + i + frac;
 }
 
+// The colour of a blackbody at temperature T (kelvin), in linear sRGB, scaled so
+//  its largest channel is 1 (fire: volume.h's `temperature`; lights: `blackbody`).
+//  Planck's law B(lambda, T) = 2hc^2 / lambda^5 / (exp(hc / (lambda k T)) - 1),
+//  integrated against the CIE 1931 matching functions above (1 nm steps, 360 -
+//  830 nm), XYZ to linear sRGB (D65), negatives clipped. Normalising by the
+//  brightest channel keeps the colour apart from the brightness, as pbrt-v4's
+//  BlackbodySpectrum normalises by the peak of the spectrum (pbrt-v4 chapter
+//  4) and leaves the brightness to a `scale`. It agrees with Mitchell
+//  Charity's "Blackbody color datafile" (vendian.org/mncharity/dir3/blackbody,
+//  CIE 1931 2-degree, sRGB primaries): 1000 K is a deep orange-red, 1900 K a
+//  candle's orange, 6500 K about white. A table every 10 K, 500 - 15000 K,
+//  interpolated; clamped outside it.
+struct BlackbodyTable {
+	static constexpr double T0 = 500.0, DT = 10.0;
+	static constexpr int N = 1451;
+	float rgb[N][3];
+	BlackbodyTable( void ){
+		const double c2 = 1.4387769e7;		// hc / k in nm K
+		for( int j = 0; j < N; j++ ){
+			const double T = T0 + DT * j;
+			double X = 0, Y = 0, Z = 0;
+			for( int i = 0; i < BINS; i++ ){
+				const double l = LAMBDA_MIN + i + 0.5;
+				// B up to a constant (it is normalised away); in units of l^-5
+				const double B = 1.0 / ( pow( l * 1e-3, 5.0 ) * expm1( c2 / ( l * T ) ) );
+				double x, y, z;
+				cieXYZ( l, x, y, z );
+				X += B * x;  Y += B * y;  Z += B * z;
+			}
+			double c[3] = {
+				 3.2406 * X - 1.5372 * Y - 0.4986 * Z,
+				-0.9689 * X + 1.8758 * Y + 0.0415 * Z,
+				 0.0557 * X - 0.2040 * Y + 1.0570 * Z };
+			const double m = std::max( c[0], std::max( c[1], c[2] ) );
+			for( int k = 0; k < 3; k++ )
+				rgb[j][k] = m > 0.0 ? (float)( std::max( 0.0, c[k] ) / m ) : 0.0f;
+		}
+	}
+};
+inline gmVector3 blackbodyRGB( double T ){
+	static const BlackbodyTable t;
+	double x = ( T - BlackbodyTable::T0 ) / BlackbodyTable::DT;
+	x = std::min( std::max( x, 0.0 ), (double)( BlackbodyTable::N - 1 ) );
+	const int i = std::min( (int)x, BlackbodyTable::N - 2 );
+	const double f = x - i;
+	return gmVector3( t.rgb[i][0] * ( 1 - f ) + t.rgb[i + 1][0] * f,
+	                  t.rgb[i][1] * ( 1 - f ) + t.rgb[i + 1][1] * f,
+	                  t.rgb[i][2] * ( 1 - f ) + t.rgb[i + 1][2] * f );
+}
+
 } // namespace spectrum
 
 #endif

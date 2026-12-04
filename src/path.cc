@@ -379,10 +379,14 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 void Scene::buildFog( void ){
 	fogOn = false;
 	mediaOn = !volumes.empty();
-	for( const Volume& v : volumes )
+	for( const Volume& v : volumes ){
 		cerr << "volume: " << ( v.shape == Volume::SPHERE ? "sphere" : "box" ) << " (" << v.lo << ") - (" << v.hi
 			<< "), density " << v.density << ", albedo " << v.albedo << ", g " << v.g
-			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" ) << endl;
+			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" );
+		if( v.tBase > 0.0 )
+			cerr << ", fire " << v.tBase << " K to " << v.tTop << " K" << ( v.lightProxy ? ", light_proxy" : "" );
+		cerr << endl;
+	}
 	if( settings.fogDensity <= 0.0 )
 		return;
 	std::vector<AccelPrim> prims, shells;
@@ -639,8 +643,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				const double g = med < 0 ? settings.fogG : volumes[med].g;
 				const gmVector3 medAlbedo = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
-				if( med >= 0 && volumes[med].emits )
-					addRadiance( L, mul( beta, volumes[med].emission ), depth, clampMax );
+				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
+				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
+					addRadiance( L, mul( beta, volumes[med].emissionAt( pm ) ), depth, clampMax );
 				beta = mul( beta, medAlbedo );		// sigma_s / sigma_t; Tr / pdf = 1
 				// the camera ray scattered first: the medium is what the denoiser sees here
 				if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
