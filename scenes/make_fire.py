@@ -2,13 +2,13 @@
 """Fire and glowing smoke (begin_volume's `temperature`, src/volume.h): writes the models and the
 scenes of docs/notes/fire.png.
 
-  models/fire/log.obj, candle.obj, wick.obj   lathe-turned (tools/lathe.py)
+  models/fire/log.obj, ember.obj, candle.obj, wick.obj   lathe-turned (tools/lathe.py)
   scenes/fire_campfire.ray   (1) a campfire at dusk: a teepee of logs in a ring of stones, flames,
                                  dark smoke rising, the logs and the ground lit orange (metres)
   scenes/fire_candle.ray     (2) a candle flame on a dark table, lighting the wax, a cup and the
                                  table warmly (centimetres)
-  scenes/movie_campfire.ray  the campfire, 2 s looping: the flames lick and rise, the light flickers
-                             (./movie.py scenes/movie_campfire.ray)
+  scenes/movie_campfire.ray  the campfire, 4 s: the flames lick and rise, the light flickers; tools/fire_gif.sh
+                             blends its two halves into a seamless 2 s loop (docs/notes/fire.gif)
 
 Each fire is one emitting volume (temperature BASE TOP: a blackbody glow, hot at the bottom, cooling
 as it rises) plus a sphere light at its core (`blackbody K S`, `falloff D`) that lights the scene for
@@ -23,9 +23,14 @@ import lathe
 
 mdir = os.path.join(here, "..", "models", "fire")
 os.makedirs(mdir, exist_ok=True)
-# a log 0.7 m long, 4.5 cm in radius, its ends rounded off a little (along +y from 0)
-lathe.revolve([(0, 0), (0.035, 0.0), (0.045, 0.012), (0.046, 0.35), (0.044, 0.688), (0.034, 0.7), (0, 0.7)],
+# a log 0.7 m long, 7.5 cm in radius (along +y from 0): the bark up to 0.58 m, then its charred end,
+#  which glows (ember.obj, the same profile on): an orange surface by the fire's light, which lights
+#  it about 40x brighter than the ground. Not an `emission`: inside the flames, collisions right next
+#  to an emitting surface sample it at d ~ 0 and the clamp turns them into a flat white patch
+lathe.revolve([(0, 0), (0.06, 0.0), (0.075, 0.015), (0.077, 0.3), (0.074, 0.58), (0, 0.58)],
               os.path.join(mdir, "log.obj"), segments=40)
+lathe.revolve([(0, 0.58), (0.074, 0.58), (0.072, 0.68), (0.055, 0.7), (0, 0.7)],
+              os.path.join(mdir, "ember.obj"), segments=40)
 # a candle (cm): radius 1, 6 tall, its top melted into a shallow pool around the wick
 lathe.revolve([(0, 0), (1.0, 0), (1.0, 0), (1.0, 6.0), (1.0, 6.0), (0.9, 6.0), (0.6, 5.85), (0.2, 5.8), (0, 5.8)],
               os.path.join(mdir, "candle.obj"), segments=96)
@@ -100,7 +105,7 @@ def campfire(anim):
       rotate 32 %.2f 0
       translate %.4f -0.01 %.4f
       begin_material
-        color .30 .19 .11
+        color .16 .10 .06
         ambient .1 .1 .1
         phong 8
         specular .05
@@ -110,12 +115,24 @@ def campfire(anim):
           turbulence 0.8
           octaves 4
           offset %d 0 %d
-          color_a .34 .22 .12
-          color_b .13 .08 .05
+          color_a .19 .12 .07
+          color_b .06 .04 .03
         end_texture
       end_material
     end_mesh
-""" % (az + 180.0, 0.37 * math.sin(a), 0.37 * math.cos(a), i * 3, i * 5))
+    begin_mesh
+      file "../models/fire/ember.obj"
+      rotate 32 %.2f 0
+      translate %.4f -0.01 %.4f
+      begin_material
+        color .55 .16 .03
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_mesh
+""" % (az + 180.0, 0.37 * math.sin(a), 0.37 * math.cos(a), i * 3, i * 5,
+         az + 180.0, 0.37 * math.sin(a), 0.37 * math.cos(a)))
     stones = []
     for i in range(14):
         a = 2 * math.pi * i / 14
@@ -135,7 +152,7 @@ def campfire(anim):
 """ % (r * math.cos(a), rad * 0.3, r * math.sin(a), rad, g, g * 0.96, g * 0.9))
     anim_block = """
   begin_animation
-    duration 2
+    duration 4
     fps 12
     seed 7
   end_animation
@@ -144,7 +161,7 @@ def campfire(anim):
                  "a campfire at dusk: flames, glowing smoke, firelight on logs and ground (begin_volume temperature)", """
   max_bounces 6
   clamp_indirect 10
-  exposure 0.2
+  exposure 1.5
 """, """
     background .30 .22 .30
     background2 .03 .04 .11
@@ -183,16 +200,16 @@ def campfire(anim):
       taper 0.15
       temperature 1950 500
       temperature_noise 0.3
-      emission 30 30 30
+      emission 14 14 14
       light_proxy
     end_volume
 
     # the smoke: dark (it absorbs more than it scatters), spreading and thinning as it rises,
     #  lit from inside by the fire's light
     begin_volume
-      box -0.55 0.55 -0.55  0.55 3.2 0.55
-      density 9
-      albedo .42 .40 .38
+      box -0.6 0.35 -0.6  0.6 3.2 0.6
+      density 22
+      albedo .8 .77 .74
       g 0.3
       density_noise 1.8 5 1.3
       density_threshold 0.25
@@ -218,7 +235,9 @@ write("movie_campfire", campfire(True))
 write("fire_candle", frame("fire_candle", "a candle flame on a dark table, lighting the wax and the table (begin_volume temperature)", """
   max_bounces 6
   clamp_indirect 10
-  exposure 0.4
+  exposure 0.6
+  bloom 0.35
+  bloom_radius 0.05
 """, """
     background .004 .004 .006
     background2 .002 .002 .003
@@ -228,7 +247,7 @@ write("fire_candle", frame("fire_candle", "a candle flame on a dark table, light
     begin_light
       position 0 7.5 0
       radius 0.25
-      blackbody 2000 1.2
+      blackbody 2000 2.2
       falloff 10
       shadow_samples 2
     end_light
@@ -272,17 +291,26 @@ write("fire_candle", frame("fire_candle", "a candle flame on a dark table, light
     # the flame: a still, laminar flame (little noise, no turbulence), narrow at the wick,
     #  hottest low in the middle, coming to a point where the heat runs out
     begin_volume
-      box -0.45 6.2 -0.45  0.45 9.6 0.45
+      box -0.6 6.5 -0.6  0.6 9.8 0.6
       density 12
       albedo .2 .2 .2
       density_noise 1.6 2 0
       offset 0 0 0
       edge_falloff 1
-      taper 0.55
-      temperature 1950 700
+      taper 0.65
+      temperature 2300 300
       temperature_noise 0.08
-      emission 80 80 80
+      emission 110 110 110
       light_proxy
+    end_volume
+
+    # the faint blue at the flame's base (burning gas, not a blackbody: a plain `emission`)
+    begin_volume
+      sphere 0 6.55 0  0.3
+      density 10
+      albedo 0 0 0
+      edge_falloff 1
+      emission .3 .7 3.2
     end_volume
 """ % ground(0, 200, """      begin_material
         color .36 .21 .11
@@ -291,12 +319,13 @@ write("fire_candle", frame("fire_candle", "a candle flame on a dark table, light
         specular .12
         begin_texture wood
           axis x
-          rings 3
-          turbulence 0.7
+          rings 5
+          turbulence 0.4
           octaves 4
-          scale 0.08
-          color_a .46 .32 .20
-          color_b .26 .17 .10
+          scale 0.3
+          offset 0 -12 0
+          color_a .44 .30 .19
+          color_b .34 .22 .13
         end_texture
       end_material"""), """    coi -1.5 4.0 0
     eye 1 10 19

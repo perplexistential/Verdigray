@@ -9,7 +9,9 @@ begin_frame
 
   max_bounces 6
   clamp_indirect 10
-  exposure 0.4
+  exposure 0.6
+  bloom 0.35
+  bloom_radius 0.05
 
   begin_scene
 
@@ -21,7 +23,7 @@ begin_frame
     begin_light
       position 0 7.5 0
       radius 0.25
-      blackbody 2000 1.2
+      blackbody 2000 2.2
       falloff 10
       shadow_samples 2
     end_light
@@ -44,12 +46,13 @@ begin_frame
         specular .12
         begin_texture wood
           axis x
-          rings 3
-          turbulence 0.7
+          rings 5
+          turbulence 0.4
           octaves 4
-          scale 0.08
-          color_a .46 .32 .20
-          color_b .26 .17 .10
+          scale 0.3
+          offset 0 -12 0
+          color_a .44 .30 .19
+          color_b .34 .22 .13
         end_texture
       end_material
     end_poly
@@ -91,17 +94,26 @@ begin_frame
     # the flame: a still, laminar flame (little noise, no turbulence), narrow at the wick,
     #  hottest low in the middle, coming to a point where the heat runs out
     begin_volume
-      box -0.45 6.2 -0.45  0.45 9.6 0.45
+      box -0.6 6.5 -0.6  0.6 9.8 0.6
       density 12
       albedo .2 .2 .2
       density_noise 1.6 2 0
       offset 0 0 0
       edge_falloff 1
-      taper 0.55
-      temperature 1950 700
+      taper 0.65
+      temperature 2300 300
       temperature_noise 0.08
-      emission 80 80 80
+      emission 110 110 110
       light_proxy
+    end_volume
+
+    # the faint blue at the flame's base (burning gas, not a blackbody: a plain `emission`)
+    begin_volume
+      sphere 0 6.55 0  0.3
+      density 10
+      albedo 0 0 0
+      edge_falloff 1
+      emission .3 .7 3.2
     end_volume
 
   end_scene
