@@ -1,0 +1,75 @@
+# scenes/volumes_spot.ray: a spotlight's cone in haze (spot_angle, spot_falloff)
+# Written by scenes/make_volumes.py (edit that, not this).
+# Render (from the repo):  ./render.sh scenes/volumes_spot.ray out.png
+begin_frame
+
+  integrator path
+  tonemap agx
+  denoise on
+
+  max_bounces 4
+  clamp_indirect 3
+  exposure 0.9
+  fog density 0.16
+  fog_g 0.4
+
+  begin_scene
+
+    background .01 .01 .012
+
+    # a spotlight overhead, a small sphere lamp aimed down and a little forward
+    begin_light
+      position 0.4 4.2 -0.6
+      radius 0.06
+      color 2.6 2.4 2.0
+      spot_direction -0.08 -1 0.12
+      spot_angle 22
+      spot_falloff 4
+      shadow_samples 4
+    end_light
+
+    # the stage: a floor and a back wall (they hold the fog's box)
+    begin_poly
+      vertex -5 0 -4
+      vertex  5 0 -4
+      vertex  5 0  4
+      vertex -5 0  4
+      vertex -5 5 -4
+      vertex  5 5 -4
+      poly 3 2 1 0
+      poly 0 1 5 4
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.450 0.450 0.470
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    begin_sphere
+      position 0 0.6 0
+      radius 0.6
+      begin_material
+        metal copper
+        roughness 0.2
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 1.6 0
+    eye 0 1.9 6.2
+    focal 1.0
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 16
+  end_view
+
+end_frame

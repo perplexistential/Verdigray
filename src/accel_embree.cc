@@ -4,13 +4,17 @@
 //
 //  Two Embree scenes: "main" (spheres + polygon faces) and "shell" (the edge
 //  shells of polygons with edge lines); PrimAccel (accel.cc) combines them.
-//  Each scene holds up to two geometries:
+//  Each scene holds these geometries:
 //    - a triangle mesh: every face that is static, planar and convex,
 //      fan-triangulated and enlarged a little (primID -> face through
 //      Geom::triPrim);
-//    - a user geometry: spheres, moving faces (time_xform), and faces that
-//      are not planar or not convex, intersected by the original double
-//      precision code (intersectPrim). The scene files contain such faces:
+//    - a user geometry: static spheres, and faces that are not planar or
+//      not convex, intersected by the original double precision code
+//      (intersectPrim);
+//    - for moving objects, a motion-blurred user geometry per key count, with
+//      that many Embree time steps (the bounds callback gives each step's
+//      box; Embree interpolates them at the ray's time).
+//      The scene files contain odd faces:
 //      `poly 4 3 2 1  # the bottom` parses the comment words as vertex 0.
 //
 //  Embree only finds candidates. Every candidate, triangle or user prim, is
@@ -29,6 +33,7 @@
 #include <embree4/rtcore.h>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <memory>
 
 using namespace std;
@@ -82,14 +87,19 @@ void triFilter( const RTCFilterFunctionNArguments* args ){
 
 void userBounds( const RTCBoundsFunctionArguments* args ){
 	const AccelPrim& p = ((const Geom*)args->geometryUserPtr)->prims[args->primID];
+	const double *lo = p.lo, *hi = p.hi;
+	if( !p.keyBox.empty() ){		// moving: the box at this time step
+		lo = &p.keyBox[ 6 * args->timeStep ];
+		hi = lo + 3;
+	}
 	RTCBounds* b = args->bounds_o;
 	// round outwards when narrowing to float
-	b->lower_x = nextafterf( (float)p.lo[0], -INFINITY );
-	b->lower_y = nextafterf( (float)p.lo[1], -INFINITY );
-	b->lower_z = nextafterf( (float)p.lo[2], -INFINITY );
-	b->upper_x = nextafterf( (float)p.hi[0],  INFINITY );
-	b->upper_y = nextafterf( (float)p.hi[1],  INFINITY );
-	b->upper_z = nextafterf( (float)p.hi[2],  INFINITY );
+	b->lower_x = nextafterf( (float)lo[0], -INFINITY );
+	b->lower_y = nextafterf( (float)lo[1], -INFINITY );
+	b->lower_z = nextafterf( (float)lo[2], -INFINITY );
+	b->upper_x = nextafterf( (float)hi[0],  INFINITY );
+	b->upper_y = nextafterf( (float)hi[1],  INFINITY );
+	b->upper_z = nextafterf( (float)hi[2],  INFINITY );
 }
 
 void userIntersect( const RTCIntersectFunctionNArguments* args ){
@@ -240,10 +250,17 @@ class EmbreeAccel : public PrimAccel{
 			unique_ptr<Geom> tris( new Geom ), users( new Geom );
 			tris->user = false;
 			users->user = true;
+			map<size_t, unique_ptr<Geom>> moving;	// by key count
 			vector<float> verts;
 			vector<unsigned> index;
 			for( const AccelPrim& p : prims ){
 				vector<gmVector3> v;
+				if( !p.keyBox.empty() ){
+					unique_ptr<Geom>& g = moving[ p.keyBox.size() / 6 ];
+					if( !g ){ g.reset( new Geom );  g->user = true; }
+					g->prims.push_back( p );
+					continue;
+				}
 				if( p.face >= 0 )
 					v = triangulableFace( p );
 				if( v.empty() ){
@@ -265,6 +282,8 @@ class EmbreeAccel : public PrimAccel{
 			counts[0] += tris->triPrim.size();
 			counts[1] += tris->prims.size();
 			counts[2] += users->prims.size();
+			for( auto& m : moving )
+				counts[2] += m.second->prims.size();
 
 			if( !tris->triPrim.empty() ){
 				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_TRIANGLE );
@@ -279,17 +298,27 @@ class EmbreeAccel : public PrimAccel{
 				rtcSetGeometryOccludedFilterFunction( g, triFilter );
 				attach( scene, g, tris, geoms );
 			}
-			if( !users->prims.empty() ){
-				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_USER );
-				rtcSetGeometryUserPrimitiveCount( g, users->prims.size() );
-				rtcSetGeometryUserData( g, users.get() );
-				rtcSetGeometryBoundsFunction( g, userBounds, users.get() );
-				rtcSetGeometryIntersectFunction( g, userIntersect );
-				rtcSetGeometryOccludedFunction( g, userOccluded );
-				attach( scene, g, users, geoms );
-			}
+			if( !users->prims.empty() )
+				attachUser( scene, users, 1, geoms );
+			for( auto& m : moving )
+				attachUser( scene, m.second, m.first, geoms );
 			rtcCommitScene( scene );
 			return scene;
+		}
+
+		// a user geometry; timeSteps > 1: motion blurred over the ray time [0,1]
+		void attachUser( RTCScene scene, unique_ptr<Geom>& geom, unsigned timeSteps,
+				vector< unique_ptr<Geom> >& geoms )
+		{
+			RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_USER );
+			rtcSetGeometryUserPrimitiveCount( g, geom->prims.size() );
+			if( timeSteps > 1 )
+				rtcSetGeometryTimeStepCount( g, timeSteps );
+			rtcSetGeometryUserData( g, geom.get() );
+			rtcSetGeometryBoundsFunction( g, userBounds, geom.get() );
+			rtcSetGeometryIntersectFunction( g, userIntersect );
+			rtcSetGeometryOccludedFunction( g, userOccluded );
+			attach( scene, g, geom, geoms );
 		}
 
 		void attach( RTCScene scene, RTCGeometry g, unique_ptr<Geom>& geom,
@@ -303,13 +332,13 @@ class EmbreeAccel : public PrimAccel{
 			geoms[id] = std::move( geom );
 		}
 
-		static void setupRay( RTCRay& r, ray_t& ray, double t0, double t1 ){
+		static void setupRay( RTCRay& r, ray_t& ray, double t0, double t1, double time ){
 			gmVector3 o = ray.get_origin(), d = ray.get_dir_norm();
 			r.org_x = o[0]; r.org_y = o[1]; r.org_z = o[2];
 			r.dir_x = d[0]; r.dir_y = d[1]; r.dir_z = d[2];
 			r.tnear = (float)t0;
 			r.tfar = nextafterf( (float)t1, INFINITY );	// the exact test bounds it
-			r.time = 0;
+			r.time = (float)time;
 			r.mask = 0xFFFFFFFF;
 			r.id = 0;
 			r.flags = 0;
@@ -331,7 +360,7 @@ class EmbreeAccel : public PrimAccel{
 			q.visitAll = false;
 
 			RTCRayHit rh;
-			setupRay( rh.ray, ray, t0, t1 );
+			setupRay( rh.ray, ray, t0, t1, time );
 			rh.hit.geomID = INVALID;
 			rh.hit.instID[0] = INVALID;
 
@@ -352,7 +381,7 @@ class EmbreeAccel : public PrimAccel{
 			double bt = out.t(),
 				   band = 1e-5 * ( 1.0 + bt + max( fabs(o[0]), max( fabs(o[1]), fabs(o[2]) ) ) );
 			RTCRay r;
-			setupRay( r, ray, max( t0, bt - band ), bt + band );
+			setupRay( r, ray, max( t0, bt - band ), bt + band, time );
 			q.visitAll = true;
 			RTCOccludedArguments oargs;
 			rtcInitOccludedArguments( &oargs );
@@ -378,7 +407,7 @@ class EmbreeAccel : public PrimAccel{
 			q.visitAll = false;
 
 			RTCRay r;
-			setupRay( r, ray, t0, t1 );
+			setupRay( r, ray, t0, t1, time );
 			RTCOccludedArguments args;
 			rtcInitOccludedArguments( &args );
 			args.context = &q.base;

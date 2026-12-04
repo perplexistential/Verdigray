@@ -1,0 +1,97 @@
+# scenes/iridescence_coat.ray: iridescent clearcoat (thin_film on clearcoat): chameleon car paint, beetle shell
+# Written by scenes/make_iridescence.py (edit that, not this). Needs make fetch-hdri.
+# Render (from the repo):  ./render.sh scenes/<this>.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure 0.5
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible on
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    # a plain grey floor
+    begin_poly
+      vertex -30 -1.0 -30
+      vertex 30 -1.0 -30
+      vertex 30 -1.0 30
+      vertex -30 -1.0 30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .45 .45 .45
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+    # a softbox overhead
+    begin_poly
+      vertex -5 5 -3
+      vertex 5 5 -3
+      vertex 5 5 5
+      vertex -5 5 5
+      poly 0 1 2 3
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 2.5 2.5 2.5
+      end_material
+    end_poly
+    # chameleon car paint
+    begin_sphere
+      position -1.08 0 0
+      radius 1.0
+      begin_material
+        metal .08 .08 .1
+        roughness 0.35
+        clearcoat 1
+        clearcoat_roughness 0.03
+        thin_film 330 2.4
+      end_material
+    end_sphere
+    # beetle shell
+    begin_sphere
+      position 1.08 0 0
+      radius 1.0
+      begin_material
+        color .01 .015 .01
+        plastic
+        roughness 0.25
+        clearcoat 1
+        clearcoat_roughness 0.06
+        thin_film 270 2.4
+        thin_film_noise 3 0.08
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 -0.1 0
+    eye 0 1.4 5.8
+    focal 1.4
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

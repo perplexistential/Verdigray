@@ -40,6 +40,12 @@
 // cosine-weighted for the diffuse and the sheen. The weight is the whole f cos
 // over the mixture pdf (one-sample MIS over lobes, as pbrt-v3's BSDF::Sample_f).
 //
+// Thin film (thin_film.h, `thin_film D N`): on the clearcoat if there is one (its
+// Fresnel becomes the film's, over the coat's index 1.5; what the coat lets
+// through, 1 - W F_film, is then per channel, so the base takes the complementary
+// tint), else on the metal or plastic base's specular. Lobe picking uses the
+// film's mean reflectance.
+//
 // Not done: multiple-scattering energy compensation of rough GGX (Kulla-Conty;
 // a very rough plastic or coat reads slightly dark), coat absorption/tint,
 // refraction of the light through the coat (the base sees wo unbent), metallic
@@ -66,6 +72,7 @@
 #include <algorithm>
 #include <gmVec3.h>
 #include "microfacet.h"
+#include "thin_film.h"
 
 namespace principled {
 
@@ -193,11 +200,22 @@ struct Layered {
 	gmVector3 wo;
 	double above;			// what reaches the base: (1 - coat F)(1 - sheen E)
 	double pSpec, pDiff, pCoat, pSheen;
+	// thin film (thin_film.h): on the coat, or (no coat) on the metal/plastic base
+	thinfilm::Film fl;
+	bool filmCoat = false, filmBase = false;
+	gmVector3 aboveV;		// filmCoat: `above` per channel
 
+	// film: the thin film at this point (its base index set for the layer it is
+	//  on: coat 1.5, plastic_ior, or the metal's), or NULL
 	Layered( const layer_params& L, bool isMetal, const gmVector3& metalF0, double ax_, double ay_,
-			const gmVector3& albedo, const gmVector3& woL )
+			const gmVector3& albedo, const gmVector3& woL, const thinfilm::Film* film = nullptr )
 		: metal( isMetal ), plastic( !isMetal && L.plastic ), ax( ax_ ), ay( ay_ ),
 		  coat( L.coat ), coatA( L.coatAlpha ), sheen( L.sheen ), sheenA( L.sheenAlpha ), wo( woL ){
+		if( film ){
+			fl = *film;
+			filmCoat = coat > 0.0;
+			filmBase = !filmCoat && ( metal || plastic );
+		}
 		double F0p = L.plasticF0();
 		f0 = metal ? metalF0 : gmVector3( F0p, F0p, F0p );
 		kd = metal ? gmVector3() : albedo;
@@ -208,19 +226,27 @@ struct Layered {
 		for( int c = 0; c < 3; c++ ) csheen[c] = std::max( 0.0, csheen[c] );
 		const double co = wo[2];
 		double Fc = coat * schlick1( 0.04, co );
+		gmVector3 FcV;
+		if( filmCoat ){
+			FcV = fl.R( co ) * coat;
+			Fc = thinfilm::Film::mean( FcV );
+		}
 		double Es = sheen > 0.0 ? sheen * std::min( 1.0, std::max( csheen[0], std::max( csheen[1], csheen[2] ) ) )
 			* L.sheenAlbedo( co ) : 0.0;
 		above = ( 1.0 - Fc ) * ( 1.0 - Es );
+		if( filmCoat )
+			aboveV = ( gmVector3( 1, 1, 1 ) - FcV ) * ( 1.0 - Es );
+		const double Ffilm = filmBase ? thinfilm::Film::mean( fl.R( co ) ) : 0.0;
 		// lobe weights: their albedos seen from wo
 		double wCoat = Fc, wSheen = ( 1.0 - Fc ) * Es, wSpec, wDiff;
 		double mkd = ( kd[0] + kd[1] + kd[2] ) / 3.0;
 		if( metal ){
 			gmVector3 F = ggx::schlick( f0, co );
-			wSpec = above * ( F[0] + F[1] + F[2] ) / 3.0;
+			wSpec = above * ( filmBase ? Ffilm : ( F[0] + F[1] + F[2] ) / 3.0 );
 			wDiff = 0.0;
 		}
 		else if( plastic ){
-			double F = schlick1( F0p, co );
+			double F = filmBase ? Ffilm : schlick1( F0p, co );
 			wSpec = above * F;
 			wDiff = above * mkd * ( 1.0 - F );
 		}
@@ -243,7 +269,12 @@ struct Layered {
 	gmVector3 evalCos( const gmVector3& wi ) const {
 		if( wi[2] <= 0.0 || wo[2] <= 0.0 ) return gmVector3();
 		gmVector3 base;
-		if( metal || plastic )
+		if( filmBase ){
+			double cosH;
+			const double k = ggx::evalCosNoF( wo, wi, ax, ay, cosH );
+			if( k > 0.0 ) base = fl.R( cosH ) * k;
+		}
+		else if( metal || plastic )
 			base = ggx::evalCos( f0, wo, wi, ax, ay );
 		if( plastic ){
 			double a = 1.0 - std::pow( 1.0 - 0.5 * wi[2], 5.0 ), b = 1.0 - std::pow( 1.0 - 0.5 * wo[2], 5.0 );
@@ -251,10 +282,17 @@ struct Layered {
 		}
 		else if( !metal )
 			base += kd * ( wi[2] / M_PI );
-		gmVector3 f = base * above;
+		gmVector3 f = filmCoat ? gmVector3( base[0] * aboveV[0], base[1] * aboveV[1], base[2] * aboveV[2] )
+		                       : base * above;
 		if( sheen > 0.0 )
-			f += csheen * ( sheen * ( 1.0 - coat * schlick1( 0.04, wo[2] ) ) * sheenCos( wo, wi, sheenA ) );
-		if( coat > 0.0 )
+			f += csheen * ( sheen * ( 1.0 - ( filmCoat ? thinfilm::Film::mean( fl.R( wo[2] ) ) * coat
+			                                          : coat * schlick1( 0.04, wo[2] ) ) ) * sheenCos( wo, wi, sheenA ) );
+		if( filmCoat ){
+			double cosH;
+			const double k = ggx::evalCosNoF( wo, wi, coatA, coatA, cosH );
+			if( k > 0.0 ) f += fl.R( cosH ) * ( k * coat );
+		}
+		else if( coat > 0.0 )
 			f += ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), wo, wi, coatA, coatA ) * coat;
 		return f;
 	}

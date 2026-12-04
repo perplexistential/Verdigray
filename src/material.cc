@@ -10,6 +10,7 @@
 #include <fstream>
 #include <cstdlib>
 #include <algorithm>
+#include <sstream>
 #include "material.h"
 #include "input_line.h"
 
@@ -58,6 +59,10 @@ material::material( void ){
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
+	// UV images (off)
+	colorMap = normalMap = nullptr;
+	normalStrength = 1.0;
+	uvScaleU = uvScaleV = 1.0;
 }
 
 material::~material( void ){}
@@ -127,9 +132,15 @@ void material::read( std::istream& ins ){
 	metal = metal_params();
 	// principled layers (off)
 	layers = layer_params();
+	// hair (off; begin_hair turns it on)
+	hair = hair_params();
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
+	// UV images (off)
+	colorMap = normalMap = nullptr;
+	normalStrength = 1.0;
+	uvScaleU = uvScaleV = 1.0;
 	///////////
 		
 	// Loop and read until we reach the end of the view construct
@@ -327,6 +338,47 @@ void material::read( std::istream& ins ){
 
 		// Principled layers: plastic, clearcoat, sheen (principled.h) ////
 		else if( layers.read( cmd, ins ) ){}
+
+		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
+		else if( hair.read( cmd, ins ) ){}
+
+		// Thin-film iridescence, thin-walled glass (thin_film.h) ////
+		else if( film.read( cmd, ins ) ){}
+
+		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
+		//  The rest of the line holds the arguments, so `strength` can be left out.
+		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale" ){
+			std::string rest;
+			std::getline( ins, rest );
+			std::istringstream ls( rest );
+			if( cmd == "uv_scale" ){
+				double su = 0.0, sv = 0.0;
+				ls >> su;
+				if( !( ls >> sv ) ) sv = su;
+				if( su > 0.0 && sv > 0.0 ){ uvScaleU = su; uvScaleV = sv; }
+				else std::cerr << "material: 'uv_scale SU [SV]' needs positive numbers; ignored" << std::endl;
+			}
+			else{
+				std::string path, word;
+				ls >> path;
+				if( path.size() >= 2 && path.front() == '"' && path.back() == '"' )
+					path = path.substr( 1, path.size() - 2 );
+				double strength = 1.0;
+				while( ls >> word ){
+					if( word == "strength" && cmd == "normal_map" ) ls >> strength;
+					else if( word == "#" ) break;
+					else std::cerr << "material: '" << cmd << "': unknown word '" << word << "'; ignored" << std::endl;
+				}
+				if( path.empty() )
+					std::cerr << "material: '" << cmd << " FILE' needs a file; ignored" << std::endl;
+				else if( cmd == "texture_map" )
+					colorMap = image_texture::load( path );
+				else{
+					normalMap = image_texture::load( path );
+					normalStrength = strength;
+				}
+			}
+		}
 
 		// Texture Maps ////
 		else if( cmd == "texture" ){

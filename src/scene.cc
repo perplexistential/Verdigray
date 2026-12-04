@@ -9,9 +9,11 @@
 #include "scene.h"
 #include "surfaces.h"
 #include "mesh.h"
+#include "hair.h"
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
+#include "spectrum.h"
 #include "sampler.h"
 #include <algorithm>
 #include <cmath>
@@ -65,6 +67,8 @@ void Light::read( std::istream& ins ){
 	std::string cmd;        // Buffer to hold each command
 	bool   seen_end_tag  = false; // Stop reading at end of view block
 	int    samples = 0;            // shadow_samples; 0 = default
+	double spotAngle = 0.0, spotFalloff = 0.0;	// degrees; 0 = not a spot
+	bool   haveSpotDir = false;
 	
 	// Loop and read until we reach the end of the view construct
 	while( !ins.eof() && !seen_end_tag ){
@@ -92,6 +96,14 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "color" ){			// color
 			ins >> color;
 		}
+		// a fire's light: the colour of a blackbody at K kelvin (largest channel 1;
+		//  spectrum.h) times S. Matches a volume's `temperature` (volume.h)
+		else if( cmd == "blackbody" ){
+			double K, S;
+			ins >> K >> S;
+			if( !ins.fail() )
+				color = spectrum::blackbodyRGB( K ) * S;
+		}
 		else if( cmd == "radius" ){
 			ins >> radius;
 			shape = radius > 0.0 ? SPHERE : POINT;
@@ -103,8 +115,25 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "normal" ){
 			ins >> normal;
 		}
+		// a sphere or rectangle light whose light falls off as 1 / d^2: `color` is
+		//  what it gives D away (by default every distance gets the same)
+		else if( cmd == "falloff" ){
+			ins >> falloffDist;
+			falloffDist = std::max( 0.0, falloffDist );
+		}
 		else if( cmd == "shadow_samples" ){
 			ins >> samples;
+		}
+		// a spotlight: the cone's axis, half-angle and soft edge (degrees)
+		else if( cmd == "spot_direction" ){
+			ins >> spotDir;
+			haveSpotDir = true;
+		}
+		else if( cmd == "spot_angle" ){
+			ins >> spotAngle;
+		}
+		else if( cmd == "spot_falloff" ){
+			ins >> spotFalloff;
 		}
 		else
 			warnLight( "unknown token '" + cmd + "' ignored" );
@@ -120,6 +149,10 @@ void Light::read( std::istream& ins ){
 		}
 	}
 
+	if( falloffDist > 0.0 && shape == POINT ){
+		warnLight( "falloff needs a radius or size; ignored" );
+		falloffDist = 0.0;
+	}
 	if( shape != POINT && identity != POS_LIGHT ){
 		warnLight( "radius/size need a position light; ignored" );
 		shape = POINT;
@@ -133,6 +166,21 @@ void Light::read( std::istream& ins ){
 		rectU = cross( ref, normal );
 		rectU.normalize();
 		rectV = cross( normal, rectU );
+	}
+	if( spotAngle > 0.0 ){
+		if( identity != POS_LIGHT )
+			warnLight( "spot_angle needs a position light; ignored" );
+		else{
+			// a rectangle's cone is about its normal unless spot_direction says otherwise
+			if( !haveSpotDir && shape == RECT ) spotDir = normal;
+			if( spotDir.length() <= gmEPSILON ) spotDir = gmVector3( 0, -1, 0 );
+			spotDir.normalize();
+			const double outer = std::min( 179.0, spotAngle ) * M_PI / 180.0;
+			const double inner = std::max( 0.0, std::min( 179.0, spotAngle ) - std::max( 0.0, spotFalloff ) ) * M_PI / 180.0;
+			spotCosOuter = cos( outer );
+			spotCosInner = std::max( cos( inner ), spotCosOuter + 1e-9 );
+			isSpot = true;
+		}
 	}
 	if( shape == POINT )
 		grid = 1;		// one ray hits a point light: extra samples would only cost
@@ -376,6 +424,23 @@ void Scene::read( istream& ins ){
 			else
 				delete surface;
 			surface = NULL;
+		}
+		else if( cmd == "begin_hair" ){
+			// strands as Embree curves, grown on a sphere, a rectangle or the
+			//  surface listed before (hair.h)
+			hairSurface* h = new hairSurface();
+			h->read( ins, surfacesInScene.empty() ? NULL : surfacesInScene.back() );
+			if( h->numStrands() > 0 ){
+				surfacesInScene.push_back( h );
+				seen_a_surface = true;
+			}
+			else
+				delete h;
+		}
+		else if( cmd == "begin_volume" ){
+			Volume vol;
+			if( vol.read( ins ) )
+				volumes.push_back( vol );
 		}
 		else if( cmd == "begin_light" ){
 			light = new Light();
@@ -1456,6 +1521,35 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	}
 	else{
 		matColor  = surfaceMat->getColor();
+	}
+	// UV images (meshes with OBJ vt; material.h): colour, then the normal map
+	//  tilts the normal in the corner-interpolated tangent frame (mesh.h)
+	if( surfaceMat->usesUVs() && hit.hasUV() ){
+		const double u = hit.getU() * surfaceMat->getUScale(), v = hit.getV() * surfaceMat->getVScale();
+		if( image_texture* cm = surfaceMat->getColorMap() )
+			matColor = cm->sample( u, v );
+		image_texture* nm = surfaceMat->getNormalMap();
+		if( nm && hit.hasTangent() ){
+			gmVector3 n = hit.getNormal();
+			double nl = n.length();
+			gmVector3 t = hit.getTangent();
+			if( nl > 1e-12 ){
+				n = n * ( 1.0 / nl );
+				t = t - n * dot( t, n );
+				double tl = t.length();
+				if( tl > 1e-12 ){
+					t = t * ( 1.0 / tl );
+					gmVector3 b = cross( n, t ) * hit.getTangentSign();
+					gmVector3 c = nm->sample( u, v );		// OpenGL: x = +u, y = +v
+					const double S = surfaceMat->getNormalStrength();
+					// z kept off the surface so the normal never turns past it
+					gmVector3 nb = t * ( ( 2.0 * c[0] - 1.0 ) * S ) + b * ( ( 2.0 * c[1] - 1.0 ) * S )
+						+ n * std::max( 0.1, 2.0 * c[2] - 1.0 );
+					double bl = nb.length();
+					if( bl > 1e-12 ) hit.setNormal( nb * ( 1.0 / bl ) );
+				}
+			}
+		}
 	}
 	// a solid procedural texture (procedural_texture.h), in the object's own
 	//  frame so it sticks to moving objects; its bump tilts the normal that

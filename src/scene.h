@@ -16,6 +16,7 @@
 #include "surfaces.h"
 #include "accel.h"
 #include "bloom.h"
+#include "volume.h"
 #include <cstdint>
 
 using namespace std;
@@ -70,6 +71,22 @@ class Light{
 			return shape != RECT || dot( normal, p - position ) > 0.0;
 		}
 
+		// a spotlight (`spot_angle`, path tracing only): the share of the light
+		//  that leaves toward p, 1 inside the cone, fading to 0 at its edge over
+		//  `spot_falloff` degrees; 1 everywhere for a light that is not a spot
+		double spot( const gmVector3& p ){
+			if( !isSpot ) return 1.0;
+			gmVector3 v = p - position;
+			double len = v.length();
+			if( len <= 0.0 ) return 1.0;
+			double c = dot( v, spotDir ) / len;
+			if( c >= spotCosInner ) return 1.0;
+			if( c <= spotCosOuter ) return 0.0;
+			double x = ( c - spotCosOuter ) / ( spotCosInner - spotCosOuter );
+			return x * x * ( 3.0 - 2.0 * x );
+		}
+		bool getIsSpot( void ){ return isSpot; }
+
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
@@ -79,6 +96,7 @@ class Light{
 		gmVector3 position;
 		gmVector3 direction;
 		gmVector3 color;
+		double falloffDist = 0.0;		// `falloff D` (metal.cc solidAngle); 0 = none
 
 		int identity = 0;
 
@@ -88,6 +106,10 @@ class Light{
 		gmVector3 normal = gmVector3( 0, -1, 0 );
 		gmVector3 rectU, rectV;			// RECT edge directions (unit)
 		int grid = 1;
+		// spot (path.cc): cone axis, cos of the outer edge and of where the fade starts
+		bool isSpot = false;
+		gmVector3 spotDir = gmVector3( 0, -1, 0 );
+		double spotCosOuter = -1.0, spotCosInner = -1.0;
 };
 
 typedef list<surface_t*> surfaceList;
@@ -191,6 +213,7 @@ class Scene{
 		int numEmitters( void ){ return (int)emitters.size(); }
 		// the fog's extent (the scene's bounding box); after read(), if fog is on
 		void buildFog( void );
+		int numVolumes( void ){ return (int)volumes.size(); }
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
 		void buildCausticMap( int numThreads, uint64_t seed );
@@ -268,6 +291,11 @@ class Scene{
 				gmVector3& y, gmVector3& ny, double& pdfA );
 		double emitterPdfArea( surface_t* s );
 		std::vector<Emitter> emitters;
+		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
+		//  through them, dimmed by 1 - R (shadowThrough); none: plain occluded()
+		bool   thinShells = false;
+		gmVector3 shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time );
+		bool   shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr );
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)
 		double               emitterPower = 0.0;
 		// fog (path.cc): on, and the box it fills
@@ -275,7 +303,17 @@ class Scene{
 		double fogLo[3] = { 0, 0, 0 }, fogHi[3] = { 0, 0, 0 };
 		bool   fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 );
 		double fogTr( const gmVector3& o, const gmVector3& d, double tMax );
-		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, int depth, double time );
+		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time );
+		// bounded uneven media (volume.h): delta tracking for collisions, ratio
+		//  tracking for the light through them. mediaTr = fog x volumes
+		std::vector<Volume> volumes;
+		bool   mediaOn = false;		// fog or any volume
+		double volumesTr( const gmVector3& o, const gmVector3& d, double tMax );
+		double mediaTr( const gmVector3& o, const gmVector3& d, double tMax ){
+			double tr = fogOn ? fogTr( o, d, tMax ) : 1.0;
+			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );
+			return tr;
+		}
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		// the HDR environment (env.h); NULL = off
