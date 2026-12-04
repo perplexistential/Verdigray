@@ -1,0 +1,360 @@
+# scenes/acoustics_stone_hall.ray: a large stone hall, for the "hear the room" demo (acoustics.h).
+# 12 m wide (x -6..6), 10 m high, 24 m long (z 0..24), closed on all six sides, every surface
+# `acoustic stone`. Two rows of six 1 m square stone columns run down the hall at x = +-4.
+# The camera and the listener stand at one end (z = 1, head height 1.7 m) looking down the hall;
+# the warm sphere at z = 13, 1.4 m up, marks where the clap happens; the source sits 0.4 m in front of it,
+# because a source inside the sphere would be walled off from the listener.
+# Scene units are metres.
+# Image (from scenes/):  ../mray --threads 4 < acoustics_stone_hall.ray | magick - -flip out.png
+# Sound:                 ../mray --threads 4 --impulse-response hall_ir.wav < acoustics_stone_hall.ray
+begin_frame
+  begin_view
+    coi 0 1.7 13
+    eye 0 1.7 1
+    vwidth 1
+    aspect 1.6
+    xres 480
+    focal 0.7
+    up 0 1 0
+    n 2
+  end_view
+  begin_scene
+    background 0 0 0
+    sound_scale 1
+    begin_sound_source position 0 1.4 12.6 end_sound_source  # just in front of the marker, which would otherwise block it
+    begin_listener position 0 1.7 1 facing 0 0 1 stereo end_listener
+    begin_light
+      position -2.5 9.8 4
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position 2.5 9.8 4
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position -2.5 9.8 10
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position 2.5 9.8 10
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position -2.5 9.8 16
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position 2.5 9.8 16
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position -2.5 9.8 22
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    begin_light
+      position 2.5 9.8 22
+      size 2 2
+      normal 0 -1 0
+      shadow_samples 9
+      color 0.22 0.2 0.17
+    end_light
+    # hall shell (inward faces)
+    begin_poly
+      vertex -6 0 0
+      vertex 6 0 0
+      vertex 6 0 24
+      vertex -6 0 24
+      vertex -6 10 0
+      vertex 6 10 0
+      vertex 6 10 24
+      vertex -6 10 24
+      poly 3 2 1 0
+      poly 4 5 6 7
+      poly 0 1 5 4
+      poly 2 3 7 6
+      poly 3 0 4 7
+      poly 1 2 6 5
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .72 .68 .6
+        ambient .1 .09 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    # columns
+    begin_poly
+      vertex -4.5 0 3.5
+      vertex -3.5 0 3.5
+      vertex -3.5 0 4.5
+      vertex -4.5 0 4.5
+      vertex -4.5 10 3.5
+      vertex -3.5 10 3.5
+      vertex -3.5 10 4.5
+      vertex -4.5 10 4.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex -4.5 0 7.5
+      vertex -3.5 0 7.5
+      vertex -3.5 0 8.5
+      vertex -4.5 0 8.5
+      vertex -4.5 10 7.5
+      vertex -3.5 10 7.5
+      vertex -3.5 10 8.5
+      vertex -4.5 10 8.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex -4.5 0 11.5
+      vertex -3.5 0 11.5
+      vertex -3.5 0 12.5
+      vertex -4.5 0 12.5
+      vertex -4.5 10 11.5
+      vertex -3.5 10 11.5
+      vertex -3.5 10 12.5
+      vertex -4.5 10 12.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex -4.5 0 15.5
+      vertex -3.5 0 15.5
+      vertex -3.5 0 16.5
+      vertex -4.5 0 16.5
+      vertex -4.5 10 15.5
+      vertex -3.5 10 15.5
+      vertex -3.5 10 16.5
+      vertex -4.5 10 16.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex -4.5 0 19.5
+      vertex -3.5 0 19.5
+      vertex -3.5 0 20.5
+      vertex -4.5 0 20.5
+      vertex -4.5 10 19.5
+      vertex -3.5 10 19.5
+      vertex -3.5 10 20.5
+      vertex -4.5 10 20.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex 3.5 0 3.5
+      vertex 4.5 0 3.5
+      vertex 4.5 0 4.5
+      vertex 3.5 0 4.5
+      vertex 3.5 10 3.5
+      vertex 4.5 10 3.5
+      vertex 4.5 10 4.5
+      vertex 3.5 10 4.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex 3.5 0 7.5
+      vertex 4.5 0 7.5
+      vertex 4.5 0 8.5
+      vertex 3.5 0 8.5
+      vertex 3.5 10 7.5
+      vertex 4.5 10 7.5
+      vertex 4.5 10 8.5
+      vertex 3.5 10 8.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex 3.5 0 11.5
+      vertex 4.5 0 11.5
+      vertex 4.5 0 12.5
+      vertex 3.5 0 12.5
+      vertex 3.5 10 11.5
+      vertex 4.5 10 11.5
+      vertex 4.5 10 12.5
+      vertex 3.5 10 12.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex 3.5 0 15.5
+      vertex 4.5 0 15.5
+      vertex 4.5 0 16.5
+      vertex 3.5 0 16.5
+      vertex 3.5 10 15.5
+      vertex 4.5 10 15.5
+      vertex 4.5 10 16.5
+      vertex 3.5 10 16.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    begin_poly
+      vertex 3.5 0 19.5
+      vertex 4.5 0 19.5
+      vertex 4.5 0 20.5
+      vertex 3.5 0 20.5
+      vertex 3.5 10 19.5
+      vertex 4.5 10 19.5
+      vertex 4.5 10 20.5
+      vertex 3.5 10 20.5
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 6 7 3 2
+      poly 7 4 0 3
+      poly 5 6 2 1
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .62 .6 .56
+        ambient .09 .085 .08
+        phong 4
+        specular .05
+        acoustic stone
+      end_material
+    end_poly
+    # clap marker
+    begin_sphere
+      position 0 1.4 13
+      radius 0.25
+      begin_material
+        color 1 .55 .12
+        ambient .9 .45 .1
+        phong 20
+        specular .4
+      end_material
+    end_sphere
+  end_scene
+end_frame

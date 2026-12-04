@@ -12,7 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <sstream>
+#include <cctype>
 #include <thread>
 
 #include "scene.h"
@@ -68,13 +68,19 @@ bool Absorption::read( const std::string& cmd, std::istream& ins ){
 		return true;
 	}
 	if( cmd == "acoustic_absorption" ){
-		// six or seven numbers on the line (8 kHz defaults to the 4 kHz value)
-		std::string line;
-		std::getline( ins, line );
-		std::istringstream ls( line );
+		// six numbers, and a seventh if one follows on the same line (8 kHz;
+		//  defaults to the 4 kHz value). Nothing after them is consumed.
 		double v[NB];
 		int n = 0;
-		while( n < NB && ls >> v[n] ) n++;
+		while( n < NB - 1 && ins >> v[n] ) n++;
+		if( n == NB - 1 ){
+			while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
+			int ch = ins.peek();
+			if( isdigit( ch ) || ch == '.' || ch == '-' || ch == '+' ){
+				if( ins >> v[n] ) n++;
+			}
+		}
+		else ins.clear();
 		if( n < NB - 1 ){
 			std::cerr << "material: 'acoustic_absorption' needs 6 or 7 numbers (125 Hz .. 4 kHz [8 kHz]), got "
 				<< n << "; ignored" << std::endl;
@@ -232,7 +238,9 @@ struct Tracer {
 	int wallOf( const gmVector3& p, const gmVector3& n ) const {
 		for( size_t i = 0; i < walls.size(); i++ ){
 			const Wall& w = walls[i];
-			if( fabs( dot( w.n, n ) ) > 0.999 && fabs( dot( w.n, p ) - w.d ) < tol )
+			// on the plane; the normal only rules out a plane merely passing
+			//  through p (a shading normal on a smooth mesh may lean a little)
+			if( fabs( dot( w.n, n ) ) > 0.95 && fabs( dot( w.n, p ) - w.d ) < tol )
 				return (int)i;
 		}
 		return -1;
@@ -315,9 +323,9 @@ struct Tracer {
 			hit_t hit;
 			surface_t* s = sc.checkIntersections( ray, eps, tp + 4.0 * tol, hit, 0.0 );
 			if( !s || fabs( hit.getT() - tp ) > 4.0 * tol ) return;
-			gmVector3 hn = hit.getNormal();
-			double hl = hn.length();
-			if( hl <= 0.0 || fabs( dot( w.n, hn ) / hl ) < 0.99 ) return;
+			// the hit must lie on this wall's plane (not on a face a few mm in
+			//  front of it); the plane, not the hit's shading normal, decides
+			if( fabs( dot( w.n, q + hit.getT() * dir ) - w.d ) > tol ) return;
 			const Absorption& a = surfaceAbsorption( s );
 			for( int b = 0; b < NB; b++ ) gain[b] *= ( 1.0 - a.alpha[b] ) * ( 1.0 - a.scatter );
 			if( j == k ) from = dir;
@@ -405,9 +413,11 @@ static bool writeWavFloat( const std::string& path, const std::vector<std::vecto
 	const uint32_t dataBytes = frames * nch * 4;
 	auto u32 = [&]( uint32_t v ){ fwrite( &v, 4, 1, f ); };
 	auto u16 = [&]( uint16_t v ){ fwrite( &v, 2, 1, f ); };
-	fwrite( "RIFF", 1, 4, f );  u32( 36 + dataBytes );  fwrite( "WAVE", 1, 4, f );
-	fwrite( "fmt ", 1, 4, f );  u32( 16 );  u16( 3 );  u16( nch );		// 3 = IEEE float
-	u32( rate );  u32( rate * nch * 4 );  u16( nch * 4 );  u16( 32 );
+	// float WAV: an 18-byte fmt (cbSize 0) and a fact chunk, as the format asks
+	fwrite( "RIFF", 1, 4, f );  u32( 4 + 26 + 12 + 8 + dataBytes );  fwrite( "WAVE", 1, 4, f );
+	fwrite( "fmt ", 1, 4, f );  u32( 18 );  u16( 3 );  u16( nch );		// 3 = IEEE float
+	u32( rate );  u32( rate * nch * 4 );  u16( nch * 4 );  u16( 32 );  u16( 0 );
+	fwrite( "fact", 1, 4, f );  u32( 4 );  u32( frames );
 	fwrite( "data", 1, 4, f );  u32( dataBytes );
 	std::vector<float> inter( (size_t)frames * nch );
 	for( uint32_t i = 0; i < frames; i++ )
@@ -611,13 +621,15 @@ int writeImpulseResponse( Scene& sc, const IROptions& opt ){
 	std::vector<std::vector<double>> energy( NB, std::vector<double>( nBins, 0.0 ) );
 	double tFirst = 1e30;
 	for( int b = 0; b < NB; b++ )
-		energy[b] = hist[b];		// ear 0
+		for( int ei = 0; ei < NE; ei++ )
+			for( int j = 0; j < nBins; j++ ) energy[b][j] += hist[ei * NB + b][j] / NE;
 	for( const Tap& tp : taps ){
 		tFirst = std::min( tFirst, tp.t );
 		int bin = (int)( tp.t / dtBin );
-		for( int b = 0; b < NB; b++ ) energy[b][bin] += tp.e[b] * earWeight( 0, tp.from, b );
+		for( int b = 0; b < NB; b++ )
+			for( int ei = 0; ei < NE; ei++ ) energy[b][bin] += tp.e[b] * earWeight( ei, tp.from, b ) / NE;
 	}
-	std::cerr << "acoustics: T30 per band (s):";
+	std::cerr << "acoustics: T30 per band from the traced energy (s):";
 	for( int b = 0; b < NB; b++ ) std::cerr << "  " << (int)BAND_HZ[b] << " Hz " << t30( energy[b], dtBin );
 	std::cerr << std::endl;
 
@@ -654,10 +666,11 @@ int writeImpulseResponse( Scene& sc, const IROptions& opt ){
 		}
 		for( int b = 0; b < NB; b++ ){
 			// the tail: band-limited noise shaped to the band's energy envelope
+			// Unit-variance white noise, band-limited: it keeps the band's share of
+			//  its energy, exactly as a band-limited impulse (the taps, below) does.
+			//  So the envelope scales it by the histogram alone: band b's E is the
+			//  broadband energy it would carry if every band were like it.
 			std::vector<double> nb = bandOf( noise, b, fs );
-			double pw = 0;
-			for( double v : nb ) pw += v * v;
-			pw /= ns;
 			const Hist& h = hist[ei * NB + b];
 			// smoothed histogram: wider windows later on, where hits are sparse
 			std::vector<double> sm( nBins, 0.0 );
@@ -674,7 +687,7 @@ int writeImpulseResponse( Scene& sc, const IROptions& opt ){
 				double e0 = j0 >= 0 && j0 < nBins ? sm[j0] : 0.0;
 				double e1 = j0 + 1 >= 0 && j0 + 1 < nBins ? sm[j0+1] : 0.0;
 				double ebin = std::max( 0.0, e0 * ( 1.0 - fr ) + e1 * fr );
-				sum[i] += pw > 0 ? nb[i] * sqrt( ebin / ( binSamples * pw ) ) : 0.0;
+				sum[i] += nb[i] * sqrt( ebin / binSamples );
 			}
 			// the early reflections: impulses, band-limited the same way
 			std::vector<double> imp( ns, 0.0 );
@@ -689,6 +702,42 @@ int writeImpulseResponse( Scene& sc, const IROptions& opt ){
 		// scale: the direct sound from 1 m away would have amplitude 1
 		const double k = sqrt( 4.0 * M_PI );
 		for( long i = 0; i < ns; i++ ) out[ei][i] = (float)( k * sum[i] );
+		// a response cut at the length cap (a long low band) ends in a click:
+		//  fade the last 150 ms out
+		const long fade = std::min( ns / 4, (long)( 0.15 * fs ) );
+		for( long i = 0; i < fade; i++ )
+			out[ei][ns - 1 - i] *= (float)( 0.5 - 0.5 * cos( M_PI * i / fade ) );
+	}
+	// --- check the synthesised response itself (not the histograms): T30 per
+	//  band, and the energy of the direct sound against the whole response
+	{
+		std::vector<double> e2( ns, 0.0 );
+		std::cerr << "acoustics: T30 per band measured on the WAV (s):";
+		double total = 0;
+		for( int b = 0; b < NB; b++ ){
+			std::vector<double> eb( nBins, 0.0 );
+			for( int ei = 0; ei < NE; ei++ ){
+				std::vector<double> x( out[ei].begin(), out[ei].end() );
+				std::vector<double> xb = bandOf( x, b, fs );
+				for( long i = 0; i < ns; i++ ){
+					int j = std::min( nBins - 1, (int)( i / binSamples ) );
+					eb[j] += xb[i] * xb[i] / NE;
+				}
+			}
+			std::cerr << "  " << (int)BAND_HZ[b] << " Hz " << t30( eb, dtBin );
+		}
+		std::cerr << std::endl;
+		// direct sound: 2 ms around the first arrival (ear-averaged, broadband)
+		double direct = 0;
+		long d0 = tFirst < 1e29 ? (long)( ( tFirst - 0.001 ) * fs ) : -1;
+		for( int ei = 0; ei < NE; ei++ )
+			for( long i = 0; i < ns; i++ ){
+				double v = (double)out[ei][i] * out[ei][i] / NE;
+				total += v;
+				if( d0 >= 0 && i >= d0 && i < d0 + (long)( 0.002 * fs ) ) direct += v;
+			}
+		if( direct > 0 )
+			std::cerr << "acoustics: direct-to-total energy " << 10.0 * log10( direct / total ) << " dB" << std::endl;
 	}
 	double peak = 0;
 	for( auto& ch : out ) for( float v : ch ) peak = std::max( peak, (double)fabs( v ) );
