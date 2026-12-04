@@ -514,8 +514,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		auto add = [&]( OptixTraversableHandle h, unsigned id ){
 			OptixInstance I = {};
 			memcpy( I.transform, identity, sizeof( identity ) );
-			// mask bit 1: the hair alone (programs.cu's curveInside traces only it)
-			I.instanceId = id;  I.sbtOffset = id;  I.visibilityMask = id == 2 ? 2 : 1;
+			I.instanceId = id;  I.sbtOffset = id;  I.visibilityMask = 255;
 			I.flags = OPTIX_INSTANCE_FLAG_NONE;
 			I.traversableHandle = h;
 			inst.push_back( I );
@@ -670,11 +669,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.curvePoints = dCurvePts.as<float4>();
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
-	{
-		float rMax = 0.0f;
-		for( const float4& c : B.curvePoints ) rMax = std::max( rMax, c.w );
-		P.curveBack = B.curvePoints.empty() ? 0.0f : 2.02f * rMax;
-	}
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
