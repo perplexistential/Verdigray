@@ -132,6 +132,8 @@ void material::read( std::istream& ins ){
 	metal = metal_params();
 	// principled layers (off)
 	layers = layer_params();
+	// hair (off; begin_hair turns it on)
+	hair = hair_params();
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -336,6 +338,9 @@ void material::read( std::istream& ins ){
 
 		// Principled layers: plastic, clearcoat, sheen (principled.h) ////
 		else if( layers.read( cmd, ins ) ){}
+
+		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
+		else if( hair.read( cmd, ins ) ){}
 
 		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
 		//  The rest of the line holds the arguments, so `strength` can be left out.

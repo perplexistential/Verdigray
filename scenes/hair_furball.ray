@@ -1,0 +1,86 @@
+# scenes/hair_furball.ray: a fur ball (begin_hair on_previous: 40000 short curly strands on a sphere)
+# Written by scenes/make_hair.py (edit that, not this). Needs make fetch-hdri.
+# Render (from the repo):  ./render.sh scenes/<this>.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 12
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    # floor
+    begin_poly
+      vertex -30 -1.45 -30
+      vertex  30 -1.45 -30
+      vertex  30 -1.45  30
+      vertex -30 -1.45  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    # the core the fur grows from
+    begin_sphere
+      position 0 0 0
+      radius 1
+      begin_material
+        color .3 .2 .12
+        ambient .05 .05 .05
+        specular 0
+      end_material
+    end_sphere
+
+    begin_hair
+      on_previous
+      count 40000
+      length 0.42
+      length_jitter 0.35
+      root_width 0.014
+      tip_width 0.002
+      spread 0.35
+      curl 0.035
+      curl_turns 1.5
+      clump 0.35
+      clump_size 25
+      gravity 0.15
+      segments 8
+      seed 7
+      begin_material
+        eumelanin 0.2
+        pheomelanin 0.45
+        hair_roughness 0.35
+        hair_azimuthal_roughness 0.5
+      end_material
+    end_hair
+
+  end_scene
+
+  begin_view
+    coi 0 -0.05 0
+    eye 0 0.9 5.2
+    focal 1.4
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame
