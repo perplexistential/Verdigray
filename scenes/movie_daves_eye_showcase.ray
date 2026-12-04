@@ -3,14 +3,16 @@
 # (it writes the capped studio map).
 # Path traced, denoised, AgX. Studio HDRI for light and reflections (the camera sees the night-blue background),
 # warm key and cool rim lamps, bloom and glare, a lacquered pyramid and frames, a soft-plastic iris behind a glass
-# cornea, subsurface sclera, a flint prism throwing a rainbow onto the floor (caustic photons), gentle depth of field.
-# No fog: it mottles the background.
+# cornea, subsurface sclera, a flint prism throwing a rainbow onto the floor (caustic photons), an oil-sheen film on the
+# pyramid's lacquer, a slate floor with relief, gentle depth of field with hexagonal bokeh, a light vignette, grain and
+# chromatic aberration. No fog: it mottles the background.
 # Movie: one orbit in 10 s, rising to look over the left mirror; the eye bobs and the shards drift as whole
-# cycles, so it loops. Render: ./movie.py scenes/movie_daves_eye_showcase.ray --resume
+# cycles, so it loops; the shutter is half open (motion blur). Render: ./movie.py scenes/movie_daves_eye_showcase.ray --resume
 begin_animation
   duration 10
   fps 24
   seed 11
+  shutter 0.5
   track angle
     key 0 0
     key 10 360
@@ -209,6 +211,16 @@ begin_frame
         specular 0
         reflectivity .18 .18 .21
         gloss .08
+        begin_texture turbulence
+          scale 1.7
+          octaves 5
+          turbulence 1.2
+          seed 9
+          ramp 0    .095 .098 .115
+          ramp 0.5  .15 .15 .17
+          ramp 1    .23 .22 .23
+          bump .004
+        end_texture
       end_material
     end_poly
 
@@ -427,6 +439,8 @@ begin_frame
         roughness .3
         clearcoat 1
         clearcoat_roughness .03
+        thin_film 360 2.4
+        thin_film_noise .45 .14
       end_material
     end_poly
 
@@ -479,12 +493,17 @@ begin_frame
     eye    {-0.5+11*sin(rad(angle))} {(2+7*((1+cos(rad(angle-246)))/2)**3)} {11*cos(rad(angle))}
     vwidth 1.777778
     aspect 1.777778
-    xres   960
-    focal  1.15
+    xres   3840
+    focal  1.0
     up     0 1 0
     n      6
     aperture 0.11
     focus_distance {(121-5.5*sin(rad(angle))+(2+7*((1+cos(rad(angle-246)))/2)**3)*((2+7*((1+cos(rad(angle-246)))/2)**3)-(-0.6)))/sqrt(121+((2+7*((1+cos(rad(angle-246)))/2)**3)-(-0.6))**2)-0.7}
+    aperture_blades 6
+    aperture_rotation 15
+    chromatic_aberration 0.0015
+    vignette 0.35
+    film_grain 0.012 2
   end_view
 
 end_frame
