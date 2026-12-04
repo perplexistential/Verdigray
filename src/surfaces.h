@@ -77,8 +77,16 @@ class plane{
 		// triangle's three corners. When set, intersect() reports the normal
 		// interpolated at the hit point instead of the flat face normal.
 		void setCornerNormals( const gmVector3* n ){ cornerNormals = n; }
+		// texture coordinates (OBJ `vt`, mesh.cc): u0 v0 u1 v1 u2 v2 at the
+		// corners; intersect() reports the hit's UV. Tangents (normal maps):
+		// the unit dP/du at the corners and the bitangent's sign.
+		void setCornerUVs( const double* uv ){ cornerUVs = uv; }
+		void setCornerTangents( const gmVector3* t, double sign ){ cornerTangents = t; tangentSign = sign; }
 	private:
 		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
+		const double* cornerUVs = NULL;			// 6 values, or NULL = none
+		const gmVector3* cornerTangents = NULL;	// 3 tangents, or NULL = none
+		double tangentSign = 1;
 		gmVector3 normal;
 		vertexPtrList vertices;
 		vector<int> vertexIndices;

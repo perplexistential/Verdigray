@@ -26,3 +26,6 @@ Thumbs.db
 
 # downloaded by `make fetch-hdri` (CC0, Poly Haven; over 5 MB each, so fetched, not committed)
 /models/hdri/
+
+# downloaded by `make fetch-textures` (CC0, Poly Haven; about 13 MB in all, so fetched, not committed)
+/models/textures/
