@@ -180,7 +180,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 ){
 			aov.normal = n;
-			aov.albedo = m.kind == MAT_METAL ? toLinear( m.f0 ) : toLinear( m.color );
+			// path.cc: the metal's F0 (also under a layered coat); calcPointColor: the flat colour as is
+			aov.albedo = m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? m.color : toLinear( m.color );
 		}
 
 		// no shading: its colour, and the path ends (path.cc's Whitted branch)
