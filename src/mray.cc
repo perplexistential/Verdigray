@@ -243,7 +243,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	thisRay.set_dir( ur*cam.U + vr*cam.V + cam.wr*cam.W );
 
 	// the time at which to render a surface hit by this ray
-	double time = ( randDouble() + slice ) / nSqrd;
+	const double jitter = randDouble();
+	double time = ( jitter + slice ) / nSqrd;
+	// path mode: the shutter time from the Sobol sampler, so any 2^m samples from a
+	// multiple of 2^m (the adaptive pass's first 4 too) cover the whole shutter
+	if( stratify && scene.settings.integrator == INTEGRATOR_PATH && nSqrd > 1 )
+		time = shutterTimeStratified( jitter );
 
 	// thin lens: leave from a random point of the lens, aimed at where the pinhole ray
 	// meets the focus plane, so that plane stays sharp and everything else blurs. Drawn

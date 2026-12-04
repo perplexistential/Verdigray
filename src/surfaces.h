@@ -67,7 +67,9 @@ class plane{
 
 		void addVertex( gmVector4* newVertex ){ vertices.push_back(newVertex); }
 		void addIndex( int newIndex ){ vertexIndices.push_back(newIndex); }
-		bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T );
+		bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T,
+				bool turnNormal = false );
+		gmVector3 normalAt( const gmMatrix4& T );
 
 		gmVector4 getVertex(int index){ return *(vertices[index]); }
 		vector<int> getVertexIndices( void ){ return vertexIndices; }
