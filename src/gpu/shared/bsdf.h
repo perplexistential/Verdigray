@@ -266,10 +266,13 @@ struct Bsdf {
 	float3 tX, tY, woL;		// metal / layered frame
 	float3 kd, R, f0;
 	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
-	principled::Layered lay;
-	hair::Bsdf hb;			// MAT_HAIR
 	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
-	thinfilm::Film film;
+	// one material's state at a time (kind says which), so the megakernel keeps one
+	union {
+		principled::Layered lay;	// MAT_LAYERED
+		hair::Bsdf hb;				// MAT_HAIR
+		thinfilm::Film film;		// MAT_METAL with hasFilm
+	};
 	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
 
 	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
