@@ -31,10 +31,6 @@ extern "C" { __constant__ LaunchParams params; }
 
 enum { HIT_TRIANGLE = 0, HIT_SPHERE = 1, HIT_CURVE = 2, HIT_MISS = 0xffffffffu };
 
-// how far past its origin a ray looks for the far wall of a strand it starts in, in
-//  strand diameters (a ray along a strand's axis can stay inside it longer: missed)
-#define CURVE_REACH 8.0f
-
 struct Hit {
 	unsigned kind, prim;
 	float t, b1, b2;
@@ -50,24 +46,6 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 	Hit h;
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
-	// a strand the ray starts inside: OptiX's curves don't report it, Embree's do
-	//  (hair.cc: the CPU sees the strand's far wall). The hair alone again, from one
-	//  strand diameter back, over a short reach: that strand is then entered from
-	//  outside and its far wall is reported. The rest keeps the true origin (a triangle
-	//  or sphere the ray leaves would be found again from behind).
-	if( params.curveBack > 0.0f ){
-		const float back = params.curveBack;
-		const float reach = fminf_( h.kind == HIT_MISS ? tmax : h.t, CURVE_REACH * back );
-		if( reach > tmin ){
-			unsigned q0 = 0, q1 = (unsigned)skip, q2 = HIT_MISS, q3 = 0, q4 = 0;
-			optixTrace( params.handle, o - d * back, d, tmin + back, reach + back, 0.0f, OptixVisibilityMask( 2 ),
-				OPTIX_RAY_FLAG_NONE, 0, 1, 0, q0, q1, q2, q3, q4 );
-			if( q2 != HIT_MISS && __uint_as_float( q0 ) - back < ( h.kind == HIT_MISS ? INF : h.t ) ){
-				h.t = __uint_as_float( q0 ) - back;  h.prim = q1;  h.kind = q2;
-				h.b1 = __uint_as_float( q3 );  h.b2 = __uint_as_float( q4 );
-			}
-		}
-	}
 	return h;
 }
 
@@ -82,14 +60,6 @@ static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, 
 		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
 		0, 1, 1, occluded, sk, t0, t1, t2 );
 	tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
-	// a strand the ray starts inside (traceClosest)
-	if( occluded == 0 && params.curveBack > 0.0f ){
-		const float back = params.curveBack;
-		occluded = 1;  sk = (unsigned)skip;
-		optixTrace( params.handle, o - d * back, d, back, fminf_( tmax, CURVE_REACH * back ) + back, 0.0f,
-			OptixVisibilityMask( 2 ), OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
-			0, 1, 1, occluded, sk, t0, t1, t2 );
-	}
 	return occluded == 0;
 }
 
