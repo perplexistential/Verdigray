@@ -117,6 +117,19 @@ inline gmVector3 evalCos( const gmVector3& f0, const gmVector3& wo,
 	return schlick( f0, dot( wo, wm ) ) * k;
 }
 
+// evalCos without its Fresnel: D G2 / (4 cos_o), and wo.wm for another Fresnel
+//  (the thin film of thin_film.h), so the caller multiplies by F(cosH)
+inline double evalCosNoF( const gmVector3& wo, const gmVector3& wi, double ax, double ay, double& cosH ){
+	cosH = 0.0;
+	if( wi[2] <= 0.0 || wo[2] <= 0.0 ) return 0.0;
+	gmVector3 wm = wo + wi;
+	double len = wm.length();
+	if( len <= 1e-12 ) return 0.0;
+	wm = wm / len;
+	cosH = dot( wo, wm );
+	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0 * wo[2] );
+}
+
 } // namespace ggx
 
 // The metal part of a material. read() takes one keyword (already read into
