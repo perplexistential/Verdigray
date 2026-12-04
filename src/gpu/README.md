@@ -76,12 +76,32 @@ script is in the mrt-59 task note: g++, make, embree, imagemagick, the CUDA pip 
 optix-dev in `/opt/mrt-gpu`. CUDA works through the Windows driver (`/usr/lib/wsl/lib`).
 
 **OptiX under WSL2:** the Windows driver ships only a loader stub as `libnvoptix.so.1`
-(it exports `dxcore_*`, not `optixQueryFunctionTable`), plus `nvoptix.bin` in the driver
-store. The Linux OptiX library itself, `libnvoptix.so.<version>`, comes from the Linux
-driver package of the same branch (`NVIDIA-Linux-x86_64-<ver>.run -x`, extract only,
-nothing installed); put it in a directory inside the distro as `libnvoptix.so.1` and run
-with that directory on `LD_LIBRARY_PATH`. Without it, `mray --gpu` stops at
-`optixInit()` with `OPTIX_ERROR_LIBRARY_NOT_FOUND` / `ENTRY_SYMBOL_NOT_FOUND`.
+(it exports `dxcore_*`, not `optixQueryFunctionTable`). The Linux OptiX libraries come from
+the Linux driver package of the same branch (WSL's user-mode driver is 610.57.01, so
+`NVIDIA-Linux-x86_64-610.57.04.run`), extracted only (`sh NVIDIA-...run -x --target x`),
+nothing installed. Copy these five into `/opt/mrt-gpu/lib` and link `libnvoptix.so.1`:
+
+    libnvoptix.so.610.57.04  libnvidia-rtcore.so.610.57.04  libnvidia-gpucomp.so.610.57.04
+    libnvidia-nvvm.so.610.57.04  libnvidia-ptxjitcompiler.so.610.57.04  (+ nvoptix.bin)
+
+`. /opt/mrt-gpu/env.sh` puts them (and OIDN) on `LD_LIBRARY_PATH`. What each missing piece
+looks like: no libnvoptix -> `optixInit` `LIBRARY_NOT_FOUND` / `ENTRY_SYMBOL_NOT_FOUND`;
+no rtcore -> "Error initializing RTX library"; no gpucomp -> "minor NvvmIRVersion () newer
+than tool".
+
+**The compiler must not be newer than the driver:** the driver's OptiX compiles the
+embedded OptiX-IR, and rejects IR from a newer NVVM ("NvvmIRVersion ... newer than tool").
+nellie's driver is CUDA 13.3, so its venv pins all of them, including `nvidia-nvvm`, which
+pip otherwise pulls at the latest version:
+`pip install "nvidia-cuda-nvcc==13.3.*" "nvidia-nvvm==13.3.*" "nvidia-cuda-runtime==13.3.*" "nvidia-cuda-crt==13.3.*" "nvidia-cuda-cccl==13.3.*"`.
+
+**OIDN:** Ubuntu 26.04 has no package; the official release tarball
+(`oidn-2.5.1.x86_64.linux.tar.gz`) is in `/opt/mrt-gpu`, built against with
+`CPATH=.../include LIBRARY_PATH=.../lib`.
+
+**Start-up:** `gpu: ... start-up N ms` is the scene export plus CUDA and OptiX start-up;
+under WSL2 it is sometimes ~7 s, otherwise ~0.2 s. The first run after a rebuild also
+compiles the pipeline (~6 s; cached after).
 
 ## The CPU-vs-GPU sheet
 
