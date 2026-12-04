@@ -104,5 +104,7 @@ class procedural_texture{
 // Perlin fBm at q: `octaves` layers, each twice as fine and half as strong,
 //  about -1..1 (mostly -0.6..0.6). Used for volume densities (volume.h).
 double perlinFbm( const gmVector3& q, int octaves );
+// the noise's permutation table, 512 entries, read-only (mray --gpu uploads it)
+const int* perlinPermutation( void );
 
 #endif

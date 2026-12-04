@@ -20,6 +20,7 @@
 #include "sampling.h"
 #include "types.h"
 #include "hair.h"
+#include "thin_film.h"
 
 namespace mrt {
 
@@ -71,6 +72,18 @@ MRT_HD float pdfVNDF( float3 wo, float3 wi, float ax, float ay ){
 	wm = wm / len;
 	return G1( wo, ax, ay ) * D( wm, ax, ay ) / ( 4.0f * wo.z );
 }
+// GGX without its Fresnel (microfacet.h evalCosNoF): D G2 / (4 cos_o), and cos(wo, wm)
+//  for a Fresnel the caller supplies (a thin film's)
+MRT_HD float evalCosNoF( float3 wo, float3 wi, float ax, float ay, float& cosH ){
+	cosH = 0.0f;
+	if( wi.z <= 0.0f || wo.z <= 0.0f ) return 0.0f;
+	float3 wm = wo + wi;
+	float len = length( wm );
+	if( len <= 1e-12f ) return 0.0f;
+	wm = wm / len;
+	cosH = dot( wo, wm );
+	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0f * wo.z );
+}
 MRT_HD float3 evalCos( float3 f0, float3 wo, float3 wi, float ax, float ay ){
 	if( wi.z <= 0.0f || wo.z <= 0.0f ) return f3( 0 );
 	float3 wm = wo + wi;
@@ -93,7 +106,7 @@ MRT_HD float3 metalTangent( const GpuMaterial& m, float3 p, float3 n ){
 	return normalize( t );
 }
 
-//////////// principled.h: the layers (no thin film here: feature group B) ////////////
+//////////// principled.h: the layers, and a thin film on the top interface ////////////
 namespace principled {
 
 MRT_HD float charlieD( float cosH, float a ){
@@ -123,9 +136,21 @@ struct Layered {
 	float coat, coatA, sheen, sheenA;
 	float3 csheen, wo;
 	float above, pSpec, pDiff, pCoat, pSheen;
+	// thin film (thin_film.h): on the coat, or (no coat) on the metal/plastic base
+	thinfilm::Film fl;
+	bool filmCoat, filmBase;
+	float3 aboveV;			// filmCoat: `above` per channel
 
-	MRT_HD void init( const GpuMaterial& L, bool isMetal, float3 metalF0, float3 albedo, float3 woL ){
+	MRT_HD void init( const GpuMaterial& L, bool isMetal, float3 metalF0, float3 albedo, float3 woL,
+			const thinfilm::Film* film = nullptr ){
 		metal = isMetal;  plastic = !isMetal && L.plastic;
+		filmCoat = filmBase = false;
+		aboveV = f3( 0 );
+		if( film ){
+			fl = *film;
+			filmCoat = L.coat > 0.0f;
+			filmBase = !filmCoat && ( metal || plastic );
+		}
 		ax = L.ax;  ay = L.ay;
 		coat = L.coat;  coatA = L.coatAlpha;  sheen = L.sheen;  sheenA = L.sheenAlpha;
 		wo = woL;
@@ -138,16 +163,24 @@ struct Layered {
 		csheen = f3( fmaxf_( 0, csheen.x ), fmaxf_( 0, csheen.y ), fmaxf_( 0, csheen.z ) );
 		const float co = wo.z;
 		float Fc = coat * ggx::schlick1( 0.04f, co );
+		float3 FcV = f3( 0 );
+		if( filmCoat ){
+			FcV = fl.R( co ) * coat;
+			Fc = mean3( FcV );
+		}
 		float Es = sheen > 0.0f ? sheen * fminf_( 1.0f, max3( csheen ) ) * sheenAlbedo( L, co ) : 0.0f;
 		above = ( 1.0f - Fc ) * ( 1.0f - Es );
+		if( filmCoat )
+			aboveV = ( f3( 1 ) - FcV ) * ( 1.0f - Es );
+		const float Ffilm = filmBase ? mean3( fl.R( co ) ) : 0.0f;
 		float wCoat = Fc, wSheen = ( 1.0f - Fc ) * Es, wSpec, wDiff;
 		float mkd = mean3( kd );
 		if( metal ){
-			wSpec = above * mean3( ggx::schlick( f0, co ) );
+			wSpec = above * ( filmBase ? Ffilm : mean3( ggx::schlick( f0, co ) ) );
 			wDiff = 0.0f;
 		}
 		else if( plastic ){
-			float F = ggx::schlick1( F0p, co );
+			float F = filmBase ? Ffilm : ggx::schlick1( F0p, co );
 			wSpec = above * F;
 			wDiff = above * mkd * ( 1.0f - F );
 		}
@@ -167,7 +200,12 @@ struct Layered {
 	MRT_HD float3 evalCos( float3 wi ) const {
 		if( wi.z <= 0.0f || wo.z <= 0.0f ) return f3( 0 );
 		float3 base = f3( 0 );
-		if( metal || plastic )
+		if( filmBase ){
+			float cosH;
+			const float k = ggx::evalCosNoF( wo, wi, ax, ay, cosH );
+			if( k > 0.0f ) base = fl.R( cosH ) * k;
+		}
+		else if( metal || plastic )
 			base = ggx::evalCos( f0, wo, wi, ax, ay );
 		if( plastic ){
 			float a = 1.0f - powf( 1.0f - 0.5f * wi.z, 5.0f ), b = 1.0f - powf( 1.0f - 0.5f * wo.z, 5.0f );
@@ -175,10 +213,16 @@ struct Layered {
 		}
 		else if( !metal )
 			base += kd * ( wi.z * INV_PI );
-		float3 f = base * above;
+		float3 f = filmCoat ? mul( base, aboveV ) : base * above;
 		if( sheen > 0.0f )
-			f += csheen * ( sheen * ( 1.0f - coat * ggx::schlick1( 0.04f, wo.z ) ) * sheenCos( wo, wi, sheenA ) );
-		if( coat > 0.0f )
+			f += csheen * ( sheen * ( 1.0f - ( filmCoat ? mean3( fl.R( wo.z ) ) * coat
+			                                          : coat * ggx::schlick1( 0.04f, wo.z ) ) ) * sheenCos( wo, wi, sheenA ) );
+		if( filmCoat ){
+			float cosH;
+			const float k = ggx::evalCosNoF( wo, wi, coatA, coatA, cosH );
+			if( k > 0.0f ) f += fl.R( cosH ) * ( k * coat );
+		}
+		else if( coat > 0.0f )
 			f += ggx::evalCos( f3( 0.04f ), wo, wi, coatA, coatA ) * coat;
 		return f;
 	}
@@ -224,6 +268,8 @@ struct Bsdf {
 	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
 	principled::Layered lay;
 	hair::Bsdf hb;			// MAT_HAIR
+	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
+	thinfilm::Film film;
 	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
 
 	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
@@ -232,6 +278,7 @@ struct Bsdf {
 	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
 	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_ ){
 		kind = MAT_HAIR;  wo = wo_;  ns = n;
+		hasFilm = false;
 		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
 		hX = length( T ) > 0.0f ? T : cross( n, wo );
 		hX = normalize( hX );
@@ -247,8 +294,12 @@ struct Bsdf {
 	}
 
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
-	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_ ){
+	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
+	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
+			const thinfilm::Film* film_ = nullptr ){
 		kind = m.kind;  ns = ns_;  wo = wo_;
+		hasFilm = film_ != nullptr && kind == MAT_METAL;
+		if( hasFilm ) film = *film_;
 		f0 = f0Lin;  ax = m.ax;  ay = m.ay;
 		R = kind == MAT_PHONG ? clamp01( m.reflect ) : f3( 0 );
 		kd = mul( albedo, f3( 1.0f - R.x, 1.0f - R.y, 1.0f - R.z ) );
@@ -265,7 +316,7 @@ struct Bsdf {
 			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
 		}
 		if( kind == MAT_LAYERED )
-			lay.init( m, m.metal != 0, f0, albedo, woL );
+			lay.init( m, m.metal != 0, f0, albedo, woL, film_ );
 	}
 
 	// BSDF x cos toward wi; diffuseShare: 1 - the subsurface share (always 1 on the GPU so far)
@@ -273,7 +324,14 @@ struct Bsdf {
 		switch( kind ){
 		case MAT_HAIR:    return hb.evalCos( hwo, toHair( wi ) );
 		case MAT_LAYERED: return lay.evalCos( toLocal( wi ) );
-		case MAT_METAL:   return ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
+		case MAT_METAL:{
+			if( hasFilm ){
+				float cosH;
+				const float k = ggx::evalCosNoF( woL, toLocal( wi ), ax, ay, cosH );
+				return k > 0.0f ? film.R( cosH ) * k : f3( 0 );
+			}
+			return ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
+		}
 		default:{
 			float c = dot( ns, wi );
 			return c > 0.0f ? kd * ( diffuseShare * c * INV_PI ) : f3( 0 );
@@ -331,7 +389,8 @@ struct Bsdf {
 			float3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
 			float3 wiL = wm * ( 2.0f * dot( woL, wm ) ) - woL;
 			if( wiL.z <= 0.0f ) return b;
-			b.weight = ggx::schlick( f0, dot( woL, wm ) ) * ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
+			b.weight = ( hasFilm ? film.R( dot( woL, wm ) ) : ggx::schlick( f0, dot( woL, wm ) ) )
+				* ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
 			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
 			b.pdf = ggx::pdfVNDF( woL, wiL, ax, ay );
 			b.ok = true;

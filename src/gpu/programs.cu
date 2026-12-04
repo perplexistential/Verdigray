@@ -117,6 +117,92 @@ static __forceinline__ __device__ float3 leave( float3 p, float3 gn, float3 w ){
 	return offsetRay( p, dot( gn, w ) >= 0.0f ? gn : -gn );
 }
 
+// a hit's true (geometric) normal gn, shading normal n (hair: the tube's; hairT its
+//  tangent along the strand) and surface (the index of its material)
+static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float3 d, float3& gn, float3& n, float3& hairT ){
+	hairT = f3( 0 );
+	if( h.kind == HIT_CURVE ){
+		// the tube's normal from the centre line at u; x along the strand (hair.cc)
+		const GpuCurveSeg& S = params.curveSegs[h.prim];
+		const float4* P = params.curvePoints + S.first;
+		const float u = h.b1;
+		hairT = hair::bsplineTangent( P[0], P[1], P[2], P[3], u );
+		n = p - hair::bsplineCentre( P[0], P[1], P[2], P[3], u );
+		n = length( n ) > 0.0f ? normalize( n ) : -d;
+		gn = n;
+		return S.surface;
+	}
+	if( h.kind == HIT_TRIANGLE ){
+		const GpuTriangle& T = params.triangles[h.prim];
+		gn = T.n;
+		n = T.n;
+		if( T.smooth ){
+			const float b0 = 1.0f - h.b1 - h.b2;
+			float3 sn = T.n0 * b0 + T.n1 * h.b1 + T.n2 * h.b2;
+			if( length( sn ) > 1e-12f ){
+				sn = normalize( sn );
+				n = dot( sn, T.n ) < 0.0f ? -sn : sn;	// keep the face's side
+			}
+		}
+		return T.surface;
+	}
+	const GpuSphere& S = params.spheres[h.prim];
+	gn = n = normalize( p - S.center );
+	return S.surface;
+}
+
+// surface_t::objectPoint (at t = 0)
+static __forceinline__ __device__ float3 objectPoint( const GpuMaterial& m, float3 p ){
+	return m.objO + m.objX * p.x + m.objY * p.y + m.objZ * p.z;
+}
+// path.cc filmAt: the film at p, light arriving in index n1, over a base n3 + i k3
+static __forceinline__ __device__ thinfilm::Film filmAt( const GpuMaterial& m, float3 p, float n1, float3 n3, float3 k3 ){
+	thinfilm::Film f;
+	f.n1 = n1;  f.nf = m.filmIor;  f.n3 = n3;  f.k3 = k3;
+	f.d = m.filmNoiseAmount > 0.0f
+		? thinfilm::thicknessAt( params.perm, objectPoint( m, p ), m.filmD, m.filmNoiseScale, m.filmNoiseAmount )
+		: m.filmD;
+	return f;
+}
+// path.cc fresnelDielectric( cosI, cosT, eta )
+static __forceinline__ __device__ float fresnelDielectric( float cosI, float cosT, float eta ){
+	const float rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
+	const float rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
+	return 0.5f * ( rs * rs + rp * rp );
+}
+// Scene::shellReflectance: a thin-walled sheet's reflectance at cos theta (it lets 1 - R through)
+static __forceinline__ __device__ float3 shellReflectance( const GpuMaterial& m, float3 p, float cosI ){
+	if( m.film )		// the sheet is the film: air | film | air
+		return filmAt( m, p, 1.0f, f3( 1 ), f3( 0 ) ).R( cosI );
+	// a pane of index n: its two faces, the reflections between them added incoherently
+	const float n = m.refractIndex;
+	const float sin2T = ( 1.0f - cosI * cosI ) / ( n * n );
+	const float r = fresnelDielectric( cosI, sqrtf( fmaxf_( 0.0f, 1.0f - sin2T ) ), 1.0f / n );
+	return f3( 2.0f * r / ( 1.0f + r ) );
+}
+// Scene::shadowThrough: true if light gets from o along d up to tmax. Thin-walled sheets
+//  let it through, tr *= 1 - R at each; with none in the scene, just visible()
+static __forceinline__ __device__ bool shadowThrough( float3 o, float3 d, float tmax, int skip, float3& tr ){
+	if( !params.thinShells )
+		return visible( o, d, tmax, skip );
+	for( int k = 0; k < 32; k++ ){
+		const Hit h = traceClosest( o, d, 0.0f, tmax, skip );
+		if( h.kind == HIT_MISS )
+			return true;
+		const float3 p = o + d * h.t;
+		float3 gn, n, hairT;
+		const GpuMaterial& m = params.materials[hitGeometry( h, p, d, gn, n, hairT )];
+		if( m.kind != MAT_SHEET )
+			return false;
+		tr = mul( tr, f3( 1 ) - shellReflectance( m, p, fabsf( dot( d, n ) ) ) );
+		o = offsetRay( p, dot( gn, d ) >= 0.0f ? gn : -gn );
+		tmax -= h.t;
+		if( tmax <= 0.0f || max3( tr ) <= 0.0f )
+			return max3( tr ) > 0.0f;
+	}
+	return false;		// a pile of sheets: call it dark
+}
+
 struct Aov { float3 albedo, normal; };
 
 // Scene::tracePath, the GPU's part of it (see the top)
@@ -128,15 +214,22 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	float pdfPrev = 0.0f;
 	float3 pPrev = o;
 	int skip = -1;				// hair: the segment the path scatters from (hairSkip)
+	// thin-walled sheets (thin_film.h): the distance crossed since pPrev through
+	//  them, and how many the path has crossed (each took a `depth`)
+	float tShell = 0.0f;
+	int shellHops = 0;
 
 	for( int depth = 0; ; depth++ ){
+		// the depth without the sheets crossed: what the camera sees through a bubble
+		//  is still seen directly
+		const int rdepth = depth - shellHops;
 		const Hit h = traceClosest( o, d, 0.0f, INF, skip );
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
 
 		// a light on the way (invisible to the camera ray itself, as in Whitted)
-		if( depth > 0 ){
+		if( rdepth > 0 ){
 			int hl = -1;
 			float tl = tHit;
 			for( int i = 0; i < params.numLights; i++ ){
@@ -149,67 +242,37 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				float3 Le = Lt.color * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
 				float w = 1.0f;
 				if( !specular ){
-					const int nL = depth == 1 ? Lt.grid * Lt.grid : 1;
-					const float pl = lightPdfToward( Lt, pPrev, d, tl );
+					const int nL = rdepth == 1 ? Lt.grid * Lt.grid : 1;
+					const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
-				addRadiance( L, mul( beta, Le ) * w, depth );
+				addRadiance( L, mul( beta, Le ) * w, rdepth );
 				break;
 			}
 		}
 
 		if( miss ){
-			if( params.env.w > 0 && ( depth > 0 || params.envVisible ) ){
+			if( params.env.w > 0 && ( rdepth > 0 || params.envVisible ) ){
 				const float3 Le = envLe( params.env, d );
 				float w = 1.0f;
 				if( !specular ){
 					const float pe = envPdf( params.env, d );
 					w = pdfPrev / ( pdfPrev + pe );
 				}
-				if( depth == 0 ) aov.albedo = clamp01( Le );
-				addRadiance( L, mul( beta, Le ) * w, depth );
+				if( rdepth == 0 ) aov.albedo = clamp01( Le );
+				addRadiance( L, mul( beta, Le ) * w, rdepth );
 				break;
 			}
 			const float3 bg = toLinear( background( d ) );
-			if( depth == 0 ) aov.albedo = bg;
-			addRadiance( L, mul( beta, bg ), depth );
+			if( rdepth == 0 ) aov.albedo = bg;
+			addRadiance( L, mul( beta, bg ), rdepth );
 			break;
 		}
 
 		// the hit: its point, the true (geometric) normal and the shading normal
 		const float3 p = o + d * h.t;
-		float3 gn, n, hairT = f3( 0 );
-		int surf;
-		if( h.kind == HIT_CURVE ){
-			// the tube's normal from the centre line at u; x along the strand (hair.cc)
-			const GpuCurveSeg& S = params.curveSegs[h.prim];
-			const float4* P = params.curvePoints + S.first;
-			const float u = h.b1;
-			hairT = hair::bsplineTangent( P[0], P[1], P[2], P[3], u );
-			n = p - hair::bsplineCentre( P[0], P[1], P[2], P[3], u );
-			n = length( n ) > 0.0f ? normalize( n ) : -d;
-			gn = n;
-			surf = S.surface;
-		}
-		else if( h.kind == HIT_TRIANGLE ){
-			const GpuTriangle& T = params.triangles[h.prim];
-			gn = T.n;
-			n = T.n;
-			if( T.smooth ){
-				const float b0 = 1.0f - h.b1 - h.b2;
-				float3 sn = T.n0 * b0 + T.n1 * h.b1 + T.n2 * h.b2;
-				if( length( sn ) > 1e-12f ){
-					sn = normalize( sn );
-					n = dot( sn, T.n ) < 0.0f ? -sn : sn;	// keep the face's side
-				}
-			}
-			surf = T.surface;
-		}
-		else{
-			const GpuSphere& S = params.spheres[h.prim];
-			gn = n = normalize( p - S.center );
-			surf = S.surface;
-		}
+		float3 gn, n, hairT;
+		const int surf = hitGeometry( h, p, d, gn, n, hairT );
 		const GpuMaterial& m = params.materials[surf];
 		const float3 wo = -d;
 
@@ -217,32 +280,84 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		if( depth == 0 ){
 			aov.normal = n;
 			// path.cc: the metal's F0 (also under a layered coat); calcPointColor: the flat colour as is
-			aov.albedo = m.kind == MAT_HAIR ? m.hairAlbedo
+			aov.albedo = m.kind == MAT_HAIR ? m.hairAlbedo : m.kind == MAT_SHEET ? f3( 1 )
 				: m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? m.color : toLinear( m.color );
 		}
 
 		// no shading: its colour, and the path ends (path.cc's Whitted branch)
 		if( m.kind == MAT_FLAT ){
-			addRadiance( L, mul( beta, toLinear( clamp01( m.color ) ) ), depth );
+			addRadiance( L, mul( beta, toLinear( clamp01( m.color ) ) ), rdepth );
 			break;
 		}
 
 		// a glowing surface (its front only)
 		if( m.emits && dot( n, wo ) > 0.0f ){
 			float w = 1.0f;
-			if( !specular && depth > 0 && m.emitPdfA > 0.0f ){
+			if( !specular && rdepth > 0 && m.emitPdfA > 0.0f ){
 				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
-				const float pe = m.emitPdfA * tHit * tHit / cosY;
+				const float pe = m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 				w = pdfPrev / ( pdfPrev + pe );
 			}
-			addRadiance( L, mul( beta, m.emission ) * w, depth );
+			addRadiance( L, mul( beta, m.emission ) * w, rdepth );
+		}
+
+		////////// a thin-walled sheet (path.cc's glass branch, `sheet`): its RGB
+		//  reflectance picks reflection (by its mean) or straight through //////////
+		if( m.kind == MAT_SHEET ){
+			if( depth + 1 >= maxVertices ) break;
+			const bool entering = dot( d, n ) < 0.0f;
+			const float3 nn = entering ? n : -n;		// faces the incoming ray
+			const float cosI = fminf_( 1.0f, -dot( d, nn ) );
+			const float3 Fc = shellReflectance( m, p, cosI );
+			const float F = clampf( mean3( Fc ), 0.001f, 0.999f );
+			float u, v, c, c2;
+			ps.sample2D( depth, PSLOT_BSDF, u, v );
+			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+			const bool reflected = c < F;
+			beta = reflected ? mul( beta, Fc ) / F : mul( beta, f3( 1 ) - Fc ) / ( 1.0f - F );
+			if( reflected ){
+				const float3 wi = d + nn * ( 2.0f * cosI );
+				if( length( wi ) <= 1e-10f ) break;
+				specular = true;
+				pdfPrev = 0.0f;
+				pPrev = p;
+				tShell = 0.0f;
+				o = leave( p, gn, wi );
+				d = wi;
+			}
+			else{
+				// straight through: not a vertex for MIS; only the distance and the
+				//  vertex count are noted
+				tShell += tHit;
+				shellHops++;
+				o = leave( p, gn, d );
+			}
+			// Russian roulette after bounce 3
+			if( depth >= 3 ){
+				const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				if( c2 < q ) break;
+				beta = beta / ( 1.0f - q );
+			}
+			if( max3( beta ) <= 0.0f ) break;
+			continue;
 		}
 
 		const bool ngFront = dot( n, wo ) >= 0.0f;
 		const float3 ns = ngFront ? n : -n;
+		// thin film (thin_film.h): over the bare metal, or the layers' top interface
+		thinfilm::Film film;
+		const bool hasFilm = m.film && ( m.kind == MAT_METAL || m.kind == MAT_LAYERED );
+		if( hasFilm ){
+			float3 n3 = f3( 1.5f ), k3 = f3( 0 );		// the clearcoat's index
+			if( !( m.kind == MAT_LAYERED && m.coat > 0.0f ) ){
+				if( m.metal ) thinfilm::metalIndex( toLinear( m.f0 ), n3, k3 );
+				else n3 = f3( m.ior );					// the plastic
+			}
+			film = filmAt( m, p, 1.0f, n3, k3 );
+		}
 		Bsdf bs;
 		if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
-		else                     bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo );
+		else                     bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo, hasFilm ? &film : nullptr );
 
 		////////// direct light //////////
 		float3 direct = f3( 0 );
@@ -264,18 +379,20 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
-				if( !visible( leave( p, gn, wi ), wi, INF, skip ) ) continue;
-				direct += mul( f, C ) * PI + C * hl;
+				float3 tr = f3( 1 );		// through thin-walled sheets
+				if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr ) ) continue;
+				const float3 Ct = mul( C, tr );
+				direct += mul( f, Ct ) * PI + Ct * hl;
 				continue;
 			}
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
-			const int nL = depth == 0 ? Lt.grid * Lt.grid : 1;
+			const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
 			if( !lightEmitsToward( Lt, p ) ) continue;
 			const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
 			float3 sum = f3( 0 );
 			for( int k = 0; k < nL; k++ ){
 				float u, v;
-				if( depth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
+				if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
 				else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
 				float3 wi = lightPointAt( Lt, p, u, v ) - p;
 				const float dist = length( wi );
@@ -286,9 +403,10 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
-				if( !visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip ) ) continue;
+				float3 tr = f3( 1 );
+				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
-				sum += mul( f, Le ) * ( w / pl ) + C * hl;
+				sum += mul( mul( f, Le ) * ( w / pl ) + C * hl, tr );
 			}
 			direct += sum / (float)nL;
 		}
@@ -306,11 +424,12 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				wi = wi / dist;
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
 				const float3 f = bs.evalF( wi );
+				float3 tr = f3( 1 );
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
-						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip ) ){
+						&& shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( f, E ) * ( w / pe );
+					direct += mul( mul( f, E ) * ( w / pe ), tr );
 				}
 			}
 		}
@@ -323,13 +442,14 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			if( pe > 0.0f ){
 				const float3 f = bs.evalF( wi );
 				const float hl = bs.highlight( wi );
-				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF, skip ) ){
+				float3 tr = f3( 1 );
+				if( sum3( f ) + hl > 0.0f && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) );
+					direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr );
 				}
 			}
 		}
-		addRadiance( L, mul( beta, direct ), depth );
+		addRadiance( L, mul( beta, direct ), rdepth );
 
 		////////// the bounce //////////
 		if( bounces >= maxBounces || depth + 1 >= maxVertices )
@@ -345,6 +465,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		if( b.countsBounce ) bounces++;
 		if( max3( beta ) <= 0.0f ) break;
 		pPrev = p;
+		tShell = 0.0f;
 		o = leave( p, gn, b.wi );
 		d = b.wi;
 		// Russian roulette after bounce 3
