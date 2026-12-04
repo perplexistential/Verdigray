@@ -17,6 +17,7 @@
 #include "microfacet.h"
 #include "principled.h"
 #include "hair_bsdf.h"
+#include "thin_film.h"
 #include "procedural_texture.h"
 #include "spectrum.h"
 #include "image_texture.h"
@@ -123,6 +124,11 @@ class material{
 		// hair fibre BSDF for path mode (begin_hair turns it on; hair_bsdf.h)
 		bool isHair( void ){ return hair.on; }
 		hair_params* getHair( void ){ return &hair; }
+
+		// thin-film iridescence and thin-walled glass for path mode (thin_film.h)
+		bool hasThinFilm( void ){ return film.on; }
+		bool isThinWalled( void ){ return film.thinWalled && bIsDielectric; }
+		thin_film_params* getThinFilm( void ){ return &film; }
 	
 	private:
 		// the color vector
@@ -159,6 +165,7 @@ class material{
 		metal_params metal;
 		layer_params layers;
 		hair_params hair;
+		thin_film_params film;
 		procedural_texture procTex;
 		gmVector3 emission;		// `emission R G B` (0 = none)
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none

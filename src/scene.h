@@ -290,6 +290,11 @@ class Scene{
 				gmVector3& y, gmVector3& ny, double& pdfA );
 		double emitterPdfArea( surface_t* s );
 		std::vector<Emitter> emitters;
+		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
+		//  through them, dimmed by 1 - R (shadowThrough); none: plain occluded()
+		bool   thinShells = false;
+		gmVector3 shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time );
+		bool   shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr );
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)
 		double               emitterPower = 0.0;
 		// fog (path.cc): on, and the box it fills
