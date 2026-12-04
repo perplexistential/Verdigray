@@ -21,6 +21,11 @@
 //     taper 0.7                 # box: the plume is narrower at the bottom by this
 //                               #   fraction (steam spreading as it rises; default 0)
 //     emission 2 .8 .2          # glow per unit of extinction (fire; default none)
+//     noise_stretch 1 0.3 1     # per-axis scale of the noise's domain (y < 1 draws it
+//                               #   out vertically: flame tongues; default 1 1 1)
+//     taper_top 0.6             # box: narrower at the top by this fraction (a flame
+//                               #   coming to a point; default 0)
+//     flame_sheet 0.5 0.05 0.04 # level width interior: flames as thin sheets (below)
 //     temperature 1900 500      # fire: kelvin at the bottom and at the top (below)
 //     temperature_noise 0.35    # how far the noise pushes the flames up and down
 //     light_proxy               # a light at the fire's core lights the scene for it
@@ -45,6 +50,16 @@
 // estimator of Novak et al.'s 2018 STAR). pbrt-v4's VolPathIntegrator instead
 // adds beta sigma_a Le / sigma_maj at every tentative collision (pbrt-v4 chapter
 // 14), lower in variance; ours costs nothing extra and needs no sigma_a.
+//
+// Flame sheets (`flame_sheet T W I`, needs density_noise): a flame's light comes
+// from its thin reaction zone, which folds and twists like ribbons, not from a
+// filled cloud. The gas is kept only near the level set n = T of the noise,
+//   sigma_t = density x min(1, gate x (exp(-((n - T) / W)^2) + I))
+// with I a faint interior. gate = the envelope (edges, height_falloff) torn by a
+// second noise m at half the frequency: smoothstep over 0.25 of
+// e + 0.8 (2m - 1) - density_threshold, so separate licks break off where e is
+// small. For the temperature, m takes n's place (n is about T on every sheet).
+// With noise_stretch y < 1 and an offset falling in y the ribbons rise.
 //
 // Lighting the scene: path-traced bounces find the fire on their own, but a small
 // bright fire is found rarely, so surfaces near it are noisy. `light_proxy` is the
@@ -95,6 +110,9 @@ struct Volume {
 	double    turbulence = 0.0;
 	double    threshold = 0.0;
 	gmVector3 offset;
+	gmVector3 stretch = gmVector3( 1, 1, 1 );	// per-axis scale of the noise's domain
+	double    taperTop = 0.0;
+	double    sheetT = 0.5, sheetW = 0.0, sheetFill = 0.0;	// flame_sheet (W 0 = off)
 	double    edge = 0.25;
 	double    heightFalloff = 0.0;
 	double    taper = 0.0;
