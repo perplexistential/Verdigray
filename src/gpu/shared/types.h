@@ -13,6 +13,7 @@
 #define MRT_GPU_TYPES_H
 
 #include "hd.h"
+#include "groupc_types.h"	// feature group C: spectra and media
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -257,6 +258,10 @@ struct LaunchParams {
 	GpuPhotonMap      caustics;		// n == 0: none
 	// photon launches (__raygen__photons; photon.h)
 	GpuPhotonEmit     emit;
+
+	// group C (groupc_types.h): spectral paths, the fog and volumes
+	GpuSpectral       spectral;		// on == 0: an RGB scene
+	GpuMedia          media;		// on == 0: none
 };
 
 } // namespace mrt
