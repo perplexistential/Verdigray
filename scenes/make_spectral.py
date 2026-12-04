@@ -207,7 +207,9 @@ def water():
 def didymium(lamp):
     b = light("0 7 5", "7 5", "0 -.8 -.6", lamp, .9, 25)
     b += floor(-1, mat(".9 .9 .9")) + wall(-4, mat(".45 .45 .47"))
-    b += block((0, -.05, 0), (1.3, .95, .75), 30, GLASS % ("1.55", "didymium 3"), "a thick block of didymium glass (absorption didymium 3), turned 30 degrees")
+    # 1 mm above the floor: a base on the floor's plane is z-fighting, which Embree and
+    # OptiX decide differently (the CPU and --gpu then disagree at the block's foot)
+    b += block((0, -.049, 0), (1.3, .95, .75), 30, GLASS % ("1.55", "didymium 3"), "a thick block of didymium glass (absorption didymium 3), turned 30 degrees, 1 mm above the floor")
     head = ("scenes/spectral_didy_%s.ray: row 4, didymium glass. A thick glass block (refract_index 1.55, absorption didymium 3) on white under one %s\n"
             "lamp, a large soft light. Didymium absorbs a narrow yellow band: lavender in daylight, pinker under tungsten, nearly black under sodium." % (lamp, lamp))
     write("spectral_didy_" + lamp, head, b, "0 1.4 8.5", "0 .2 0", focal=1.5, bounces=8, n=N_GLASS)
