@@ -36,6 +36,7 @@ void view_t::read( istream& ins )
 
 	// thin lens off unless the view block asks for it
 	aperture = 0; focus_distance = 0; aperture_blades = 0; aperture_rotation = 0;
+	lens = LensSettings();
 
     // Loop and read until we reach the end of the view construct
     while( !ins.eof() && !seen_end_tag ) 
@@ -59,6 +60,17 @@ void view_t::read( istream& ins )
 	else if( cmd == "focus_distance" )    { ins >> focus_distance; }
 	else if( cmd == "aperture_blades" )   { ins >> aperture_blades; }
 	else if( cmd == "aperture_rotation" ) { ins >> aperture_rotation; }
+	else if( cmd == "bokeh_cat_eye" )        { ins >> lens.catEye; }
+	else if( cmd == "lens_distortion" )      { ins >> lens.distortion; }
+	else if( cmd == "chromatic_aberration" ) { ins >> lens.chromatic; }
+	else if( cmd == "vignette" )             { ins >> lens.vignette; }
+	else if( cmd == "natural_vignette" )     { ins >> lens.naturalVignette; }
+	else if( cmd == "film_grain" ) {
+		ins >> lens.grain;
+		// the size is optional: only a number on the same line
+		while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
+		if( isdigit( ins.peek() ) || ins.peek() == '.' ) ins >> lens.grainSize;
+	}
 	recoverBadNumber( ins, "begin_view", cmd );
     }
     
@@ -70,6 +82,12 @@ void view_t::read( istream& ins )
 
     if( aperture > 0 && focus_distance <= 0 )
 	cerr << "Warning: aperture needs a positive focus_distance; rendering a pinhole." << endl, aperture = 0;
+
+    lens.catEye = std::min( std::max( lens.catEye, 0.0 ), 1.0 );
+    lens.chromatic = std::min( std::max( lens.chromatic, -0.1 ), 0.1 );
+    lens.vignette = std::min( std::max( lens.vignette, 0.0 ), 1.0 );
+    lens.naturalVignette = std::min( std::max( lens.naturalVignette, 0.0 ), 1.0 );
+    lens.grain = std::max( lens.grain, 0.0 );
 
     // Calculate the private parameters that depend on what was read in above
     viewport_v = viewport_u / aspect_ratio;
