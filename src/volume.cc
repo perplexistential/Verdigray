@@ -9,6 +9,7 @@
 #include "volume.h"
 #include "procedural_texture.h"
 #include "input_line.h"
+#include "spectrum.h"
 
 using std::cerr;
 using std::endl;
@@ -50,7 +51,14 @@ bool Volume::read( std::istream& ins ){
 		else if( cmd == "emission" ){
 			ins >> emission;
 			emits = emission[0] > 0.0 || emission[1] > 0.0 || emission[2] > 0.0;
+			haveEmission = true;
 		}
+		else if( cmd == "temperature" ){
+			ins >> tBase >> tTop;
+			tBase = std::max( 0.0, tBase );  tTop = std::max( 0.0, tTop );
+		}
+		else if( cmd == "temperature_noise" ){ ins >> tNoise;  tNoise = std::max( 0.0, tNoise ); }
+		else if( cmd == "light_proxy" )		lightProxy = true;
 		else if( cmd == "density_noise" ){
 			ins >> noiseScale >> octaves >> turbulence;
 			noiseScale = std::max( 1e-6, noiseScale );
@@ -78,6 +86,13 @@ bool Volume::read( std::istream& ins ){
 	for( int k = 0; k < 3; k++ )
 		if( !( hi[k] > lo[k] ) ){ warnVolume( "empty bounds; ignored" );  return false; }
 	if( density <= 0.0 ){ warnVolume( "density 0; ignored" );  return false; }
+	if( tBase > 0.0 ){
+		// fire: `emission` scales the blackbody glow, 1 1 1 unless given
+		if( !haveEmission ){ emission = gmVector3( 1, 1, 1 );  emits = true; }
+		if( tBase < 1000.0 ) warnVolume( "temperature: a base under 1000 K hardly glows" );
+	}
+	else if( lightProxy )
+		warnVolume( "light_proxy without temperature or emission does nothing" );
 	if( density * ( hi - lo ).length() > 1e5 )
 		warnVolume( "density x size over 1e5: tracking takes that many steps per ray (slow)" );
 	return true;
@@ -116,8 +131,14 @@ static inline double smooth01( double x ){
 }
 
 double Volume::sigmaT( const gmVector3& p ) const {
+	double h, n, e;
+	return field( p, h, n, e );
+}
+
+double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeOut ) const {
+	nRaw = 0.5;  edgeOut = 0.0;
 	// height in the bounds, 0 at the bottom, 1 at the top
-	const double h = std::max( 0.0, std::min( 1.0, ( p[1] - lo[1] ) / ( hi[1] - lo[1] ) ) );
+	h = std::max( 0.0, std::min( 1.0, ( p[1] - lo[1] ) / ( hi[1] - lo[1] ) ) );
 	// edge: fades to 0 at the bounds over `edge` of the radius / half-size
 	double e = 1.0;
 	if( shape == SPHERE ){
@@ -140,6 +161,7 @@ double Volume::sigmaT( const gmVector3& p ) const {
 		}
 	}
 	if( e <= 0.0 ) return 0.0;
+	edgeOut = e;
 	if( heightFalloff > 0.0 ) e *= exp( -heightFalloff * h );
 	if( !noise )
 		return density * e;
@@ -152,9 +174,29 @@ double Volume::sigmaT( const gmVector3& p ) const {
 		q += w * turbulence;
 	}
 	double n = 0.5 + 0.75 * perlinFbm( q, octaves );		// mostly 0..1
-	n = std::max( 0.0, std::min( 1.0, n ) ) * e;
+	nRaw = n = std::max( 0.0, std::min( 1.0, n ) );
+	n *= e;
 	// the threshold eats the thin parts first: the edges break up into wisps
 	if( threshold > 0.0 )
 		n = std::max( 0.0, n - threshold ) / ( 1.0 - threshold );
 	return density * n;
+}
+
+double Volume::temperature( const gmVector3& p ) const {
+	double h, n, e;
+	field( p, h, n, e );
+	const double heat = std::max( 0.0, std::min( 1.0, e * ( 1.0 - h ) + tNoise * ( 2.0 * n - 1.0 ) ) );
+	return tTop + ( tBase - tTop ) * heat;
+}
+
+gmVector3 Volume::emissionAt( const gmVector3& p ) const {
+	if( tBase <= 0.0 )
+		return emission;
+	const double T = temperature( p );
+	const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
+	if( glow <= 0.0 )
+		return gmVector3();
+	const double r = T / tBase;
+	const gmVector3 c = spectrum::blackbodyRGB( T ) * ( r * r * r * r * glow );
+	return gmVector3( emission[0] * c[0], emission[1] * c[1], emission[2] * c[2] );
 }

@@ -1,0 +1,120 @@
+# scenes/fire_candle.ray: a candle flame on a dark table, lighting the wax and the table (begin_volume temperature)
+# Written by scenes/make_fire.py (edit that, not this).
+# Render (from the repo):  ./render.sh scenes/fire_candle.ray out.png
+begin_frame
+
+  integrator path
+  tonemap agx
+  denoise on
+
+  max_bounces 6
+  clamp_indirect 10
+  exposure 0.4
+
+  begin_scene
+
+    background .004 .004 .006
+    background2 .002 .002 .003
+
+    # the flame's light: a small ball in its hot core, blackbody 1850 K, falling off as 1 / d^2
+    #  (`color` S at 10 cm)
+    begin_light
+      position 0 7.5 0
+      radius 0.25
+      blackbody 2000 1.2
+      falloff 10
+      shadow_samples 2
+    end_light
+
+    # the table: oiled wood
+    begin_poly
+      vertex -200 0 -200
+      vertex  200 0 -200
+      vertex  200 0  200
+      vertex -200 0  200
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .36 .21 .11
+        ambient .1 .1 .1
+        phong 40
+        specular .12
+        begin_texture wood
+          axis x
+          rings 3
+          turbulence 0.7
+          octaves 4
+          scale 0.08
+          color_a .46 .32 .20
+          color_b .26 .17 .10
+        end_texture
+      end_material
+    end_poly
+
+    # the candle: wax that light gets into (subsurface), with a black wick
+    begin_mesh
+      file "../models/fire/candle.obj"
+      begin_material
+        color .93 .87 .74
+        ambient .1 .1 .1
+        phong 30
+        specular .15
+        subsurface 1 .75 .5  0.6  0.8
+      end_material
+    end_mesh
+    begin_mesh
+      file "../models/fire/wick.obj"
+      begin_material
+        color .03 .03 .03
+        ambient .1 .1 .1
+        phong 5
+        specular 0
+      end_material
+    end_mesh
+
+    # a cup beside it (make_volumes.py's, 1 = 10 cm: x 7 here)
+    begin_mesh
+      file "../models/volumes/cup.obj"
+      scale 7
+      translate -6.5 0 -3
+      begin_material
+        color .90 .89 .86
+        ambient .1 .1 .1
+        phong 60
+        specular .35
+      end_material
+    end_mesh
+
+    # the flame: a still, laminar flame (little noise, no turbulence), narrow at the wick,
+    #  hottest low in the middle, coming to a point where the heat runs out
+    begin_volume
+      box -0.45 6.2 -0.45  0.45 9.6 0.45
+      density 12
+      albedo .2 .2 .2
+      density_noise 1.6 2 0
+      offset 0 0 0
+      edge_falloff 1
+      taper 0.55
+      temperature 1950 700
+      temperature_noise 0.08
+      emission 80 80 80
+      light_proxy
+    end_volume
+
+  end_scene
+
+  begin_view
+    coi -1.5 4.0 0
+    eye 1 10 19
+    focal 1.0
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame
