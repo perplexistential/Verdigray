@@ -99,6 +99,9 @@ begin_frame
       file "../models/dispersion/prism.obj"
       smooth 0
       rotate 0 33 0
+      # 1 mm above the table: a base on the table's plane is z-fighting (which of the
+      #  two a ray finds is up to the BVH: Embree and OptiX choose differently)
+      translate 0 0.001 0
       begin_material
         color .01 .01 .01
         ambient 0 0 0
