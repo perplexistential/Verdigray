@@ -22,6 +22,9 @@
 #include "shared/types.h"
 #include "shared/bsdf.h"
 #include "shared/lights.h"
+#include "shared/glass.h"
+#include "shared/texture.h"
+#include "shared/photon.h"
 
 using namespace mrt;
 
@@ -96,6 +99,46 @@ static __forceinline__ __device__ float3 leave( float3 p, float3 gn, float3 w ){
 
 struct Aov { float3 albedo, normal; };
 
+// a hit, decoded: its point, the true (geometric) normal gn, the hit's normal n
+//  (smooth on a smooth mesh, on the face's side) and its surface
+struct Shade {
+	float3 p, gn, n;
+	int surf;
+	TexHit th;
+};
+static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float3 d ){
+	Shade s;
+	s.p = o + d * h.t;
+	s.th.sphere = false;  s.th.tri = nullptr;  s.th.b1 = h.b1;  s.th.b2 = h.b2;
+	if( h.kind == HIT_TRIANGLE ){
+		const GpuTriangle& T = params.triangles[h.prim];
+		s.gn = T.n;
+		s.n = T.n;
+		if( T.smooth ){
+			const float b0 = 1.0f - h.b1 - h.b2;
+			float3 sn = T.n0 * b0 + T.n1 * h.b1 + T.n2 * h.b2;
+			if( length( sn ) > 1e-12f ){
+				sn = normalize( sn );
+				s.n = dot( sn, T.n ) < 0.0f ? -sn : sn;	// keep the face's side
+			}
+		}
+		s.surf = T.surface;
+		if( params.triTex ) s.th.tri = &params.triTex[h.prim];
+	}
+	else{
+		const GpuSphere& S = params.spheres[h.prim];
+		s.gn = s.n = normalize( s.p - S.center );
+		s.surf = S.surface;
+		s.th.sphere = true;  s.th.center = S.center;  s.th.radius = S.radius;
+	}
+	s.th.p = s.p;
+	s.th.n = s.n;
+	return s;
+}
+static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
+	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0;
+}
+
 // Scene::tracePath, the GPU's part of it (see the top)
 static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& aov ){
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
@@ -104,6 +147,11 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	bool specular = true;		// the last bounce was a mirror (the camera counts)
 	float pdfPrev = 0.0f;
 	float3 pPrev = o;
+	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
+	//  bounce there, light reached through glass or a mirror is the map's
+	bool causticLooked = false, causticCovered = false;
+	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB
+	float lambda = 0.0f;
 
 	for( int depth = 0; ; depth++ ){
 		const Hit h = traceClosest( o, d, 0.0f, INF );
@@ -120,6 +168,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				if( lightHitBy( Lt, pPrev, d, t ) && t < tl && lightEmitsToward( Lt, pPrev ) ){ tl = t;  hl = i; }
 			}
 			if( hl >= 0 ){
+				if( causticCovered && specular )
+					break;		// in the caustic map already
 				const GpuLight& Lt = params.lights[hl];
 				float3 Le = Lt.color * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
 				float w = 1.0f;
@@ -152,46 +202,33 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		}
 
 		// the hit: its point, the true (geometric) normal and the shading normal
-		const float3 p = o + d * h.t;
-		float3 gn, n;
-		int surf;
-		if( h.kind == HIT_TRIANGLE ){
-			const GpuTriangle& T = params.triangles[h.prim];
-			gn = T.n;
-			n = T.n;
-			if( T.smooth ){
-				const float b0 = 1.0f - h.b1 - h.b2;
-				float3 sn = T.n0 * b0 + T.n1 * h.b1 + T.n2 * h.b2;
-				if( length( sn ) > 1e-12f ){
-					sn = normalize( sn );
-					n = dot( sn, T.n ) < 0.0f ? -sn : sn;	// keep the face's side
-				}
-			}
-			surf = T.surface;
-		}
-		else{
-			const GpuSphere& S = params.spheres[h.prim];
-			gn = n = normalize( p - S.center );
-			surf = S.surface;
-		}
+		const Shade sh = decodeHit( h, o, d );
+		const float3 p = sh.p, gn = sh.gn;
+		const int surf = sh.surf;
 		const GpuMaterial& m = params.materials[surf];
 		const float3 wo = -d;
+		// the colour and the normal, with textures and relief (Scene::surfaceAlbedo);
+		//  ng: path.cc's normal before any bump or normal map
+		const float3 ng = sh.n;
+		float3 n = sh.n;
+		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, n ) : m.color;
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 ){
 			aov.normal = n;
-			// path.cc: the metal's F0 (also under a layered coat); calcPointColor: the flat colour as is
-			aov.albedo = m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? m.color : toLinear( m.color );
+			// path.cc: the metal's F0 (also under a layered coat); glass 1; calcPointColor: the flat colour as is
+			aov.albedo = m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? color
+				: m.glass.on ? f3( 1 ) : toLinear( color );
 		}
 
 		// no shading: its colour, and the path ends (path.cc's Whitted branch)
 		if( m.kind == MAT_FLAT ){
-			addRadiance( L, mul( beta, toLinear( clamp01( m.color ) ) ), depth );
+			addRadiance( L, mul( beta, toLinear( clamp01( color ) ) ), depth );
 			break;
 		}
 
 		// a glowing surface (its front only)
-		if( m.emits && dot( n, wo ) > 0.0f ){
+		if( m.emits && dot( n, wo ) > 0.0f && !( causticCovered && specular && m.emitPdfA > 0.0f ) ){
 			float w = 1.0f;
 			if( !specular && depth > 0 && m.emitPdfA > 0.0f ){
 				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
@@ -201,10 +238,67 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			addRadiance( L, mul( beta, m.emission ) * w, depth );
 		}
 
-		const bool ngFront = dot( n, wo ) >= 0.0f;
+		////////// glass: Fresnel picks reflection or refraction (path.cc) //////////
+		if( m.glass.on ){
+			const bool entering = dot( d, n ) < 0.0f;
+			if( !entering )		// Beer: the ray crossed the inside
+				beta = mul( beta, beer( m.glass.ext, tHit ) );
+			if( depth + 1 >= maxVertices )
+				break;
+			float ior = m.glass.ior;
+			if( m.glass.abbe > 0.0f ){
+				// the first dispersive surface picks the path's wavelength (stratified over
+				//  the pixel's samples); its RGB weight / pdf goes into the throughput
+				if( lambda <= 0.0f ){
+					float ul, unused;
+					ps.sample2D( depth, PSLOT_LAMBDA, ul, unused );
+					float3 fac;
+					lambda = sampleWavelength( params.lambdaW, params.lambdaCdf, ul, fac );
+					beta = mul( beta, fac );
+				}
+				ior = cauchyIOR( m.glass.ior, m.glass.abbe, lambda );
+			}
+			float u, v, c, c2;
+			ps.sample2D( depth, PSLOT_BSDF, u, v );
+			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+			float3 wi;
+			bool reflected;
+			if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
+				break;
+			if( causticCovered && !m.causticCaster )
+				causticCovered = false;		// photons don't come this way
+			specular = true;
+			pdfPrev = 0.0f;
+			pPrev = p;
+			d = normalize( wi );
+			o = leave( p, gn, d );
+			// Russian roulette after bounce 3
+			if( depth >= 3 ){
+				const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				if( c2 < q ) break;
+				beta = beta / ( 1.0f - q );
+			}
+			continue;
+		}
+
+		// the side the ray arrived on, read from the surface, not the relief's normal
+		const bool ngFront = dot( ng, wo ) >= 0.0f;
 		const float3 ns = ngFront ? n : -n;
+		const float3 ngs = ngFront ? ng : -ng;
+		// relief (bump, normal map): light from below the true surface is dropped and the
+		//  shadow terminator softened (path.cc); no relief: 1
+		const bool relief = n.x != ng.x || n.y != ng.y || n.z != ng.z;
+		const float cosNgNs = fmaxf_( 1e-6f, dot( ngs, ns ) );
 		Bsdf bs;
-		bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo );
+		bs.init( m, toLinear( color ), toLinear( m.f0 ), p, ns, wo );
+		auto evalF = [&]( float3 wi ) -> float3 {
+			const float3 f = bs.evalF( wi );
+			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+		};
+		auto highlight = [&]( float3 wi ) -> float {
+			if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
+			return bs.highlight( wi );
+		};
 
 		////////// direct light //////////
 		float3 direct = f3( 0 );
@@ -221,8 +315,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				const float len = length( wi );
 				if( len <= 1e-10f ) continue;
 				wi = wi / len;
-				const float3 f = bs.evalF( wi );
-				const float hl = bs.highlight( wi );
+				const float3 f = evalF( wi );
+				const float hl = highlight( wi );
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
@@ -243,8 +337,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				const float dist = length( wi );
 				if( dist <= 1e-10f ) continue;
 				wi = wi / dist;
-				const float3 f = bs.evalF( wi );
-				const float hl = bs.highlight( wi );
+				const float3 f = evalF( wi );
+				const float hl = highlight( wi );
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
@@ -267,7 +361,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			if( dist > 1e-10f ){
 				wi = wi / dist;
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
-				const float3 f = bs.evalF( wi );
+				const float3 f = evalF( wi );
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
 						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ){
 					const float pe = pA * dist * dist / cosY;
@@ -283,8 +377,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			float3 wi;
 			const float3 Le = envSample( params.env, u, v, wi, pe );
 			if( pe > 0.0f ){
-				const float3 f = bs.evalF( wi );
-				const float hl = bs.highlight( wi );
+				const float3 f = evalF( wi );
+				const float hl = highlight( wi );
 				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) );
@@ -292,6 +386,15 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			}
 		}
 		addRadiance( L, mul( beta, direct ), depth );
+
+		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
+		bool causticHere = false;
+		if( params.caustics.n > 0 && !causticLooked && m.kind == MAT_PHONG && bs.aD > 0.0f ){
+			causticLooked = causticHere = true;
+			const float3 E = causticIrradiance( params.caustics, p, ns );
+			if( sum3( E ) > 0.0f )
+				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * INV_PI, 0 );
+		}
 
 		////////// the bounce //////////
 		if( bounces >= maxBounces || depth + 1 >= maxVertices )
@@ -305,6 +408,18 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
+		if( m.kind != MAT_PHONG )
+			causticCovered = false;
+		else if( b.specular ){
+			if( causticCovered && !m.causticCaster ) causticCovered = false;	// photons don't come this way
+		}
+		else
+			causticCovered = causticHere;
+		if( relief ){
+			const float g = reliefTerminator( ngs, ns, cosNgNs, b.wi );
+			if( g <= 0.0f ) break;		// into the surface: lost
+			beta = beta * g;
+		}
 		if( max3( beta ) <= 0.0f ) break;
 		pPrev = p;
 		o = leave( p, gn, b.wi );
@@ -356,4 +471,156 @@ extern "C" __global__ void __raygen__render(){
 		float4& nn = params.aovNormal[pixel];
 		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
 	}
+}
+
+//////////// caustic photons (photon.cc, on the GPU) ////////////
+
+// a direction uniform in the cone of half-angle acos(cosMax) around axis
+static __forceinline__ __device__ float3 sampleCone( float3 axis, float cosMax, float u, float v ){
+	const float c = 1.0f - u * ( 1.0f - cosMax ), s = sqrtf( fmaxf_( 0.0f, 1.0f - c * c ) ), phi = 2.0f * PI * v;
+	float3 a, b;
+	frameAround( axis, a, b );
+	return a * ( s * cosf( phi ) ) + b * ( s * sinf( phi ) ) + axis * c;
+}
+
+// Scene::tracePhoton: one photon from o along d with flux phi; unfold: times the squared
+//  path length when stored (lights without falloff). Stored at the first diffuse surface
+//  after a specular one; on along that surface's mirror lobe if it is a caustic mirror
+static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold, Rng& rng ){
+	int specularCount = 0;
+	float pathLen = 0.0f, lambda = 0.0f;
+	d = normalize( d );
+	for( int depth = 0; depth < 24; depth++ ){
+		const Hit h = traceClosest( o, d, 0.0f, INF );
+		if( h.kind == HIT_MISS ) return;
+		pathLen += h.t;
+		const Shade sh = decodeHit( h, o, d );
+		const float3 p = sh.p, n = sh.n;
+		const GpuMaterial& m = params.materials[sh.surf];
+		// as tracePath: Whitted-shaded (NPR, unshaded) surfaces end the path
+		if( m.photonStops ) return;
+		if( m.glass.on ){
+			const bool entering = dot( d, n ) < 0.0f;
+			if( !entering ) phi = mul( phi, beer( m.glass.ext, h.t ) );
+			float ior = m.glass.ior;
+			if( m.glass.abbe > 0.0f ){		// one wavelength from here on
+				if( lambda <= 0.0f ){
+					float3 fac;
+					lambda = sampleWavelength( params.lambdaW, params.lambdaCdf, rng.uniform(), fac );
+					phi = mul( phi, fac );
+				}
+				ior = cauchyIOR( m.glass.ior, m.glass.abbe, lambda );
+			}
+			const float c = rng.uniform(), u = rng.uniform(), v = rng.uniform();
+			float3 wi;
+			bool reflected;
+			if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
+			specularCount++;
+			d = normalize( wi );
+			o = leave( p, sh.gn, d );
+			continue;
+		}
+		if( m.metal ) return;		// not a Lambertian surface: ends unstored
+		// a diffuse surface: store, if light got here through glass or a mirror
+		if( specularCount > 0 ){
+			const unsigned slot = atomicAdd( params.emit.count, 1u );
+			if( slot < params.emit.capacity ){
+				const float3 P = unfold ? phi * ( pathLen * pathLen ) : phi;
+				GpuPhoton& ph = params.emit.out[slot];
+				ph.pos[0] = p.x;  ph.pos[1] = p.y;  ph.pos[2] = p.z;
+				ph.power[0] = P.x;  ph.power[1] = P.y;  ph.power[2] = P.z;
+				ph.dir[0] = d.x;  ph.dir[1] = d.y;  ph.dir[2] = d.z;
+				ph.axis = 0;
+			}
+		}
+		if( !m.causticCaster ) return;
+		// on along the mirror lobe, as path.cc picks it
+		const float3 R = clamp01( m.reflect );
+		float3 nUnused = n;
+		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, nUnused ) : m.color;
+		const float3 kd = mul( toLinear( color ), f3( 1.0f - R.x, 1.0f - R.y, 1.0f - R.z ) );
+		const float aR = mean3( R ), aD = mean3( kd );
+		const float pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
+		if( rng.uniform() >= pMirror ) return;
+		const float3 ns = dot( n, d ) < 0.0f ? n : -n;
+		float3 wi = d - ns * ( 2.0f * dot( d, ns ) );
+		if( m.gloss > 0.0f ){
+			float3 a, b;
+			frameAround( wi, a, b );
+			const float u = rng.uniform(), v = rng.uniform();
+			wi = normalize( wi + a * ( m.gloss * ( u - 0.5f ) ) + b * ( m.gloss * ( v - 0.5f ) ) );
+		}
+		if( dot( wi, ns ) <= 0.0f ) return;
+		phi = mul( phi, R ) / pMirror;
+		if( max3( phi ) <= 0.0f ) return;
+		specularCount++;
+		d = wi;
+		o = leave( p, sh.gn, d );
+	}
+}
+
+// Scene::buildCausticMap's emit: photon first + x of source params.emit.source, its own
+//  random stream; photons aimed at the casters' bounding sphere (a cone per light)
+extern "C" __global__ void __raygen__photons(){
+	const GpuPhotonEmit& E = params.emit;
+	const unsigned long long i = E.first + optixGetLaunchIndex().x;
+	if( i >= E.perSource ) return;
+	const int src = E.source;
+	Rng rng;
+	rng.seed( params.seed ^ 0xC0571C5ULL, (uint64_t)src + 1, i + 1 );
+	const float u = rng.uniform(), v = rng.uniform();
+	const float perSource = (float)E.perSource;
+	if( src < params.numLights ){
+		const GpuLight& Lt = params.lights[src];
+		const float3 C = Lt.color;
+		if( Lt.directional ){
+			// parallel photons over a disc covering the target, from outside the scene
+			const float3 w = normalize( Lt.direction );
+			float3 a, b;
+			frameAround( w, a, b );
+			const float r = E.tr * sqrtf( u ), ph = 2.0f * PI * v;
+			const float3 o = E.tc + w * ( 2.0f * E.sceneR + E.tr ) + a * ( r * cosf( ph ) ) + b * ( r * sinf( ph ) );
+			tracePhoton( o, -w, C * ( PI * PI * E.tr * E.tr / perSource ), false, rng );
+			return;
+		}
+		// point or area light: a point on it, then a direction in the cone to the target
+		float3 o = Lt.position;
+		if( lightIsArea( Lt ) ){
+			const float a = rng.uniform(), b = rng.uniform();
+			o = lightPointAt( Lt, E.tc, a, b );
+		}
+		float3 axis = E.tc - o;
+		const float dist = length( axis );
+		float cosMax = -1.0f;
+		if( dist > E.tr ){
+			axis = axis / dist;
+			cosMax = sqrtf( fmaxf_( 0.0f, 1.0f - ( E.tr / dist ) * ( E.tr / dist ) ) );
+		}
+		else
+			axis = f3( 0, 1, 0 );
+		const float3 d = sampleCone( axis, cosMax, u, v );
+		if( !lightEmitsToward( Lt, o + d ) ) return;		// a rectangle light's back
+		const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+		tracePhoton( o, d, C * ( PI / ( pdf * perSource ) ), true, rng );
+		return;
+	}
+	// the emissive surfaces: a point by power, then a direction in the cone
+	const float u0 = rng.uniform(), u1 = rng.uniform(), u2 = rng.uniform();
+	float3 y, ny;
+	float pA;
+	const float3 Le = sampleEmitter( params, u0, u1, u2, y, ny, pA );
+	float3 axis = E.tc - y;
+	const float dist = length( axis );
+	float cosMax = -1.0f;
+	if( dist > E.tr ){
+		axis = axis / dist;
+		cosMax = sqrtf( fmaxf_( 0.0f, 1.0f - ( E.tr / dist ) * ( E.tr / dist ) ) );
+	}
+	else
+		axis = ny;
+	const float3 d = sampleCone( axis, cosMax, u, v );
+	const float c = dot( ny, d );
+	if( c <= 0.0f || pA <= 0.0f ) return;		// emitted on the back
+	const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+	tracePhoton( offsetRay( y, ny ), d, Le * ( c / ( pA * pdf * perSource ) ), false, rng );
 }

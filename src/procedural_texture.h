@@ -84,6 +84,7 @@ class procedural_texture{
 		}
 
 	private:
+		friend class GpuSceneBuilder;		// mray --gpu copies the parameters (gpu/gpu_host.cc)
 		struct Stop{ double t; gmVector3 c; };
 
 		Kind _kind = NOISE;

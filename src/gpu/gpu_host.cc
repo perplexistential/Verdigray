@@ -21,6 +21,8 @@
 #include "gpu_render.h"
 #include "shared/types.h"
 #include "shared/hd.h"
+#include "shared/glass.h"
+#include "shared/photon.h"
 
 #include <cuda_runtime.h>
 #include <optix.h>
@@ -32,10 +34,15 @@
 #include "env.h"
 #include "hair.h"
 #include "functions.h"
+#include "photon.h"
+#include "spectrum.h"
+#include "image_texture.h"
+#include "procedural_texture.h"
 #include <array>
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -142,6 +149,16 @@ class GpuSceneBuilder {
 		// the environment's arrays (pointers into them go to the device)
 		GpuEnv                   env{};
 		std::vector<float>       envRgb, envFunc, envCond, envMarg;
+		// group A: images (host copies; gpuRender puts them on the device), solid
+		//  textures, the triangles' texture data, the casters' bounds for photons
+		std::vector<GpuImage>            images;
+		std::vector<std::vector<float>>  imageData;
+		std::vector<GpuProcTex>          procs;
+		std::vector<GpuTriTex>           triTex;		// empty: no triangle needs one
+		bool                             wantTriTex = false;
+		double                           casterLo[3], casterHi[3], sceneLo[3], sceneHi[3];
+		int                              casters = 0;
+		bool                             spectral = false;		// Scene::spectralOn
 
 		void build( Scene& scene );
 
@@ -150,9 +167,52 @@ class GpuSceneBuilder {
 
 	private:
 		std::map<std::string, std::string> missing;
+		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
+		int addImage( const void* key, int w, int h, const float* rgb );
+		int addLegacyImage( ::material* m );
+		int addProc( const procedural_texture& t );
+		void bound( double* lo, double* hi, const float3& a, float r );
 		GpuMaterial exportMaterial( surface_t* s, Scene& scene );
 		void report( void );
 };
+
+int GpuSceneBuilder::addImage( const void* key, int w, int h, const float* rgb ){
+	auto it = imageIndex.find( key );
+	if( it != imageIndex.end() ) return it->second;
+	GpuImage g;
+	g.w = w;  g.h = h;  g.rgb = nullptr;
+	images.push_back( g );
+	imageData.emplace_back( rgb, rgb + (size_t)w * h * 3 );
+	return imageIndex[key] = (int)images.size() - 1;
+}
+int GpuSceneBuilder::addLegacyImage( ::material* m ){
+	const gmVector3* t = m->getTexMap();
+	const int w = m->getTexWidth(), h = m->getTexHeight();
+	if( !t || w <= 0 || h <= 0 ) return -1;
+	auto it = imageIndex.find( t );
+	if( it != imageIndex.end() ) return it->second;
+	std::vector<float> rgb( (size_t)w * h * 3 );
+	for( size_t i = 0; i < (size_t)w * h; i++ )
+		for( int c = 0; c < 3; c++ ) rgb[3 * i + c] = (float)t[i][c];
+	return addImage( t, w, h, rgb.data() );
+}
+int GpuSceneBuilder::addProc( const procedural_texture& t ){
+	GpuProcTex g;
+	memset( &g, 0, sizeof( g ) );
+	g.kind = (int)t._kind;  g.octaves = t._octaves;  g.axis = t._axis;
+	g.scale = (float)t._scale;  g.turbulence = (float)t._turbulence;  g.rings = (float)t._rings;
+	g.bump = (float)t._bump;  g.offset = F3( t._offset );
+	if( t._ramp.size() > PROC_STOPS )
+		note( "begin_texture with more than 16 ramp stops (the rest are dropped)", "A" );
+	g.nStops = (int)std::min( t._ramp.size(), (size_t)PROC_STOPS );
+	for( int i = 0; i < g.nStops; i++ ){ g.stopT[i] = (float)t._ramp[i].t;  g.stopC[i] = F3( t._ramp[i].c ); }
+	procs.push_back( g );
+	return (int)procs.size() - 1;
+}
+void GpuSceneBuilder::bound( double* lo, double* hi, const float3& a, float r ){
+	const double v[3] = { a.x, a.y, a.z };
+	for( int i = 0; i < 3; i++ ){ lo[i] = std::min( lo[i], v[i] - r );  hi[i] = std::max( hi[i], v[i] + r ); }
+}
 
 GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	::material* m = s->getMaterial();
@@ -165,15 +225,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
-	if( m->isDielectric() && m->getRefractIndex() > 0.0 )	note( "glass (refract_index)", "A" );
-	if( m->isDispersive() )									note( "dispersion", "A" );
 	if( m->hasThinFilm() )									note( "thin film / thin-walled sheets", "B" );
 	if( m->isSpectral() )									note( "spectral materials (fluorescence, reflectance, absorption)", "C" );
 	if( m->hasSubsurface() )								note( "subsurface scattering", "D" );
-	if( m->isTextureMapped() || m->hasProcTexture() || m->getColorMap() )
-		note( "textures (texture_map, begin_texture, image maps)", "D" );
-	if( m->getNormalMap() || ( m->hasProcTexture() && m->getProcTexture()->getBump() != 0.0 ) )
-		note( "surface relief (bump, normal maps)", "A" );
 
 	g.color = F3( m->getColor() );
 	if( m->isReflective() ){
@@ -202,15 +256,55 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.sheen = (float)L->sheen;  g.sheenTint = (float)L->sheenTint;  g.sheenAlpha = (float)L->sheenAlpha;
 	for( int i = 0; i < SHEEN_E_N && i < (int)L->sheenE.size(); i++ )
 		g.sheenE[i] = (float)L->sheenE[i];
+
+	// group A: glass and dispersion (path.cc takes the glass branch for shaded materials only)
+	g.glass.on = m->isDielectric() && m->getRefractIndex() > 0.0;
+	g.glass.ior = (float)m->getRefractIndex();
+	g.glass.abbe = m->isDispersive() ? (float)m->getAbbe() : 0.0f;
+	g.glass.blur = (float)m->getBlur();
+	g.glass.ext = F3( m->getRefractExtinction() );
+	g.causticCaster = isCausticCaster( m );
+	g.photonStops = npr || !( m->isMetal() || m->hasShadingOn() );
+	// textures and relief (Scene::surfaceAlbedo)
+	GpuSurfTex& T = g.tex;
+	T.legacy = T.colorMap = T.normalMap = T.proc = -1;
+	if( m->isTextureMapped() ){
+		T.legacy = addLegacyImage( m );
+		if( T.legacy >= 0 && strcmp( s->name(), "sphere" ) ) wantTriTex = true;
+	}
+	if( m->usesUVs() ){
+		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t, t->width(), t->heightPx(), t->data() );
+		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t, t->width(), t->heightPx(), t->data() );
+		T.normalStrength = (float)m->getNormalStrength();
+		T.uScale = (float)m->getUScale();  T.vScale = (float)m->getVScale();
+		wantTriTex = true;
+	}
+	if( m->hasProcTexture() ){
+		T.proc = addProc( *m->getProcTexture() );
+		// surface_t::objectPoint (t = 0) is affine: its rows from four points
+		const gmVector3 o = s->objectPoint( gmVector3( 0, 0, 0 ), 0.0 );
+		for( int c = 0; c < 3; c++ ){
+			gmVector3 e( 0, 0, 0 );
+			e[c] = 1.0;
+			const gmVector3 col = s->objectPoint( e, 0.0 ) - o;
+			for( int r = 0; r < 3; r++ ) T.objFrame[4 * r + c] = (float)col[r];
+		}
+		for( int r = 0; r < 3; r++ ) T.objFrame[4 * r + 3] = (float)o[r];
+	}
 	return g;
 }
 
 void GpuSceneBuilder::build( Scene& scene ){
 	const RenderSettings& rs = scene.settings;
 	if( rs.fogDensity > 0.0 || !scene.volumes.empty() )	note( "fog and volumes", "C" );
-	if( rs.causticPhotons > 0 )							note( "caustic photon map", "D" );
 	if( scene.spectralOn )								note( "spectral lamps and paths", "C" );
+	spectral = scene.spectralOn;
 
+	for( int a = 0; a < 3; a++ ){
+		casterLo[a] = sceneLo[a] = std::numeric_limits<double>::infinity();
+		casterHi[a] = sceneHi[a] = -casterLo[a];
+	}
+	std::vector<GpuTriTex> tt;		// per triangle, kept if any material wants it
 	int index = 0;
 	for( surface_t* s : *scene.getSurfaceList() ){
 		const int surf = index++;
@@ -225,6 +319,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 			g.radius = (float)sp->getRadius();
 			g.surface = surf;
 			spheres.push_back( g );
+			bound( sceneLo, sceneHi, g.center, g.radius );
+			if( materials.back().causticCaster ){ casters++;  bound( casterLo, casterHi, g.center, g.radius ); }
 		}
 		else if( !strcmp( kind, "polygon" ) ){
 			polygon* poly = (polygon*)s;
@@ -236,6 +332,28 @@ void GpuSceneBuilder::build( Scene& scene ){
 				if( nv < 3 ) continue;
 				const gmVector3 n = face->getNormal();
 				const gmVector3* cn = nv == 3 ? face->getCornerNormals() : nullptr;
+				// texture data: UVs and tangents (triangles), a legacy texture's quad
+				GpuTriTex x;
+				memset( &x, 0, sizeof( x ) );
+				if( nv == 3 && face->getCornerUVs() ){
+					const double* uv = face->getCornerUVs();
+					x.hasUV = 1;
+					x.uv0 = make_float2( (float)uv[0], (float)uv[1] );
+					x.uv1 = make_float2( (float)uv[2], (float)uv[3] );
+					x.uv2 = make_float2( (float)uv[4], (float)uv[5] );
+					if( const gmVector3* ct = face->getCornerTangents() ){
+						x.hasTangent = 1;
+						x.t0 = F3( ct[0] );  x.t1 = F3( ct[1] );  x.t2 = F3( ct[2] );
+						x.tSign = (float)face->getTangentSign();
+					}
+				}
+				if( nv == 4 ){
+					gmVector4 p0 = face->getVertex( 0 ), a = face->getVertex( 1 ) - p0, b = face->getVertex( 3 ) - p0;
+					x.quad = 1;
+					x.q0 = F3( FourToThree( &p0 ) );
+					x.qU = F3( FourToThree( &a ) );
+					x.qV = F3( FourToThree( &b ) );
+				}
 				std::vector<gmVector3> vs( nv );
 				for( int k = 0; k < nv; k++ ){ gmVector4 v = face->getVertex( k );  vs[k] = FourToThree( &v ); }
 				for( const std::array<int, 3>& tri : triangulate( vs, n ) ){
@@ -249,6 +367,13 @@ void GpuSceneBuilder::build( Scene& scene ){
 					}
 					t.surface = surf;
 					triangles.push_back( t );
+					tt.push_back( x );
+					const bool caster = materials.back().causticCaster;
+					for( const float3& v : { t.v0, t.v1, t.v2 } ){
+						bound( sceneLo, sceneHi, v, 0.0f );
+						if( caster ) bound( casterLo, casterHi, v, 0.0f );
+					}
+					if( caster ) casters++;
 				}
 			}
 		}
@@ -257,6 +382,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 		else
 			note( std::string( "surface type '" ) + kind + "'", "D" );
 	}
+
+	if( wantTriTex ) triTex.swap( tt );
 
 	for( Light* l : *scene.getLightList() ){
 		GpuLight g;
@@ -335,6 +462,102 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 	}
 	OPTIX_CHECK( optixAccelBuild( ctx, 0, &opt, &in, 1, temp.dptr(), temp.bytes, out.dptr(), out.bytes, &handle, nullptr, 0 ) );
 	CUDA_CHECK( cudaDeviceSynchronize() );
+	return true;
+}
+
+// Scene::buildCausticMap on the GPU: the same sources, photon counts and aiming, each
+//  source's photons in launches short enough for the watchdog; stored photons come back
+//  to the host, CausticMap::build balances them (the CPU's own kd-tree), and they go
+//  back up for the gather (photon.h). P.caustics.n stays 0 if there are none.
+static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams& P, OptixPipeline pipeline,
+		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
+	const RenderSettings& rs = scene.settings;
+	const long N = rs.causticPhotons;
+	if( N <= 0 ) return true;
+	if( B.spectral ){
+		cerr << "caustics: off in a scene with lamp spectra or spectral materials (as on the CPU)" << endl;
+		return true;
+	}
+	if( !B.casters ){
+		cerr << "caustics: no glass, liquid or mirror to aim photons at; off" << endl;
+		return true;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	GpuPhotonEmit& E = P.emit;
+	double tc[3], d2 = 0.0, s2 = 0.0;
+	for( int a = 0; a < 3; a++ ){
+		tc[a] = 0.5 * ( B.casterLo[a] + B.casterHi[a] );
+		d2 += ( B.casterHi[a] - B.casterLo[a] ) * ( B.casterHi[a] - B.casterLo[a] );
+		s2 += ( B.sceneHi[a] - B.sceneLo[a] ) * ( B.sceneHi[a] - B.sceneLo[a] );
+	}
+	const double tr = 0.5 * sqrt( d2 ), sceneR = 0.5 * sqrt( s2 );
+	const double rMax = rs.causticRadius > 0.0 ? rs.causticRadius : 0.05 * tr;
+	const int numLights = (int)B.lights.size();
+	const int numSources = numLights + ( B.emitters.empty() ? 0 : 1 );
+	if( numSources == 0 ){
+		cerr << "caustics: no lights; off" << endl;
+		return true;
+	}
+	const long perSource = std::max( 1L, N / numSources );
+	E.tc = make_float3( (float)tc[0], (float)tc[1], (float)tc[2] );
+	E.tr = (float)tr;  E.sceneR = (float)sceneR;
+	E.perSource = (unsigned long long)perSource;
+	// room for every photon stored once, and half as many again (mirror chains store more)
+	const size_t cap = (size_t)std::min( (long)( 1u << 30 ), perSource * numSources + perSource * numSources / 2 + 1024 );
+	DevBuf dOut, dCount;
+	if( !dOut.alloc( cap * sizeof( GpuPhoton ) ) || !dCount.alloc( sizeof( unsigned ) ) ){
+		cerr << "gpu: out of device memory (photons)" << endl;
+		return false;
+	}
+	CUDA_CHECK( cudaMemset( dCount.p, 0, sizeof( unsigned ) ) );
+	E.out = dOut.as<GpuPhoton>();  E.count = dCount.as<unsigned>();  E.capacity = (unsigned)cap;
+	sbt.raygenRecord = dRgPhotons.dptr();
+	unsigned batch = 1u << 16;
+	for( int src = 0; src < numSources; src++ ){
+		E.source = src;
+		for( unsigned long long first = 0; first < (unsigned long long)perSource; ){
+			E.first = first;
+			const unsigned n = (unsigned)std::min( (unsigned long long)batch, (unsigned long long)perSource - first );
+			CUDA_CHECK( cudaMemcpy( dParams.p, &P, sizeof( P ), cudaMemcpyHostToDevice ) );
+			const auto l0 = std::chrono::steady_clock::now();
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, n, 1, 1 ) );
+			CUDA_CHECK( cudaDeviceSynchronize() );
+			const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - l0 ).count();
+			first += n;
+			if( ms < 250.0 * BAND_SECONDS && n == batch && batch < ( 1u << 24 ) ) batch *= 2;
+			else if( ms > 1000.0 * BAND_SECONDS && batch > 1024 ) batch /= 2;
+		}
+	}
+	unsigned stored = 0;
+	CUDA_CHECK( cudaMemcpy( &stored, dCount.p, sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
+	if( stored > cap ){
+		cerr << "caustics: " << stored << " photons stored, room for " << cap << "; the rest dropped" << endl;
+		stored = (unsigned)cap;
+	}
+	const double tTrace = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+	CausticMap map( std::max( 1, rs.causticK ), rMax );
+	static_assert( sizeof( Photon ) == sizeof( GpuPhoton ), "photon.h's Photon and types.h's GpuPhoton share a layout" );
+	map.photons.resize( stored );
+	if( stored )
+		CUDA_CHECK( cudaMemcpy( map.photons.data(), dOut.p, (size_t)stored * sizeof( GpuPhoton ), cudaMemcpyDeviceToHost ) );
+	map.build();
+	if( map.k > PHOTON_K_MAX )
+		cerr << "caustics: caustic_k " << map.k << " is more than the GPU's " << PHOTON_K_MAX << "; using " << PHOTON_K_MAX << endl;
+	if( !dPhotons.alloc( (size_t)stored * sizeof( GpuPhoton ) ) ){
+		cerr << "gpu: out of device memory (photon map)" << endl;
+		return false;
+	}
+	if( stored )
+		CUDA_CHECK( cudaMemcpy( dPhotons.p, map.photons.data(), (size_t)stored * sizeof( GpuPhoton ), cudaMemcpyHostToDevice ) );
+	P.caustics.photons = dPhotons.as<GpuPhoton>();
+	P.caustics.n = (int)stored;
+	P.caustics.k = std::min( map.k, (int)PHOTON_K_MAX );
+	P.caustics.rMax = (float)rMax;
+	memset( &P.emit, 0, sizeof( P.emit ) );
+	cerr << "caustics: " << perSource * numSources << " photons from " << numSources << " source(s), "
+		<< stored << " stored, k " << map.k << ", radius " << rMax << ", in "
+		<< std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count()
+		<< " ms (traced on the GPU in " << (int)tTrace << " ms)" << endl;
 	return true;
 }
 
@@ -464,7 +687,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
 	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &sphereModule ) );
 
-	OptixProgramGroupDesc desc[5] = {};
+	OptixProgramGroupDesc desc[6] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = module;  desc[0].raygen.entryFunctionName = "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -476,16 +699,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[4].hitgroup.moduleCH = module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
 	desc[4].hitgroup.moduleIS = sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
+	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;		// caustic photons (photon.h)
+	desc[5].raygen.module = module;  desc[5].raygen.entryFunctionName = "__raygen__photons";
 	OptixProgramGroupOptions pgOpt = {};
-	OptixProgramGroup groups[5];
+	OptixProgramGroup groups[6];
 	logSize = sizeof( log );
-	OPTIX_CHECK( optixProgramGroupCreate( ctx, desc, 5, &pgOpt, log, &logSize, groups ) );
+	OPTIX_CHECK( optixProgramGroupCreate( ctx, desc, 6, &pgOpt, log, &logSize, groups ) );
 
 	OptixPipelineLinkOptions linkOpt = {};
 	linkOpt.maxTraceDepth = 1;		// every trace is from raygen
 	OptixPipeline pipeline = nullptr;
 	logSize = sizeof( log );
-	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, groups, 5, log, &logSize, &pipeline ) );
+	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, groups, 6, log, &logSize, &pipeline ) );
 	{
 		OptixStackSizes ss = {};
 		for( OptixProgramGroup g : groups ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, pipeline ) );
@@ -495,14 +720,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 
 	// the shader binding table: no per-record data (everything is in LaunchParams)
-	SbtRecord<Empty> rg, ms2[2], hg[2];
+	SbtRecord<Empty> rg, rgPhotons, ms2[2], hg[2];
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[0], &rg ) );
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &rgPhotons ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms2[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms2[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[3], &hg[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[4], &hg[1] ) );
-	DevBuf dRg, dMs, dHg;
-	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dMs.upload( std::vector<SbtRecord<Empty>>{ ms2[0], ms2[1] } )
+	DevBuf dRg, dRgPhotons, dMs, dHg;
+	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } ) || !dMs.upload( std::vector<SbtRecord<Empty>>{ ms2[0], ms2[1] } )
 			|| !dHg.upload( std::vector<SbtRecord<Empty>>{ hg[0], hg[1] } ) )
 		return false;
 	OptixShaderBindingTable sbt = {};
@@ -522,6 +748,26 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			|| !dEnvRgb.upload( B.envRgb ) || !dEnvFunc.upload( B.envFunc ) || !dEnvCond.upload( B.envCond )
 			|| !dEnvMarg.upload( B.envMarg ) ){
 		cerr << "gpu: out of device memory (scene data)" << endl;
+		return false;
+	}
+	// group A: images, solid textures, the triangles' texture data, spectrum.h's table
+	std::vector<DevBuf> dImageData( B.images.size() );
+	for( size_t i = 0; i < B.images.size(); i++ ){
+		if( !dImageData[i].upload( B.imageData[i] ) ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
+		B.images[i].rgb = dImageData[i].as<float>();
+	}
+	std::vector<float> lambdaW( spectrum::BINS * 3 ), lambdaCdf( spectrum::BINS + 1 );
+	{
+		const spectrum::Table& t = spectrum::table();
+		for( int i = 0; i < spectrum::BINS; i++ )
+			for( int c = 0; c < 3; c++ ) lambdaW[3 * i + c] = (float)t.w[i][c];
+		for( int i = 0; i <= spectrum::BINS; i++ ) lambdaCdf[i] = (float)t.cdf[i];
+	}
+	static_assert( spectrum::BINS == LAMBDA_BINS, "glass.h's table size is spectrum.h's" );
+	DevBuf dImages, dProcs, dTriTex, dLambdaW, dLambdaCdf;
+	if( !dImages.upload( B.images ) || !dProcs.upload( B.procs ) || !dTriTex.upload( B.triTex )
+			|| !dLambdaW.upload( lambdaW ) || !dLambdaCdf.upload( lambdaCdf ) ){
+		cerr << "gpu: out of device memory (textures)" << endl;
 		return false;
 	}
 	const size_t numPix = (size_t)camIn.numX * camIn.numY;
@@ -562,6 +808,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.linear = scene.settings.tonemap != TONEMAP_NONE;
 	P.bgBottom = F3( scene.backgroundToward( gmVector3( 0, -1, 0 ) ) );
 	P.bgTop = F3( scene.backgroundToward( gmVector3( 0, 1, 0 ) ) );
+	P.lambdaW = dLambdaW.as<float>();  P.lambdaCdf = dLambdaCdf.as<float>();
+	P.images = dImages.as<GpuImage>();
+	P.procTex = dProcs.as<GpuProcTex>();
+	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
+
+	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
+	DevBuf dPhotons;
+	if( !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, dPhotons ) )
+		return false;
 
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
 		<< " ms, pipeline " << (int)tPipeline << " ms; " << P.sampleCount << " samples per pixel (fixed)" << endl;
