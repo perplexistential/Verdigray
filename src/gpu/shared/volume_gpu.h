@@ -56,7 +56,7 @@ MRT_HD bool boxSpan( float3 lo, float3 hi, float3 o, float3 d, float tMax, float
 		if( a > b ){ const float s = a;  a = b;  b = s; }
 		t0 = fmaxf_( t0, a );
 		t1 = fminf_( t1, b );
-		if( t0 > t1 ) return false;
+		if( !( t0 <= t1 ) ) return false;	// also a NaN direction (the trackers would never end)
 	}
 	return true;
 }
@@ -102,7 +102,7 @@ MRT_HD bool volSpan( const GpuVolume& V, float3 o, float3 d, float tMax, float& 
 		const float s = sqrtf( disc );
 		t0 = fmaxf_( t0, -b - s );
 		t1 = fminf_( t1, -b + s );
-		return t0 < t1;
+		return t0 < t1;		// false for NaN
 	}
 	return boxSpan( V.lo, V.hi, o, d, tMax, t0, t1 );
 }
@@ -248,7 +248,7 @@ MRT_HD float volumesTr( const GpuMedia& M, float3 o, float3 d, float tMax, Rng& 
 		float t = t0;
 		for( ;; ){
 			t -= logf( 1.0f - rng.uniform() ) * inv;
-			if( t >= t1 ) break;
+			if( !( t < t1 ) ) break;		// NaN-safe
 			tr *= 1.0f - volSigmaT( V, o + d * t ) * inv;
 			if( tr <= 0.0f ) return 0.0f;
 			if( tr < 0.05f ){
@@ -276,7 +276,7 @@ MRT_HD bool volCollide( const GpuVolume& V, float3 o, float3 d, float tMax, Rng&
 	float t = v0;
 	for( ;; ){
 		t -= logf( 1.0f - rng.uniform() ) * inv;
-		if( t >= v1 ) return false;
+		if( !( t < v1 ) ) return false;	// NaN-safe
 		if( rng.uniform() * V.density < volSigmaT( V, o + d * t ) ){ tc = t;  return true; }
 	}
 }

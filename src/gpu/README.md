@@ -19,13 +19,18 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/lights.h` | lights (scene.h, metal.cc), emitter sampling (path.cc), environment lookup and importance sampling (env.cc) |
 | `shared/glass.h` | group A: dielectric Fresnel, `glassScatter` (path.cc's glass branch: reflect or refract, `blur`), Beer, Cauchy IOR and the hero-wavelength pick (spectrum.h's table) |
 | `shared/texture.h` | group A: `surfaceAlbedo` (Scene::surfaceAlbedo): legacy `texture` PPMs, UV colour and normal maps (bilinear, wrapped), procedural textures and their bump (procedural_texture.h, the same Perlin table); the relief shadow terminator |
+| `shared/groupc_types.h` | group C: the flat structs for spectra (`GpuSpectral`: one float pool holding every curve) and media (`GpuVolume`, `GpuMedia`), kept out of types.h so that file changes by one include and two `LaunchParams` fields |
+| `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
+| `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
 The shared headers compile on the host too, so they can be checked against the CPU's
 double-precision code without a GPU (as was done for the sampler, GGX, the layered model
 and the environment: the largest relative difference is 5e-4, float rounding; and for
 group A's wavelength pick, procedural textures and bump, image sampling and the photon
-gather: 1e-4 or less, except `wood`, whose ring fraction jumps at a float/double boundary).
+gather: 1e-4 or less, except `wood`, whose ring fraction jumps at a float/double boundary;
+and group C's upsampler (1e-6), dye (re-emission 1e-6, source wavelength 0.01 nm) and volume
+fields (sigma_t within 8e-5 of the majorant, the fire's glow 7e-6, on the demo scenes' blocks)).
 
 ## What the GPU renders (the core)
 
@@ -50,6 +55,23 @@ unoffset restart on its faces (not verified). Not done here (review, mrt-61): `c
 and procedural bump with a large `seed` offset in float (|q| > ~16) may flicker on cell
 walls / grain where the CPU's double does not; ramps past 16 stops are cut; the AOV albedo
 of a dielectric with `refract_index 0` is its colour (CPU: 1).
+
+Group C (task mrt-63): spectral scenes (a lamp `spectrum`, or a material with
+`fluorescence`, `reflectance`, `pigment` or `absorption`): every camera path picks one
+wavelength (PSLOT_LAMBDA) and starts as w / pdf x k x W(lambda); RGB colours and F0 are read
+as reflectance at that wavelength, lamps by their spectra, `absorption` as Beer per
+wavelength in glass, the dye on a Phong (diffuse) surface as path.cc (its light samples at
+one source wavelength, the bounce choosing the base or the dye and moving the path's
+wavelength), and `clamp_indirect` is scaled by Scene::spectralClampScale. The fog
+(`fog density`) and `begin_volume` media (box, sphere, teardrop; noise, flame sheets, fire):
+before a ray's surface or light, the fog's free-flight distance (PSLOT_FOG) and each
+volume's delta tracking pick where it scatters; there the volume's glow is added (with
+`light_proxy`, only where the proxy light cannot stand in), the throughput takes the albedo,
+the lights, emitters and sky are sampled with the phase function (fogInScatter) and the
+bounce is drawn from Henyey-Greenstein; every shadow ray, from surfaces too, is dimmed by
+the fog and ratio-tracked through the volumes. The trackers draw from the sample's own
+random stream (the CPU's randDouble), so GPU and CPU volumes agree in expectation, not
+bit for bit.
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
