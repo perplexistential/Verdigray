@@ -6,7 +6,8 @@ tapered capsules, meshed with surface nets), its markings (the triangles are cut
 the spot outlines, one mesh per colour), the rock, the acacias, the ground, the grass
 roots and the sunset sky (a Radiance .hdr). No downloads, no downloaded models.
 
-  python3 scenes/make_cheetah.py [a b c d]     writes scenes/cheetah_X.ray, models/cheetah/
+  python3 scenes/make_cheetah.py [a b c d hero]  writes scenes/cheetah_X.ray, models/cheetah/
+  (no argument: all five; "hero" is concept (d), polished, at 1920 x 1080)
   ./render.sh scenes/cheetah_a.ray out.png
 """
 import math
@@ -457,6 +458,7 @@ class Cheetah:
 
 # ---------------------------------------------------------------- the world
 def rock_mesh(ground, seed=3, h=0.065):
+    # (h only sets the detail; the shape is the same)
     """a flat-topped boulder under the cheetah (its top at y = 0), faceted"""
     hh = -ground
     blobs = [ellipsoid((0.14, -0.36, -0.02), (0.70, 0.50, 0.50)),
@@ -506,29 +508,35 @@ def leaf(tris, p, size, rnd):
     tris.append(tuple((q, n) for q in pts))
 
 
-def acacia(tris, base, height, rnd, leaves=2600):
+def acacia(tris, base, height, rnd, leaves=2600, flat=False):
     """an umbrella thorn: a leaning trunk that forks into limbs under flat pads of leaves"""
     H = height
     fork = add(base, (rnd.uniform(-0.05, 0.05) * H, 0.34 * H, rnd.uniform(-0.05, 0.05) * H))
     tube(tris, [add(base, (0, -0.05 * H, 0)), lerp(base, fork, 0.5), fork], [0.045 * H, 0.032 * H, 0.028 * H])
     pads = []
-    nl = 6
+    nl = 8 if flat else 6
     for i in range(nl):
         a = 2 * math.pi * i / nl + rnd.uniform(-0.3, 0.3)
         reach = rnd.uniform(0.28, 0.62) * H
-        end = add(base, (math.cos(a) * reach, rnd.uniform(0.80, 0.93) * H, math.sin(a) * reach * 0.8))
+        end = add(base, (math.cos(a) * reach, (rnd.uniform(0.84, 0.90) if flat else rnd.uniform(0.80, 0.93)) * H,
+                         math.sin(a) * reach * 0.8))
         mid = add(lerp(fork, end, 0.45), (0, 0.10 * H, 0))
         path = catmull([fork, mid, end], 5)
         tube(tris, path, [0.022 * H * (1 - 0.75 * k / (len(path) - 1)) for k in range(len(path))], 5)
         for _ in range(2):
-            e2 = add(end, (rnd.uniform(-0.2, 0.2) * H, rnd.uniform(0.02, 0.10) * H, rnd.uniform(-0.15, 0.15) * H))
+            e2 = add(end, (rnd.uniform(-0.2, 0.2) * H, rnd.uniform(0.02, 0.10) * H * (0.6 if flat else 1.0),
+                           rnd.uniform(-0.15, 0.15) * H))
             tube(tris, [mid, lerp(mid, e2, 0.6), e2], [0.010 * H, 0.007 * H, 0.003 * H], 4)
             pads.append((e2, rnd.uniform(0.15, 0.27) * H))
         pads.append((end, rnd.uniform(0.18, 0.30) * H))
-    pads.append((add(base, (0, 0.98 * H, 0)), 0.34 * H))
+    pads.append((add(base, (0, (0.93 if flat else 0.98) * H, 0)), 0.34 * H))
     for c, r in pads:
         for _ in range(leaves // len(pads) * 3):
             a, q = rnd.uniform(0, 6.2832), math.sqrt(rnd.random())
+            if flat:		# a level top, the underside ragged
+                y = rnd.uniform(-0.65, 0.20) * 0.30 * r * (1 - q * q * 0.8) + 0.08 * r * (1 - q ** 4)
+                leaf(tris, add(c, (math.cos(a) * q * r * 1.15, y, math.sin(a) * q * r * 0.9)), 0.0115 * H, rnd)
+                continue
             y = rnd.uniform(-0.5, 0.5) * 0.20 * r + 0.22 * r * (1 - q * q)
             leaf(tris, add(c, (math.cos(a) * q * r, y, math.sin(a) * q * r * 0.8)), 0.017 * H, rnd)
 
@@ -552,15 +560,15 @@ def ground_mesh(ground, R=90.0):
     return T
 
 
-def ridge(tris, cam, dist, height, ground, seed):
+def ridge(tris, cam, dist, height, ground, seed, steps=160):
     """a far range of hills: a wavy wall, an arc about the camera's view"""
     eye, fwd = cam.eye, cam.fh
     base = math.atan2(fwd[2], fwd[0])
     prev = None
-    for i in range(161):
-        a = base + math.radians(-75 + 150 * i / 160)
+    for i in range(steps + 1):
+        a = base + math.radians(-75 + 150 * i / steps)
         x, z = eye[0] + dist * math.cos(a), eye[2] + dist * math.sin(a)
-        t = i / 160 * 14 + seed * 7.3
+        t = i / steps * 14 + seed * 7.3
         y = ground + height * max(0.06, 1.6 * (vnoise(t, seed, 0) - 0.3) + 0.35 * vnoise(t * 3.7, seed, 2))
         cur = ((x, ground - 1.0, z), (x, y, z))
         if prev:
@@ -570,7 +578,7 @@ def ridge(tris, cam, dist, height, ground, seed):
         prev = cur
 
 
-def grass_roots(cam, ground, rnd, tufts, near, far):
+def grass_roots(cam, ground, rnd, tufts, near, far, size=(0.025, 0.07)):
     """small flat triangles on the ground, in view: the hair block grows tufts on them"""
     T = []
     while len(T) < tufts:
@@ -580,7 +588,7 @@ def grass_roots(cam, ground, rnd, tufts, near, far):
         if math.hypot((p[0] - 0.1) / 1.0, p[2] / 0.75) < 1.0:
             continue
         y = ground_height(p[0], p[2], ground) + 0.004
-        s = rnd.uniform(0.025, 0.07)
+        s = rnd.uniform(*size)
         q = [(p[0] + s, y, p[2]), (p[0] - s * 0.6, y, p[2] + s * 0.8), (p[0] - s * 0.6, y, p[2] - s * 0.8)]
         T.append(((q[0], (0, 1, 0)), (q[2], (0, 1, 0)), (q[1], (0, 1, 0))))
     return T
@@ -611,7 +619,7 @@ class Camera:
 def write_hdr(path, sun, p):
     """an equirectangular sunset: gradient by height, glow about the sun, its disk,
     streaks of cloud (mray's mapping: u = 1/2 + atan2(z, x) / 2pi, v = acos(y) / pi)"""
-    W, H = 1024, 512
+    W, H = p.get("size", (1024, 512))
     stops = p["sky"]		# (elevation degrees, rgb)
     rad = math.radians(p["sun_radius"])
     with open(path, "wb") as o:
@@ -745,13 +753,30 @@ def build(key, c):
     # the cheetah
     cat = Cheetah(c["head_yaw"], c.get("head_pitch", 0.0))
     style = c["style"]
-    m = cat.meshes(0.043 if style == "facet" else 0.0095, 1.12)
+    hero = c.get("hero", False)
+    m = cat.meshes(0.043 if style == "facet" else 0.0070 if hero else 0.0095, 1.12)
+    if hero:		# the ears get their own, longer fringe, to catch the sun
+        for colour in ("tawny", "cream", "dark"):
+            head = m.pop((colour, "head"), [])
+            for t in head:
+                q = cat.to_head(mul(add(add(t[0][0], t[1][0]), t[2][0]), 1 / 3))
+                m.setdefault((colour, "ear" if q[1] > 0.058 and abs(q[2]) > 0.028 else "head"), []).append(t)
     turn = c["turn"]
     strands = 0
     for n, ((colour, region), tris) in enumerate(sorted(m.items())):
         path = write_obj("%s_%s_%s.obj" % (key, colour, region), tris, normals=(style != "facet"))
         body.append(mesh_block(path, skin_material(style, colour), style != "facet", turn))
-        if style in ("fur", "rim"):
+        if hero:
+            L, w, density = {"head": (0.0065, 0.0011, 220000), "ear": (0.013, 0.0011, 200000),
+                             "body": (0.019, 0.0014, 150000)}[region]
+            col = {"tawny": (0.70, 0.40, 0.11), "cream": (0.92, 0.78, 0.52), "dark": (0.016, 0.009, 0.004)}[colour]
+            if colour == "dark":
+                L *= 0.7
+            count = int(area(tris) * density)
+            if count > 20:
+                body.append(hair_block(col, count, L, w, 40 + n, gravity=1.5, spread=0.30, segments=4))
+                strands += count
+        elif style in ("fur", "rim"):
             a = area(tris)
             head = region == "head"
             if style == "fur":
@@ -784,28 +809,48 @@ def build(key, c):
 """ % v3(p))
 
     # the rock, the ground, the grass
-    body.append(mesh_block(write_obj("%s_rock.obj" % key, rock_mesh(ground), normals=False),
+    body.append(mesh_block(write_obj("%s_rock.obj" % key, rock_mesh(ground, h=0.040 if hero else 0.065), normals=False),
                            matte(c.get("rock", (0.23, 0.145, 0.095))), False, turn * c.get("rock_turn", 1.0)))
     body.append(mesh_block(write_obj("%s_ground.obj" % key, ground_mesh(ground)),
                            matte(c.get("earth", (0.40, 0.255, 0.095)))))
     grass = c.get("grass", (0.80, 0.57, 0.22))
-    for n, (tufts, near, far, count, L, w) in enumerate(c["grass_bands"]):
+    for n, (tufts, near, far, count, L, w) in enumerate(c.get("grass_bands", [])):
         roots = grass_roots(cam, ground, rnd, tufts, near, far)
         body.append(mesh_block(write_obj("%s_roots%d.obj" % (key, n), roots), matte(mul(grass, 0.45))))
         body.append(hair_block(grass, count, L, w, 90 + n, gravity=0.35, spread=0.38, segments=4, clump=0.0,
                                jitter=0.6, rough=0.45, direction=(0, 1, 0)))
         strands += count
 
+    for n, g in enumerate(c.get("grass_mix", [])):
+        roots = grass_roots(cam, ground, rnd, g["tufts"], g["near"], g["far"], g["size"])
+        body.append(mesh_block(write_obj("%s_tufts%d.obj" % (key, n), roots), matte(mul(g["colour"], 0.5))))
+        body.append(hair_block(g["colour"], g["count"], g["length"], g["width"], 120 + n, gravity=g["bend"],
+                               spread=g["spread"], segments=6, clump=0.0, jitter=0.75, rough=0.6,
+                               direction=g["lean"]))
+        strands += g["count"]
+
     # acacias and hills
     trees = []
-    for sx, dist, height, leaves in c["acacias"]:
+    trnd = random.Random(31)
+    for n, (sx, dist, height, leaves) in enumerate(c["acacias"]):
         p = cam.ground_point(sx, dist)
-        acacia(trees, (p[0], ground_height(p[0], p[2], ground), p[2]), height, rnd, leaves)
-    body.append(mesh_block(write_obj("%s_acacia.obj" % key, trees, normals=False),
-                           matte((0.055, 0.045, 0.018)), False))
+        base = (p[0], ground_height(p[0], p[2], ground), p[2])
+        if not hero:
+            acacia(trees, base, height, rnd, leaves)
+            continue
+        # a crisp silhouette: a flat (unlit) colour, paler the farther the tree
+        one = []
+        acacia(one, base, height, trnd, leaves * 7, flat=True)
+        t = 1 - math.exp(-max(0.0, dist - 15) / 48)
+        shade = lerp((0.010, 0.0045, 0.002), (0.30, 0.13, 0.052), t)
+        body.append(mesh_block(write_obj("%s_acacia%d.obj" % (key, n), one, normals=False),
+                               "color %s\n        ambient 0 0 0\n        specular 0" % v3(shade), False))
+    if trees:
+        body.append(mesh_block(write_obj("%s_acacia.obj" % key, trees, normals=False),
+                               matte((0.055, 0.045, 0.018)), False))
     for n, (dist, height, colour) in enumerate(c["ridges"]):
         t = []
-        ridge(t, cam, dist, height, ground, n + 2)
+        ridge(t, cam, dist, height, ground, n + 2, 720 if hero else 160)
         body.append(mesh_block(write_obj("%s_ridge%d.obj" % (key, n), t), matte(colour)))
 
     lights = []
@@ -856,15 +901,15 @@ begin_frame
     focal %g
     vwidth 1
     aspect 1.7777778
-    xres 480
+    xres %d
     up 0 1 0
     n %d
-  end_view
+%s  end_view
 
 end_frame
 """ % (key, c["title"], c.get("tonemap", "aces"), c.get("exposure", 0.0), c.get("bloom", 0.12), rel, key,
        c.get("env", 1.0), c["fog"], v3(c["fog_color"]), c.get("fog_g", 0.6),
-       "".join(lights), "".join(body), v3(cam.coi), v3(cam.eye), cam.focal, c.get("n", 5))
+       "".join(lights), "".join(body), v3(cam.coi), v3(cam.eye), cam.focal, c.get("xres", 480), c.get("n", 5), c.get("lens", ""))
     with open(os.path.join(here, "cheetah_%s.ray" % key), "w") as o:
         o.write(text)
     print("wrote scenes/cheetah_%s.ray (%d strands)" % (key, strands))
@@ -913,6 +958,34 @@ CONCEPTS = {
                  (-0.30, 52, 3.4, 900), (0.60, 36, 2.9, 900), (-0.90, 44, 3.5, 900), (0.97, 55, 3.4, 700)],
         ridges=[(48.0, 2.2, (0.17, 0.09, 0.065)), (74.0, 4.6, (0.22, 0.14, 0.15))]),
 }
+
+# the hero: the owner's pick, (d), with its composition and mood
+CONCEPTS["hero"] = dict(CONCEPTS["d"])
+CONCEPTS["hero"].update(
+    title="the lookout: a cheetah on a kopje looks over the plains at golden hour",
+    hero=True, xres=1920, n=6, lens="    vignette 0.32\n    film_grain 0.018 1.5\n",
+    sky=dict(GOLDEN, glow=(0.72, 0.34, 0.085), disk=(17.0, 12.0, 6.0), disk_edge=(14.0, 7.5, 2.3),
+             sun_radius=1.25, size=(4096, 2048)),
+    sun_el=4.3, bloom=0.07, fog=0.0095, exposure=-0.62, env=0.9,
+    # the key, and a low warm rim from the sun's side for the back, ears and shoulders
+    lights=[(1.9, 15, (2.5, 1.35, 0.48), 1.4), (0.85, 19, (2.9, 1.35, 0.34), 1.0)],
+    fills=[(-0.7, 0.6, 0.45, (0.66, 0.45, 0.36), 6)],
+    grass_bands=[],
+    # dry grass: mixed heights, warm and dark tones, some blades bent over
+    grass_mix=[
+        dict(tufts=800, near=4, far=15, size=(0.015, 0.065), count=11000, length=0.22, width=0.0065,
+             colour=(0.22, 0.100, 0.022), bend=0.55, spread=0.34, lean=(0.08, 1, 0.0)),
+        dict(tufts=380, near=4, far=16, size=(0.03, 0.09), count=5000, length=0.30, width=0.0060,
+             colour=(0.31, 0.150, 0.032), bend=2.1, spread=0.50, lean=(0.45, 1, 0.12)),
+        dict(tufts=1300, near=4, far=17, size=(0.03, 0.11), count=12000, length=0.095, width=0.0070,
+             colour=(0.090, 0.043, 0.016), bend=1.1, spread=0.65, lean=(-0.2, 1, 0.1)),
+        dict(tufts=170, near=5, far=18, size=(0.02, 0.05), count=2200, length=0.40, width=0.0055,
+             colour=(0.14, 0.068, 0.024), bend=0.8, spread=0.24, lean=(-0.1, 1, -0.05)),
+        dict(tufts=1400, near=15, far=42, size=(0.04, 0.14), count=13000, length=0.24, width=0.017,
+             colour=(0.19, 0.088, 0.024), bend=0.8, spread=0.45, lean=(0.1, 1, 0.0)),
+        dict(tufts=900, near=15, far=45, size=(0.08, 0.2), count=7000, length=0.12, width=0.022,
+             colour=(0.080, 0.038, 0.016), bend=1.2, spread=0.65, lean=(-0.15, 1, 0.1)),
+    ])
 
 if __name__ == "__main__":
     os.makedirs(outdir, exist_ok=True)
