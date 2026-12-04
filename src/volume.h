@@ -31,6 +31,19 @@
 //     light_proxy               # a light at the fire's core lights the scene for it
 //   end_volume
 //
+// A candle flame (mrt-56): a smooth surface of revolution instead of a box,
+//     teardrop 0 6 0  0.4 2.6   # base point, largest half-width, height: round
+//                               #   below, widest at 0.26 of the height, a point on top
+//     sway 0.05 0               # the tip leans by x z (grows with h^2)
+//     glow 0.3  1 .8 .4         # repeatable: a colour ramp over the height (0..1)
+//                               #   that multiplies `emission` (stops in rising order)
+//     rim 1 .4 .1               # tint of the glow at the outline (1 1 1 in the middle)
+//     inner_cone 0.6 0.4 0.8    # a cone of unburnt gas at the base: radius and height
+//                               #   (fractions of the flame's), density x (1 - 3rd)
+//     shell 0.3                 # gas only near the outline, 0.3 of the radius deep
+//                               #   (the blue cup round the wick)
+// edge_falloff is the soft outline, as a fraction of the local half-width.
+//
 // Fire (`temperature BASE TOP`): the glow comes from a temperature field, driven
 // by the same noise as the density. The heat falls from 1 at the bottom to 0 at
 // the top, and from 1 in the middle to 0 at the sides (the edge fade, e), so the
@@ -86,10 +99,12 @@
 #define VOLUME_H
 
 #include <iostream>
+#include <utility>
+#include <vector>
 #include <gmVec3.h>
 
 struct Volume {
-	enum Shape { BOX, SPHERE };
+	enum Shape { BOX, SPHERE, TEARDROP };
 	Shape     shape = BOX;
 	gmVector3 lo, hi;					// the bounds' box (a sphere's too)
 	gmVector3 centre;  double radius = 0.0;
@@ -116,6 +131,11 @@ struct Volume {
 	double    edge = 0.25;
 	double    heightFalloff = 0.0;
 	double    taper = 0.0;
+	// teardrop (a candle flame, above); `centre` is its base point, `radius` its half-width
+	double    height = 0.0, swayX = 0.0, swayZ = 0.0, shell = 0.0;
+	double    coneR = 0.0, coneH = 0.0, coneDim = 0.0;	// inner_cone
+	gmVector3 rim = gmVector3( 1, 1, 1 );
+	std::vector<std::pair<double, gmVector3>> glowStops;
 
 	const char* end_tag( void ) const { return "end_volume"; }
 	// .ray parsing after "begin_volume"; true if usable

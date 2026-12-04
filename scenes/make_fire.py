@@ -2,18 +2,22 @@
 """Fire and glowing smoke (begin_volume's `temperature`, src/volume.h): writes the models and the
 scenes of docs/notes/fire.png.
 
-  models/fire/log.obj, ember.obj, candle.obj, wick.obj   lathe-turned (tools/lathe.py)
+  models/fire/log.obj, ember.obj, candle/*.obj   lathe-turned (tools/lathe.py)
+  models/fire/wick.obj, wick_tip.obj             a curled tube
   scenes/fire_campfire.ray   (1) a campfire at dusk: a teepee of logs in a ring of stones, flames,
                                  dark smoke rising, the logs and the ground lit orange (metres)
-  scenes/fire_candle.ray     (2) a candle flame on a dark table, lighting the wax, a cup and the
-                                 table warmly (centimetres)
+  scenes/fire_candle.ray     (2) a candle in a dark room: flame, glowing wax, dark boards, a cup
+                                 (centimetres)
+  scenes/movie_candle.ray    the candle breathing and swaying, a seamless 2 s loop
+                                 (tools/candle_gif.sh, docs/notes/candle.gif)
   scenes/movie_campfire.ray  the campfire, 4 s at 320 px: the ribbons rise and twist, the light
                              flickers; tools/fire_gif.sh
                              blends its two halves into a seamless 2 s loop (docs/notes/fire.gif)
 
-Each flame is an emitting volume (temperature BASE TOP: a blackbody glow, hot at the bottom, cooling
-as it rises) plus a sphere light at its core (`blackbody K S`, `falloff D`) that lights the scene for
-it (`light_proxy`). The campfire (mrt-54) has two `flame_sheet` volumes (thin glowing ribbons and a
+Each flame is an emitting volume plus sphere lights at its core (`falloff D`) that light the scene
+for it (`light_proxy`). The campfire's glow is a `temperature` field (a blackbody, hot at the bottom,
+cooling as it rises); the candle's (mrt-56) is two smooth `teardrop` volumes with painted colour
+ramps (the body with its dim inner cone, and the blue cup). The campfire (mrt-54) has two `flame_sheet` volumes (thin glowing ribbons and a
 dimmer body), a bed of glowing coals, a second weak light in front of the logs, rough stones
 (models/fire/rock*.obj) and a thin smoke volume above the flames.
 Run from anywhere:  python3 scenes/make_fire.py     Render the sheet:  tools/fire_sheet.sh
@@ -25,7 +29,7 @@ sys.path.insert(0, os.path.join(here, "..", "tools"))
 import lathe
 
 mdir = os.path.join(here, "..", "models", "fire")
-os.makedirs(mdir, exist_ok=True)
+os.makedirs(os.path.join(mdir, "candle"), exist_ok=True)
 # a log 0.7 m long, 7.5 cm in radius (along +y from 0): the bark up to 0.58 m, then its charred end,
 #  which glows (ember.obj, the same profile on): an orange surface by the fire's light, which lights
 #  it about 40x brighter than the ground. Not an `emission`: inside the flames, collisions right next
@@ -34,12 +38,57 @@ lathe.revolve([(0, 0), (0.06, 0.0), (0.075, 0.015), (0.077, 0.3), (0.074, 0.58),
               os.path.join(mdir, "log.obj"), segments=40)
 lathe.revolve([(0, 0.58), (0.074, 0.58), (0.072, 0.68), (0.055, 0.7), (0, 0.7)],
               os.path.join(mdir, "ember.obj"), segments=40)
-# a candle (cm): radius 1, 6 tall, its top melted into a shallow pool around the wick
-lathe.revolve([(0, 0), (1.0, 0), (1.0, 0), (1.0, 6.0), (1.0, 6.0), (0.9, 6.0), (0.6, 5.85), (0.2, 5.8), (0, 5.8)],
-              os.path.join(mdir, "candle.obj"), segments=96)
-# the wick: a thin black thread, its tip curled over a little (not modelled: straight)
-lathe.revolve([(0, 5.7), (0.05, 5.7), (0.05, 5.7), (0.045, 6.45), (0, 6.52)],
-              os.path.join(mdir, "wick.obj"), segments=16)
+# the candle (cm): a pillar of radius CR and height CH, its top melted into a shallow pool. The wax
+# glows from within near the flame: the side is cut into thin rings, each with its own `emission`
+CR, CH = 1.45, 4.6
+NS = 90
+CSIDE = [CH * (1 - (1 - i / float(NS)) ** 1.5) for i in range(NS + 1)]       # ring heights, finer at the top
+CSIDE[-1] = CH - 0.04
+for i in range(NS):
+    lathe.revolve([(CR, CSIDE[i]), (CR, CSIDE[i + 1])], os.path.join(mdir, "candle", "side%02d.obj" % i), segments=96)
+# the rim, rounded over, then the wall of the pool and its floor
+lathe.revolve([(CR, CH - 0.04), (CR - 0.03, CH + 0.04), (CR - 0.09, CH + 0.08), (CR - 0.17, CH + 0.06)],
+              os.path.join(mdir, "candle", "rim.obj"), segments=96)
+lathe.revolve([(CR - 0.17, CH + 0.06), (CR - 0.30, CH - 0.09), (CR - 0.45, CH - 0.15)],
+              os.path.join(mdir, "candle", "lip.obj"), segments=96)
+lathe.revolve([(CR - 0.45, CH - 0.15), (0.45, CH - 0.17), (0, CH - 0.17)],
+              os.path.join(mdir, "candle", "pool.obj"), segments=96)
+
+
+def tube(path, pts, segments=12):
+    """a round tube along the points (x, y, radius) in the z = 0 plane"""
+    import math
+    V, N, F = [], [], []
+    for i, (x, y, r) in enumerate(pts):
+        a, b = pts[max(i - 1, 0)], pts[min(i + 1, len(pts) - 1)]
+        tx, ty = b[0] - a[0], b[1] - a[1]
+        l = math.hypot(tx, ty)
+        ux, uy = ty / l, -tx / l                        # across the thread, in the plane
+        for k in range(segments):
+            c, s = math.cos(2 * math.pi * k / segments), math.sin(2 * math.pi * k / segments)
+            V.append((x + r * c * ux, y + r * c * uy, r * s))
+            N.append((c * ux, c * uy, s))
+    for i in range(len(pts) - 1):
+        for k in range(segments):
+            q = [i * segments + k, i * segments + (k + 1) % segments,
+                 (i + 1) * segments + (k + 1) % segments, (i + 1) * segments + k]
+            for t in ((q[0], q[1], q[2]), (q[0], q[2], q[3])):
+                a, b, c = (V[v] for v in t)
+                e1, e2 = [b[j] - a[j] for j in range(3)], [c[j] - a[j] for j in range(3)]
+                cr = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+                out = sum(cr[j] * sum(N[v][j] for v in t) for j in range(3))
+                F.append(t if out > 0 else (t[0], t[2], t[1]))
+    with open(path, "w") as f:
+        f.write("".join("v %.5f %.5f %.5f\n" % v for v in V))
+        f.write("".join("vn %.5f %.5f %.5f\n" % n for n in N))
+        f.write("".join("f " + " ".join("%d//%d" % (v + 1, v + 1) for v in t) + "\n" for t in F))
+
+
+# the wick: a black thread up out of the pool, curling over to one side; its last bit glows
+WICK = [(0.00, CH - 0.2, .09), (-0.01, CH + 0.20, .085), (0.00, CH + 0.50, .082), (0.04, CH + 0.74, .080),
+        (0.11, CH + 0.90, .078), (0.21, CH + 0.97, .074)]
+tube(os.path.join(mdir, "wick.obj"), WICK)
+tube(os.path.join(mdir, "wick_tip.obj"), [(0.21, CH + 0.97, .076), (0.30, CH + 0.95, .068), (0.35, CH + 0.91, .030)])
 
 
 def frame(name, title, settings, scene, view, n=8, anim=""):
@@ -351,101 +400,194 @@ write("fire_campfire", campfire(False))
 write("movie_campfire", campfire(True).replace("xres 480", "xres 320"))  # the GIF's size
 
 # ---------------------------------------------------------------- (2) candle
-write("fire_candle", frame("fire_candle", "a candle flame on a dark table, lighting the wax and the table (begin_volume temperature)", """
-  max_bounces 6
-  clamp_indirect 10
-  exposure 0.6
-  bloom 0.35
-  bloom_radius 0.05
-""", """
-    background .004 .004 .006
-    background2 .002 .002 .003
-
-    # the flame's light: a small ball in its hot core, blackbody 1850 K, falling off as 1 / d^2
-    #  (`color` S at 10 cm)
-    begin_light
-      position 0 7.5 0
-      radius 0.25
-      blackbody 2000 2.2
-      falloff 10
-      shadow_samples 2
-    end_light
-
-    # the table: oiled wood
-%s
-    # the candle: wax that light gets into (subsurface), with a black wick
-    begin_mesh
-      file "../models/fire/candle.obj"
-      begin_material
-        color .93 .87 .74
+def wax(path, color, emit, extra=""):
+    return mesh(path, "", """        color %.3f %.3f %.3f
         ambient .1 .1 .1
         phong 30
-        specular .15
-        subsurface 1 .75 .5  0.6  0.8
-      end_material
-    end_mesh
-    begin_mesh
-      file "../models/fire/wick.obj"
-      begin_material
-        color .03 .03 .03
+        specular .04
+        emission %.4f %.4f %.4f%s""" % (color + emit + (extra,)))
+
+
+def candle(anim):
+    """the candle scene; anim: the flame breathes and sways and its light with it, as movie.py
+    {expressions} with a 2 s period (so the loop closes), else at rest"""
+    import math
+    tall = "{%g*(1 + 0.025*sin(2*pi*t) + 0.012*sin(2*pi*2*t + 1.1))}" if anim else "%g"
+    lean = "{0.035*sin(2*pi*0.5*t*2 + 0.7) + 0.015*sin(2*pi*1.5*t)} 0" if anim else "0.02 0"
+    flick = (lambda c: "{%g*(1 + 0.035*sin(2*pi*t) + 0.015*sin(2*pi*3*t + 0.5))}" % c) if anim else (lambda c: "%g" % c)
+    base = CH + 0.14                    # the flame's foot, a little over the pool
+
+    parts = []
+    # the side: light that got into the wax leaves it, strongest just under the flame
+    for i in range(NS):
+        depth = CH - 0.5 * (CSIDE[i] + CSIDE[i + 1])
+        k = 0.66 * math.exp(-depth / 0.52) + 0.19 * math.exp(-depth / 1.9) + 0.008
+        warm = math.exp(-depth / 1.2)
+        parts.append(wax("candle/side%02d.obj" % i, (.30, .22, .13),
+                         (k, k * (0.26 + 0.24 * warm), k * (0.040 + 0.080 * warm))))
+    parts.append(wax("candle/rim.obj", (.26, .19, .10), (0.88, 0.46, 0.13)))
+    parts.append(wax("candle/lip.obj", (.20, .14, .08), (0.52, 0.24, 0.056)))
+    parts.append(wax("candle/pool.obj", (.17, .11, .05), (0.30, 0.125, 0.026),
+                     "\n        reflectivity .06\n        gloss .15"))
+    parts.append(mesh("wick.obj", "", """        color .012 .01 .01
+        ambient .1 .1 .1
+        phong 5
+        specular 0"""))
+    parts.append(mesh("wick_tip.obj", "", """        color .02 .01 .01
         ambient .1 .1 .1
         phong 5
         specular 0
-      end_material
-    end_mesh
+        emission 4.5 0.85 0.07"""))
 
-    # a cup beside it (make_volumes.py's, 1 = 10 cm: x 7 here)
-    begin_mesh
-      file "../models/volumes/cup.obj"
-      scale 7
-      translate -6.5 0 -3
-      begin_material
-        color .90 .89 .86
+    # the table: dark boards running left to right, with a thin black gap between them
+    table = [ground(-0.06, 200, """      begin_material
+        color .02 .012 .008
         ambient .1 .1 .1
-        phong 60
-        specular .35
-      end_material
-    end_mesh
-
-    # the flame: a still, laminar flame (little noise, no turbulence), narrow at the wick,
-    #  hottest low in the middle, coming to a point where the heat runs out
-    begin_volume
-      box -0.6 6.5 -0.6  0.6 9.8 0.6
-      density 12
-      albedo .2 .2 .2
-      density_noise 1.6 2 0
-      offset 0 0 0
-      edge_falloff 1
-      taper 0.65
-      temperature 2300 300
-      temperature_noise 0.08
-      emission 110 110 110
-      light_proxy
-    end_volume
-
-    # the faint blue at the flame's base (burning gas, not a blackbody: a plain `emission`)
-    begin_volume
-      sphere 0 6.55 0  0.3
-      density 10
-      albedo 0 0 0
-      edge_falloff 1
-      emission .3 .7 3.2
-    end_volume
-""" % ground(0, 200, """      begin_material
-        color .36 .21 .11
+        phong 5
+        specular 0
+      end_material""")]
+    width = 7.0
+    for i in range(-9, 6):
+        z0 = i * width + 2.6
+        tone = (1.0, 0.86, 1.10, 0.93, 1.04)[i % 5]
+        mat = """      begin_material
+        color .36 .23 .14
         ambient .1 .1 .1
-        phong 40
-        specular .12
+        phong 30
+        specular .035
         begin_texture wood
           axis x
-          rings 5
-          turbulence 0.4
-          octaves 4
-          scale 0.3
-          offset 0 -12 0
-          color_a .44 .30 .19
-          color_b .34 .22 .13
+          rings 3.2
+          turbulence 0.38
+          octaves 5
+          scale 0.42
+          offset %.1f %.1f %.1f
+          ramp 0.00 %.3f %.3f %.3f
+          ramp 0.45 %.3f %.3f %.3f
+          ramp 0.80 %.3f %.3f %.3f
+          ramp 0.93 %.3f %.3f %.3f
+          ramp 1.00 %.3f %.3f %.3f
         end_texture
-      end_material"""), """    coi -1.5 4.0 0
-    eye 1 10 19
-    focal 1.0"""))
+      end_material""" % ((i * 7.3, -2.0 - (i % 3), -0.42 * (z0 + width / 2) + 0.4 * (i % 4),) +
+                         tuple(min(1.0, tone * v) for v in (.39, .28, .19, .34, .24, .16, .28, .20, .13,
+                                                            .19, .13, .09, .39, .28, .19)))
+        table.append("""    begin_poly
+      vertex -200 0 %g
+      vertex  200 0 %g
+      vertex  200 0 %g
+      vertex -200 0 %g
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+%s
+    end_poly
+""" % (z0 + 0.09, z0 + 0.09, z0 + width, z0 + width, mat))
+
+    # the flame's light: three small balls up the flame, so shadows get a soft edge
+    lights = "".join("""    begin_light
+      position 0 %g 0
+      radius %g
+      color %s %s %s
+      falloff 10
+      shadow_samples 2
+    end_light
+""" % (base + dy, r, flick(s), flick(round(s * .62, 4)), flick(round(s * .28, 4)))
+                     for dy, r, s in ((0.80, 0.45, 0.50), (1.50, 0.60, 0.85), (2.50, 0.60, 0.55)))
+
+    def drop(y, r, h, body):
+        return """    begin_volume
+      teardrop 0 %g 0  %g %s
+      sway %s
+      albedo 0 0 0
+%s
+      light_proxy
+    end_volume
+""" % (y, r, tall % h, lean, body)
+
+    flame = (
+        # the bright body: dim and clear low down, white-yellow above, an orange-red point
+        drop(base + 0.04, 0.43, 2.75, """      density 5.5
+      edge_falloff 0.55
+      inner_cone 0.80 0.52 0.96
+      emission 17 17 17
+      glow 0.00  .015 .006 .001
+      glow 0.10  .07 .025 .004
+      glow 0.22  .42 .20 .035
+      glow 0.38  1.0 .66 .22
+      glow 0.60  1.0 .70 .27
+      glow 0.74  .72 .34 .060
+      glow 0.87  .27 .062 .006
+      glow 1.00  .10 .010 .001
+      rim .80 .44 .17""") +
+        # the blue cup hugging the base, round the wick
+        drop(base - 0.05, 0.43, 2.3, """      density 7
+      edge_falloff 0.25
+      shell 0.24
+      emission 1 1 1
+      glow 0.00  .02 .15 1.0
+      glow 0.13  .02 .12 .78
+      glow 0.26  .005 .025 .15
+      glow 0.33  0 0 0"""))
+
+    return frame("movie_candle" if anim else "fire_candle",
+                 "a candle in a dark room: a teardrop flame, glowing wax, dark wood (begin_volume teardrop)", """
+  max_bounces 6
+  clamp_indirect 10
+  exposure 0.8
+  bloom 0.24
+  bloom_radius 0.06
+""", """
+    background .008 .006 .006
+    background2 .004 .003 .004
+
+    # the flame's light
+%s
+    # what the room gives back: a faint warm fill from high in front, softening the shadows
+    begin_light
+      position 0 13.5 1.5
+      radius 4
+      color .34 .21 .10
+      falloff 10
+      shadow_samples 3
+    end_light
+    begin_light
+      position 14 26 22
+      radius 8
+      color .11 .078 .058
+      falloff 36
+      shadow_samples 2
+    end_light
+
+    # the table
+%s
+    # the candle and its wick
+%s
+    # a stoneware cup, further back in the dark
+    begin_mesh
+      file "../models/volumes/cup.obj"
+      scale 6
+      translate -6.8 0 -8
+      begin_material
+        color .20 .17 .16
+        ambient .1 .1 .1
+        phong 60
+        specular .12
+      end_material
+    end_mesh
+
+    # the flame
+%s""" % (lights, "".join(table), "".join(parts), flame), """    coi -0.75 4.75 0
+    eye 0.6 10.3 17.5
+    focal 1.38""", n=10 if anim else 16, anim="""
+  begin_animation
+    duration 2
+    fps 12
+    seed 7
+  end_animation
+""" if anim else "")
+
+
+write("fire_candle", candle(False))
+write("movie_candle", candle(True))
