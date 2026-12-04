@@ -7,7 +7,9 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <string>
+#include <unordered_map>
 #include "mesh.h"
 #include "input_line.h"
 
@@ -23,10 +25,103 @@
 
 using namespace std;
 
+// `displace`: the mesh as triangles over (vertex, texcoord) pairs, split
+//  `levels` times (each triangle into 4 at its edge midpoints), every vertex
+//  moved along the area-weighted normal of its file vertex by
+//  (height - 0.5) * amount (file units). Written into out_at / out_shapes in
+//  tinyobj's form (one shape, no file normals: they are recomputed).
+//  False (and nothing written) if the mesh has no texture coordinates.
+static bool displaceMesh( const tinyobj::attrib_t& at, const vector<tinyobj::shape_t>& shapes,
+		const image_texture& hmap, double amount, int levels, double su, double sv,
+		tinyobj::attrib_t& out_at, vector<tinyobj::shape_t>& out_shapes ){
+	if( at.texcoords.empty() ) return false;
+	const size_t nV = at.vertices.size() / 3;
+	auto P = [&]( int i ){ return gmVector3( at.vertices[3*i], at.vertices[3*i+1], at.vertices[3*i+2] ); };
+	// area-weighted normals per file vertex (shared across UV seams, so a seam stays closed)
+	vector<gmVector3> vn( nV, gmVector3( 0, 0, 0 ) );
+	for( const auto& sh : shapes )
+		for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
+			int a = sh.mesh.indices[i].vertex_index, b = sh.mesh.indices[i+1].vertex_index,
+				c = sh.mesh.indices[i+2].vertex_index;
+			gmVector3 n = cross( P(b) - P(a), P(c) - P(a) );
+			vn[a] += n; vn[b] += n; vn[c] += n;
+		}
+	struct V{ gmVector3 p, n; double u, v; };
+	vector<V> vs;
+	vector<int> tris;
+	map<pair<int,int>, int> corner;		// (vertex, texcoord) -> vs index
+	for( const auto& sh : shapes )
+		for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
+			int id[3];
+			bool ok = true;
+			for( int k = 0; k < 3; k++ ){
+				const tinyobj::index_t& ix = sh.mesh.indices[i+k];
+				if( ix.texcoord_index < 0 ){ ok = false; break; }
+				auto key = make_pair( ix.vertex_index, ix.texcoord_index );
+				auto it = corner.find( key );
+				if( it == corner.end() ){
+					gmVector3 n = vn[ix.vertex_index];
+					double l = n.length();
+					vs.push_back( { P( ix.vertex_index ), l > 0 ? n * ( 1.0 / l ) : n,
+						at.texcoords[2*ix.texcoord_index], at.texcoords[2*ix.texcoord_index+1] } );
+					it = corner.emplace( key, (int)vs.size() - 1 ).first;
+				}
+				id[k] = it->second;
+			}
+			if( ok ) tris.insert( tris.end(), id, id + 3 );
+		}
+	if( tris.empty() ) return false;
+	for( int l = 0; l < levels; l++ ){
+		map<pair<int,int>, int> mid;
+		auto midpoint = [&]( int a, int b ){
+			auto key = make_pair( min( a, b ), max( a, b ) );
+			auto it = mid.find( key );
+			if( it != mid.end() ) return it->second;
+			V m{ 0.5 * ( vs[a].p + vs[b].p ), vs[a].n + vs[b].n, 0.5 * ( vs[a].u + vs[b].u ), 0.5 * ( vs[a].v + vs[b].v ) };
+			double nl = m.n.length();
+			if( nl > 0 ) m.n = m.n * ( 1.0 / nl );
+			vs.push_back( m );
+			mid.emplace( key, (int)vs.size() - 1 );
+			return (int)vs.size() - 1;
+		};
+		vector<int> next;
+		next.reserve( tris.size() * 4 );
+		for( size_t i = 0; i < tris.size(); i += 3 ){
+			int a = tris[i], b = tris[i+1], c = tris[i+2];
+			int ab = midpoint( a, b ), bc = midpoint( b, c ), ca = midpoint( c, a );
+			int t[12] = { a, ab, ca,  ab, b, bc,  ca, bc, c,  ab, bc, ca };
+			next.insert( next.end(), t, t + 12 );
+		}
+		tris.swap( next );
+	}
+	out_at = tinyobj::attrib_t();
+	out_at.vertices.reserve( vs.size() * 3 );
+	out_at.texcoords.reserve( vs.size() * 2 );
+	for( const V& x : vs ){
+		gmVector3 p = x.p + x.n * ( amount * ( hmap.height( x.u * su, x.v * sv ) - 0.5 ) );
+		for( int k = 0; k < 3; k++ ) out_at.vertices.push_back( (tinyobj::real_t)p[k] );
+		out_at.texcoords.push_back( (tinyobj::real_t)x.u );
+		out_at.texcoords.push_back( (tinyobj::real_t)x.v );
+	}
+	out_shapes.assign( 1, tinyobj::shape_t() );
+	out_shapes[0].name = "displaced";
+	out_shapes[0].mesh.indices.reserve( tris.size() );
+	for( int t : tris ){
+		tinyobj::index_t ix;
+		ix.vertex_index = t;
+		ix.normal_index = -1;
+		ix.texcoord_index = t;
+		out_shapes[0].mesh.indices.push_back( ix );
+	}
+	return true;
+}
+
 void meshSurface::read( std::istream& ins ){
 	string cmd, path;
+	string dispPath;
 	bool seen_end_tag = false, seen_mat = false, recenter = false, smooth = true;
-	double scale = 1;
+	double scale = 1, dispAmount = 0;
+	int subdivide = 6;
 	gmVector3 rot( 0, 0, 0 ), trans( 0, 0, 0 );
 
 	mat = material();
@@ -51,6 +146,18 @@ void meshSurface::read( std::istream& ins ){
 		else if( cmd == "translate" ) ins >> trans[0] >> trans[1] >> trans[2];
 		else if( cmd == "recenter" )  recenter = true;
 		else if( cmd == "smooth" ){ int s; ins >> s; smooth = ( s != 0 ); }
+		else if( cmd == "displace" ){
+			ins >> dispPath >> dispAmount;
+			if( dispPath.size() >= 2 && dispPath.front() == '"' && dispPath.back() == '"' )
+				dispPath = dispPath.substr( 1, dispPath.size() - 2 );
+		}
+		else if( cmd == "subdivide" ){
+			ins >> subdivide;
+			if( subdivide < 0 || subdivide > 10 ){
+				cerr << "begin_mesh: subdivide must be 0..10 (each level is 4x the triangles); using 6" << endl;
+				subdivide = 6;
+			}
+		}
 		else if( cmd == "begin_material" ){
 			mat.read( ins );
 			seen_mat = true;
@@ -78,7 +185,22 @@ void meshSurface::read( std::istream& ins ){
 	}
 	if( !reader.Warning().empty() )
 		cerr << "mesh '" << path << "': " << reader.Warning();
-	const tinyobj::attrib_t& at = reader.GetAttrib();
+	// `displace`: a finer, moved copy of the mesh stands in for the file's
+	tinyobj::attrib_t dispAt;
+	vector<tinyobj::shape_t> dispShapes;
+	bool displaced = false;
+	if( !dispPath.empty() ){
+		auto dmap = image_texture::load( dispPath );
+		if( !dmap )
+			cerr << "begin_mesh: displace map not read; the mesh is not displaced" << endl;
+		else if( !( displaced = displaceMesh( reader.GetAttrib(), reader.GetShapes(), *dmap,
+				dispAmount / scale, subdivide, mat.getUScale(), mat.getVScale(), dispAt, dispShapes ) ) )
+			cerr << "begin_mesh: displace needs texture coordinates (OBJ vt); the mesh is not displaced" << endl;
+		if( displaced && !smooth )
+			cerr << "begin_mesh: displace with smooth 0: the relief is shaded as flat facets" << endl;
+	}
+	const tinyobj::attrib_t& at = displaced ? dispAt : reader.GetAttrib();
+	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : reader.GetShapes();
 	const size_t nV = at.vertices.size() / 3;
 
 	// world-space positions: scale, rotate x then y then z, (recenter), translate
@@ -127,7 +249,7 @@ void meshSurface::read( std::istream& ins ){
 	vector<gmVector3> vn;
 	if( smooth && !fileNormals ){
 		vn.assign( nV, gmVector3( 0, 0, 0 ) );
-		for( const auto& sh : reader.GetShapes() )
+		for( const auto& sh : shapes )
 			for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
 				int a = sh.mesh.indices[i].vertex_index, b = sh.mesh.indices[i+1].vertex_index,
 					c = sh.mesh.indices[i+2].vertex_index;
@@ -142,15 +264,49 @@ void meshSurface::read( std::istream& ins ){
 	};
 
 	size_t nTris = 0;
-	for( const auto& sh : reader.GetShapes() ) nTris += sh.mesh.indices.size() / 3;
+	for( const auto& sh : shapes ) nTris += sh.mesh.indices.size() / 3;
 	cornerNormals.reserve( smooth ? nTris * 3 : 0 );	// planes point into it: no reallocation
+
+	// UVs only when the material uses them; tangents only for a normal map
+	const bool wantUV = mat.usesUVs() && !at.texcoords.empty();
+	const bool wantTangents = wantUV && mat.getNormalMap();
+	if( mat.usesUVs() && at.texcoords.empty() )
+		cerr << "begin_mesh: '" << path << "' has no texture coordinates (vt); texture_map / normal_map unused" << endl;
+	cornerUVs.reserve( wantUV ? nTris * 6 : 0 );
+	cornerTangents.reserve( wantTangents ? nTris * 3 : 0 );
+	// the face's dP/du and dP/dv from its UVs (Lengyel, "Computing tangent space
+	//  basis vectors for an arbitrary mesh", 2001); false if the UVs are degenerate
+	auto faceTangent = [&]( const tinyobj::index_t* ix, gmVector3& T, gmVector3& B ){
+		for( int k = 0; k < 3; k++ ) if( ix[k].texcoord_index < 0 ) return false;
+		gmVector3 e1 = pos[ix[1].vertex_index] - pos[ix[0].vertex_index],
+				  e2 = pos[ix[2].vertex_index] - pos[ix[0].vertex_index];
+		const auto* t0 = &at.texcoords[2*ix[0].texcoord_index];
+		const auto* t1 = &at.texcoords[2*ix[1].texcoord_index];
+		const auto* t2 = &at.texcoords[2*ix[2].texcoord_index];
+		double du1 = t1[0] - t0[0], dv1 = t1[1] - t0[1], du2 = t2[0] - t0[0], dv2 = t2[1] - t0[1];
+		double r = du1 * dv2 - du2 * dv1;
+		if( !( fabs( r ) > 1e-20 ) ) return false;
+		T = ( e1 * dv2 - e2 * dv1 ) * ( 1.0 / r );
+		B = ( e2 * du1 - e1 * du2 ) * ( 1.0 / r );
+		return true;
+	};
+	// tangents summed per (vertex, texcoord), so faces sharing a corner agree
+	unordered_map<long long, gmVector3> vt;
+	auto tkey = [&]( const tinyobj::index_t& ix ){ return (long long)ix.vertex_index * 4294967296LL + ix.texcoord_index; };
+	if( wantTangents )
+		for( const auto& sh : shapes )
+			for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
+				gmVector3 T, B;
+				if( !faceTangent( &sh.mesh.indices[i], T, B ) ) continue;
+				for( int k = 0; k < 3; k++ ) vt[tkey( sh.mesh.indices[i+k] )] += T;
+			}
 	polyList.reserve( nTris );
 	vertices.reserve( nV );
 	for( size_t i = 0; i < nV; i++ )
 		vertices.push_back( new gmVector4( pos[i][0], pos[i][1], pos[i][2], 1.0 ) );
 
 	size_t degenerate = 0;
-	for( const auto& sh : reader.GetShapes() ){
+	for( const auto& sh : shapes ){
 		for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
 			const tinyobj::index_t* ix = &sh.mesh.indices[i];
 			gmVector3 p0 = pos[ix[0].vertex_index], p1 = pos[ix[1].vertex_index], p2 = pos[ix[2].vertex_index];
@@ -183,6 +339,28 @@ void meshSurface::read( std::istream& ins ){
 				}
 				face.setCornerNormals( &cornerNormals[base] );
 			}
+			if( wantUV && ix[0].texcoord_index >= 0 && ix[1].texcoord_index >= 0 && ix[2].texcoord_index >= 0 ){
+				size_t ub = cornerUVs.size();
+				for( int k = 0; k < 3; k++ ){
+					cornerUVs.push_back( at.texcoords[2*ix[k].texcoord_index] );
+					cornerUVs.push_back( at.texcoords[2*ix[k].texcoord_index+1] );
+				}
+				face.setCornerUVs( &cornerUVs[ub] );
+				gmVector3 T, B;
+				if( wantTangents && faceTangent( ix, T, B ) ){
+					size_t tb = cornerTangents.size();
+					double sign = dot( cross( n, T ), B ) < 0.0 ? -1.0 : 1.0;
+					for( int k = 0; k < 3; k++ ){
+						gmVector3 c = smooth ? cornerNormals[cornerNormals.size() - 3 + k] : n;
+						gmVector3 t = vt[tkey( ix[k] )];
+						t = t - c * dot( t, c );		// Gram-Schmidt against the corner normal
+						double tl = t.length();
+						if( !( tl > 1e-20 ) ){ t = T - n * dot( T, n ); tl = t.length(); }
+						cornerTangents.push_back( tl > 1e-20 ? t * ( 1.0 / tl ) : t );
+					}
+					face.setCornerTangents( &cornerTangents[tb], sign );
+				}
+			}
 			polyList.push_back( face );
 		}
 	}
@@ -190,6 +368,8 @@ void meshSurface::read( std::istream& ins ){
 	double secs = chrono::duration<double>( chrono::steady_clock::now() - t0 ).count();
 	cerr << "mesh '" << path << "': " << polyList.size() << " triangles";
 	if( degenerate ) cerr << " (" << degenerate << " degenerate dropped)";
+	if( displaced ) cerr << ", displaced (subdivide " << subdivide << ", amount " << dispAmount << ")";
+	if( wantUV ) cerr << ", UVs" << ( wantTangents ? " + tangents" : "" );
 	cerr << ", " << nV << " vertices, " << ( smooth ? ( fileNormals ? "file normals" : "computed normals" ) : "flat" )
 		 << "; world bbox (" << lo[0] << " " << lo[1] << " " << lo[2] << ") to ("
 		 << hi[0] << " " << hi[1] << " " << hi[2] << "); loaded in " << secs << " s" << endl;

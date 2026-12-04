@@ -583,11 +583,28 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		const gmVector3 p = ray.get_p();
+		gmVector3 ng = hit.getNormal();		// before any bump or normal map
+		ng.normalize();
 		const gmVector3 albedo = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		const gmVector3 wo = -d;
-		const gmVector3 ns = dot( n, wo ) >= 0.0 ? n : -n;		// the side the ray arrived on
+		// the side the ray arrived on, read from the surface, not the bumped normal
+		const bool ngFront = dot( ng, wo ) >= 0.0;
+		const gmVector3 ns = ngFront ? n : -n;
+		const gmVector3 ngs = ngFront ? ng : -ng;
+		// relief (bump, normal map): light from below the true surface is dropped, and
+		//  the shadow terminator softened (Chiang, Li & Burley, "Taming the Shadow
+		//  Terminator", SIGGRAPH 2019 talk; Cycles does the same). No relief: 1.
+		const bool relief = n[0] != ng[0] || n[1] != ng[1] || n[2] != ng[2];
+		const double cosNgNs = std::max( 1e-6, dot( ngs, ns ) );
+		auto terminator = [&]( const gmVector3& wi ) -> double {
+			if( !relief ) return 1.0;
+			const double cg = dot( ngs, wi ), cs = dot( ns, wi );
+			if( cg <= 0.0 || cs <= 0.0 ) return 0.0;
+			const double g = std::min( 1.0, cg / ( cs * cosNgNs ) );
+			return g * ( 1.0 + g - g * g );		// -g^3 + g^2 + g
+		};
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
@@ -708,13 +725,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		if( layered )
 			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL );
 
-		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+		auto evalF0 = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
 			if( lay )
 				return lay->evalCos( toLocal( wi ) );
 			if( isMetal )
 				return ggx::evalCos( f0, woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
 			return c > 0.0 ? kd * ( diffuseShare * c / M_PI ) : gmVector3();
+		};
+		auto evalF = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			const gmVector3 f = evalF0( wi, diffuseShare );
+			return relief ? f * terminator( wi ) : f;
 		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
 			if( lay )
@@ -729,6 +750,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		const int phongN = m->getPhongExponent();
 		auto highlight = [&]( const gmVector3& wi ) -> double {
 			if( ks <= 0.0 ) return 0.0;
+			if( relief && terminator( wi ) <= 0.0 ) return 0.0;
 			double c = dot( ns, wi );
 			if( c <= 0.0 ) return 0.0;
 			gmVector3 r = ns * ( 2.0 * c ) - wi;
@@ -911,6 +933,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			specular = false;
 			causticCovered = causticHere;
 			bounces++;
+		}
+		if( relief ){
+			const double g = terminator( wi );
+			if( g <= 0.0 ) break;		// into the surface: lost
+			beta = beta * g;
 		}
 		if( max3( beta ) <= 0.0 )
 			break;

@@ -6,6 +6,7 @@
 #   make clean
 #   make fetch-models     re-download the scans in models/ and convert them to OBJ (models/README.md)
 #   make fetch-hdri       download the two CC0 HDR environment maps into models/hdri/ (models/README.md)
+#   make fetch-textures   download the CC0 brick and bark texture sets into models/textures/ (models/README.md)
 #   make gallery-render   render the scenes in gallery-scenes.txt -> renders/<date>/ + index.html
 #   make movie [MOVIE=scenes/x.ray]   render an animated scene -> renders/movies/x.mp4 (see movie.py)
 CXX      ?= g++
@@ -76,5 +77,8 @@ fetch-models:
 fetch-hdri:
 	./models/fetch-hdri.sh
 
+fetch-textures:
+	./models/fetch-textures.sh
+
 -include $(OBJS:.o=.d)
-.PHONY: debug clean gallery-render movie fetch-models fetch-hdri
+.PHONY: debug clean gallery-render movie fetch-models fetch-hdri fetch-textures
