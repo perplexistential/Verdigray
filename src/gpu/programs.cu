@@ -22,22 +22,26 @@
 #include "shared/types.h"
 #include "shared/bsdf.h"
 #include "shared/lights.h"
+#include "shared/hair.h"
 
 using namespace mrt;
 
 extern "C" { __constant__ LaunchParams params; }
 
-enum { HIT_TRIANGLE = 0, HIT_SPHERE = 1, HIT_MISS = 0xffffffffu };
+enum { HIT_TRIANGLE = 0, HIT_SPHERE = 1, HIT_CURVE = 2, HIT_MISS = 0xffffffffu };
 
 struct Hit {
 	unsigned kind, prim;
 	float t, b1, b2;
 };
 
-static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax ){
-	unsigned p0 = 0, p1 = 0, p2 = HIT_MISS, p3 = 0, p4 = 0;
+// skip: the hair segment the ray leaves (hair.h's hairSkip; -1: none). It goes in
+//  payload 1, where __anyhit__curve reads it; closest-hit then overwrites it with the prim.
+//  Only the curves run any-hit (triangles and spheres are built without it)
+static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1 ){
+	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
 	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( 255 ),
-		OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, p0, p1, p2, p3, p4 );
+		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
 	Hit h;
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
@@ -45,11 +49,11 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 }
 
 // true if nothing blocks o + t d for t in (0, tmax)
-static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax ){
-	unsigned occluded = 1;
+static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip = -1 ){
+	unsigned occluded = 1, sk = (unsigned)skip;
 	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 255 ),
-		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
-		0, 1, 1, occluded );
+		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
+		0, 1, 1, occluded, sk );
 	return occluded == 0;
 }
 
@@ -66,6 +70,25 @@ extern "C" __global__ void __closesthit__sphere(){
 	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
 	optixSetPayload_1( optixGetPrimitiveIndex() );
 	optixSetPayload_2( HIT_SPHERE );
+}
+
+// a hair strand (begin_hair): t, the segment, and where along it
+extern "C" __global__ void __closesthit__curve(){
+	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
+	optixSetPayload_1( optixGetPrimitiveIndex() );
+	optixSetPayload_2( HIT_CURVE );
+	optixSetPayload_3( __float_as_uint( optixGetCurveParameter() ) );
+}
+
+// hair.cc's hairFilter: a ray leaving a strand ignores the segment it left and that
+//  segment's two neighbours on the same strand (the BSDF already took the light
+//  through the fibre; the tube's far wall would be hit again)
+extern "C" __global__ void __anyhit__curve(){
+	const int skip = (int)optixGetPayload_1();
+	if( skip < 0 ) return;
+	const int prim = (int)optixGetPrimitiveIndex();
+	if( abs( prim - skip ) <= 1 && params.curveSegs[prim].strand == params.curveSegs[skip].strand )
+		optixIgnoreIntersection();
 }
 
 extern "C" __global__ void __miss__radiance(){ optixSetPayload_2( HIT_MISS ); }
@@ -104,9 +127,11 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	bool specular = true;		// the last bounce was a mirror (the camera counts)
 	float pdfPrev = 0.0f;
 	float3 pPrev = o;
+	int skip = -1;				// hair: the segment the path scatters from (hairSkip)
 
 	for( int depth = 0; ; depth++ ){
-		const Hit h = traceClosest( o, d, 0.0f, INF );
+		const Hit h = traceClosest( o, d, 0.0f, INF, skip );
+		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
 
@@ -153,9 +178,20 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 
 		// the hit: its point, the true (geometric) normal and the shading normal
 		const float3 p = o + d * h.t;
-		float3 gn, n;
+		float3 gn, n, hairT = f3( 0 );
 		int surf;
-		if( h.kind == HIT_TRIANGLE ){
+		if( h.kind == HIT_CURVE ){
+			// the tube's normal from the centre line at u; x along the strand (hair.cc)
+			const GpuCurveSeg& S = params.curveSegs[h.prim];
+			const float4* P = params.curvePoints + S.first;
+			const float u = h.b1;
+			hairT = hair::bsplineTangent( P[0], P[1], P[2], P[3], u );
+			n = p - hair::bsplineCentre( P[0], P[1], P[2], P[3], u );
+			n = length( n ) > 0.0f ? normalize( n ) : -d;
+			gn = n;
+			surf = S.surface;
+		}
+		else if( h.kind == HIT_TRIANGLE ){
 			const GpuTriangle& T = params.triangles[h.prim];
 			gn = T.n;
 			n = T.n;
@@ -181,7 +217,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		if( depth == 0 ){
 			aov.normal = n;
 			// path.cc: the metal's F0 (also under a layered coat); calcPointColor: the flat colour as is
-			aov.albedo = m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? m.color : toLinear( m.color );
+			aov.albedo = m.kind == MAT_HAIR ? m.hairAlbedo
+				: m.metal ? toLinear( m.f0 ) : m.kind == MAT_FLAT ? m.color : toLinear( m.color );
 		}
 
 		// no shading: its colour, and the path ends (path.cc's Whitted branch)
@@ -204,7 +241,8 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 		const bool ngFront = dot( n, wo ) >= 0.0f;
 		const float3 ns = ngFront ? n : -n;
 		Bsdf bs;
-		bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo );
+		if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
+		else                     bs.init( m, toLinear( m.color ), toLinear( m.f0 ), p, ns, wo );
 
 		////////// direct light //////////
 		float3 direct = f3( 0 );
@@ -226,7 +264,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
-				if( !visible( leave( p, gn, wi ), wi, INF ) ) continue;
+				if( !visible( leave( p, gn, wi ), wi, INF, skip ) ) continue;
 				direct += mul( f, C ) * PI + C * hl;
 				continue;
 			}
@@ -248,7 +286,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				if( sum3( f ) + hl <= 0.0f ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
-				if( !visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+				if( !visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
 				sum += mul( f, Le ) * ( w / pl ) + C * hl;
 			}
@@ -269,7 +307,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
 				const float3 f = bs.evalF( wi );
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
-						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ){
+						&& visible( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( f, E ) * ( w / pe );
@@ -285,7 +323,7 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 			if( pe > 0.0f ){
 				const float3 f = bs.evalF( wi );
 				const float hl = bs.highlight( wi );
-				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF ) ){
+				if( sum3( f ) + hl > 0.0f && visible( leave( p, gn, wi ), wi, INF, skip ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) );
 				}

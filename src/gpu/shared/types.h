@@ -23,6 +23,7 @@ enum MatKind : int {
 	MAT_PHONG = 1,		// Lambertian diffuse + the Phong highlight + a mirror/gloss lobe
 	MAT_METAL = 2,		// GGX conductor (microfacet.h)
 	MAT_LAYERED = 3,	// plastic / clearcoat / sheen over a diffuse or metal base (principled.h)
+	MAT_HAIR = 8,		// a hair fibre (hair_bsdf.h; gpu/shared/hair.h): begin_hair strands only
 };
 
 enum { SHEEN_E_N = 32 };
@@ -51,6 +52,10 @@ struct GpuMaterial {
 	float  coat, coatAlpha;
 	float  sheen, sheenTint, sheenAlpha;
 	float  sheenE[SHEEN_E_N];
+	// hair (hair_bsdf.h's hair_params, converted on the host)
+	float3 hairSigmaA;		// per unit fibre radius, linear
+	float3 hairAlbedo;		// the denoiser's guide
+	float  hairEta, hairBetaM, hairBetaN, hairAlpha;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -67,6 +72,14 @@ struct GpuSphere {
 	float3 center;
 	float  radius;
 	int    surface;
+};
+
+// one segment of a begin_hair strand (hair.cc): a round cubic B-spline over
+//  4 control points from `first` (LaunchParams::curvePoints, x y z radius)
+struct GpuCurveSeg {
+	unsigned first;
+	int      strand;		// numbered across all hair blocks (the self-hit rule)
+	int      surface;
 };
 
 // scene.h's Light, flattened (metal.cc's sampling helpers live in lights.h)
@@ -130,6 +143,8 @@ struct LaunchParams {
 	const GpuMaterial* materials;	// one per scene surface
 	const GpuTriangle* triangles;
 	const GpuSphere*   spheres;
+	const GpuCurveSeg* curveSegs;	// begin_hair strands
+	const float4*      curvePoints;
 	const GpuLight*    lights;
 	int                numLights;
 	const GpuEmitter*  emitters;

@@ -135,6 +135,8 @@ class GpuSceneBuilder {
 		std::vector<GpuMaterial> materials;
 		std::vector<GpuTriangle> triangles;
 		std::vector<GpuSphere>   spheres;
+		std::vector<GpuCurveSeg> curveSegs;		// begin_hair strands, all blocks
+		std::vector<float4>      curvePoints;	// x y z radius
 		std::vector<GpuLight>    lights;
 		std::vector<GpuEmitter>  emitters;
 		std::vector<float>       emitterCdf;
@@ -161,7 +163,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
 	if( npr )
 		note( "hatching, stippling, edges, tone shading", "D" );
-	if( m->isMetal() && !m->isLayered() )		g.kind = MAT_METAL;
+	const bool onHair = !strcmp( s->name(), "hair" ) && m->isHair();	// path.cc's onHair
+	if( onHair )								g.kind = MAT_HAIR;
+	else if( m->isMetal() && !m->isLayered() )	g.kind = MAT_METAL;
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
@@ -202,6 +206,11 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.sheen = (float)L->sheen;  g.sheenTint = (float)L->sheenTint;  g.sheenAlpha = (float)L->sheenAlpha;
 	for( int i = 0; i < SHEEN_E_N && i < (int)L->sheenE.size(); i++ )
 		g.sheenE[i] = (float)L->sheenE[i];
+	const hair_params* hp = m->getHair();
+	g.hairSigmaA = F3( hp->sigmaA() );
+	g.hairAlbedo = F3( hp->albedo() );
+	g.hairEta = (float)hp->eta;  g.hairBetaM = (float)hp->beta_m;
+	g.hairBetaN = (float)hp->beta_n;  g.hairAlpha = (float)hp->alpha;
 	return g;
 }
 
@@ -211,7 +220,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( rs.causticPhotons > 0 )							note( "caustic photon map", "D" );
 	if( scene.spectralOn )								note( "spectral lamps and paths", "C" );
 
-	int index = 0;
+	int index = 0, strandBase = 0;
 	for( surface_t* s : *scene.getSurfaceList() ){
 		const int surf = index++;
 		materials.push_back( exportMaterial( s, scene ) );
@@ -252,8 +261,25 @@ void GpuSceneBuilder::build( Scene& scene ){
 				}
 			}
 		}
-		else if( !strcmp( kind, "hair" ) )
-			note( "hair and fur", "B" );
+		else if( !strcmp( kind, "hair" ) ){
+			// hair.cc's curves as they are: the same control points, radii and segments
+			hairSurface* hs = (hairSurface*)s;
+			const std::vector<float>* cp = hs->curvePoints();
+			const std::vector<unsigned>* seg = hs->curveSegments();
+			const std::vector<int>* str = hs->curveSegmentStrands();
+			if( !cp || !seg || !str ) continue;		// no strands (built without Embree)
+			const unsigned base = (unsigned)curvePoints.size();
+			for( size_t k = 0; k + 3 < cp->size(); k += 4 )
+				curvePoints.push_back( make_float4( (*cp)[k], (*cp)[k + 1], (*cp)[k + 2], (*cp)[k + 3] ) );
+			for( size_t k = 0; k < seg->size(); k++ ){
+				GpuCurveSeg c;
+				c.first = base + (*seg)[k];
+				c.strand = strandBase + (*str)[k];
+				c.surface = surf;
+				curveSegs.push_back( c );
+			}
+			strandBase += hs->numStrands();
+		}
 		else
 			note( std::string( "surface type '" ) + kind + "'", "D" );
 	}
@@ -300,7 +326,9 @@ void GpuSceneBuilder::build( Scene& scene ){
 }
 
 void GpuSceneBuilder::report( void ){
-	cerr << "gpu: " << triangles.size() << " triangles, " << spheres.size() << " spheres, " << lights.size()
+	cerr << "gpu: " << triangles.size() << " triangles, " << spheres.size() << " spheres, ";
+	if( !curveSegs.empty() ) cerr << curveSegs.size() << " hair curve segments, ";
+	cerr << lights.size()
 		<< " lights, " << emitters.size() << " emitters" << ( env.w ? ", environment " : "" );
 	if( env.w ) cerr << env.w << " x " << env.h;
 	cerr << endl;
@@ -352,8 +380,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	GpuSceneBuilder B;
 	if( camIn.aperture > 0.0 ) B.note( "depth of field (aperture), cat's-eye bokeh: rendered as a pinhole", "D" );
 	B.build( scene );
-	if( B.triangles.empty() && B.spheres.empty() ){
-		cerr << "gpu: nothing to render (no triangles or spheres)" << endl;
+	if( B.triangles.empty() && B.spheres.empty() && B.curveSegs.empty() ){
+		cerr << "gpu: nothing to render (no triangles, spheres or hair)" << endl;
 		return false;
 	}
 
@@ -384,9 +412,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ optixDeviceContextDestroy( c ); } } ctxGuard{ ctx };
 	const double tInit = ms( t0 );		// scene export + CUDA and OptiX start-up (seconds under WSL2 at times)
 
-	// geometry: a triangle GAS and a sphere GAS under one IAS (instance 0, 1 -> SBT records 0, 1)
+	// geometry: a triangle GAS, a sphere GAS and a hair-curve GAS under one IAS
+	//  (instance 0, 1, 2 -> SBT records 0, 1, 2)
 	DevBuf dTriVerts, dSphereCenters, dSphereRadii, gasTri, gasSph, dInstances, ias;
-	OptixTraversableHandle hTri = 0, hSph = 0, hTop = 0;
+	DevBuf dCurveVerts, dCurveWidths, dCurveIndex, gasCurve;
+	OptixTraversableHandle hTri = 0, hSph = 0, hCurve = 0, hTop = 0;
+	const bool hasCurves = !B.curveSegs.empty();
+	// hair.cc's curves are Embree round B-splines, swept spheres with round ends
+	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
 	const unsigned geomFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 	if( !B.triangles.empty() ){
 		std::vector<float3> verts;
@@ -419,6 +452,35 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.sphereArray.numSbtRecords = 1;
 		if( !buildGas( ctx, in, gasSph, hSph ) ) return false;
 	}
+	if( hasCurves ){
+		// round cubic B-splines, the same control points and radii as hair.cc gives Embree.
+		//  Any-hit stays on (the self-hit rule, __anyhit__curve)
+		std::vector<float3> v;
+		std::vector<float> w;
+		std::vector<unsigned> idx;
+		v.reserve( B.curvePoints.size() );  w.reserve( B.curvePoints.size() );
+		for( const float4& c : B.curvePoints ){ v.push_back( make_float3( c.x, c.y, c.z ) );  w.push_back( c.w ); }
+		for( const GpuCurveSeg& c : B.curveSegs ) idx.push_back( c.first );
+		if( !dCurveVerts.upload( v ) || !dCurveWidths.upload( w ) || !dCurveIndex.upload( idx ) ){
+			cerr << "gpu: out of device memory (hair)" << endl;
+			return false;
+		}
+		CUdeviceptr vb = dCurveVerts.dptr(), wb = dCurveWidths.dptr();
+		OptixBuildInput in = {};
+		in.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
+		in.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
+		in.curveArray.numPrimitives = (unsigned)idx.size();
+		in.curveArray.vertexBuffers = &vb;
+		in.curveArray.numVertices = (unsigned)v.size();
+		in.curveArray.vertexStrideInBytes = sizeof( float3 );
+		in.curveArray.widthBuffers = &wb;		// radii
+		in.curveArray.widthStrideInBytes = sizeof( float );
+		in.curveArray.indexBuffer = dCurveIndex.dptr();
+		in.curveArray.indexStrideInBytes = sizeof( unsigned );
+		in.curveArray.flag = OPTIX_GEOMETRY_FLAG_NONE;
+		in.curveArray.endcapFlags = curveEndcaps;
+		if( !buildGas( ctx, in, gasCurve, hCurve ) ) return false;
+	}
 	{
 		std::vector<OptixInstance> inst;
 		const float identity[12] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0 };
@@ -432,6 +494,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		};
 		if( hTri ) add( hTri, 0 );
 		if( hSph ) add( hSph, 1 );
+		if( hCurve ) add( hCurve, 2 );
 		if( !dInstances.upload( inst ) ) return false;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
@@ -453,18 +516,27 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	pipeOpt.numAttributeValues = 2;
 	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
 	pipeOpt.pipelineLaunchParamsVariableName = "params";
-	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
+	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
+		| ( hasCurves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE : 0 );
 	char log[4096];
 	size_t logSize = sizeof( log );
-	OptixModule module = nullptr, sphereModule = nullptr;
+	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
 		log, &logSize, &module ) );
 	OptixBuiltinISOptions isOpt = {};
 	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
 	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
 	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &sphereModule ) );
+	if( hasCurves ){
+		OptixBuiltinISOptions cOpt = {};
+		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
+		cOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+		cOpt.curveEndcapFlags = curveEndcaps;
+		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &curveModule ) );
+	}
 
-	OptixProgramGroupDesc desc[5] = {};
+	const unsigned numGroups = hasCurves ? 6 : 5;
+	OptixProgramGroupDesc desc[6] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = module;  desc[0].raygen.entryFunctionName = "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -476,34 +548,41 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[4].hitgroup.moduleCH = module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
 	desc[4].hitgroup.moduleIS = sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
+	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[5].hitgroup.moduleCH = module;  desc[5].hitgroup.entryFunctionNameCH = "__closesthit__curve";
+	desc[5].hitgroup.moduleAH = module;  desc[5].hitgroup.entryFunctionNameAH = "__anyhit__curve";
+	desc[5].hitgroup.moduleIS = curveModule;  desc[5].hitgroup.entryFunctionNameIS = nullptr;
 	OptixProgramGroupOptions pgOpt = {};
-	OptixProgramGroup groups[5];
+	OptixProgramGroup groups[6] = {};
 	logSize = sizeof( log );
-	OPTIX_CHECK( optixProgramGroupCreate( ctx, desc, 5, &pgOpt, log, &logSize, groups ) );
+	OPTIX_CHECK( optixProgramGroupCreate( ctx, desc, numGroups, &pgOpt, log, &logSize, groups ) );
 
 	OptixPipelineLinkOptions linkOpt = {};
 	linkOpt.maxTraceDepth = 1;		// every trace is from raygen
 	OptixPipeline pipeline = nullptr;
 	logSize = sizeof( log );
-	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, groups, 5, log, &logSize, &pipeline ) );
+	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, groups, numGroups, log, &logSize, &pipeline ) );
 	{
 		OptixStackSizes ss = {};
-		for( OptixProgramGroup g : groups ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, pipeline ) );
+		for( unsigned g = 0; g < numGroups; g++ ) OPTIX_CHECK( optixUtilAccumulateStackSizes( groups[g], &ss, pipeline ) );
 		unsigned dcTrav, dcState, cont;
 		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, 1, 0, 0, &dcTrav, &dcState, &cont ) );
 		OPTIX_CHECK( optixPipelineSetStackSize( pipeline, dcTrav, dcState, cont, 2 ) );
 	}
 
 	// the shader binding table: no per-record data (everything is in LaunchParams)
-	SbtRecord<Empty> rg, ms2[2], hg[2];
+	SbtRecord<Empty> rg, ms2[2], hg[3];
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[0], &rg ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms2[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms2[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[3], &hg[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[4], &hg[1] ) );
+	if( hasCurves ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &hg[2] ) );
+	std::vector<SbtRecord<Empty>> hitRecords{ hg[0], hg[1] };
+	if( hasCurves ) hitRecords.push_back( hg[2] );
 	DevBuf dRg, dMs, dHg;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dMs.upload( std::vector<SbtRecord<Empty>>{ ms2[0], ms2[1] } )
-			|| !dHg.upload( std::vector<SbtRecord<Empty>>{ hg[0], hg[1] } ) )
+			|| !dHg.upload( hitRecords ) )
 		return false;
 	OptixShaderBindingTable sbt = {};
 	sbt.raygenRecord = dRg.dptr();
@@ -512,10 +591,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.missRecordCount = 2;
 	sbt.hitgroupRecordBase = dHg.dptr();
 	sbt.hitgroupRecordStrideInBytes = sizeof( SbtRecord<Empty> );
-	sbt.hitgroupRecordCount = 2;
+	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data and outputs
+	DevBuf dCurveSegs, dCurvePts;
+	if( !dCurveSegs.upload( B.curveSegs ) || !dCurvePts.upload( B.curvePoints ) ){
+		cerr << "gpu: out of device memory (hair data)" << endl;
+		return false;
+	}
 	DevBuf dMat, dTri, dSph, dLights, dEmit, dCdf, dEnvRgb, dEnvFunc, dEnvCond, dEnvMarg, dAccum, dAlb, dNor, dParams;
 	if( !dMat.upload( B.materials ) || !dTri.upload( B.triangles ) || !dSph.upload( B.spheres )
 			|| !dLights.upload( B.lights ) || !dEmit.upload( B.emitters ) || !dCdf.upload( B.emitterCdf )
@@ -550,6 +634,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.materials = dMat.as<GpuMaterial>();
 	P.triangles = dTri.as<GpuTriangle>();
 	P.spheres = dSph.as<GpuSphere>();
+	P.curveSegs = dCurveSegs.as<GpuCurveSeg>();
+	P.curvePoints = dCurvePts.as<float4>();
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
@@ -618,7 +704,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 
 	optixPipelineDestroy( pipeline );
-	for( OptixProgramGroup g : groups ) optixProgramGroupDestroy( g );
+	for( unsigned g = 0; g < numGroups; g++ ) optixProgramGroupDestroy( groups[g] );
 	optixModuleDestroy( module );
 	cerr << "gpu: traced in " << (int)tTrace << " ms (" << ( (double)numPix * P.sampleCount / ( tTrace * 1e3 ) )
 		<< " M samples/s); total on the GPU " << (int)ms( t0 ) << " ms" << endl;
