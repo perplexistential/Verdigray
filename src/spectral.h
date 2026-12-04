@@ -131,6 +131,65 @@ inline double cameraWavelength( double u, gmVector3& beta ){
 	return l;
 }
 
+///////////// RGB colours as reflectance spectra //////////////////////////////
+
+// In a spectral scene a surface's RGB colour (albedo, texture, metal F0, a
+// volume's albedo) must say how much it reflects at the path's wavelength, or a
+// sodium lamp would leave a red ball red. The colour A becomes
+//     rho(lambda) = sum over c of A'_c b_c(lambda),   A' = max(0, M^-1 A)
+// with three smooth bands that add up to 1 everywhere, blue below about 490 nm,
+// red above about 585 nm, green between (logistic edges 10 nm wide), and
+// M_dc the colour (rgbOf) of band c under the reference white. So white stays
+// a flat 1, and a colour that the three bands can make comes out exactly A
+// under the reference white (the Cornell box's red .65 .06 .05 is within 0.03;
+// pure sRGB primaries lose about a third of their saturation, as no smooth
+// reflectance reaches them). The same idea as Smits' RGB-to-spectrum
+// conversion ("An RGB-to-Spectrum Conversion for Reflectances", JGT 1999),
+// with three bands in place of his seven and fitted to this renderer's white.
+struct Upsampler {
+	Curve b[3];							// red, green, blue bands
+	double Minv[3][3];
+	Upsampler( void ){
+		auto sig = []( double x ){ return 1.0 / ( 1.0 + exp( -x ) ); };
+		for( int i = 0; i < N; i++ ){
+			const double l = LMIN + i;
+			const double r = sig( ( l - 585.0 ) / 10.0 ), bl = 1.0 - sig( ( l - 490.0 ) / 10.0 );
+			b[0].v[i] = (float)r;  b[2].v[i] = (float)bl;
+			b[1].v[i] = (float)std::max( 0.0, 1.0 - r - bl );
+		}
+		double M[3][3];
+		for( int c = 0; c < 3; c++ ){
+			Curve t;
+			for( int i = 0; i < N; i++ ) t.v[i] = b[c].v[i] * reference().white.v[i];
+			const gmVector3 r = rgbOf( t );
+			for( int d = 0; d < 3; d++ ) M[d][c] = r[d];
+		}
+		const double det = M[0][0] * ( M[1][1] * M[2][2] - M[1][2] * M[2][1] )
+			- M[0][1] * ( M[1][0] * M[2][2] - M[1][2] * M[2][0] )
+			+ M[0][2] * ( M[1][0] * M[2][1] - M[1][1] * M[2][0] );
+		for( int i = 0; i < 3; i++ )
+			for( int j = 0; j < 3; j++ ){
+				// cofactor (j, i) over det
+				const int r0 = ( j + 1 ) % 3, r1 = ( j + 2 ) % 3, c0 = ( i + 1 ) % 3, c1 = ( i + 2 ) % 3;
+				Minv[i][j] = ( M[r0][c0] * M[r1][c1] - M[r0][c1] * M[r1][c0] ) / det;
+			}
+	}
+	double at( const gmVector3& A, double l ) const {
+		double rho = 0.0;
+		for( int c = 0; c < 3; c++ ){
+			const double a = Minv[c][0] * A[0] + Minv[c][1] * A[1] + Minv[c][2] * A[2];
+			if( a > 0.0 ) rho += a * b[c].at( l );
+		}
+		return rho;
+	}
+};
+// an RGB colour's reflectance at lambda, as a grey (the throughput is mul()'d by it)
+inline gmVector3 reflectance( const gmVector3& A, double l ){
+	static const Upsampler u;
+	const double r = u.at( A, l );
+	return gmVector3( r, r, r );
+}
+
 ///////////// lamps (`spectrum NAME` in begin_light) /////////////////////////
 
 // A lamp's spectrum, scaled to give off as much power from 300 to 830 nm as the

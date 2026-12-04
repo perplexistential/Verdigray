@@ -675,7 +675,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				const gmVector3 pm = o + d * tc;
 				hairSkip::clear();		// scattering in the medium, not on the strand
 				const double g = med < 0 ? settings.fogG : volumes[med].g;
-				const gmVector3 medAlbedo = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
+				const gmVector3 medAlbedoRGB = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
+				const gmVector3 medAlbedo = ( spectralOn && lambda > 0.0 )
+					? spectral::reflectance( medAlbedoRGB, lambda ) : medAlbedoRGB;
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
 				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
 				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
@@ -685,7 +687,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
 					pixSamp.hit = true;
 					pixSamp.ink = false;
-					pixSamp.albedo = medAlbedo;
+					pixSamp.albedo = medAlbedoRGB;
 					pixSamp.normal = gmVector3();
 				}
 				addRadiance( L, mul( beta, fogInScatter( pm, d, g, depth, time ) ), depth, clampMax );
@@ -771,7 +773,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		const gmVector3 p = ray.get_p();
 		gmVector3 ng = hit.getNormal();		// before any bump or normal map
 		ng.normalize();
-		const gmVector3 albedo = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
+		const gmVector3 albedoRGB = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
+		// a spectral scene: the colour's reflectance at the path's wavelength (spectral.h)
+		const bool spec = spectralOn && lambda > 0.0;
+		const gmVector3 albedo = spec ? spectral::reflectance( albedoRGB, lambda ) : albedoRGB;
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		const gmVector3 wo = -d;
@@ -799,7 +804,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			pixSamp.normal = n;
 			pixSamp.albedo = onHair ? m->getHair()->albedo()
 				: m->isMetal() ? toLinear( m->getMetal()->f0 )
-				: m->isDielectric() ? gmVector3( 1.0, 1.0, 1.0 ) : albedo;
+				: m->isDielectric() ? gmVector3( 1.0, 1.0, 1.0 ) : albedoRGB;
 		}
 
 		// a glowing surface (its front only: the side its normal points to)
@@ -961,7 +966,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		// metal frame
 		metal_params* mp = m->getMetal();
-		const gmVector3 f0 = toLinear( mp->f0 );
+		const gmVector3 f0 = spec ? spectral::reflectance( toLinear( mp->f0 ), lambda ) : toLinear( mp->f0 );
 		gmVector3 tX, tY, woL;
 		if( isMetal || layered ){
 			tX = metalTangent( *mp, p, ns );
