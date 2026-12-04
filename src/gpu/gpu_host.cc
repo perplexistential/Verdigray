@@ -317,7 +317,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	CUDA_CHECK( cudaFree( 0 ) );
 	cudaDeviceProp prop;
 	CUDA_CHECK( cudaGetDeviceProperties( &prop, 0 ) );
-	OPTIX_CHECK( optixInit() );
+	{
+		const OptixResult r = optixInit();
+		if( r != OPTIX_SUCCESS ){
+			cerr << "gpu: optixInit() failed: " << optixGetErrorName( r ) << endl;
+			if( r == OPTIX_ERROR_LIBRARY_NOT_FOUND || r == OPTIX_ERROR_ENTRY_SYMBOL_NOT_FOUND )
+				cerr << "gpu: the driver's OptiX library libnvoptix.so.1 was not found or is a stub. Under WSL2 the\n"
+					"     Windows driver ships only a loader; see src/gpu/README.md (\"WSL2\")" << endl;
+			return false;
+		}
+	}
 	OptixDeviceContextOptions ctxOpt = {};
 	ctxOpt.logCallbackFunction = optixLog;
 	ctxOpt.logCallbackLevel = 4;
