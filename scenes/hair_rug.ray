@@ -1,0 +1,92 @@
+# scenes/hair_rug.ray: a shag rug (begin_hair on_rect, hair_color): 60000 short fibres
+# Written by scenes/make_hair.py (edit that, not this). Needs make fetch-hdri.
+# Render (from the repo):  ./render.sh scenes/<this>.ray out.png
+begin_frame
+
+  integrator path
+  max_bounces 12
+  clamp_indirect 10
+  tonemap agx
+  denoise on
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    # floor
+    begin_poly
+      vertex -30 0 -30
+      vertex  30 0 -30
+      vertex  30 0  30
+      vertex -30 0  30
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.45 0.45 0.45
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    # the rug's backing
+    begin_poly
+      vertex -1.5 0.002 -1.0
+      vertex  1.5 0.002 -1.0
+      vertex  1.5 0.002  1.0
+      vertex -1.5 0.002  1.0
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color .3 .06 .05
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    begin_hair
+      on_rect -1.5 0.002 1.0   3.0 0 0   0 0 -2.0
+      count 60000
+      length 0.16
+      length_jitter 0.3
+      root_width 0.012
+      tip_width 0.004
+      spread 0.45
+      curl 0.015
+      curl_turns 1
+      clump 0.3
+      clump_size 12
+      gravity 0.4
+      segments 6
+      seed 3
+      begin_material
+        hair_color .55 .1 .08
+        hair_roughness 0.45
+        hair_azimuthal_roughness 0.6
+      end_material
+    end_hair
+
+  end_scene
+
+  begin_view
+    coi 0 0 -0.1
+    eye 0 2.4 3.8
+    focal 1.4
+    vwidth 1
+    aspect 1
+    xres 480
+    up 0 1 0
+    n 8
+  end_view
+
+end_frame

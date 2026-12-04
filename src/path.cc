@@ -115,6 +115,7 @@
 #include "photon.h"
 #include "env.h"
 #include "spectrum.h"
+#include "hair.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -509,11 +510,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	bool causticLooked = false, causticCovered = false;
 	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB
 	double lambda = 0.0;
+	// hair: rays leaving a strand skip the segment they left (hair.h)
+	hairSkip::clear();
+	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
 
 	for( int depth = 0; ; depth++ ){
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
+		const bool onHair = s && s->getMaterial()->isHair() && !strcmp( s->name(), "hair" );
+		if( onHair )
+			hairSkip::set( s, hit.getHitFaceIndex() );
+		else
+			hairSkip::clear();
 		const gmVector3 d = ray.get_dir_norm();
 
 		// a light on the way (invisible to the camera ray itself, as in Whitted)
@@ -555,6 +564,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 			if( med > -2 ){
 				const gmVector3 pm = o + d * tc;
+				hairSkip::clear();		// scattering in the medium, not on the strand
 				const double g = med < 0 ? settings.fogG : volumes[med].g;
 				const gmVector3 medAlbedo = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
@@ -638,7 +648,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 
 		material* m = s->getMaterial();
 		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
-		if( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ){
+		if( !onHair && ( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) ){
 			// Whitted shades it, and the path ends (calcPointColor notes the AOVs)
 			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), depth, time );
 			c.clamp( 0.0, 1.0 );
@@ -676,7 +686,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			pixSamp.hit = true;
 			pixSamp.ink = false;
 			pixSamp.normal = n;
-			pixSamp.albedo = m->isMetal() ? toLinear( m->getMetal()->f0 )
+			pixSamp.albedo = onHair ? m->getHair()->albedo()
+				: m->isMetal() ? toLinear( m->getMetal()->f0 )
 				: m->isDielectric() ? gmVector3( 1.0, 1.0, 1.0 ) : albedo;
 		}
 
@@ -695,7 +706,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		////////// glass: Fresnel picks reflection or refraction //////////
-		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
+		if( !onHair && m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			const bool entering = dot( d, n ) < 0.0;
 			if( !entering ){
 				// Beer: the ray crossed the inside (refract_extinct is per unit length)
@@ -763,16 +774,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		}
 
 		////////// direct light: evalF(wi) = BSDF x cos, pdfB(wi) = the bounce's pdf //////////
-		const bool isMetal = m->isMetal();
-		const bool layered = m->isLayered();	// principled layers (principled.h)
-		gmVector3 R = ( !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
+		const bool isMetal = !onHair && m->isMetal();
+		const bool layered = !onHair && m->isLayered();	// principled layers (principled.h)
+		gmVector3 R = ( !onHair && !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
 		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
-		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+		const gmVector3 kd = onHair ? gmVector3()
+			: mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aR = mean3( R ), aD = mean3( kd );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
 			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
 		// subsurface takes its share of the first hit's direct light
-		const double sss = ( depth == 0 && m->hasSubsurface() && !layered ) ? m->getSubsurfaceStrength() : 0.0;
+		const double sss = ( depth == 0 && m->hasSubsurface() && !layered && !onHair ) ? m->getSubsurfaceStrength() : 0.0;
 
 		// metal frame
 		metal_params* mp = m->getMetal();
@@ -790,7 +802,29 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		if( layered )
 			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL );
 
+		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
+		//  across the fibre's width the ray struck (the tube's normal on y)
+		std::optional<hairbsdf::BSDF> hb;
+		gmVector3 hX, hY, hZ, hwo;
+		if( onHair ){
+			hX = hit.getTangent();
+			if( hX.length() <= 0.0 ) hX = cross( n, wo );
+			hX.normalize();
+			hZ = wo - hX * dot( wo, hX );
+			if( hZ.length() < 1e-9 ){ gmVector3 a, b;  frameAround( hX, a, b );  hZ = a; }
+			hZ.normalize();
+			hY = cross( hZ, hX );
+			gmVector3 nPerp = n - hX * dot( n, hX );
+			const double hval = nPerp.length() > 0.0 ? dot( nPerp, hY ) / nPerp.length() : 0.0;
+			hb.emplace( hval, *m->getHair() );
+			hwo = gmVector3( dot( wo, hX ), dot( wo, hY ), dot( wo, hZ ) );
+		}
+		auto toHair = [&]( const gmVector3& v ){
+			return gmVector3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); };
+
 		auto evalF0 = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			if( hb )
+				return hb->evalCos( hwo, toHair( wi ) );
 			if( lay )
 				return lay->evalCos( toLocal( wi ) );
 			if( isMetal )
@@ -803,6 +837,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			return relief ? f * terminator( wi ) : f;
 		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
+			if( hb )
+				return hb->pdf( hwo, toHair( wi ) );
 			if( lay )
 				return lay->pdf( toLocal( wi ) );
 			if( isMetal )
@@ -811,7 +847,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			return c > 0.0 ? ( 1.0 - pMirror ) * c / M_PI : 0.0;
 		};
 		// the Phong highlight (not for metals), as Whitted draws it
-		const double ks = ( isMetal || layered ) ? 0.0 : m->getSpecularStrength();
+		const double ks = ( isMetal || layered || onHair ) ? 0.0 : m->getSpecularStrength();
 		const int phongN = m->getPhongExponent();
 		auto highlight = [&]( const gmVector3& wi ) -> double {
 			if( ks <= 0.0 ) return 0.0;
@@ -946,7 +982,20 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
 		gmVector3 wi;
-		if( lay ){
+		if( hb ){
+			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
+			gmVector3 wiL;
+			if( !hb->sample( hwo, c, u, v, wiL ) ) break;
+			const double pdf = hb->pdf( hwo, wiL );
+			if( !( pdf > 0.0 ) ) break;
+			beta = mul( beta, hb->evalCos( hwo, wiL ) ) / pdf;
+			wi = hX * wiL[0] + hY * wiL[1] + hZ * wiL[2];
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
+		else if( lay ){
 			// one lobe, picked by c; the weight is the whole f cos over the mixture pdf
 			gmVector3 wiL;
 			if( !lay->valid() || !lay->sample( u, v, c, wiL ) ) break;
