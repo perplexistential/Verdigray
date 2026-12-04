@@ -33,6 +33,8 @@ class image_texture{
 		int width( void ) const { return w; }
 		int heightPx( void ) const { return h; }
 		const std::string& path( void ) const { return file; }
+		// w * h * 3 floats, row 0 at v = 1 (mray --gpu copies them)
+		const float* data( void ) const { return rgb.data(); }
 
 	private:
 		int w = 0, h = 0;

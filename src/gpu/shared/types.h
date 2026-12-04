@@ -27,6 +27,72 @@ enum MatKind : int {
 
 enum { SHEEN_E_N = 32 };
 
+//////////// group A: surfaces and light paths ////////////
+
+// a dielectric (path.cc's glass branch; shared/glass.h)
+struct GpuGlass {
+	int    on;				// refract_index > 0 on a dielectric
+	float  ior, abbe, blur;	// abbe > 0: dispersion (spectrum.h)
+	float3 ext;				// refract_extinct, per unit length
+};
+
+// an image on the device (image_texture.h, or a legacy `texture` PPM): w x h RGB, row 0 at v = 1
+struct GpuImage {
+	int w, h;
+	const float* rgb;
+};
+
+// procedural_texture.h, flattened (kind as procedural_texture::Kind)
+enum { PROC_STOPS = 16 };
+struct GpuProcTex {
+	int    kind, octaves, axis, nStops;
+	float  scale, turbulence, rings, bump;
+	float3 offset;
+	float  stopT[PROC_STOPS];
+	float3 stopC[PROC_STOPS];
+};
+
+// a surface's textures (Scene::surfaceAlbedo); image and proc indices, -1 none
+struct GpuSurfTex {
+	int   legacy;				// `texture FILE`: sphere or quad mapping, material::getColor(u, v)
+	int   colorMap, normalMap;	// UV images (meshes with OBJ vt)
+	float normalStrength, uScale, vScale;
+	int   proc;					// begin_texture
+	float objFrame[12];			// world -> object, 3 rows of 4 (surface_t::objectPoint at t = 0)
+};
+
+// a triangle's texture data (parallel to the triangles; only when a texture needs it)
+struct GpuTriTex {
+	float2 uv0, uv1, uv2;
+	float3 t0, t1, t2;			// corner tangents (normal maps)
+	float  tSign;
+	int    hasUV, hasTangent;
+	int    quad;				// a legacy `texture` on a 4-corner face: its p0, U, V
+	float3 q0, qU, qV;
+};
+
+// photon.h's Photon, the same layout (the host's CausticMap balances them)
+struct GpuPhoton {
+	float pos[3], power[3], dir[3];
+	int   axis;
+};
+// the balanced kd-tree of caustic photons (Jensen's implicit tree: node = median of its range)
+struct GpuPhotonMap {
+	const GpuPhoton* photons;
+	int   n, k;
+	float rMax;
+};
+// one launch of photons from one source (photon.cc Scene::buildCausticMap's emit)
+struct GpuPhotonEmit {
+	GpuPhoton* out;
+	unsigned*  count;		// photons stored so far (may pass capacity: then they were dropped)
+	unsigned   capacity;
+	int        source;		// < numLights: that light; == numLights: the emitters
+	unsigned long long first, perSource;	// this launch: photons first .. first + launch size
+	float3     tc;			// the casters' bounding sphere
+	float      tr, sceneR;
+};
+
 struct GpuMaterial {
 	int    kind;
 	float3 color;			// `color`, as written (sRGB when tone mapped; decoded on the device)
@@ -51,6 +117,11 @@ struct GpuMaterial {
 	float  coat, coatAlpha;
 	float  sheen, sheenTint, sheenAlpha;
 	float  sheenE[SHEEN_E_N];
+	// group A: glass (shared/glass.h), textures and relief (shared/texture.h), caustics (shared/photon.h)
+	GpuGlass   glass;
+	GpuSurfTex tex;
+	int        causticCaster;	// photon.h isCausticCaster
+	int        photonStops;		// Whitted-shaded (NPR, unshaded): a photon ends here, unstored
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -144,6 +215,16 @@ struct LaunchParams {
 	float  clampIndirect;
 	int    linear;			// tone mapped: colours are decoded from sRGB
 	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y
+
+	// group A
+	const float*      lambdaW;		// spectrum.h's table: BINS x 3 weights, BINS + 1 cdf (glass.h)
+	const float*      lambdaCdf;
+	const GpuImage*   images;
+	const GpuProcTex* procTex;
+	const GpuTriTex*  triTex;		// NULL: no triangle needs one
+	GpuPhotonMap      caustics;		// n == 0: none
+	// photon launches (__raygen__photons; photon.h)
+	GpuPhotonEmit     emit;
 };
 
 } // namespace mrt
