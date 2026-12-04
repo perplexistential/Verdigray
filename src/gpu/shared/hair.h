@@ -252,6 +252,42 @@ MRT_HD float3 bsplineTangent( float4 p0, float4 p1, float4 p2, float4 p3, float 
 	           w0 * p0.z + w1 * p1.z + w2 * p2.z + w3 * p3.z ) * ( 1.0f / 6.0f );
 }
 
+// the radius at u (the same weights as the centre: Embree and OptiX interpolate it so)
+MRT_HD float bsplineRadius( float4 p0, float4 p1, float4 p2, float4 p3, float u ){
+	const float t = 1 - u;
+	return ( t * t * t * p0.w + ( 3 * u * u * u - 6 * u * u + 4 ) * p1.w
+	       + ( -3 * u * u * u + 3 * u * u + 3 * u + 1 ) * p2.w + u * u * u * p3.w ) / 6;
+}
+// the centre's second derivative at u
+MRT_HD float3 bsplineCurvature( float4 p0, float4 p1, float4 p2, float4 p3, float u ){
+	const float w0 = 1 - u, w1 = 3 * u - 2, w2 = 1 - 3 * u, w3 = u;
+	return f3( w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
+	           w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y,
+	           w0 * p0.z + w1 * p1.z + w2 * p2.z + w3 * p3.z );
+}
+// how far x is outside the segment's tube (negative: inside), u the nearest point of
+//  the centre line (u in [0,1]: the ends are round, as the swept spheres are).
+//  The nearest point: the best of 9 samples, then Newton on (c(u) - x).c'(u) = 0
+MRT_HD float tubeDistance( const float4* P, float3 x, float& u ){
+	float best = 1e30f;
+	u = 0.0f;
+	for( int k = 0; k <= 8; k++ ){
+		const float uk = k * 0.125f;
+		const float3 c = bsplineCentre( P[0], P[1], P[2], P[3], uk );
+		const float dd = dot( c - x, c - x );
+		if( dd < best ){ best = dd;  u = uk; }
+	}
+	for( int it = 0; it < 4; it++ ){
+		const float3 c = bsplineCentre( P[0], P[1], P[2], P[3], u ) - x;
+		const float3 d1 = bsplineTangent( P[0], P[1], P[2], P[3], u );
+		const float3 d2 = bsplineCurvature( P[0], P[1], P[2], P[3], u );
+		const float f = dot( c, d1 ), df = dot( d1, d1 ) + dot( c, d2 );
+		if( !( df > 0.0f ) ) break;
+		u = fminf( 1.0f, fmaxf( 0.0f, u - f / df ) );
+	}
+	return length( bsplineCentre( P[0], P[1], P[2], P[3], u ) - x ) - bsplineRadius( P[0], P[1], P[2], P[3], u );
+}
+
 } // namespace hair
 } // namespace mrt
 

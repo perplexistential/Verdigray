@@ -174,6 +174,7 @@ struct LaunchParams {
 	int    linear;			// tone mapped: colours are decoded from sRGB
 	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y
 	int    thinShells;		// the scene has thin-walled sheets: shadow rays pass them
+	int    curveInside;		// hair: the strand-inside query is built (programs.cu insideStrand)
 	const int* perm;		// procedural_texture.cc's Perlin permutation table (512)
 };
 
