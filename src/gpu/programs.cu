@@ -49,11 +49,16 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 }
 
 // true if nothing blocks o + t d for t in (0, tmax)
-static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip = -1 ){
+//  Thin-walled sheets (Scene::shadowThrough) let it through: __anyhit__triangle /
+//  __anyhit__sphere multiply tr by 1 - R at each and go on (a product, so the
+//  order any-hit sees them in doesn't matter; each is called once per primitive)
+static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr ){
 	unsigned occluded = 1, sk = (unsigned)skip;
+	unsigned t0 = __float_as_uint( tr.x ), t1 = __float_as_uint( tr.y ), t2 = __float_as_uint( tr.z );
 	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 255 ),
 		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
-		0, 1, 1, occluded, sk );
+		0, 1, 1, occluded, sk, t0, t1, t2 );
+	tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
 	return occluded == 0;
 }
 
@@ -180,27 +185,39 @@ static __forceinline__ __device__ float3 shellReflectance( const GpuMaterial& m,
 	const float r = fresnelDielectric( cosI, sqrtf( fmaxf_( 0.0f, 1.0f - sin2T ) ), 1.0f / n );
 	return f3( 2.0f * r / ( 1.0f + r ) );
 }
-// Scene::shadowThrough: true if light gets from o along d up to tmax. Thin-walled sheets
-//  let it through, tr *= 1 - R at each; with none in the scene, just visible()
+// Scene::shadowThrough: true if light gets from o along d up to tmax; tr *= what the
+//  thin-walled sheets on the way let through (visible()'s any-hit does it)
 static __forceinline__ __device__ bool shadowThrough( float3 o, float3 d, float tmax, int skip, float3& tr ){
-	if( !params.thinShells )
-		return visible( o, d, tmax, skip );
-	for( int k = 0; k < 32; k++ ){
-		const Hit h = traceClosest( o, d, 0.0f, tmax, skip );
-		if( h.kind == HIT_MISS )
-			return true;
-		const float3 p = o + d * h.t;
-		float3 gn, n, hairT;
-		const GpuMaterial& m = params.materials[hitGeometry( h, p, d, gn, n, hairT )];
-		if( m.kind != MAT_SHEET )
-			return false;
-		tr = mul( tr, f3( 1 ) - shellReflectance( m, p, fabsf( dot( d, n ) ) ) );
-		o = offsetRay( p, dot( gn, d ) >= 0.0f ? gn : -gn );
-		tmax -= h.t;
-		if( tmax <= 0.0f || max3( tr ) <= 0.0f )
-			return max3( tr ) > 0.0f;
-	}
-	return false;		// a pile of sheets: call it dark
+	return visible( o, d, tmax, skip, tr );
+}
+
+// a shadow ray meets a triangle or sphere (scenes with thin-walled sheets only; the
+//  geometry is built without any-hit otherwise): a sheet lets 1 - R through and the
+//  ray goes on; anything else blocks it. Camera and bounce rays: accepted as ever
+static __forceinline__ __device__ void shadowAnyHit( int surf, float3 n ){
+	if( !( optixGetRayFlags() & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT ) ) return;
+	const GpuMaterial& m = params.materials[surf];
+	if( m.kind != MAT_SHEET ) return;		// blocks: the trace ends, occluded
+	const float3 d = optixGetWorldRayDirection();
+	const float3 p = optixGetWorldRayOrigin() + d * optixGetRayTmax();
+	const float3 R = shellReflectance( m, p, fabsf( dot( d, n ) ) );
+	const float3 tr = mul( f3( __uint_as_float( optixGetPayload_2() ), __uint_as_float( optixGetPayload_3() ),
+		__uint_as_float( optixGetPayload_4() ) ), f3( 1 ) - R );
+	if( max3( tr ) <= 0.0f ) return;		// nothing gets through: occluded
+	optixSetPayload_2( __float_as_uint( tr.x ) );
+	optixSetPayload_3( __float_as_uint( tr.y ) );
+	optixSetPayload_4( __float_as_uint( tr.z ) );
+	optixIgnoreIntersection();
+}
+extern "C" __global__ void __anyhit__triangle(){
+	const GpuTriangle& T = params.triangles[optixGetPrimitiveIndex()];
+	shadowAnyHit( T.surface, T.n );
+}
+extern "C" __global__ void __anyhit__sphere(){
+	const GpuSphere& S = params.spheres[optixGetPrimitiveIndex()];
+	const float3 d = optixGetWorldRayDirection();
+	const float3 p = optixGetWorldRayOrigin() + d * optixGetRayTmax();
+	shadowAnyHit( S.surface, normalize( p - S.center ) );
 }
 
 struct Aov { float3 albedo, normal; };

@@ -440,7 +440,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const bool hasCurves = !B.curveSegs.empty();
 	// hair.cc's curves are Embree round B-splines, swept spheres with round ends
 	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
-	const unsigned geomFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+	// any-hit only with thin-walled sheets (shadow rays pass them; programs.cu
+	//  shadowAnyHit), once per primitive so a sheet's 1 - R is taken once per crossing
+	const unsigned geomFlags = B.thinShells ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL
+	                                        : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 	if( !B.triangles.empty() ){
 		std::vector<float3> verts;
 		verts.reserve( B.triangles.size() * 3 );
@@ -565,8 +568,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	desc[2].miss.module = module;  desc[2].miss.entryFunctionName = "__miss__shadow";
 	desc[3].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[3].hitgroup.moduleCH = module;  desc[3].hitgroup.entryFunctionNameCH = "__closesthit__triangle";
+	desc[3].hitgroup.moduleAH = module;  desc[3].hitgroup.entryFunctionNameAH = "__anyhit__triangle";
 	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[4].hitgroup.moduleCH = module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+	desc[4].hitgroup.moduleAH = module;  desc[4].hitgroup.entryFunctionNameAH = "__anyhit__sphere";
 	desc[4].hitgroup.moduleIS = sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
 	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[5].hitgroup.moduleCH = module;  desc[5].hitgroup.entryFunctionNameCH = "__closesthit__curve";
