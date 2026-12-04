@@ -17,6 +17,8 @@
 #include "accel.h"
 #include "bloom.h"
 #include "volume.h"
+#include "spectral.h"
+#include <memory>
 #include <cstdint>
 
 using namespace std;
@@ -87,6 +89,12 @@ class Light{
 		}
 		bool getIsSpot( void ){ return isSpot; }
 
+		// `spectrum NAME [K]` (spectral.h): a lamp with a real spectrum. getColor()
+		//  is then `color` x the spectrum's RGB (what Whitted, photons and metal.cc
+		//  use); path mode reads getBase() x the spectrum at its wavelength
+		const spectral::Curve* getSpectrum( void ){ return spd.get(); }
+		gmVector3 getBase( void ){ return base; }
+
 		void read( std::istream& ins );
 		const char* end_tag( void ){ return "end_light"; }
 
@@ -96,6 +104,8 @@ class Light{
 		gmVector3 position;
 		gmVector3 direction;
 		gmVector3 color;
+		gmVector3 base;					// `color` before the spectrum's RGB
+		std::shared_ptr<spectral::Curve> spd;	// NULL: an RGB light
 		double falloffDist = 0.0;		// `falloff D` (metal.cc solidAngle); 0 = none
 
 		int identity = 0;
@@ -294,6 +304,9 @@ class Scene{
 		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
 		//  through them, dimmed by 1 - R (shadowThrough); none: plain occluded()
 		bool   thinShells = false;
+		// lamps with spectra or fluorescent materials (spectral.h): every camera
+		//  path then picks its wavelength; none: paths stay RGB, as before
+		bool   spectralOn = false;
 		gmVector3 shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time );
 		bool   shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr );
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)

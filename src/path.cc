@@ -157,8 +157,25 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
-	PSLOT_LAMBDA = 6,
+	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8,
 	PSLOT_LIGHT = 16 };
+
+// the path's wavelength (nm; 0 = RGB), for fogInScatter's lights
+static thread_local double pathLambda = 0.0;
+
+// A light's radiance factor (its colour, as mul()'d into the throughput) for light
+// of wavelength l reaching a path whose throughput holds the reference white at
+// lr (spectral.h): a lamp with a spectrum gives base x S(l) / W(lr); an RGB light
+// is C x W(l), so C x W(l) / W(lr). l = lr, or an RGB path (0): getColor().
+static inline gmVector3 lightAt( Light* L, double l, double lr ){
+	const spectral::Curve* S = L->getSpectrum();
+	if( l <= 0.0 || ( !S && l == lr ) )
+		return L->getColor();
+	const double W = spectral::white( lr );
+	if( S )
+		return L->getBase() * ( S->at( l ) / W );
+	return L->getColor() * ( spectral::white( l ) / W );
+}
 
 // a 2D point for this camera sample: stratified over the pixel's samples, or random
 static inline void sample2D( int depth, int slot, double& u, double& v ){
@@ -242,9 +259,18 @@ void Scene::buildEmitters( void ){
 	emitterCdf.clear();
 	emitterPower = 0.0;
 	thinShells = false;		// (not emitters, but the same once-per-scene pass)
-	for( surface_t* s : surfacesInScene )
+	spectralOn = false;
+	for( surface_t* s : surfacesInScene ){
 		if( s->getMaterial()->isThinWalled() )
 			thinShells = true;
+		if( s->getMaterial()->isSpectral() )
+			spectralOn = true;
+	}
+	for( Light* l : lightsInScene )
+		if( l->getSpectrum() )
+			spectralOn = true;
+	if( spectralOn )
+		cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)" << endl;
 	int skippedMoving = 0;
 	for( surface_t* s : surfacesInScene ){
 		material* m = s->getMaterial();
@@ -474,7 +500,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 	int li = -1;
 	for( Light* light : lightsInScene ){
 		li++;
-		gmVector3 C = light->getColor();
+		gmVector3 C = lightAt( light, pathLambda, pathLambda );
 		if( light->getIsSpot() ){
 			const double sp = light->spot( p );
 			if( sp <= 0.0 ) continue;
@@ -580,8 +606,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
-	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB
+	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB.
+	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
+	//  as w(lambda) / pdf x k x W(lambda)
 	double lambda = 0.0;
+	if( spectralOn ){
+		double ul, unused;
+		sample2D( 0, PSLOT_LAMBDA, ul, unused );
+		lambda = spectral::cameraWavelength( ul, beta );
+	}
+	pathLambda = lambda;
 	// hair: rays leaving a strand skip the segment they left (hair.h)
 	hairSkip::clear();
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
@@ -684,7 +718,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			if( hl ){
 				if( causticCovered && specular )
 					break;		// in the caustic map already
-				gmVector3 Le = hl->getColor() * ( M_PI / hl->solidAngle( pPrev ) );
+				gmVector3 Le = lightAt( hl, lambda, lambda ) * ( M_PI / hl->solidAngle( pPrev ) );
 				if( hl->getIsSpot() )
 					Le = Le * hl->spot( pPrev );
 				double w = 1.0;
@@ -803,6 +837,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 					gmVector3 fac;
 					lambda = spectrum::sampleWavelength( ul, fac );
 					beta = mul( beta, fac );
+					pathLambda = lambda;
 				}
 				ior = m->getRefractIndexAt( lambda );
 			}
@@ -891,9 +926,34 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		const bool layered = !onHair && m->isLayered();	// principled layers (principled.h)
 		gmVector3 R = ( !onHair && !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
 		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+		// a fluorescent dye on a diffuse surface (spectral.h; spectral scenes only): the
+		//  base reflects 1 - a(lambda) of the light (kd), and the dye gives out
+		//  F(lambda) (kfl) of the light at shorter wavelengths, read at lamS (one
+		//  wavelength drawn for the light samples here)
+		const spectral::Fluorescence* fl = ( !onHair && !isMetal && !layered && lambda > 0.0 )
+			? m->getFluorescence() : nullptr;
 		const gmVector3 kd = onHair ? gmVector3()
+			: fl ? mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * ( 1.0 - fl->absorb( lambda ) )
 			: mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
-		const double aR = mean3( R ), aD = mean3( kd );
+		gmVector3 kfl;
+		double lamS = 0.0, flRatio = 0.0;		// flRatio: an RGB source at lamS, W(lamS) / W(lambda)
+		if( fl ){
+			double u1, u2;
+			sample2D( depth, PSLOT_FLUOR, u1, u2 );
+			lamS = fl->sampleSource( u1, lambda );
+			if( lamS > 0.0 ){
+				kfl = gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) * fl->reemission( lambda );
+				flRatio = spectral::white( lamS ) / spectral::white( lambda );
+			}
+		}
+		auto evalFl = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
+			const double c = dot( ns, wi );
+			if( c <= 0.0 ) return gmVector3();
+			const gmVector3 f = kfl * ( diffuseShare * c / M_PI );
+			return relief ? f * terminator( wi ) : f;
+		};
+		auto any = []( const gmVector3& f ){ return f[0] + f[1] + f[2] > 0.0; };
+		const double aR = mean3( R ), aD = fl ? mean3( kd + kfl ) : mean3( kd );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
 			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
 		// subsurface takes its share of the first hit's direct light
@@ -993,12 +1053,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		int li = -1;
 		for( Light* light : lightsInScene ){
 			li++;
-			gmVector3 C = light->getColor();
+			gmVector3 C = lightAt( light, lambda, lambda );
+			double sp = 1.0;
 			if( light->getIsSpot() ){
-				const double sp = light->spot( p );
+				sp = light->spot( p );
 				if( sp <= 0.0 ) continue;
 				C = C * sp;
 			}
+			// the dye's share: this light at lamS (spectral.h)
+			const gmVector3 Cs = fl ? lightAt( light, lamS, lambda ) * sp : gmVector3();
 			if( !light->isArea() ){
 				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
 				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
@@ -1006,11 +1069,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				wi.normalize();
 				gmVector3 f = evalF( wi, 1.0 - sss );
 				double h = highlight( wi );
-				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
+				const gmVector3 ffl = fl ? evalFl( wi, 1.0 - sss ) : gmVector3();
+				if( f[0] + f[1] + f[2] + h <= 0.0 && !any( ffl ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
 				if( !shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ) continue;
 				const gmVector3 Ct = thinShells ? mul( C, tr ) : C;
+				if( fl ){
+					const gmVector3 Cst = thinShells ? mul( Cs, tr ) : Cs;
+					direct += ( mul( f, Ct ) * M_PI + Ct * h + mul( ffl, Cst ) * M_PI )
+						* ( mediaOn ? mediaTr( p, wi, lightDist ) : 1.0 );
+					continue;
+				}
 				if( mediaOn )		// through the fog and volumes to the light (or the fog's side)
 					direct += ( mul( f, Ct ) * M_PI + Ct * h ) * mediaTr( p, wi, lightDist );
 				else
@@ -1020,6 +1090,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
 			const int nL = rdepth == 0 ? light->gridN() * light->gridN() : 1;
 			const gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
+			const gmVector3 LeS = fl ? Cs * ( M_PI / light->solidAngle( p ) ) : gmVector3();
 			gmVector3 sum;
 			for( int k = 0; k < nL; k++ ){
 				double u, v;
@@ -1034,7 +1105,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				wi = wi / dist;
 				gmVector3 f = evalF( wi, 1.0 - sss );
 				double h = highlight( wi );
-				if( f[0] + f[1] + f[2] + h <= 0.0 ) continue;
+				const gmVector3 ffl = fl ? evalFl( wi, 1.0 - sss ) : gmVector3();
+				if( f[0] + f[1] + f[2] + h <= 0.0 && !any( ffl ) ) continue;
 				double pl = light->pdfToward( p, wi, dist );
 				if( pl <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
@@ -1042,6 +1114,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfB( wi ) );
 				gmVector3 cl = mul( f, Le ) * ( w / pl ) + C * h;
+				if( fl ) cl += mul( ffl, LeS ) * ( w / pl );
 				if( thinShells ) cl = mul( cl, tr );
 				if( mediaOn )
 					sum += cl * mediaTr( p, wi, dist );
@@ -1064,6 +1137,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				wi = wi / dist;
 				double cosY = -dot( ny, wi );		// one-sided: p must be in front
 				gmVector3 f = evalF( wi, 1.0 - sss );
+				if( fl ) f += evalFl( wi, 1.0 - sss ) * flRatio;	// RGB emission at lamS
 				if( cosY > 1e-6 && f[0] + f[1] + f[2] > 0.0 ){
 					shadowRay.set_dir( wi );
 					gmVector3 tr( 1, 1, 1 );
@@ -1085,6 +1159,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			const gmVector3 Le = env->sample( u, v, wi, pe );
 			if( pe > 0.0 ){
 				gmVector3 f = evalF( wi, 1.0 - sss );
+				if( fl ) f += evalFl( wi, 1.0 - sss ) * flRatio;	// the sky at lamS
 				double h = highlight( wi );
 				if( f[0] + f[1] + f[2] + h > 0.0 ){
 					shadowRay.set_dir( wi );
@@ -1185,7 +1260,24 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			gmVector3 a, b;
 			frameAround( ns, a, b );
 			wi = a * x + b * y + ns * z;
-			beta = mul( beta, kd ) / ( 1.0 - pMirror );
+			if( fl ){
+				// the base's reflection or the dye's light, picked by their albedos; the
+				//  dye's comes from a shorter wavelength, where the path goes on
+				double ul, uw;
+				sample2D( depth, PSLOT_FLUOR_B, ul, uw );
+				const double pE = mean3( kd ) / ( mean3( kd ) + mean3( kfl ) );
+				if( ul < pE )
+					beta = mul( beta, kd ) / ( pE * ( 1.0 - pMirror ) );
+				else{
+					const double ls = fl->sampleSource( uw, lambda );
+					if( ls <= 0.0 ) break;
+					beta = mul( beta, kfl ) * ( spectral::white( ls ) / spectral::white( lambda )
+						/ ( ( 1.0 - pE ) * ( 1.0 - pMirror ) ) );
+					lambda = pathLambda = ls;
+				}
+			}
+			else
+				beta = mul( beta, kd ) / ( 1.0 - pMirror );
 			pdfPrev = ( 1.0 - pMirror ) * z / M_PI;
 			specular = false;
 			causticCovered = causticHere;
