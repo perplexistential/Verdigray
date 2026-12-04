@@ -3,8 +3,8 @@
 # (it writes the capped studio map).
 # Path traced, denoised, AgX. Studio HDRI for light and reflections (the camera sees the night-blue background),
 # warm key and cool rim lamps, bloom and glare, a lacquered pyramid and frames, a soft-plastic iris behind a glass
-# cornea, subsurface sclera, a flint prism throwing a rainbow onto the floor (caustic photons), an oil-sheen film on the
-# pyramid's lacquer, a slate floor with relief, gentle depth of field with hexagonal bokeh, a light vignette, grain and
+# cornea, subsurface sclera, a flint prism throwing a rainbow onto the floor (caustic photons), a thin-film sheen on the
+# lower shard's upper face, a polished stone floor with shallow relief, gentle depth of field with hexagonal bokeh, a light vignette, grain and
 # chromatic aberration. No fog: it mottles the background.
 # Render: ./render.sh scenes/daves_eye_showcase.ray
 
@@ -12,7 +12,7 @@ begin_frame
 
   integrator path
   max_bounces 6
-  clamp_indirect 8
+  clamp_indirect 1.5
   tonemap agx
   exposure 0.5
   denoise on
@@ -23,7 +23,7 @@ begin_frame
   environment_visible off
 
   bloom 0.3
-  bloom_threshold 2.5
+  bloom_threshold 1.2
   glare 0.14
   glare_streaks 6
 
@@ -200,15 +200,15 @@ begin_frame
         specular 0
         reflectivity .18 .18 .21
         gloss .08
-        begin_texture turbulence
-          scale 1.7
-          octaves 5
-          turbulence 1.2
+        begin_texture marble
+          scale .22
+          octaves 4
+          turbulence 4
           seed 9
-          ramp 0    .095 .098 .115
-          ramp 0.5  .15 .15 .17
-          ramp 1    .23 .22 .23
-          bump .004
+          ramp 0    .21 .2 .215
+          ramp 0.12 .15 .15 .17
+          ramp 1    .13 .132 .152
+          bump .0015
         end_texture
       end_material
     end_poly
@@ -345,7 +345,7 @@ begin_frame
       end_material
     end_poly
 
-    # bottom mirror, then its lacquered frame
+    # bottom mirror (its upper face carries the thin film), then its lacquered frame
     begin_poly
       vertex  1  1  1
       vertex  1  1 -1
@@ -360,7 +360,6 @@ begin_frame
       poly 7 6 5 4
       poly 3 2 6 7
       poly 0 3 7 4
-      poly 1 5 6 2
       transform 1.81262  0  0.0845237  1.04546
                 0.660238  1.24875  -0.141588  -1.54091
                 -0.527742  1.56226  0.113175  1.99585
@@ -372,6 +371,30 @@ begin_frame
         specular 0
         reflectivity .94 .96 1
         gloss .0004
+      end_material
+    end_poly
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 1 5 6 2
+      transform 1.81262  0  0.0845237  1.04546
+                0.660238  1.24875  -0.141588  -1.54091
+                -0.527742  1.56226  0.113175  1.99585
+                0 0 0 1
+      begin_material
+        color .54 .5 .45
+        ambient 0 0 0
+        phong 100
+        metal .62 .6 .57
+        roughness .24
+        thin_film 150 2.4
+        thin_film_noise .32 .55
       end_material
     end_poly
     begin_poly
@@ -428,8 +451,6 @@ begin_frame
         roughness .3
         clearcoat 1
         clearcoat_roughness .03
-        thin_film 360 2.4
-        thin_film_noise .45 .14
       end_material
     end_poly
 
