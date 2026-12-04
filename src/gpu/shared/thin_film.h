@@ -18,7 +18,8 @@
 namespace mrt {
 
 //////////// procedural_texture.cc's Perlin noise and perlinFbm ////////////
-namespace perlin {
+// (named apart from texture.h's perlin: the same noise, its table passed in here)
+namespace filmperlin {
 
 MRT_HD float fade( float t ){ return t * t * t * ( t * ( t * 6 - 15 ) + 10 ); }
 MRT_HD float lerp( float t, float a, float b ){ return a + t * ( b - a ); }
@@ -55,7 +56,7 @@ MRT_HD float fbm( const int* p, float3 q, int octaves ){
 	return norm > 0 ? sum / norm : 0;
 }
 
-} // namespace perlin
+} // namespace filmperlin
 
 namespace thinfilm {
 
@@ -65,10 +66,10 @@ MRT_HD float sqr( float x ){ return x * x; }
 MRT_HD float thicknessAt( const int* perm, float3 objPt, float d, float noiseScale, float noiseAmount ){
 	if( noiseAmount <= 0.0f || noiseScale <= 0.0f ) return d;
 	const float3 q = objPt * noiseScale;
-	const float3 warp = f3( perlin::fbm( perm, q + f3( 5.2f, 1.3f, 7.7f ), 3 ),
-	                        perlin::fbm( perm, q + f3( 1.7f, 9.2f, 3.4f ), 3 ),
-	                        perlin::fbm( perm, q + f3( 8.3f, 2.8f, 4.1f ), 3 ) );
-	const float w = clampf( 1.6f * perlin::fbm( perm, q + warp * 2.5f, 4 ), -1.0f, 1.0f );
+	const float3 warp = f3( filmperlin::fbm( perm, q + f3( 5.2f, 1.3f, 7.7f ), 3 ),
+	                        filmperlin::fbm( perm, q + f3( 1.7f, 9.2f, 3.4f ), 3 ),
+	                        filmperlin::fbm( perm, q + f3( 8.3f, 2.8f, 4.1f ), 3 ) );
+	const float w = clampf( 1.6f * filmperlin::fbm( perm, q + warp * 2.5f, 4 ), -1.0f, 1.0f );
 	return fmaxf_( 0.0f, d * ( 1.0f + noiseAmount * w ) );
 }
 

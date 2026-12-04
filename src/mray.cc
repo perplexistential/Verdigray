@@ -621,7 +621,7 @@ int main( int argc, char* argv[] )
 	// the caustic photon map traces photons through the accelerator
 	if( rs.integrator == INTEGRATOR_PATH && !gpuImage )
 		scene.buildCausticMap( std::max( 1, numThreads ), seed );
-	else if( rs.causticPhotons > 0 )
+	else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
 		cerr << "caustics: ignored (they need `integrator path`)" << endl;
 
 	if( numThreads < 1 )

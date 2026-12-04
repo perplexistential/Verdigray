@@ -17,10 +17,15 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/sampling.h` | sampler.h / path.cc's sample sequences: the same hashed, scrambled Sobol dimensions (`PDIM_*`), xoshiro256** fallback |
 | `shared/bsdf.h` | `Bsdf`: **the one material dispatch point** (init / evalF / pdf / sample); GGX (microfacet.h) and the layered plastic/clearcoat/sheen model (principled.h) |
 | `shared/lights.h` | lights (scene.h, metal.cc), emitter sampling (path.cc), environment lookup and importance sampling (env.cc) |
+| `shared/glass.h` | group A: dielectric Fresnel, `glassScatter` (path.cc's glass branch: reflect or refract, `blur`), Beer, Cauchy IOR and the hero-wavelength pick (spectrum.h's table) |
+| `shared/texture.h` | group A: `surfaceAlbedo` (Scene::surfaceAlbedo): legacy `texture` PPMs, UV colour and normal maps (bilinear, wrapped), procedural textures and their bump (procedural_texture.h, the same Perlin table); the relief shadow terminator |
+| `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
 The shared headers compile on the host too, so they can be checked against the CPU's
 double-precision code without a GPU (as was done for the sampler, GGX, the layered model
-and the environment: the largest relative difference is 5e-4, float rounding).
+and the environment: the largest relative difference is 5e-4, float rounding; and for
+group A's wavelength pick, procedural textures and bump, image sampling and the photon
+gather: 1e-4 or less, except `wood`, whose ring fraction jumps at a float/double boundary).
 
 ## What the GPU renders (the core)
 
@@ -30,6 +35,21 @@ and `clamp_indirect` as path.cc; Phong diffuse + highlight + mirror/gloss lobe, 
 (GGX, anisotropic, brushed), soft and glossy plastic with clearcoat and sheen; emission;
 point, directional, spot, rectangle and sphere lights; emissive triangles and spheres;
 the HDR environment (importance sampled); first-hit albedo / normal AOVs for the denoiser.
+
+Group A (task mrt-61): glass (Fresnel, Beer, `blur`), dispersion (one wavelength per path,
+picked at its first dispersive glass, as path.cc), the caustic photon map, image / legacy /
+procedural textures, bump and normal maps, the relief terminator; displacement is geometry
+made at load time, so it needs nothing here. Known difference: a ray refracted into a
+*sphere* — the CPU starts it at the hit point with no offset, so it finds that sphere again
+at t ~ 0 or not at all, at random (speckles, and glass that looks see-through:
+a4_refract_tex, ass3_original); the GPU offsets the ray and refracts as intended (a CPU
+bug, on the effects queue). dispersion_prism's base lay on the table's plane (z-fighting,
+decided differently by Embree and OptiX); the scene now lifts it 1 mm. The beam and its
+caustic then match; the prism body is still speckled on the CPU only, likely the same
+unoffset restart on its faces (not verified). Not done here (review, mrt-61): `checker`
+and procedural bump with a large `seed` offset in float (|q| > ~16) may flicker on cell
+walls / grain where the CPU's double does not; ramps past 16 stops are cut; the AOV albedo
+of a dielectric with `refract_index 0` is its colour (CPU: 1).
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its

@@ -86,6 +86,9 @@ class plane{
 		void setCornerTangents( const gmVector3* t, double sign ){ cornerTangents = t; tangentSign = sign; }
 		// the corner normals, or NULL (mray --gpu reads them; gpu/gpu_host.cc)
 		const gmVector3* getCornerNormals( void ) const { return cornerNormals; }
+		const double* getCornerUVs( void ) const { return cornerUVs; }
+		const gmVector3* getCornerTangents( void ) const { return cornerTangents; }
+		double getTangentSign( void ) const { return tangentSign; }
 	private:
 		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
 		const double* cornerUVs = NULL;			// 6 values, or NULL = none
