@@ -58,7 +58,7 @@ begin_frame
         specular 0.1
       end_material
     end_sphere
-    # the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth)
+    # the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth), 1 mm above the floor
     begin_poly
       vertex 1 1 1
       vertex 1 1 -1
@@ -74,7 +74,7 @@ begin_frame
       poly 3 2 6 7
       poly 0 3 7 4
       poly 1 5 6 2
-      transform 1 0 0 0  0 2 0 1  0 0 1 0  0 0 0 1
+      transform 1 0 0 0  0 1.9995 0 1.0005  0 0 1 0  0 0 0 1
       begin_material
         color .02 .02 .02
         ambient 0 0 0
