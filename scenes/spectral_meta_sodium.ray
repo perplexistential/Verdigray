@@ -1,0 +1,79 @@
+# scenes/spectral_meta_sodium.ray: row 3, metamerism. Two fabric swatches, A left and B right, with different reflectance spectra
+# (tools/metamer_pair) that are the same 50% grey under daylight. Lit here by sodium: A is about five times brighter than B.
+begin_frame
+  integrator path
+  max_bounces 6
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    begin_light
+      position 0 3 6.5
+      size 4 3
+      normal 0 -.55 -1
+      shadow_samples 16
+      spectrum sodium
+      color 0.380 0.380 0.380
+    end_light
+    # neutral grey backdrop
+    begin_poly
+      vertex -30 8 -2
+      vertex 30 8 -2
+      vertex 30 -30 -2
+      vertex -30 -30 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .4 .4 .4
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # swatch A (left): reflectance A, a 50% grey in daylight
+    begin_poly
+      vertex -1.15 1.0 0
+      vertex -.05 1.0 0
+      vertex -.05 -.9 0
+      vertex -1.15 -.9 0
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .5 .5 .5
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+        reflectance 380 0.499 390 0.499 400 0.503 410 0.543 420 0.583 430 0.594 440 0.650 450 0.551 460 0.412 470 0.407 480 0.350 490 0.294 500 0.243 510 0.206 520 0.213 530 0.295 540 0.426 550 0.562 560 0.799 570 0.957 580 0.966 590 0.821 600 0.566 610 0.309 620 0.178 630 0.129 640 0.159 650 0.238 660 0.327 670 0.401 680 0.451 690 0.483 700 0.496 710 0.500 720 0.501 730 0.501
+      end_material
+    end_poly
+    # swatch B (right): reflectance B, the metamer of A for daylight
+    begin_poly
+      vertex .05 1.0 0
+      vertex 1.15 1.0 0
+      vertex 1.15 -.9 0
+      vertex .05 -.9 0
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .5 .5 .5
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+        reflectance 380 0.501 390 0.501 400 0.497 410 0.457 420 0.417 430 0.406 440 0.350 450 0.449 460 0.588 470 0.593 480 0.650 490 0.706 500 0.757 510 0.794 520 0.787 530 0.705 540 0.574 550 0.438 560 0.201 570 0.043 580 0.034 590 0.179 600 0.434 610 0.691 620 0.822 630 0.871 640 0.841 650 0.762 660 0.673 670 0.599 680 0.549 690 0.517 700 0.504 710 0.500 720 0.499 730 0.499
+      end_material
+    end_poly
+
+  end_scene
+  begin_view
+    coi 0 .05 0
+    eye 0 .1 8
+    vwidth 1
+    aspect 1.5
+    xres 640
+    focal 1.7
+    up 0 1 0
+    n 12
+  end_view
+end_frame

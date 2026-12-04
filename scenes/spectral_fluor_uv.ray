@@ -1,0 +1,428 @@
+# scenes/spectral_fluor_uv.ray: row 1, fluorescence. A desk with a sheet of white paper (optical brightener), ink lines, yellow and
+# orange-pink highlighter strokes, a yellow highlighter and some calcite-like mineral lumps (spectral.h; path mode only).
+# Lit by a blacklight tube (spectrum blacklight, a visible violet bar) and almost nothing else: the dyes take in the UV and glow, the
+# ink and bare desk stay dark.
+begin_frame
+  integrator path
+  max_bounces 6
+  tonemap agx
+  denoise on
+
+  begin_scene
+    background 0 0 0
+
+    # the blacklight tube: a long glowing bar (dim violet to the eye), and the UV-A lamp under it
+    begin_light
+      position 0 1.7 -2.6
+      size 6 .5
+      normal 0 -1 .35
+      shadow_samples 16
+      spectrum blacklight
+      color 5 5 5
+    end_light
+    begin_light
+      position -2 5 5
+      size 3 3
+      normal 0 -.6 -1
+      shadow_samples 4
+      spectrum daylight
+      color .012 .012 .012
+    end_light
+    # the tube fitting (lit violet when the blacklight is on)
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 3 0 0 0  0 0.15 0 1.7  0 0 0.15 -2.8  0 0 0 1
+      begin_material
+        color .6 .55 .75
+        ambient 0 0 0
+        emission .9 .35 2.2
+      end_material
+    end_poly
+    # dark wooden desk
+    begin_poly
+      vertex -30 -1 -30
+      vertex 30 -1 -30
+      vertex 30 -1 30
+      vertex -30 -1 30
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .16 .1 .07
+        ambient .1 .1 .1
+        phong 10
+        specular 0.1
+      end_material
+    end_poly
+    # back wall
+    begin_poly
+      vertex -30 8 -4
+      vertex 30 8 -4
+      vertex 30 -1 -4
+      vertex -30 -1 -4
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .12 .12 .14
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # a sheet of white paper with an optical brightener
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.7 0 0 -0.6  0 0.015 0 -0.985  0 0 1.65 0.05  0 0 0 1
+      begin_material
+        color .9 .9 .88
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 390 440 0.8 50
+      end_material
+    end_poly
+    # ink line 1
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.4 0 0 -0.6  0 0.0075 0 -0.9625  0 0 0.04 -1.1  0 0 0 1
+      begin_material
+        color .03 .03 .05
+        ambient .1 .1 .1
+        phong 4
+        specular 0.05
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.275 0 0 -0.725  0 0.0075 0 -0.9625  0 0 0.04 -0.55  0 0 0 1
+      begin_material
+        color .03 .03 .05
+        ambient .1 .1 .1
+        phong 4
+        specular 0.05
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.4 0 0 -0.6  0 0.0075 0 -0.9625  0 0 0.04 0  0 0 0 1
+      begin_material
+        color .03 .03 .05
+        ambient .1 .1 .1
+        phong 4
+        specular 0.05
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.275 0 0 -0.725  0 0.0075 0 -0.9625  0 0 0.04 0.55  0 0 0 1
+      begin_material
+        color .03 .03 .05
+        ambient .1 .1 .1
+        phong 4
+        specular 0.05
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.4 0 0 -0.6  0 0.0075 0 -0.9625  0 0 0.04 1.1  0 0 0 1
+      begin_material
+        color .03 .03 .05
+        ambient .1 .1 .1
+        phong 4
+        specular 0.05
+      end_material
+    end_poly
+    # yellow highlighter strokes (green-yellow glow)
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.9 0 0 -1  0 0.01 0 -0.94  0 0 0.08 -0.54  0 0 0 1
+      begin_material
+        color .9 .9 .88
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 470 520 0.9 40
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.75 0 0 -1.15  0 0.01 0 -0.94  0 0 0.08 0.01  0 0 0 1
+      begin_material
+        color .9 .9 .88
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 470 520 0.9 40
+      end_material
+    end_poly
+    # orange-pink highlighter strokes
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 1.05 0 0 -0.85  0 0.01 0 -0.94  0 0 0.08 0.56  0 0 0 1
+      begin_material
+        color .95 .85 .85
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 560 595 0.8 45
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.7 0 0 -1.2  0 0.01 0 -0.94  0 0 0.08 1.11  0 0 0 1
+      begin_material
+        color .95 .85 .85
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 560 595 0.8 45
+      end_material
+    end_poly
+    # the yellow highlighter pen
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.35 0 0 0.65  0 0.135 0 -0.835  0 0 0.15 -1.05  0 0 0 1
+      begin_material
+        color .9 .9 .88
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 470 520 0.9 40
+      end_material
+    end_poly
+    begin_poly
+      vertex 1 1 1
+      vertex 1 1 -1
+      vertex -1 1 -1
+      vertex -1 1 1
+      vertex 1 -1 1
+      vertex 1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1 1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.35 0 0 0.65  0 0.085 0 -0.885  0 0 0.1 -0.8  0 0 0 1
+      begin_material
+        color .1 .1 .1
+        ambient .1 .1 .1
+        phong 8
+        specular 0.05
+      end_material
+    end_poly
+    # calcite-like mineral lump (red glow)
+    begin_sphere
+      position 2.4 -.45 -.6
+      radius 0.5
+      begin_material
+        color .35 .35 .36
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 380 615 0.5 60
+      end_material
+    end_sphere
+    begin_sphere
+      position 3.0 -.65 .1
+      radius 0.35
+      begin_material
+        color .35 .35 .36
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 380 615 0.5 60
+      end_material
+    end_sphere
+    begin_sphere
+      position 2.1 -.7 .5
+      radius 0.3
+      begin_material
+        color .35 .35 .36
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 380 615 0.5 60
+      end_material
+    end_sphere
+    begin_sphere
+      position 2.8 -.78 -1.0
+      radius 0.22
+      begin_material
+        color .35 .35 .36
+        ambient .1 .1 .1
+        phong 4
+        specular 0.02
+        fluorescence 380 615 0.5 60
+      end_material
+    end_sphere
+
+  end_scene
+  begin_view
+    coi 0.2 .2 -.5
+    eye 0 3.0 6.5
+    vwidth 1
+    aspect 1.5
+    xres 640
+    focal 0.9
+    up 0 1 0
+    n 12
+  end_view
+end_frame
