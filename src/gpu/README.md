@@ -1,6 +1,6 @@
 # mray --gpu
 
-`mray --gpu` path-traces the image on an NVIDIA GPU with OptiX 9 and CUDA. It renders
+`mray --gpu` renders the image (path tracing or Whitted) on an NVIDIA GPU with OptiX 9 and CUDA. It renders
 into mray's own image and AOV buffers, so denoising, chromatic aberration, bloom, vignette,
 grain and the tone map are the same CPU code as before. Without `make GPU=1` none of
 this is compiled, and the CPU build and its images are unchanged.
@@ -25,6 +25,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/groupc_types.h` | group C: the flat structs for spectra (`GpuSpectral`: one float pool holding every curve) and media (`GpuVolume`, `GpuMedia`), kept out of types.h so that file changes by one include and two `LaunchParams` fields |
 | `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
 | `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
+| `whitted.cuh` | group D: the Whitted integrator (scene.cc castRay / calcPointColor) as OptiX ray type 1, recursing from `__closesthit__whitted`: Phong, metal, reflection with gloss, refraction, shadows through `occluded()`, and the NPR materials (tone shading, edges, hatching with its ink AOV, copper ink, stippling). Included by programs.cu |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
 The shared headers compile on the host too, so they can be checked against the CPU's
@@ -117,9 +118,50 @@ dispersion_prism), and the candle's top side ring was inside out and lay on the 
 line round the rim on the GPU; make_fire.py now spaces the rings up to the rim). A closed
 glass mesh resting exactly on another surface is worth avoiding in new scenes.
 
-Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
-path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
-own stratified dimension.
+Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, movies.
+- **Whitted** (`integrator whitted`, mray's default): whitted.cuh, ray type 1. castRay /
+  calcPointColor recurse in closest-hit (maxTraceDepth 13: recursion depth 10, then a shadow
+  ray or probe), as NVIDIA's optixWhitted sample. The CPU's quirks are kept so the images
+  match: hit distances clamped as castRay, the reflection average leaving out exact
+  background results, `eye` normalized for Phong, the gloss jitter on a quarter disc, an
+  integer Phong exponent, the edge test on the unnormalized direction. NPR: tone shading,
+  edges, hatching (+ the ink AOV the denoiser keeps), copper ink and stippling. The path
+  integrator's NPR / unshaded branch (path.cc calls calcPointColor) runs the same code.
+- **Edge shells** (`edges`: a polygon's outline drawn as a thin shell, mask 4): shadow rays
+  see them as occluded() does; a camera ray takes the shell unless the nearest other hit is
+  the shell's own polygon (accel.h's ordering rule, approximated).
+- **Motion blur:** `time_xform` and `motion_sphere` / `motion_transform` keys (movie.py's
+  shutter): each moving run of spheres or polygons is a GAS under an
+  OptixMatrixMotionTransform built from the CPU's own keys (key 0 = identity, equally spaced,
+  linear; a sphere's key is [s I | Tc - s c] so its centre and radius move as the CPU's).
+  Every trace carries the sample's shutter time (sampler.h shutterTimeStratified for path;
+  (jitter + slice) / n^2 for Whitted). `time_xform` keeps t = 0 normals, `motion_*` turns
+  them (the cofactor), as the CPU. Meshes and hair never move, as on the CPU.
+- **Camera:** the thin lens (`aperture`, `focus_distance`), polygonal apertures
+  (`aperture_blades`, `aperture_rotation`) and the cat's-eye bokeh (rejection, 32 tries),
+  stratified (DIM_LENS) or from the random stream exactly as mray.cc lensPoint. The lens maths
+  is in float: double sin/cos there crashed OptiX 9.1's compiler (a host segfault in
+  optixModuleCreate).
+- **Sampling** is mray.cc's, sample for sample: pixelPlan (the per-pixel Fisher-Yates slice
+  permutation and cell order), the same draws in the same order (x, y jitter, time, lens), and
+  with `--sampling adaptive` (mray's default) the same two passes: 4 spread samples, then all
+  n^2 where the pixel's own samples or a neighbour's mean differ by more than `--threshold`.
+  The flags are computed on the host between the passes; the refined-pixel counts equal the
+  CPU's (part2 5579, depth_of_field 54430; part3 12593 vs 12559, float vs double at the
+  threshold).
+- **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
+  `scene.ray image.ppm [grain-frame]`); with `--gpu` the CUDA/OptiX context and every compiled
+  pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
+  of movie_copper_orbit on nellie: 8.2 s warm, 15.5 s with one mray --gpu per frame.
+  The CPU path is unchanged (a sequence gives the same bytes as separate runs). A sequence
+  does not free the previous frame's scene (Scene's destructor never did); fine for a movie
+  of small scenes, memory grows with large meshes.
+- **Debugging:** `MRT_GPU_TRACE=1` prints each set-up stage, to find where a run stops.
+- **Open (mrt-64):** a ray restarting inside a glass *sphere* (the CPU bug of group A) also
+  shows in Whitted: ass3_temporal (bias 122: a small sphere seen only through a sphere with
+  refract_index 1) and desert (7.6) differ inside those spheres only. absorption_paints has a
+  bright band at the glass cube's base (bias ~10-12; the GPU before group D: 10.3, so not
+  from this group).
 
 Everything else prints one line per feature, for example
 
@@ -193,8 +235,8 @@ compiles the pipeline (~6 s; cached after).
 
     tools/gpu-sheet.sh OUTDIR scenes/a.ray scenes/b.ray ...
 
-renders each scene with the CPU (`--sampling fixed`, the GPU's sampling) and with
-`--gpu`, same seed and samples, and writes `OUTDIR/sheet.png` (CPU | GPU | difference x4)
+renders each scene with the CPU and with `--gpu`, same seed, samples and sampling
+(`MRAY_FLAGS`, default `--seed 1 --sampling fixed`; `--sampling adaptive` works on both), and writes `OUTDIR/sheet.png` (CPU | GPU | difference x4)
 and `sheet.txt` with both wall times and two mismatch numbers: `bias` (the largest
 per-channel difference after blurring both to 1/16 size: noise only is a few levels out of
 255, a wrong light or BSDF is tens) and the mean-luminance ratio. `CPU=0` / `GPU=0` render
