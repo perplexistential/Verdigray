@@ -1194,45 +1194,42 @@ static __device__ void pixelPlan( unsigned long long pixel, int k, int& cell, in
 	cell = 0;
 }
 
-// mray.cc lensPoint: a random point of the aperture (unit disc, or a polygon's fan)
-static __device__ void lensPoint( Rng& rng, double& lx, double& ly ){
+// mray.cc lensPoint: a random point of the aperture (unit disc, or a polygon's fan).
+//  In float (double sin/cos here crashed OptiX 9.1's compiler); the same draws as the CPU
+static __device__ void lensPoint( Rng& rng, float& lx, float& ly ){
 	const GpuCamera& cam = params.cam;
 	if( cam.blades >= 3 ){
-		const double a = 2.0 * PI_D / cam.blades;
+		const float a = 2.0f * PI / cam.blades;
 		const int k = min( (int)( rng.uniformD() * cam.blades ), cam.blades - 1 );
-		const double a0 = cam.bladeRot + k * a, a1 = a0 + a;
-		const double r1 = sqrt( rng.uniformD() ), r2 = rng.uniformD();
-		const double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;
-		lx = w0 * cos( a0 ) + w1 * cos( a1 );
-		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+		const float a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		const float r1 = sqrtf( (float)rng.uniformD() ), r2 = (float)rng.uniformD();
+		const float w0 = r1 * ( 1.0f - r2 ), w1 = r1 * r2;
+		lx = w0 * cosf( a0 ) + w1 * cosf( a1 );
+		ly = w0 * sinf( a0 ) + w1 * sinf( a1 );
 	}
 	else{
-		const double r = sqrt( rng.uniformD() ), th = 2.0 * PI_D * rng.uniformD();
-		lx = r * cos( th );  ly = r * sin( th );
+		const float r = sqrtf( (float)rng.uniformD() ), th = 2.0f * PI * (float)rng.uniformD();
+		lx = r * cosf( th );  ly = r * sinf( th );
 	}
 }
 // mray.cc lensPointStratified: from this sample's stratified point (DIM_LENS)
-static __device__ void lensPointStratified( const PixelSampler& ps, double& lx, double& ly ){
+static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, float& ly ){
 	const GpuCamera& cam = params.cam;
-	float uf, vf;
-	ps.stratified2D( DIM_LENS, 0, 1, uf, vf );
-	double u = uf, v = vf;
+	float u, v;
+	ps.stratified2D( DIM_LENS, 0, 1, u, v );
 	if( cam.blades >= 3 ){
-		const double a = 2.0 * PI_D / cam.blades;
-		const double fu = u * cam.blades;
+		const float a = 2.0f * PI / cam.blades;
+		const float fu = u * cam.blades;
 		const int k = min( (int)fu, cam.blades - 1 );
 		u = fu - k;
-		const double a0 = cam.bladeRot + k * a, a1 = a0 + a;
-		const double r1 = sqrt( u ), r2 = v;
-		const double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;
-		lx = w0 * cos( a0 ) + w1 * cos( a1 );
-		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+		const float a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		const float r1 = sqrtf( u ), r2 = v;
+		const float w0 = r1 * ( 1.0f - r2 ), w1 = r1 * r2;
+		lx = w0 * cosf( a0 ) + w1 * cosf( a1 );
+		ly = w0 * sinf( a0 ) + w1 * sinf( a1 );
 	}
-	else{
-		float x, y;
-		concentricDisc( uf, vf, x, y );
-		lx = x;  ly = y;
-	}
+	else
+		concentricDisc( u, v, lx, ly );
 }
 
 // mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
@@ -1262,14 +1259,14 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
 	ps.time = (float)time;
 	if( cam.aperture > 0.0f ){
-		double lx, ly;
+		float lx, ly;
 		if( ps.stratify ) lensPointStratified( ps, lx, ly );
 		else              lensPoint( ps.rng, lx, ly );
 		if( cam.catEye > 0.0f ){
-			const double ox = cam.catEye * fx, oy = cam.catEye * fy;
+			const float ox = cam.catEye * (float)fx, oy = cam.catEye * (float)fy;
 			int tries = 0;
 			while( ( lx - ox ) * ( lx - ox ) + ( ly - oy ) * ( ly - oy ) > 1.0 ){
-				if( ++tries > 32 ){ lx = 0.5 * ox;  ly = 0.5 * oy;  break; }
+				if( ++tries > 32 ){ lx = 0.5f * ox;  ly = 0.5f * oy;  break; }
 				lensPoint( ps.rng, lx, ly );
 			}
 		}
