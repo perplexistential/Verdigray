@@ -69,6 +69,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--bloom-threshold T` | luminance above which pixels glow (default 1). Overrides the scene |
 | `--glare S` | aperture-style light streaks (default 0 = off). Overrides the scene |
 | `--glare-streaks 4\|6\|8` | number of streaks (default 6). Overrides the scene |
+| `--texture-filter on\|off` | filter image and solid textures over each pixel's footprint (default `on`); `off` point samples them, the same image as before byte for byte. Overrides the scene (`texture_filter off`) |
 | `--grain-frame N` | which frame the `film_grain` is drawn for, with `--seed` (`movie.py` passes it) |
 | `--impulse-response OUT.wav` | trace the scene's **sound** instead of its light: write the room's impulse response, no image |
 | `--ir-rays N` | impulse response: rays per sound source (default 40000) |
@@ -95,6 +96,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [OBJ meshes](https://github.com/perplexistential/Verdigray/wiki/Feature-OBJ-meshes): 3D models from files, such as a 250,000-triangle marble bust (`begin_mesh`).
 - [Image textures](https://github.com/perplexistential/Verdigray/wiki/Feature-Image-textures): pictures wrapped around spheres and meshes (`texture`, `texture_map`).
 - [Surface relief](https://github.com/perplexistential/Verdigray/wiki/Feature-Surface-relief): brick, bark and hammered copper with normal maps, bump and displacement (`normal_map`, `bump`, `displace`).
+- [Texture filtering](https://github.com/perplexistential/Verdigray/wiki/Feature-Texture-filtering): far-off and grazing textures stay calm instead of shimmering in a moving shot: ray differentials through mirrors and glass, mipmapped images with anisotropic (EWA) filtering, and solid textures and bump faded to their average below the pixel size, on the CPU and the GPU (on by default; `texture_filter off`).
 - [Hair and fur](https://github.com/perplexistential/Verdigray/wiki/Feature-Hair-and-fur): every strand a curve, shaded like a real fibre (`begin_hair`; path, needs Embree).
 
 ### Materials

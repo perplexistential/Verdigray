@@ -126,6 +126,7 @@
 #include "env.h"
 #include "spectrum.h"
 #include "hair.h"
+#include "texfilter.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -815,6 +816,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			return g * ( 1.0 + g - g * g );		// -g^3 + g^2 + g
 		};
 
+		// texture filtering (texfilter.h): the differentials a perfect mirror or glass
+		//  bounce passes on; N the normal it bounces off (dN oriented as N: sgn), rule
+		//  its direction rule for an offset ray
+		const RayDiff inDiff = ray.diff;
+		RayDiff outDiff;
+		auto specDiff = [&]( const gmVector3& N, double sgn, auto rule ) -> RayDiff {
+			if( !inDiff.valid ) return RayDiff();
+			const texfilter::Footprint fp = texfilter::footprint( inDiff, hit, p );
+			gmVector3 dndx, dndy;
+			texfilter::normalDerivs( hit, p, fp, dndx, dndy );
+			return texfilter::transfer( inDiff, p, fp, N, dndx * sgn, dndy * sgn, rule );
+		};
+
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 && pixSamp.primary && !pixSamp.hit ){
 			pixSamp.hit = true;
@@ -898,8 +912,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			const bool reflected = c < F;
 			if( coloured )
 				beta = reflected ? mul( beta, Fc ) / F : mul( beta, gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
-			if( reflected )
+			if( reflected ){
 				wi = d + nn * ( 2.0 * cosI );
+				outDiff = specDiff( nn, entering ? 1.0 : -1.0,
+					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
+						out = dd + nv * ( 2.0 * std::min( 1.0, -dot( dd, nv ) ) );
+						return true;
+					} );
+			}
 			else if( sheet ){
 				// straight through: not a vertex for MIS (see the top); only the
 				//  distance and the vertex count are noted
@@ -919,6 +939,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			else{
 				wi = d * eta + nn * ( eta * cosI - cosT );
 				double blur = m->getBlur();
+				if( blur <= 0.0 )
+					outDiff = specDiff( nn, entering ? 1.0 : -1.0,
+						[eta]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
+							const double ci = std::min( 1.0, -dot( dd, nv ) );
+							const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+							if( s2 >= 1.0 ) return false;
+							out = dd * eta + nv * ( eta * ci - sqrt( 1.0 - s2 ) );
+							return true;
+						} );
 				if( blur > 0.0 ){
 					gmVector3 a, b;
 					wi.normalize();
@@ -937,6 +966,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			prevFog = false;
 			ray.set_origin( p );
 			ray.set_dir( wi );
+			ray.diff = outDiff;
 			pixSamp.primary = false;
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
@@ -1263,6 +1293,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			// mirror, blurred by gloss as in Whitted
 			wi = d - ns * ( 2.0 * dot( d, ns ) );
 			double g = m->getGloss();
+			if( g <= 0.0 )
+				outDiff = specDiff( ns, ngFront ? 1.0 : -1.0,
+					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
+						out = dd - nv * ( 2.0 * dot( dd, nv ) );
+						return true;
+					} );
 			if( g > 0.0 ){
 				gmVector3 a, b;
 				frameAround( wi, a, b );
@@ -1321,6 +1357,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 		prevFog = false;
 		ray.set_origin( p );
 		ray.set_dir( wi );
+		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
 		// Russian roulette after bounce 3
 		if( depth >= 3 ){
 			double q = std::max( 0.05, 1.0 - max3( beta ) );
