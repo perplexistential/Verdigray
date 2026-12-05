@@ -434,7 +434,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 		const float3 base = po + ( vx * cosf( phi ) + vy * sinf( phi ) ) * r - vz * ( 0.5f * l );
 
 		// every hit on this surface along the segment; each step restarts just past
-		//  the last hit (a few ULPs along the probe: floats can't take the CPU's 1e-4 d)
+		//  the last hit (the CPU's 1e-4 d, at least the sphere test's on-surface band)
 		float3 hitP[MAX_HITS], hitN[MAX_HITS];
 		int nFound = 0;
 		float3 from = base;
@@ -449,8 +449,12 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 				hitN[nFound] = n2;
 				nFound++;
 			}
-			const float3 next = offsetRay( at, vz );
-			left -= length( next - from );
+			// past the sphere test's on-the-surface band (__intersection__sphere: 1e-4 of
+			//  the radius + |x|), so a restart inside a sphere sees its far wall
+			const float step = fmaxf_( fmaxf_( 1e-6f, 1e-4f * dMin ),
+				3e-4f * fmaxf_( fmaxf_( fabsf( at.x ), fabsf( at.y ) ), fabsf( at.z ) ) + 3e-4f * dMin );
+			const float3 next = at + vz * step;
+			left -= hh.t + step;
 			from = next;
 		}
 		if( nFound == 0 ) continue;
