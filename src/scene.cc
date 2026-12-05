@@ -374,6 +374,22 @@ gmVector3 Scene::backgroundToward( const gmVector3& dir ){
 }
 Scene::~Scene(){}
 
+// everything read() and the build steps allocated: surfaces, lights, the caustic map and
+//  the environment. mray --sequence calls it between frames, so a long sequence of big
+//  scenes does not keep every frame's meshes (the destructor stays empty, as the one
+//  global Scene is torn down at exit)
+void Scene::freeContents( void ){
+	for( surface_t* s : surfacesInScene ) delete s;
+	surfacesInScene.clear();
+	for( Light* l : lightsInScene ) delete l;
+	lightsInScene.clear();
+	emitters.clear();
+	delete caustics;
+	caustics = NULL;
+	delete env;
+	env = NULL;
+}
+
 void Scene::read( istream& ins ){
 	string cmd;                   // Buffer to hold each command
     bool   seen_end_tag = false;  // Stop reading at end of view block

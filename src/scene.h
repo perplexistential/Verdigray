@@ -184,6 +184,9 @@ class Scene{
 	public:
 		Scene();
 		~Scene();
+		// frees the surfaces, lights, caustic map and environment (mray --sequence,
+		//  between frames)
+		void freeContents( void );
 
 		// ray parser function
 		void read( std::istream& ins );

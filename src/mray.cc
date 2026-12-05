@@ -593,6 +593,7 @@ int main( int argc, char* argv[] )
 			in = &frameIn;
 			// a fresh scene, as a new process would start with (globals are zeroed, then built)
 			if( frameNo > 0 ){
+				scene.freeContents();
 				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
 				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
 				sceneDenoise = false;
