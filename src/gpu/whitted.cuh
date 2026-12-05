@@ -467,7 +467,7 @@ extern "C" __global__ void __closesthit__whitted(){
 		const float2 b = optixGetTriangleBarycentrics();
 		h.kind = HIT_TRIANGLE;  h.b1 = b.x;  h.b2 = b.y;
 	}
-	else if( pt == OPTIX_PRIMITIVE_TYPE_SPHERE )
+	else if( pt == OPTIX_PRIMITIVE_TYPE_CUSTOM )		// spheres (__intersection__sphere)
 		h.kind = HIT_SPHERE;
 	else{
 		h.kind = HIT_CURVE;

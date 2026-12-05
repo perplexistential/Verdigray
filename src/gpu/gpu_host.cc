@@ -2,7 +2,7 @@
 //    file: gpu/gpu_host.cc
 // purpose: mray --gpu, the host side: copies the Scene into gpu/shared/types.h's
 //          flat arrays (GpuSceneBuilder), builds the OptiX acceleration structures
-//          (triangles, and OptiX's built-in spheres, under one instance AS), the
+//          (triangles, and spheres as custom primitives, under one instance AS), the
 //          pipeline from the embedded programs.cu, and launches one camera sample
 //          per pixel at a time, summing on the device. The result lands in mray's
 //          own image and AOV buffers; mray then denoises and post-processes as ever.
@@ -935,18 +935,14 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	pipeOpt.numAttributeValues = 2;
 	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
 	pipeOpt.pipelineLaunchParamsVariableName = "params";
-	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
-		| ( P.curves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM : 0 );
+	// spheres are custom primitives (__intersection__sphere), as is the hair's inside query
+	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
+		| ( P.curves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE : 0 );
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
 		log, &logSize, &P.module ) );
 	stage( "module compiled" );
-	OptixBuiltinISOptions isOpt = {};
-	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
-	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
-	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &P.sphereModule ) );
-	stage( "sphere module" );
 	if( P.curves ){
 		OptixBuiltinISOptions cOpt = {};
 		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
@@ -971,7 +967,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[4].hitgroup.moduleCH = P.module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
 	desc[4].hitgroup.moduleAH = P.module;  desc[4].hitgroup.entryFunctionNameAH = "__anyhit__sphere";
-	desc[4].hitgroup.moduleIS = P.sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
+	desc[4].hitgroup.moduleIS = P.module;  desc[4].hitgroup.entryFunctionNameIS = "__intersection__sphere";
 	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;		// caustic photons (photon.h)
 	desc[5].raygen.module = P.module;  desc[5].raygen.entryFunctionName = "__raygen__photons";
 	desc[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
@@ -986,7 +982,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[9].hitgroup.moduleCH = P.module;  desc[9].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
 	desc[10].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[10].hitgroup.moduleCH = P.module;  desc[10].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
-	desc[10].hitgroup.moduleIS = P.sphereModule;  desc[10].hitgroup.entryFunctionNameIS = nullptr;
+	desc[10].hitgroup.moduleIS = P.module;  desc[10].hitgroup.entryFunctionNameIS = "__intersection__sphere";
 	desc[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[11].hitgroup.moduleCH = P.module;  desc[11].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
 	desc[11].hitgroup.moduleIS = P.curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
@@ -1150,10 +1146,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	for( Run& R : runs ){
 		OptixBuildInput in = {};
 		std::vector<float3> v;
-		std::vector<float> rad;
 		DevBuf& dv = runBufs.emplace_back();
-		DevBuf& dr = runBufs.emplace_back();
-		CUdeviceptr vb, rb;
+		CUdeviceptr vb;
 		if( !R.sphere ){
 			v.reserve( R.count * 3 );
 			for( size_t i = R.first; i < R.first + R.count; i++ ){
@@ -1171,15 +1165,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			in.triangleArray.numSbtRecords = 1;
 		}
 		else{
-			for( size_t i = R.first; i < R.first + R.count; i++ ){ v.push_back( B.spheres[i].center );  rad.push_back( B.spheres[i].radius ); }
-			if( !dv.upload( v ) || !dr.upload( rad ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
-			vb = dv.dptr();  rb = dr.dptr();
-			in.type = OPTIX_BUILD_INPUT_TYPE_SPHERES;
-			in.sphereArray.vertexBuffers = &vb;
-			in.sphereArray.numVertices = (unsigned)v.size();
-			in.sphereArray.radiusBuffers = &rb;
-			in.sphereArray.flags = &geomFlags;
-			in.sphereArray.numSbtRecords = 1;
+			// custom primitives: a box per sphere (at t = 0; a moving run is under its transform)
+			std::vector<OptixAabb> boxes;
+			for( size_t i = R.first; i < R.first + R.count; i++ ){
+				const float3 c = B.spheres[i].center;
+				const float r = B.spheres[i].radius * ( 1.0f + 1e-6f ) + 1e-7f;
+				boxes.push_back( OptixAabb{ c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r } );
+			}
+			if( !dv.upload( boxes ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
+			vb = dv.dptr();
+			in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+			in.customPrimitiveArray.aabbBuffers = &vb;
+			in.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
+			in.customPrimitiveArray.flags = &geomFlags;
+			in.customPrimitiveArray.numSbtRecords = 1;
 		}
 		DevBuf& gas = runBufs.emplace_back();
 		if( !buildGas( ctx, in, gas, R.h ) ) return false;
