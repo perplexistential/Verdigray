@@ -76,6 +76,19 @@ subsurface scattering.
   scene has sheets, once per primitive).
 - **Subsurface:** Scene::calcSubsurface, not a random walk: Christensen-Burley probe rays,
   the first hit's direct light only (path.cc), same strata as the CPU.
+  As scene.cc, that direct light is blocked by thin-walled sheets (CPU `occluded()`); the
+  caustic term takes ( 1 - sss ); photons refract through sheets as through solid glass
+  (photon.cc has no sheet case). Check scene: `scenes/gpu_sss_sheets.ray`.
+- **Open (review, mrt-62), all rare:** the strand-inside march gives up after 64 steps (a ray
+  running along a long, thin segment's axis sees through it); each segment's tube has a round
+  cap at both ends, so a ray inside a strand near a segment joint may stop at the cap; an SSS
+  probe re-starts with `offsetRay` where the CPU steps 1e-4 x d (a grazing triangle could be
+  counted twice); shadows pass only `MAT_SHEET` (the CPU's shadowThrough also passes an
+  unshaded or NPR thin-walled dielectric, and gives up after 32 sheets); a sheet's 1 - R in a
+  shadow ray uses the face normal (CPU: the smooth normal). A **CPU** bug, kept as is: past a
+  sheet, path.cc's light-hit test compares a distance from the previous vertex with one from
+  the sheet, and adds tShell twice in the light's MIS pdf (path.cc:660 / 746); the GPU does
+  the same, so they match.
 
 Sampling: a fixed n x n samples in every pixel (the scene's `n`; no adaptive pass). The
 path's own sample dimensions are path.cc's, bit for bit; the sub-pixel position uses its
