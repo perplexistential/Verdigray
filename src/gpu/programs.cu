@@ -607,12 +607,16 @@ static __forceinline__ __device__ float3 xformPoint( const float M[12], float3 p
 	           M[4] * p.x + M[5] * p.y + M[6] * p.z + M[7],
 	           M[8] * p.x + M[9] * p.y + M[10] * p.z + M[11] );
 }
+// With M's rows r0, r1, r2 and c0 = r1 x r2, c1 = r2 x r0, c2 = r0 x r1: the cofactor
+//  matrix has ROWS c0, c1, c2, and the inverse has COLUMNS c0 / det, c1 / det, c2 / det
+//  (M c0 = ( det, 0, 0 )). (Both were transposed before mrt-65: a turning face's normal
+//  turned backwards, so a spinning propeller's blades were lit as if turned the other way.)
 // the 3 x 3 part's cofactor matrix times n: cross( M a, M b ) = cof( M ) ( a x b ), so a
 //  face normal turns as plane::normalAt's cross product of the moved vertices
 static __forceinline__ __device__ float3 cofactorTimes( const float M[12], float3 n ){
 	const float3 r0 = f3( M[0], M[1], M[2] ), r1 = f3( M[4], M[5], M[6] ), r2 = f3( M[8], M[9], M[10] );
 	const float3 c0 = cross( r1, r2 ), c1 = cross( r2, r0 ), c2 = cross( r0, r1 );
-	return c0 * n.x + c1 * n.y + c2 * n.z;
+	return f3( dot( c0, n ), dot( c1, n ), dot( c2, n ) );
 }
 // p moved back to where it was at t = 0 (surface_t::objectPoint's matrixAtTime inverse)
 static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 p ){
@@ -620,8 +624,7 @@ static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 
 	const float3 c0 = cross( r1, r2 ), c1 = cross( r2, r0 ), c2 = cross( r0, r1 );
 	const float det = dot( r0, c0 );
 	const float3 q = p - f3( M[3], M[7], M[11] );
-	// inverse = cof^T / det: (inverse q)_j = dot( c_j, q ) / det
-	return f3( dot( c0, q ), dot( c1, q ), dot( c2, q ) ) / det;
+	return ( c0 * q.x + c1 * q.y + c2 * q.z ) / det;
 }
 
 static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float3 d ){
