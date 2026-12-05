@@ -1450,7 +1450,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	stage( "caustics done" );
 
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
-		<< " ms, pipeline " << (int)tPipeline << " ms; " << P.sampleCount << " samples per pixel (fixed)" << endl;
+		<< " ms, pipeline " << (int)tPipeline << " ms; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
+		<< " samples per pixel (" << ( P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog
 	const auto tRender = clock::now();
