@@ -129,7 +129,7 @@ static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float
 //  [tmin, tlim] on an object listed before A (walking the hits one by one); INF if none
 static __device__ float hitBefore( int A, float3 o, float3 d, float tmin, float tlim, float time ){
 	float from = tmin;
-	for( int k = 0; k < 32 && from <= tlim; k++ ){
+	for( int k = 0; k < 64 && from <= tlim; k++ ){
 		const Hit e = traceMask( o, d, from, tlim, -1, 1, time );
 		if( e.kind == HIT_MISS ) return INF;
 		if( hitObject( e ) < A ) return e.t;
@@ -160,7 +160,7 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 		int nEx = 0;
 		if( h.kind != HIT_MISS ) excl[nEx++] = hitObject( h );
 		float from = tmin;
-		for( int it = 0; it < 32 && nEx < 8; it++ ){
+		for( int it = 0; it < 64 && nEx < 8; it++ ){
 			const Hit s = traceMask( o, d, from, tm, -1, 4, time );
 			if( s.kind != HIT_TRIANGLE ) break;
 			const int A = params.materials[params.triangles[s.prim].surface].w.shellOwner;
