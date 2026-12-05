@@ -234,8 +234,8 @@ begin_frame
         plastic
         plastic_ior 3.5
         roughness 0.03
-        thin_film 480 1.47
-        thin_film_noise 3 0.9
+        thin_film 360 1.47
+        thin_film_noise 1.3 0.7
       end_material
     end_mesh
     # standing water further off
@@ -571,6 +571,43 @@ begin_frame
         roughness 0.5
       end_material
     end_mesh
+    # steel side door
+    begin_mesh
+      file showpieces/alley/obj/side_door.obj
+      smooth 0
+      begin_material
+        color .15 .18 .2
+        plastic
+        roughness 0.4
+        begin_texture turbulence
+          scale 5
+          octaves 5
+          ramp 0 .14 .17 .19
+          ramp 0.5 .11 .13 .15
+          ramp 0.6 .18 .085 .04
+          ramp 1 .1 .05 .03
+          bump 0.2
+        end_texture
+      end_material
+    end_mesh
+    # its frame
+    begin_mesh
+      file showpieces/alley/obj/side_door_frame.obj
+      smooth 0
+      begin_material
+        color .05 .045 .04
+        plastic
+        roughness 0.45
+        begin_texture turbulence
+          scale 7
+          octaves 4
+          ramp 0 .03 .03 .03
+          ramp 0.6 .06 .05 .045
+          ramp 1 .16 .08 .04
+          bump 0.15
+        end_texture
+      end_material
+    end_mesh
     # a plastered patch, its paint peeling
     begin_mesh
       file showpieces/alley/obj/plaster_patch.obj
@@ -864,6 +901,44 @@ begin_frame
         color 0 0 0
         specular 0
         emission 14 9 4
+      end_material
+    end_mesh
+    # the fluorescent tube over the side door (cool, broad spectrum: the oil's colours)
+    begin_light
+      position 2.810 2.600 -13.175
+      size 1.45 0.05
+      normal -1 0 0
+      falloff 3
+      spectrum fluorescent
+      color .7 .7 .7
+      shadow_samples 4
+    end_light
+    # the tube's glow
+    begin_mesh
+      file showpieces/alley/obj/side_tube.obj
+      smooth 1
+      begin_material
+        color 0 0 0
+        specular 0
+        emission 2.2 2.6 2.8
+      end_material
+    end_mesh
+    # the tube's batten and caps
+    begin_mesh
+      file showpieces/alley/obj/side_tube_fixture.obj
+      smooth 0
+      begin_material
+        color .05 .045 .04
+        plastic
+        roughness 0.45
+        begin_texture turbulence
+          scale 7
+          octaves 4
+          ramp 0 .03 .03 .03
+          ramp 0.6 .06 .05 .045
+          ramp 1 .16 .08 .04
+          bump 0.15
+        end_texture
       end_material
     end_mesh
     # a sodium lamp down the cross passage
@@ -17758,7 +17833,7 @@ begin_frame
   end_scene
 
   begin_view
-    eye 0.350 0.320 0.900
+    eye 0.350 0.520 0.900
     coi 2.050 -0.350 -19.000
     up 0 1 0
     focal 0.660

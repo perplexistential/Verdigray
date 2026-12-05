@@ -42,8 +42,10 @@ CAR_Z = GAR_Z1 + 1.25        # its centre line: over to the far side, so it show
 DOOR_L = (-7.6, -8.55, CURB_H, 2.25)   # the back door in the left wall: z from, to, y from, to
 GRATE = (0.65, -10.5, 0.62, 0.42)      # the storm grate: centre x z, size x z
 FIRE_Z = (-15.2, -19.8)                # the fire escape's span along the left wall
+SIDE_DOOR = (-12.7, -13.65)             # a side door in the right wall (z from, to)
+SIDE_TUBE = (-12.45, -13.9, 2.6)        # the fluorescent tube over it: z from, to, height
 
-EYE = (0.35, 0.32, 0.9)
+EYE = (0.35, 0.52, 0.9)
 COI = (2.05, -0.35, -19.0)
 FOCAL, VWIDTH, ASPECT = 0.66, 1.0, 16 / 9
 
@@ -408,7 +410,7 @@ WATER_FAR = mat("color .008 .008 .009", "plastic", "plastic_ior 1.33", "roughnes
 #  liberties. At this grazing angle the film's top face reflects far more than its bottom face over water,
 #  so the two waves hardly interfere and the colours wash out; a strong bottom reflection brings them back
 OIL = mat("color .008 .008 .009", "plastic", "plastic_ior 3.5", "roughness 0.03",
-          "thin_film 480 1.47", "thin_film_noise 3 0.9")
+          "thin_film 360 1.47", "thin_film_noise 1.3 0.7")
 CONCRETE = mat(
     "color .2 .2 .2", "plastic", "plastic_ior 1.33", "roughness 0.18",
     "begin_texture noise", "  scale 5", "  octaves 5", "  ramp 0 .06 .058 .055", "  ramp 1 .17 .165 .155",
@@ -626,7 +628,7 @@ BASINS = [  # centre x z, radii x z, depth: dips in the asphalt where the water 
     (1.2, -31.0, 1.1, 2.6, 0.02, 3),
     (2.25, -6.6, 0.5, 1.3, 0.015, 15),      # in front of the garage
 ]
-OIL_C, OIL_R = (0.45, -0.45), (0.45, 0.62)   # where it mirrors the glowing steam
+OIL_C, OIL_R = (0.55, -1.1), (0.6, 0.8)    # where it mirrors the cool side-door tube
 
 
 def voronoi_edge(x, z, cell, seed):
@@ -963,6 +965,15 @@ def build_props(rnd):
     m.box((RW - 0.12, 2.0, -3.5), (RW, 2.55, -3.1))
     m.tube([(RW - 0.05, 2.55, -3.3), (RW - 0.05, 8.0, -3.3)], 0.02, segs=8)
     out.append(mesh_block(m.write("electric_box"), mat("metal .4 .4 .38", "roughness 0.5"), "electrical box"))
+    # the side door in the plastered patch (the fluorescent tube is over it: build_lamps)
+    m = Mesh()
+    m.box((RW - 0.04, 0.0, SIDE_DOOR[1]), (RW - 0.005, 2.15, SIDE_DOOR[0]))
+    out.append(mesh_block(m.write("side_door"), DOOR_STEEL, "steel side door"))
+    m = Mesh()
+    m.box((RW - 0.07, 0.0, SIDE_DOOR[0]), (RW - 0.01, 2.22, SIDE_DOOR[0] + 0.07))
+    m.box((RW - 0.07, 0.0, SIDE_DOOR[1] - 0.07), (RW - 0.01, 2.22, SIDE_DOOR[1]))
+    m.box((RW - 0.07, 2.15, SIDE_DOOR[1] - 0.07), (RW - 0.01, 2.22, SIDE_DOOR[0] + 0.07))
+    out.append(mesh_block(m.write("side_door_frame"), IRON, "its frame"))
     # a plastered patch on the right wall, its paint peeling
     m = Mesh()
     m.quad((RW - 0.015, 0.0, -11.2), (RW - 0.015, 0.0, -14.6), (RW - 0.015, 3.6, -14.6), (RW - 0.015, 3.8, -11.2))
@@ -1145,6 +1156,24 @@ def build_lamps():
     m.quad((LW + 0.161, yb + 0.37, wz + 0.1), (LW + 0.161, yb + 0.37, wz - 0.1), (LW + 0.161, yb + 0.58, wz - 0.1),
            (LW + 0.161, yb + 0.58, wz + 0.1))
     out.append(mesh_block(m.write("wall_pack_lens"), mat("color 0 0 0", "specular 0", "emission 14 9 4"), "the wall pack's lens"))
+    # a side door on the right wall with a bare fluorescent tube over it: the one broad-spectrum,
+    #  cool light in the alley. Sodium is nearly one wavelength, so a thin film can't split it; this
+    #  tube is placed where its reflection crosses the oil slick (mirror image found with project())
+    tz0, tz1, ty = SIDE_TUBE
+    out.append(
+        "    # the fluorescent tube over the side door (cool, broad spectrum: the oil's colours)\n"
+        "    begin_light\n      position %.3f %.3f %.3f\n      size %.2f 0.05\n      normal -1 0 0\n      falloff 3\n"
+        "      spectrum fluorescent\n      color .7 .7 .7\n      shadow_samples 4\n    end_light\n"
+        % (RW - 0.09, ty, (tz0 + tz1) / 2, tz0 - tz1))
+    m = Mesh()
+    m.tube([(RW - 0.07, ty, tz0), (RW - 0.07, ty, tz1)], 0.017, segs=12)
+    out.append(mesh_block_smooth(m.write("side_tube"), mat("color 0 0 0", "specular 0", "emission 2.2 2.6 2.8"),
+                                 "the tube's glow"))
+    m = Mesh()
+    m.box((RW - 0.05, ty + 0.03, tz1 - 0.05), (RW, ty + 0.07, tz0 + 0.05))           # the batten
+    for z in (tz0 + 0.02, tz1 - 0.02):
+        m.box((RW - 0.09, ty - 0.03, z - 0.02), (RW, ty + 0.05, z + 0.02))           # end caps
+    out.append(mesh_block(m.write("side_tube_fixture"), IRON, "the tube's batten and caps"))
     # the cross passage: a sodium lamp down it, spilling out across the alley
     out.append(
         "    # a sodium lamp down the cross passage\n"
