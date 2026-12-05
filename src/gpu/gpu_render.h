@@ -27,10 +27,12 @@ struct GpuCameraIn {
 };
 
 struct GpuRenderOptions {
-	int      samples = 16;		// per pixel (the scene's n x n; fixed, no adaptive pass)
+	int      samples = 16;		// per pixel (the scene's n x n)
 	uint64_t seed = 1;
 	bool     stratify = true;
 	bool     wantAov = false;	// fill albedo / normal for the denoiser
+	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
+	double   threshold = 0.06;	// thrSample = thrNeighbour
 };
 
 // Renders into image (and the AOVs if wanted); numX * numY entries each, row-major

@@ -18,8 +18,9 @@
 #                     images on another, copy both into OUTDIR, then run with CPU=0 GPU=0
 #                     to just compose the sheet)
 #   MRAY=path         the mray to run (default: ./mray of this checkout)
-#   MRAY_FLAGS=...    extra flags for both sides (default: --seed 1)
-#   CPU_FLAGS=...     extra CPU-only flags (default: --sampling fixed, the GPU's sampling)
+#   MRAY_FLAGS=...    extra flags for both sides (default: --seed 1 --sampling fixed;
+#                     both sides also take --sampling adaptive, mray's own default)
+#   CPU_FLAGS=...     extra CPU-only flags (default: none)
 #   FORCE=1           re-render images that exist
 #
 # The CPU and GPU runs use the same scene file, seed and n x n samples per pixel, and
@@ -29,8 +30,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd); shift
 MRAY=${MRAY:-$root/mray}
-MRAY_FLAGS=${MRAY_FLAGS:---seed 1}
-CPU_FLAGS=${CPU_FLAGS:---sampling fixed}
+MRAY_FLAGS=${MRAY_FLAGS:---seed 1 --sampling fixed}
+CPU_FLAGS=${CPU_FLAGS:-}
 CPU=${CPU:-1}; GPU=${GPU:-1}; FORCE=${FORCE:-0}
 
 render(){	# render SCENE SIDE FLAGS...
