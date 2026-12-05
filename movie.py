@@ -289,7 +289,9 @@ def main():
             i, png = todo[k]
             subprocess.run(["magick", png[:-4] + ".ppm", "-flip", png], check=True)
             os.remove(png[:-4] + ".ppm")
-            if not a.keep_ray:
+            if a.keep_ray:
+                os.replace(png[:-4] + ".ray", os.path.join(fdir, f"frame_{i:04d}.ray"))
+            else:
                 os.remove(png[:-4] + ".ray")
             say_once(i, "".join(err))
             progress(k, png)
