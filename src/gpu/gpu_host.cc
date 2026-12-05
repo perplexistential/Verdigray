@@ -1151,10 +1151,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
 		log, &logSize, &module ) );
+	stage( "module compiled" );
 	OptixBuiltinISOptions isOpt = {};
 	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
 	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
 	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &sphereModule ) );
+	stage( "sphere module" );
 	if( hasCurves ){
 		OptixBuiltinISOptions cOpt = {};
 		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
@@ -1207,6 +1209,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		logSize = sizeof( log );
 		OPTIX_CHECK( optixProgramGroupCreate( ctx, &desc[g], 1, &pgOpt, log, &logSize, &groups[g] ) );
 	}
+	stage( "program groups created" );
 	std::vector<OptixProgramGroup> linked;
 	for( unsigned g : used ) linked.push_back( groups[g] );
 
@@ -1218,6 +1221,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OptixPipeline pipeline = nullptr;
 	logSize = sizeof( log );
 	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, linked.data(), (unsigned)linked.size(), log, &logSize, &pipeline ) );
+	stage( "pipeline created" );
 	{
 		OptixStackSizes ss = {};
 		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, pipeline ) );
