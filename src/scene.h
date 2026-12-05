@@ -164,6 +164,9 @@ struct RenderSettings {
 	bool       envVisible = true;				// camera rays see it (else: background)
 	// bloom and glare on the finished image, before the tone map (bloom.h)
 	BloomSettings post;
+	// texture filtering over each pixel's footprint (texfilter.h); off = point
+	//  samples, the renderer as it was
+	bool       textureFilter = true;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;

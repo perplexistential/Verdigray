@@ -40,6 +40,7 @@
 #include "spectral.h"
 #include "volume.h"
 #include "image_texture.h"
+#include "texfilter.h"
 #include "procedural_texture.h"
 #include <array>
 #include <deque>
@@ -197,7 +198,7 @@ class GpuSceneBuilder {
 		std::map<std::string, std::string> missing;
 		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
 		std::vector<std::pair<polygon*, int>> shells;	// edge shell, its polygon's surface
-		int addImage( const void* key, int w, int h, const float* rgb );
+		int addImage( const void* key, int w, int h, const float* rgb, const image_texture* mips = nullptr );
 		int addLegacyImage( ::material* m );
 		int addProc( const procedural_texture& t );
 		void bound( double* lo, double* hi, const float3& a, float r );
@@ -208,13 +209,30 @@ class GpuSceneBuilder {
 		void report( void );
 };
 
-int GpuSceneBuilder::addImage( const void* key, int w, int h, const float* rgb ){
+int GpuSceneBuilder::addImage( const void* key, int w, int h, const float* rgb, const image_texture* mips ){
 	auto it = imageIndex.find( key );
 	if( it != imageIndex.end() ) return it->second;
 	GpuImage g;
+	memset( &g, 0, sizeof( g ) );
 	g.w = w;  g.h = h;  g.rgb = nullptr;
-	images.push_back( g );
+	g.levels = 1;  g.lw[0] = w;  g.lh[0] = h;  g.off[0] = 0;
 	imageData.emplace_back( rgb, rgb + (size_t)w * h * 3 );
+	// texture filtering: the mip pyramid (image_texture::buildPyramid) after level 0
+	if( mips && texfilter::enabled ){
+		const int L = std::min( (int)MIP_MAX, mips->levels() );
+		if( mips->levels() > MIP_MAX )
+			cerr << "gpu: image '" << mips->path() << "' has " << mips->levels() << " mip levels; the GPU keeps "
+				<< MIP_MAX << " (the coarsest are dropped)" << endl;
+		std::vector<float>& d = imageData.back();
+		for( int l = 1; l < L; l++ ){
+			g.lw[l] = mips->levelWidth( l );  g.lh[l] = mips->levelHeight( l );
+			g.off[l] = d.size();
+			const float* src = mips->levelData( l );
+			d.insert( d.end(), src, src + (size_t)g.lw[l] * g.lh[l] * 3 );
+		}
+		g.levels = L;
+	}
+	images.push_back( g );
 	return imageIndex[key] = (int)images.size() - 1;
 }
 int GpuSceneBuilder::addLegacyImage( ::material* m ){
@@ -383,8 +401,8 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		if( T.legacy >= 0 && strcmp( s->name(), "sphere" ) ) wantTriTex = true;
 	}
 	if( m->usesUVs() ){
-		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t, t->width(), t->heightPx(), t->data() );
-		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t, t->width(), t->heightPx(), t->data() );
+		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t, t->width(), t->heightPx(), t->data(), t );
+		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t, t->width(), t->heightPx(), t->data(), t );
 		T.normalStrength = (float)m->getNormalStrength();
 		T.uScale = (float)m->getUScale();  T.vScale = (float)m->getVScale();
 		wantTriTex = true;
@@ -1433,6 +1451,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.bgTop = F3( scene.backgroundToward( gmVector3( 0, 1, 0 ) ) );
 	P.lambdaW = dLambdaW.as<float>();  P.lambdaCdf = dLambdaCdf.as<float>();
 	P.images = dImages.as<GpuImage>();
+	P.texFilter = texfilter::enabled ? 1 : 0;
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
 	// group C: the spectral pool and tables, the media

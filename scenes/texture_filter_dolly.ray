@@ -1,0 +1,77 @@
+# scenes/texture_filter_dolly.ray: a movie (./movie.py scenes/texture_filter_dolly.ray [--texture-filter off]).
+# Texture filtering's test shot (src/texfilter.h): the camera dollies low along a brick wall, over a
+# bark floor, both seen at a grazing angle, where point-sampled textures shimmer and crawl. Rendered
+# with --texture-filter off it is the renderer as it was; on (the default) the textures are filtered
+# over each pixel's footprint. Whitted shading at 2 x 2 samples a pixel, as most of the films
+# are (movie_bust_*, movie_copper_orbit): no noise, so all that moves between frames is the
+# textures. Render it with --no-denoise. Needs make fetch-textures.
+
+begin_animation
+  duration 2
+  fps 24
+  seed 7
+  # the camera's distance along the wall (it moves toward -z)
+  track z
+    key 0  6
+    key 2  2
+  end_track
+end_animation
+
+begin_frame
+
+  begin_scene
+    background .55 .68 .85
+
+    # low sun from the right, raking across the floor and onto the wall
+    begin_light
+      direction 0.8 0.45 0.35
+      color 1 .96 .9
+    end_light
+
+    # the wall: a 20 x 20 m panel facing +x, standing on the floor at x = -1; 1 m brick tiles
+    begin_mesh
+      file "../models/relief/panel.obj"
+      scale 10
+      rotate 0 90 0
+      translate -1 10 0
+      begin_material
+        color .6 .3 .2
+        ambient .35 .35 .38
+        phong 5
+        specular 0
+        texture_map ../models/textures/red_brick_03_diff_1k.png
+        normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1
+        uv_scale 20 20
+      end_material
+    end_mesh
+
+    # the floor: a 30 x 30 m panel facing up; 1 m bark tiles
+    begin_mesh
+      file "../models/relief/panel.obj"
+      scale 15
+      rotate -90 0 0
+      begin_material
+        color .5 .4 .3
+        ambient .35 .35 .38
+        phong 5
+        specular 0
+        texture_map ../models/textures/bark_brown_02_diff_1k.png
+        normal_map ../models/textures/bark_brown_02_nor_gl_1k.png strength 1
+        uv_scale 30 30
+      end_material
+    end_mesh
+
+  end_scene
+
+  begin_view
+    eye -0.3 0.35 {z}
+    coi -0.75 0.3 {z - 10}
+    up 0 1 0
+    vwidth 1
+    aspect 1.7778
+    xres 640
+    focal 0.8
+    n 2
+  end_view
+
+end_frame

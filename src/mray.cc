@@ -37,6 +37,7 @@ using namespace std;
 #include "input_line.h"
 #include "sampler.h"
 #include "denoise.h"
+#include "texfilter.h"
 #include "tonemap.h"
 #include "bloom.h"
 #include "lens.h"
@@ -92,6 +93,7 @@ static bool                stratify = true;
 // --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
+static int                 cliTexFilter = -1;	// --texture-filter: -1 as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
 static std::vector<gmVector3> aovAlbedo, aovNormal;	// per-pixel means
@@ -295,6 +297,31 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.set_dir( focusPt - o );
 	}
 
+	// texture filtering (texfilter.h): the rays max(1/8, 1/n) pixel over in x and y
+	//  (pbrt-v4's camera ray differentials, scaled by max(1/8, 1/sqrt(spp))), from
+	//  the same lens point, aimed as this pixel position's ray is
+	if( texfilter::enabled ){
+		const double ds = std::max( 0.125, sampling_size );
+		auto pinholeDir = [&]( double xx, double yy ){
+			double u2 = cam.llu + xx * cam.ru, v2 = cam.llv + yy * cam.rv;
+			if( cam.lens.distortion != 0.0 ){
+				const double gx = u2 / cam.halfDiag,  gy = v2 / cam.halfDiag;
+				const double s = 1.0 + cam.lens.distortion * ( gx*gx + gy*gy );
+				u2 *= s;   v2 *= s;
+			}
+			return u2*cam.U + v2*cam.V + cam.wr*cam.W;
+		};
+		const gmVector3 o = thisRay.get_origin();
+		auto aimed = [&]( const gmVector3& pd ){
+			if( cam.aperture <= 0 ) return pd;
+			return ( cam.eye + pd * ( cam.focusDist / cam.wr * -1.0 ) ) - o;
+		};
+		thisRay.diff.ox = thisRay.diff.oy = o;
+		thisRay.diff.dx = aimed( pinholeDir( x + ds, y ) );
+		thisRay.diff.dy = aimed( pinholeDir( x, y + ds ) );
+		thisRay.diff.valid = true;
+	}
+
 	if( scene.settings.integrator == INTEGRATOR_PATH )
 		return scene.tracePath( thisRay, time );
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
@@ -470,6 +497,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  `scene.ray image.ppm [grain-frame]` (instead of stdin/stdout). With
 //                  --gpu the CUDA/OptiX context and compiled pipelines stay warm from
 //                  frame to frame; movie.py --gpu uses it
+//   --texture-filter on|off  filter textures over each pixel's footprint (default
+//                  on; texfilter.h); off: point samples, the old images byte for byte.
+//                  Overrides the scene's `texture_filter`
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
 //                  movie.py passes it (lens.h)
 //         (a bare number as the first argument is the thread count, as before)
@@ -506,6 +536,12 @@ int main( int argc, char* argv[] )
 #endif
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
+		else if( a == "--texture-filter" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliTexFilter = 1;
+			else if( m == "off" )	cliTexFilter = 0;
+			else { cerr << "--texture-filter: on or off" << endl; return 1; }
+		}
 		else if( a == "--stratify" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			stratify = true;
@@ -554,7 +590,7 @@ int main( int argc, char* argv[] )
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--grain-frame N] [--gpu] [--sequence LIST]\n"
+				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
@@ -623,6 +659,10 @@ int main( int argc, char* argv[] )
 		if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
 		if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
 		if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
+		if( cliTexFilter >= 0 )					rs.textureFilter = cliTexFilter == 1;
+		texfilter::enabled = rs.textureFilter;
+		if( !rs.textureFilter )
+			cerr << "texture_filter: off (point samples, as before)" << endl;
 		if( rs.integrator == INTEGRATOR_PATH ){
 			cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
 			scene.buildEmitters();

@@ -9,6 +9,9 @@
 #define HIT_H
 
 #include <iostream>
+#include <gmVec3.h>
+
+class plane;
 
 class hit_t 
 {
@@ -28,7 +31,7 @@ class hit_t
 		double getU( void ){ return uv_u; }
 		double getV( void ){ return uv_v; }
 		void setUV( double u, double v ){ uv_u = u; uv_v = v; uvValid = true; }
-		void clearUV( void ){ uvValid = false; tangentValid = false; }
+		void clearUV( void ){ uvValid = false; tangentValid = false; face = NULL; sphereR = 0; fpNormalSet = false; }
 
 		// the tangent dP/du at the hit (interpolated, not normalised) and the
 		//  bitangent's sign: B = sign * cross(N, T) (normal maps; mesh.cc)
@@ -36,6 +39,19 @@ class hit_t
 		gmVector3 getTangent( void ){ return tangent; }
 		double getTangentSign( void ){ return tangentSign; }
 		void setTangent( gmVector3 t, double sign ){ tangent = t; tangentSign = sign; tangentValid = true; }
+
+		// the geometry texture filtering differentiates (texfilter.cc): the
+		//  triangle hit (plane::intersect, unmoved triangles: its corners, UVs and
+		//  corner normals), or a sphere's centre and radius. Cleared by clearUV().
+		const plane* getFace( void ){ return face; }
+		void setFace( const plane* f ){ face = f; }
+		double getSphereRadius( void ){ return sphereR; }
+		gmVector3 getSphereCenter( void ){ return sphereC; }
+		void setSphere( const gmVector3& c, double r ){ sphereC = c; sphereR = r; }
+		// the footprint's plane normal, kept from the first lookup at this hit
+		//  (before relief bends the normal; texfilter::planeNormal)
+		bool getFootprintNormal( gmVector3& n ){ if( fpNormalSet ) n = fpNormal; return fpNormalSet; }
+		void setFootprintNormal( const gmVector3& n ){ fpNormal = n; fpNormalSet = true; }
 
 	private:
 		double t;			// Parametric ray distance where hit occurs
@@ -47,6 +63,11 @@ class hit_t
 		double uv_u = 0, uv_v = 0;
 		gmVector3 tangent;
 		double tangentSign = 1;
+		const plane* face = NULL;
+		gmVector3 sphereC;
+		double sphereR = 0;
+		gmVector3 fpNormal;
+		bool fpNormalSet = false;
 };
 
 #endif
