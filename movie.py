@@ -3,7 +3,7 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
-               [--shutter S] [--shutter-steps K] [--resume] [--gpu]
+               [--shutter S] [--shutter-steps K] [--resume] [--gpu] [--texture-filter on|off]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -205,6 +205,8 @@ def main():
     ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
     ap.add_argument("--gpu", action="store_true",
                     help="render on the GPU (mray --gpu), all frames in one warm process")
+    ap.add_argument("--texture-filter", choices=["on", "off"],
+                    help="mray --texture-filter: off renders the textures point sampled, as before (default: the scene's)")
     ap.add_argument("--resume", action="store_true",
                     help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
@@ -249,7 +251,8 @@ def main():
         return ray
 
     mray_flags = ["--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \
-        (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else [])
+        (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else []) + \
+        (["--texture-filter", a.texture_filter] if a.texture_filter else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
     noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
                        r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: )")

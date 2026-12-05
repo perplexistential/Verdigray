@@ -11,9 +11,22 @@
 #include <iostream>
 #include <gmVec3.h>
 
+// Ray differentials (Igehy, "Tracing Ray Differentials", SIGGRAPH 1999; pbrt-v4's
+//  RayDifferential): the rays one (scaled) pixel over in x and in y, as an origin
+//  and a direction each. Camera rays get them (mray.cc), mirror and glass bounces
+//  carry them (texfilter.h transferDiff); texture filtering reads the footprint
+//  they make at a hit. set_dir() drops them: a new direction is a new ray, unless
+//  the caller sets diff again after it.
+struct RayDiff {
+	bool valid = false;
+	gmVector3 ox, dx, oy, dy;
+};
+
 class ray_t 
 {
 	public:
+		RayDiff diff;		// invalid unless set (see above)
+
 		gmVector3 get_origin(void){ return origin; }
 		void set_origin( gmVector3 o){ origin = o; }
 
@@ -45,6 +58,7 @@ class ray_t
 inline void ray_t::set_dir( gmVector3 direction )
 { 
   assert( direction.length() > gmEPSILON );
+  this->diff.valid = false;
   this->dir = direction;
   this->dir_norm = direction;
   this->dir_norm.normalize();

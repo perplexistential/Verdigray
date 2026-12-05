@@ -141,6 +141,97 @@ MRT_HD float3 procColor( const GpuProcTex& T, float3 objPt ){
 	return T.stopC[T.nStops - 1];
 }
 
+// texture filtering (texfilter.h; procedural_texture::valueFiltered): the pattern
+//  filtered over the object-space footprint ox, oy
+MRT_HD float smoothstepF( float a, float b, float x ){
+	const float t = clampf( ( x - a ) / ( b - a ), 0.0f, 1.0f );
+	return t * t * ( 3.0f - 2.0f * t );
+}
+MRT_HD float bumpIntF( float x ){
+	const float h = floorf( x / 2 );
+	return h + 2 * fmaxf_( x / 2 - h - 0.5f, 0.0f );
+}
+MRT_HD float procFbmF( const GpuProcTex& T, float3 q, float nOct ){
+	if( nOct >= (float)T.octaves ) return procFbm( T, q );
+	const int nInt = (int)floorf( nOct );
+	const float part = smoothstepF( 0.3f, 0.7f, nOct - nInt );
+	float sum = 0, amp = 1, norm = 0, f = 1;
+	for( int i = 0; i < T.octaves; i++ ){
+		if( i < nInt )			sum += amp * perlin::noise( q * f );
+		else if( i == nInt )	sum += amp * part * perlin::noise( q * f );
+		norm += amp;
+		amp *= 0.5f;  f *= 2.0f;
+	}
+	return norm > 0 ? sum / norm : 0;
+}
+MRT_HD float procTurbF( const GpuProcTex& T, float3 q, float nOct ){
+	if( nOct >= (float)T.octaves ) return procTurb( T, q );
+	const float MEAN_ABS = 0.22f;
+	const int nInt = (int)floorf( nOct );
+	const float part = smoothstepF( 0.3f, 0.7f, nOct - nInt );
+	float sum = 0, amp = 1, norm = 0, f = 1;
+	for( int i = 0; i < T.octaves; i++ ){
+		if( i < nInt )			sum += amp * fabsf( perlin::noise( q * f ) );
+		else if( i == nInt )	sum += amp * ( MEAN_ABS + part * ( fabsf( perlin::noise( q * f ) ) - MEAN_ABS ) );
+		else					sum += amp * MEAN_ABS;
+		norm += amp;
+		amp *= 0.5f;  f *= 2.0f;
+	}
+	return norm > 0 ? sum / norm : 0;
+}
+MRT_HD float procValueF( const GpuProcTex& T, float3 objPt, float3 ox, float3 oy ){
+	const float3 dx = ox * T.scale, dy = oy * T.scale;
+	const float len = sqrtf( fmaxf_( dot( dx, dx ), dot( dy, dy ) ) );
+	if( !( len > 0.0f ) || !( len < 1e30f ) ) return procValue( T, objPt );
+	const float nOct = clampf( -1.0f - log2f( len ), 0.0f, (float)T.octaves );
+	const float3 q = objPt * T.scale + T.offset;
+	switch( T.kind ){
+	case PROC_NOISE:		return clampf( 0.5f + 0.75f * procFbmF( T, q, nOct ), 0, 1 );
+	case PROC_TURBULENCE:	return clampf( 1.6f * procTurbF( T, q, nOct ), 0, 1 );
+	case PROC_MARBLE:{
+		const int a = T.axis < 0 ? 0 : T.axis;
+		const float k = T.turbulence < 0 ? 4.0f : T.turbulence;
+		const float v = fabsf( sinf( PI * comp( q, a ) + k * procTurbF( T, q, nOct ) ) );
+		return v + smoothstepF( 0.25f, 0.5f, len ) * ( 2.0f / PI - v );
+	}
+	case PROC_WOOD:{
+		const int a = T.axis < 0 ? 1 : T.axis, b = ( a + 1 ) % 3, c = ( a + 2 ) % 3;
+		const float k = T.turbulence < 0 ? 0.6f : T.turbulence;
+		float3 g = q;
+		if( a == 0 ) g.x *= 0.15f; else if( a == 1 ) g.y *= 0.15f; else g.z *= 0.15f;
+		const float qb = comp( q, b ), qc = comp( q, c );
+		const float r = sqrtf( qb * qb + qc * qc ) + k * procFbmF( T, g, nOct );
+		const float w = r * T.rings;
+		const float v = w - floorf( w );
+		return v + smoothstepF( 0.25f, 0.5f, len * T.rings ) * ( 0.5f - v );
+	}
+	case PROC_CHECKER:{
+		float e = 1.0f;
+		for( int i = 0; i < 3; i++ ){
+			const float x = comp( q, i ) + 1e-6f;
+			const float d = fmaxf_( fabsf( comp( dx, i ) ), fabsf( comp( dy, i ) ) );
+			float odd;
+			if( d >= 1.0f )		odd = 0.5f;
+			else if( d > 0.0f )	odd = ( bumpIntF( x + d ) - bumpIntF( x - d ) ) / ( 2 * d );
+			else				odd = ( (long long)floorf( x ) & 1 ) ? 1.0f : 0.0f;
+			e *= 1.0f - 2.0f * odd;
+		}
+		return clampf( 0.5f * ( 1.0f - e ), 0, 1 );
+	}
+	}
+	return 0;
+}
+MRT_HD float3 procRamp( const GpuProcTex& T, float t ){
+	if( t <= T.stopT[0] ) return T.stopC[0];
+	for( int i = 1; i < T.nStops; i++ )
+		if( t <= T.stopT[i] ){
+			const float span = T.stopT[i] - T.stopT[i - 1];
+			const float u = span > 0 ? ( t - T.stopT[i - 1] ) / span : 1.0f;
+			return T.stopC[i - 1] * ( 1.0f - u ) + T.stopC[i] * u;
+		}
+	return T.stopC[T.nStops - 1];
+}
+
 // surface_t::objectPoint at t = 0: the object frame's 3 x 4 rows
 MRT_HD float3 objectPoint( const float* M, float3 p ){
 	return f3( M[0] * p.x + M[1] * p.y + M[2] * p.z + M[3],
@@ -156,6 +247,26 @@ MRT_HD float3 procBumpNormal( const GpuProcTex& T, const float* M, float3 n, flo
 	g.x = ( procValue( T, objectPoint( M, p + f3( h, 0, 0 ) ) ) - procValue( T, objectPoint( M, p - f3( h, 0, 0 ) ) ) ) / ( 2 * h );
 	g.y = ( procValue( T, objectPoint( M, p + f3( 0, h, 0 ) ) ) - procValue( T, objectPoint( M, p - f3( 0, h, 0 ) ) ) ) / ( 2 * h );
 	g.z = ( procValue( T, objectPoint( M, p + f3( 0, 0, h ) ) ) - procValue( T, objectPoint( M, p - f3( 0, 0, h ) ) ) ) / ( 2 * h );
+	g = g / T.scale;
+	const float3 gt = g - n * dot( g, n );
+	float3 tilt = gt * T.bump;
+	const float tl = length( tilt );
+	if( tl > 2.0f ) tilt = tilt * ( 2.0f / tl );
+	const float3 nb = n - tilt;
+	const float len = length( nb );
+	return len > 1e-12f ? nb / len : n;
+}
+
+// procedural_texture::bumpNormalFiltered: the step widened to the footprint (fpWorld)
+MRT_HD float3 procBumpNormalF( const GpuProcTex& T, const float* M, float3 n, float3 p,
+		float fpWorld, float3 ox, float3 oy ){
+	n = normalize( n );
+	float h = 0.25f / ( T.scale * (float)( 1 << T.octaves ) );
+	if( fpWorld > h ) h = fpWorld;
+	float3 g;
+	g.x = ( procValueF( T, objectPoint( M, p + f3( h, 0, 0 ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( h, 0, 0 ) ), ox, oy ) ) / ( 2 * h );
+	g.y = ( procValueF( T, objectPoint( M, p + f3( 0, h, 0 ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( 0, h, 0 ) ), ox, oy ) ) / ( 2 * h );
+	g.z = ( procValueF( T, objectPoint( M, p + f3( 0, 0, h ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( 0, 0, h ) ), ox, oy ) ) / ( 2 * h );
 	g = g / T.scale;
 	const float3 gt = g - n * dot( g, n );
 	float3 tilt = gt * T.bump;
@@ -185,6 +296,70 @@ MRT_HD float3 imageSample( const GpuImage& I, float u, float v ){
 	             c = imageTexel( I, x0, y0 + 1 ), d = imageTexel( I, x0 + 1, y0 + 1 );
 	return ( a * ( 1 - tx ) + b * tx ) * ( 1 - ty ) + ( c * ( 1 - tx ) + d * tx ) * ty;
 }
+// image_texture::filter: pbrt-v4's EWA over the mip pyramid (see image_texture.h)
+MRT_HD float3 imageTexelL( const GpuImage& I, int l, int x, int y ){
+	const int w = I.lw[l], h = I.lh[l];
+	x %= w;  if( x < 0 ) x += w;
+	y %= h;  if( y < 0 ) y += h;
+	const float* c = I.rgb + I.off[l] + 3 * ( (size_t)y * w + x );
+	return f3( c[0], c[1], c[2] );
+}
+MRT_HD float3 imageEwa( const GpuImage& I, int level, float s, float t, float ds0, float dt0, float ds1, float dt1 ){
+	if( level >= I.levels ) return imageTexelL( I, I.levels - 1, 0, 0 );
+	const int lw = I.lw[level], lh = I.lh[level];
+	s = s * lw - 0.5f;  t = t * lh - 0.5f;
+	ds0 *= lw;  dt0 *= lh;  ds1 *= lw;  dt1 *= lh;
+	float A = dt0 * dt0 + dt1 * dt1 + 1;
+	float B = -2 * ( ds0 * dt0 + ds1 * dt1 );
+	float C = ds0 * ds0 + ds1 * ds1 + 1;
+	const float invF = 1 / ( A * C - B * B * 0.25f );
+	A *= invF;  B *= invF;  C *= invF;
+	const float det = -B * B + 4 * A * C, invDet = 1 / det;
+	const float uSqrt = sqrtf( fmaxf_( 0.0f, det * C ) ), vSqrt = sqrtf( fmaxf_( 0.0f, A * det ) );
+	const int s0 = (int)ceilf( s - 2 * invDet * uSqrt ), s1 = (int)floorf( s + 2 * invDet * uSqrt );
+	const int t0 = (int)ceilf( t - 2 * invDet * vSqrt ), t1 = (int)floorf( t + 2 * invDet * vSqrt );
+	const float e2 = expf( -2.0f );
+	float3 sum = f3( 0 );
+	float sumW = 0;
+	for( int it = t0; it <= t1; it++ ){
+		const float tt = it - t;
+		for( int is = s0; is <= s1; is++ ){
+			const float ss = is - s;
+			const float r2 = A * ss * ss + B * ss * tt + C * tt * tt;
+			if( r2 < 1 ){
+				const float wgt = expf( -2.0f * r2 ) - e2;
+				sum += imageTexelL( I, level, is, it ) * wgt;
+				sumW += wgt;
+			}
+		}
+	}
+	return sumW > 0 ? sum / sumW : imageTexelL( I, level, (int)floorf( s + 0.5f ), (int)floorf( t + 0.5f ) );
+}
+MRT_HD float3 imageFilter( const GpuImage& I, float u, float v, float dudx, float dvdx, float dudy, float dvdy ){
+	auto sane = []( float d ){ return d == d ? clampf( d, -1e8f, 1e8f ) : 0.0f; };
+	float ds0 = sane( dudx ), dt0 = -sane( dvdx ), ds1 = sane( dudy ), dt1 = -sane( dvdy );
+	if( ds0 * ds0 + dt0 * dt0 < ds1 * ds1 + dt1 * dt1 ){
+		float a = ds0; ds0 = ds1; ds1 = a;
+		a = dt0; dt0 = dt1; dt1 = a;
+	}
+	const float major = sqrtf( ds0 * ds0 + dt0 * dt0 );
+	float minor = sqrtf( ds1 * ds1 + dt1 * dt1 );
+	const float MAX_ANISO = 8.0f;
+	if( minor * MAX_ANISO < major && minor > 0 ){
+		const float sc = major / ( minor * MAX_ANISO );
+		ds1 *= sc;  dt1 *= sc;  minor *= sc;
+	}
+	if( minor == 0 || I.levels < 1 || !( u == u ) || !( v == v ) || fabsf( u ) > 1e30f || fabsf( v ) > 1e30f )
+		return imageSample( I, u, v );
+	const float s = u - floorf( u ), t = ( 1.0f - v ) - floorf( 1.0f - v );
+	const float lod = fmaxf_( 0.0f, log2f( minor * (float)( I.w > I.h ? I.w : I.h ) ) );
+	const int il = (int)floorf( lod );
+	const float f = lod - il;
+	const float3 a = imageEwa( I, il, s, t, ds0, dt0, ds1, dt1 );
+	if( f == 0 ) return a;
+	return a * ( 1 - f ) + imageEwa( I, il + 1, s, t, ds0, dt0, ds1, dt1 ) * f;
+}
+
 // material::getColor(x, y): the 2007 lookup, texel (int)(x (w - 1)), (int)(y (h - 1)),
 //  row-major as read from the PPM. Out-of-range (u, v) read past the row on the CPU
 //  (a sphere's u runs 0.5 .. 1.5); the same linear index is kept, clamped to the image
@@ -204,7 +379,103 @@ struct TexHit {
 	bool   sphere;  float3 center;  float radius;	// a sphere hit
 	const GpuTriTex* tri;		// a triangle hit's texture data (or NULL)
 	float  b1, b2;				// its barycentrics (corners 1, 2)
+	const GpuTriangle* T;		// a triangle hit (texture filtering's corners), or NULL
+	bool   moved;				// moved by its motion (time > 0): no UV derivatives (the CPU's doTransform)
+	float3 fc;  float fr;		// a sphere's centre and radius where it is (moved), for filtering
+	float3 u0, u1, u2;			// moved: the motion's inverse, linear part (columns), world -> t = 0
+	// texture filtering (texfilter.h): the footprint here (valid 0: point samples)
+	int    fpValid;  float3 dpdx, dpdy;
 };
+
+//////////// texture filtering: ray differentials and footprints (texfilter.h / .cc) ////////////
+
+struct RayDiffG {
+	int    valid;
+	float3 ox, dx, oy, dy;
+};
+MRT_HD RayDiffG noDiff( void ){ RayDiffG r;  r.valid = 0;  r.ox = r.dx = r.oy = r.dy = f3( 0 );  return r; }
+
+// texfilter::planeNormal: the face's, the sphere's, else the hit's
+MRT_HD float3 tfPlaneNormal( const TexHit& h, float3 pw ){
+	if( h.T && !h.moved ) return h.T->n;
+	if( h.sphere && h.fr > 0 ) return normalize( pw - h.fc );
+	return h.n;
+}
+// texfilter::footprint into h (pw: the world point)
+MRT_HD void tfFootprint( TexHit& h, const RayDiffG& d, float3 pw ){
+	h.fpValid = 0;
+	if( !d.valid ) return;
+	const float3 n = tfPlaneNormal( h, pw );
+	const float nx = dot( n, d.dx ), ny = dot( n, d.dy );
+	if( nx == 0 || ny == 0 ) return;
+	const float tx = dot( n, pw - d.ox ) / nx, ty = dot( n, pw - d.oy ) / ny;
+	if( !( fabsf( tx ) < 1e30f ) || !( fabsf( ty ) < 1e30f ) ) return;
+	h.dpdx = d.ox + d.dx * tx - pw;
+	h.dpdy = d.oy + d.dy * ty - pw;
+	h.fpValid = finite3( h.dpdx ) && finite3( h.dpdy );
+}
+MRT_HD bool tfBaryGradients( const GpuTriangle& T, float3& g1, float3& g2 ){
+	const float3 e1 = T.v1 - T.v0, e2 = T.v2 - T.v0;
+	const float d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 ), den = d11 * d22 - d12 * d12;
+	if( !( fabsf( den ) > 1e-30f ) ) return false;
+	g1 = ( e1 * d22 - e2 * d12 ) / den;
+	g2 = ( e2 * d11 - e1 * d12 ) / den;
+	return true;
+}
+// texfilter::uvDerivs
+MRT_HD bool tfUvDerivs( const TexHit& h, float& dudx, float& dvdx, float& dudy, float& dvdy ){
+	if( !h.fpValid || !h.T || h.moved || !h.tri || !h.tri->hasUV ) return false;
+	float3 g1, g2;
+	if( !tfBaryGradients( *h.T, g1, g2 ) ) return false;
+	const GpuTriTex& t = *h.tri;
+	const float3 gu = g1 * ( t.uv1.x - t.uv0.x ) + g2 * ( t.uv2.x - t.uv0.x ),
+	             gv = g1 * ( t.uv1.y - t.uv0.y ) + g2 * ( t.uv2.y - t.uv0.y );
+	dudx = dot( gu, h.dpdx );  dvdx = dot( gv, h.dpdx );
+	dudy = dot( gu, h.dpdy );  dvdy = dot( gv, h.dpdy );
+	return true;
+}
+// texfilter::normalDerivs (pw: the world point)
+MRT_HD void tfNormalDerivs( const TexHit& h, float3 pw, float3& dndx, float3& dndy ){
+	dndx = dndy = f3( 0 );
+	if( !h.fpValid ) return;
+	if( h.sphere && h.fr > 0 ){
+		dndx = h.dpdx / h.fr;  dndy = h.dpdy / h.fr;
+		return;
+	}
+	if( !h.T || h.moved || !h.T->smooth ) return;
+	const GpuTriangle& T = *h.T;
+	float3 g1, g2;
+	if( !tfBaryGradients( T, g1, g2 ) ) return;
+	const float w1 = dot( pw - T.v0, g1 ), w2 = dot( pw - T.v0, g2 ), w0 = 1.0f - w1 - w2;
+	const float3 sn = T.n0 * w0 + T.n1 * w1 + T.n2 * w2;
+	const float len = length( sn );
+	if( !( len > 1e-12f ) ) return;
+	const float3 nn = sn / len;
+	const float s = dot( sn, T.n ) < 0.0f ? -1.0f : 1.0f;
+	const float3 dsx = ( T.n1 - T.n0 ) * dot( g1, h.dpdx ) + ( T.n2 - T.n0 ) * dot( g2, h.dpdx );
+	const float3 dsy = ( T.n1 - T.n0 ) * dot( g1, h.dpdy ) + ( T.n2 - T.n0 ) * dot( g2, h.dpdy );
+	dndx = ( dsx - nn * dot( nn, dsx ) ) * ( s / len );
+	dndy = ( dsy - nn * dot( nn, dsy ) ) * ( s / len );
+}
+// texfilter::transfer: a mirror / glass bounce's differentials (rule( d, n, out ))
+template<class Rule>
+MRT_HD RayDiffG tfTransfer( const RayDiffG& in, const TexHit& h, float3 pw, float3 N, float sgn, Rule rule ){
+	RayDiffG out = noDiff();
+	if( !in.valid || !h.fpValid ) return out;
+	float3 dndx, dndy;
+	tfNormalDerivs( h, pw, dndx, dndy );
+	const float3 nx = N + dndx * sgn, ny = N + dndy * sgn;
+	if( !( length( in.dx ) > 0 ) || !( length( in.dy ) > 0 ) || !( length( nx ) > 0 ) || !( length( ny ) > 0 ) ) return out;
+	if( !rule( normalize( in.dx ), normalize( nx ), out.dx ) || !rule( normalize( in.dy ), normalize( ny ), out.dy ) )
+		return noDiff();
+	out.ox = pw + h.dpdx;
+	out.oy = pw + h.dpdy;
+	if( dot( out.dx, out.dx ) > 1e16f || dot( out.dy, out.dy ) > 1e16f
+			|| dot( out.ox, out.ox ) > 1e16f || dot( out.oy, out.oy ) > 1e16f )
+		return noDiff();
+	out.valid = 1;
+	return out;
+}
 
 // Scene::surfaceAlbedo: the colour (as written: sRGB when tone mapped), and n
 //  tilted by the normal map and the bump
@@ -234,8 +505,13 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 		const float b0 = 1.0f - h.b1 - h.b2;
 		const float u = ( t.uv0.x * b0 + t.uv1.x * h.b1 + t.uv2.x * h.b2 ) * T.uScale;
 		const float v = ( t.uv0.y * b0 + t.uv1.y * h.b1 + t.uv2.y * h.b2 ) * T.vScale;
+		float dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
+		const bool filt = tfUvDerivs( h, dudx, dvdx, dudy, dvdy );
+		if( filt ){
+			dudx *= T.uScale;  dudy *= T.uScale;  dvdx *= T.vScale;  dvdy *= T.vScale;
+		}
 		if( T.colorMap >= 0 )
-			c = imageSample( images[T.colorMap], u, v );
+			c = filt ? imageFilter( images[T.colorMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.colorMap], u, v );
 		if( T.normalMap >= 0 && t.hasTangent ){
 			float3 nn = n;
 			const float nl = length( nn );
@@ -247,7 +523,8 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 				if( tl > 1e-12f ){
 					tg = tg / tl;
 					const float3 bt = cross( nn, tg ) * t.tSign;
-					const float3 s = imageSample( images[T.normalMap], u, v );
+					const float3 s = filt ? imageFilter( images[T.normalMap], u, v, dudx, dvdx, dudy, dvdy )
+					                      : imageSample( images[T.normalMap], u, v );
 					const float S = T.normalStrength;
 					const float3 nb = tg * ( ( 2 * s.x - 1 ) * S ) + bt * ( ( 2 * s.y - 1 ) * S )
 						+ nn * fmaxf_( 0.1f, 2 * s.z - 1 );
@@ -259,9 +536,30 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 	}
 	if( T.proc >= 0 ){
 		const GpuProcTex& P = procs[T.proc];
-		c = procColor( P, objectPoint( T.objFrame, h.p ) );
-		if( P.bump != 0.0f )
-			n = procBumpNormal( P, T.objFrame, n, h.p );
+		if( h.fpValid ){
+			// the object-space footprint: objectPoint (and a motion's inverse) is affine, so
+			//  its linear part
+			const float* M = T.objFrame;
+			float3 wx = h.dpdx, wy = h.dpdy;
+			if( h.moved ){
+				wx = h.u0 * wx.x + h.u1 * wx.y + h.u2 * wx.z;
+				wy = h.u0 * wy.x + h.u1 * wy.y + h.u2 * wy.z;
+			}
+			const float3 ox = f3( M[0] * wx.x + M[1] * wx.y + M[2] * wx.z,
+			                      M[4] * wx.x + M[5] * wx.y + M[6] * wx.z,
+			                      M[8] * wx.x + M[9] * wx.y + M[10] * wx.z );
+			const float3 oy = f3( M[0] * wy.x + M[1] * wy.y + M[2] * wy.z,
+			                      M[4] * wy.x + M[5] * wy.y + M[6] * wy.z,
+			                      M[8] * wy.x + M[9] * wy.y + M[10] * wy.z );
+			c = procRamp( P, procValueF( P, objectPoint( M, h.p ), ox, oy ) );
+			if( P.bump != 0.0f )
+				n = procBumpNormalF( P, M, n, h.p, 0.5f * ( length( h.dpdx ) + length( h.dpdy ) ), ox, oy );
+		}
+		else{
+			c = procColor( P, objectPoint( T.objFrame, h.p ) );
+			if( P.bump != 0.0f )
+				n = procBumpNormal( P, T.objFrame, n, h.p );
+		}
 	}
 	return c;
 }

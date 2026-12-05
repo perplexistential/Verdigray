@@ -88,6 +88,102 @@ double procedural_texture::turb( const gmVector3& q ) const {
 	return norm > 0 ? sum / norm : 0;
 }
 
+namespace {
+inline double smoothstep( double a, double b, double x ){
+	const double t = clamp01( ( x - a ) / ( b - a ) );
+	return t * t * ( 3 - 2 * t );
+}
+// pbrt-v3 Checkerboard's bumpInt: the length of [0, x] in odd cells (floor odd)
+inline double bumpInt( double x ){
+	const double h = std::floor( x / 2 );
+	return h + 2 * std::max( x / 2 - h - 0.5, 0.0 );
+}
+}
+
+double procedural_texture::fbmF( const gmVector3& q, double nOct ) const {
+	if( nOct >= _octaves ) return fbm( q );
+	const int nInt = (int)std::floor( nOct );
+	const double part = smoothstep( 0.3, 0.7, nOct - nInt );
+	double sum = 0, amp = 1, norm = 0, f = 1;
+	for( int i = 0; i < _octaves; i++ ){
+		if( i < nInt )			sum += amp * noise( q * f );
+		else if( i == nInt )	sum += amp * part * noise( q * f );
+		norm += amp;
+		amp *= 0.5; f *= 2.0;
+	}
+	return norm > 0 ? sum / norm : 0;
+}
+
+double procedural_texture::turbF( const gmVector3& q, double nOct ) const {
+	if( nOct >= _octaves ) return turb( q );
+	const double MEAN_ABS = 0.22;		// the mean |noise| (measured over 2M points)
+	const int nInt = (int)std::floor( nOct );
+	const double part = smoothstep( 0.3, 0.7, nOct - nInt );
+	double sum = 0, amp = 1, norm = 0, f = 1;
+	for( int i = 0; i < _octaves; i++ ){
+		if( i < nInt )			sum += amp * std::fabs( noise( q * f ) );
+		else if( i == nInt )	sum += amp * ( MEAN_ABS + part * ( std::fabs( noise( q * f ) ) - MEAN_ABS ) );
+		else					sum += amp * MEAN_ABS;
+		norm += amp;
+		amp *= 0.5; f *= 2.0;
+	}
+	return norm > 0 ? sum / norm : 0;
+}
+
+double procedural_texture::valueFiltered( const gmVector3& objPt, const gmVector3& ox, const gmVector3& oy ) const {
+	const gmVector3 dx = ox * _scale, dy = oy * _scale;		// in pattern units
+	const double len = std::sqrt( std::max( dx.lengthSquared(), dy.lengthSquared() ) );
+	if( !( len > 0 ) || !std::isfinite( len ) ) return value( objPt );
+	// pbrt-v3: octave i (period 2^-i) is kept while 2^-i > 2 len
+	const double nOct = std::max( 0.0, std::min( (double)_octaves, -1.0 - std::log2( len ) ) );
+	gmVector3 q = objPt * _scale + _offset;
+	switch( _kind ){
+		case NOISE:
+			return clamp01( 0.5 + 0.75 * fbmF( q, nOct ) );
+		case TURBULENCE:
+			return clamp01( 1.6 * turbF( q, nOct ) );
+		case MARBLE: {
+			int a = _axis < 0 ? 0 : _axis;
+			double k = _turbulence < 0 ? 4.0 : _turbulence;
+			const double v = std::fabs( std::sin( M_PI * q[a] + k * turbF( q, nOct ) ) );
+			const double fade = smoothstep( 0.25, 0.5, len );		// |sin(pi x)|: period 1
+			return v + fade * ( 2.0 / M_PI - v );
+		}
+		case WOOD: {
+			int a = _axis < 0 ? 1 : _axis;
+			int b = ( a + 1 ) % 3, c = ( a + 2 ) % 3;
+			double k = _turbulence < 0 ? 0.6 : _turbulence;
+			gmVector3 g = q;
+			g[a] *= 0.15;
+			double r = std::sqrt( q[b] * q[b] + q[c] * q[c] ) + k * fbmF( g, nOct );
+			double w = r * _rings;
+			const double v = w - std::floor( w );
+			const double fade = smoothstep( 0.25, 0.5, len * _rings );	// rings: period 1 / rings
+			return v + fade * ( 0.5 - v );
+		}
+		case CHECKER: {
+			// per axis, the share of the box [q - d, q + d] in odd cells (d the
+			//  footprint's half-width on that axis); odd parity of the three
+			double e = 1.0;		// E[(-1)^parity] = product of (1 - 2 share)
+			for( int i = 0; i < 3; i++ ){
+				const double x = q[i] + 1e-6;
+				const double d = std::max( std::fabs( dx[i] ), std::fabs( dy[i] ) );
+				double odd;
+				if( d >= 1.0 )		odd = 0.5;
+				else if( d > 0 )	odd = ( bumpInt( x + d ) - bumpInt( x - d ) ) / ( 2 * d );
+				else				odd = ( (long)std::floor( x ) & 1 ) ? 1.0 : 0.0;
+				e *= 1.0 - 2.0 * odd;
+			}
+			return clamp01( 0.5 * ( 1.0 - e ) );
+		}
+	}
+	return 0;
+}
+
+gmVector3 procedural_texture::colorFiltered( const gmVector3& objPt, const gmVector3& ox, const gmVector3& oy ) const {
+	return rampColor( valueFiltered( objPt, ox, oy ) );
+}
+
 double procedural_texture::value( const gmVector3& objPt ) const {
 	gmVector3 q = objPt * _scale + _offset;
 	switch( _kind ){
@@ -120,7 +216,10 @@ double procedural_texture::value( const gmVector3& objPt ) const {
 }
 
 gmVector3 procedural_texture::color( const gmVector3& objPt ) const {
-	double t = value( objPt );
+	return rampColor( value( objPt ) );
+}
+
+gmVector3 procedural_texture::rampColor( double t ) const {
 	if( t <= _ramp.front().t ) return _ramp.front().c;
 	for( size_t i = 1; i < _ramp.size(); i++ ){
 		if( t <= _ramp[i].t ){

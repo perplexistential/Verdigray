@@ -205,6 +205,7 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 	// store the normal in the hit
 	hit.setNormal( vec );
 	hit.clearUV();
+	hit.setSphere( center, radiusAtT );		// texture filtering's curvature (texfilter.cc)
 
 	return (surface_t*)this;
 }
@@ -344,6 +345,9 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 		ray.set_p(t);
 		hit.setT(t);
 		hit.clearUV();
+		// texture filtering differentiates the UVs and corner normals (texfilter.cc)
+		if( ( cornerUVs || cornerNormals ) && numVerts == 3 && !doTransform )
+			hit.setFace( this );
 		if( cornerUVs && numVerts == 3 && !doTransform ){
 			// the same barycentric weights as the normals below
 			gmVector3 q1 = FourToThree( vertices[1] ),

@@ -89,6 +89,9 @@ class plane{
 		const double* getCornerUVs( void ) const { return cornerUVs; }
 		const gmVector3* getCornerTangents( void ) const { return cornerTangents; }
 		double getTangentSign( void ) const { return tangentSign; }
+		// corner i (unmoved) and the face normal, for texture filtering (texfilter.cc)
+		gmVector3 corner( int i ) const { const gmVector4& v = *vertices[i]; return gmVector3( v[0], v[1], v[2] ); }
+		gmVector3 faceNormal( void ) const { return normal; }
 	private:
 		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
 		const double* cornerUVs = NULL;			// 6 values, or NULL = none
