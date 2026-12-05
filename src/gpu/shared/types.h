@@ -133,6 +133,7 @@ struct GpuWhitted {
 	float3 edgeColor;
 	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none
 	int    pathWhitted;			// path.cc: Whitted shades it and the path ends (NPR, unshaded)
+	int    shellOwner;			// an edge shell (polygon::getEdgePoly): its polygon's surface; else -1
 	float  blur;				// a dielectric's (also with refract_index 0)
 	float3 ext;
 };
@@ -313,6 +314,8 @@ struct LaunchParams {
 	float*            aovInk;		// sum of the samples whose first hit is ink
 	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
 	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant
+	int               shellBase;	// edge shells: their triangles start here (instance 4, mask 4)
+	int               hasShells;
 };
 
 } // namespace mrt

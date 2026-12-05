@@ -47,16 +47,29 @@ static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int re
 	c.st = &st;  c.recDepth = recDepth;  c.color = f3( 0 );
 	c.dirLen = length( dRaw );
 	if( !( c.dirLen > 0.0f ) ) return params.bgW;
+	const float3 d = dRaw / c.dirLen;
+	// with edge shells, traceClosest picks the hit (shell or not) and the Whitted ray
+	//  is sent to just that set of surfaces, ending a hair past it
+	unsigned mask = 1;
+	float tmax = INF;
+	if( params.hasShells ){
+		const Hit h = traceClosest( o, d, 0.0f, INF );
+		if( h.kind == HIT_MISS ) return params.bgW;
+		mask = h.kind == HIT_TRIANGLE && h.prim >= (unsigned)params.shellBase ? 4 : 1;
+		tmax = h.t * ( 1.0f + 1e-5f ) + 1e-6f;
+	}
 	const uint64_t u = reinterpret_cast<uint64_t>( &c );
 	unsigned a = (unsigned)( u >> 32 ), b = (unsigned)u;
-	optixTrace( params.handle, o, dRaw / c.dirLen, 0.0f, INF, st.time, OptixVisibilityMask( 1 ),
+	c.color = params.bgW;	// (the miss program sets it too)
+	optixTrace( params.handle, o, d, 0.0f, tmax, st.time, OptixVisibilityMask( mask ),
 		OPTIX_RAY_FLAG_NONE, 1, 1, 2, a, b );
 	return c.color;
 }
 
-// a shadow test as the CPU's occluded(): every surface blocks
+// a shadow test as the CPU's occluded(): every surface blocks, thin-walled sheets too
+//  (tr starts at 0, so a sheet's any-hit lets nothing through; as directIrradiance)
 static __forceinline__ __device__ bool clearW( float3 o, float3 d, float tmax ){
-	float3 tr = f3( 1 );
+	float3 tr = f3( 0 );
 	return visible( o, d, tmax, -1, tr );
 }
 
@@ -452,6 +465,7 @@ extern "C" __global__ void __closesthit__whitted(){
 	if( pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ){
 		const float2 b = optixGetTriangleBarycentrics();
 		h.kind = HIT_TRIANGLE;  h.b1 = b.x;  h.b2 = b.y;
+		if( optixGetInstanceId() == 4 ) h.prim += params.shellBase;	// an edge shell
 	}
 	else if( pt == OPTIX_PRIMITIVE_TYPE_SPHERE )
 		h.kind = HIT_SPHERE;
