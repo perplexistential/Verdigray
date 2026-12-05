@@ -268,7 +268,7 @@ class Movie:
             z = M.EYE[2] - 0.6 - 26 * rnd.random() ** 1.6
             x = rnd.uniform(M.LW + 0.05, M.RW - 0.05 - 7 * k)
             y0 = rnd.uniform(0.05, 7.05)
-            r = rnd.uniform(0.0035, 0.0055)
+            r = rnd.uniform(0.0018, 0.003)
             ph = "((%.3f-%g*t)%%7)" % (y0, vy)
             px, py = "%.3f+%.5f*(7-%s)" % (x, k, ph), "0.05+%s" % ph
             lines.append(
