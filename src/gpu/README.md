@@ -131,15 +131,23 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   edges, hatching (+ the ink AOV the denoiser keeps), copper ink and stippling. The path
   integrator's NPR / unshaded branch (path.cc calls calcPointColor) runs the same code.
 - **Edge shells** (`edges`: a polygon's outline drawn as a thin shell, mask 4): shadow rays
-  see them as occluded() does; a camera ray takes the shell unless the nearest other hit is
-  the shell's own polygon (accel.h's ordering rule, approximated).
+  see them as occluded() does. A camera ray follows PrimAccel::closest() (accel.cc) exactly:
+  the shells in front of the nearest hit, nearest first, the nearest hit's own excluded;
+  polygon A's shell counts if A's own faces (a brute loop over A's triangles,
+  `GpuWhitted::triFirst/triCount`) are not hit nearer than bA, the nearest hit on an object
+  listed before A (the hits walked one by one), and the shell is nearer than bA; otherwise
+  A is excluded and the next shell tried (8 owners, as PrimFilter). This matters wherever
+  an object listed after A lies inside A's shell (engraved_city's caps on their boxes:
+  bias 144 with the old "unless the nearest hit is its own polygon" rule, 9 now).
 - **Motion blur:** `time_xform` and `motion_sphere` / `motion_transform` keys (movie.py's
   shutter): each moving run of spheres or polygons is a GAS under an
   OptixMatrixMotionTransform built from the CPU's own keys (key 0 = identity, equally spaced,
   linear; a sphere's key is [s I | Tc - s c] so its centre and radius move as the CPU's).
   Every trace carries the sample's shutter time (sampler.h shutterTimeStratified for path;
   (jitter + slice) / n^2 for Whitted). `time_xform` keeps t = 0 normals, `motion_*` turns
-  them (the cofactor), as the CPU. Meshes and hair never move, as on the CPU.
+  them (the cofactor: rows c0, c1, c2 of r1 x r2, r2 x r0, r0 x r1; the inverse has them as
+  columns over det; both were transposed until mrt-65, so a spinning propeller's blades were
+  lit as if turned the other way), as the CPU. Meshes and hair never move, as on the CPU.
 - **Camera:** the thin lens (`aperture`, `focus_distance`), polygonal apertures
   (`aperture_blades`, `aperture_rotation`) and the cat's-eye bokeh (rejection, 32 tries),
   stratified (DIM_LENS) or from the random stream exactly as mray.cc lensPoint. The lens maths
@@ -156,21 +164,24 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   `scene.ray image.ppm [grain-frame]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
   of movie_copper_orbit on nellie: 8.2 s warm, 15.5 s with one mray --gpu per frame.
-  The CPU path is unchanged (a sequence gives the same bytes as separate runs). A sequence
-  does not free the previous frame's scene (Scene's destructor never did); fine for a movie
-  of small scenes, memory grows with large meshes.
+  The CPU path is unchanged (a sequence gives the same bytes as separate runs). Between
+  frames `Scene::freeContents` frees the previous frame's surfaces (polygons now free their
+  vertices and edge shell), lights, caustic map and environment (20 frames of heavy_field:
+  max RSS 1.5 GB before, 0.6 GB after, most of it the CUDA context).
 - **Debugging:** `MRT_GPU_TRACE=1` prints each set-up stage, to find where a run stops.
 - **Spheres** are custom primitives (`__intersection__sphere`): OptiX's built-in sphere
   reports nothing to a ray that starts inside it (SSS probes, a camera or light inside a
   sphere). The test follows sphere::intersect: an origin outside or on the sphere (within
   1e-4 of radius + |x|, past offsetRay's step) sees only the near root, inside the far one.
-  SSS probe restarts step past that band.
-- **Open (mrt-64, final sheet ~/renders/mrt-64-gpu-d/final2):** engraved_city (bias 144:
-  slivers along the towers' edges, the edge-shell Whitted lines); the propeller frame of
-  movie_propeller (141: motion-blurred blades brighter on the GPU); lens_wine / penumbra_wine
-  (47 / 31, at the grapes); subsurface / subsurface_copper (21 / 17: SSS on spheres about 2%
-  darker, no seams). absorption_paints has a bright band at the glass cube's base (bias
-  ~10-12; the GPU before group D: 10.3, so not from this group).
+  SSS probe restarts step past that band; after entering a sphere at a slant they step
+  until 3 bands deep (at most to the chord's middle): a step of step x cos depth stayed in
+  the band, counted as outside, and the probe lost its exit point (Whitted SSS on spheres
+  was ~2% darker: subsurface 21, now 0.5).
+- **Closed in mrt-65:** engraved_city, the propeller and Whitted SSS (above). lens_wine,
+  penumbra_wine and absorption_paints differed only where a closed glass mesh rests exactly
+  on another surface's plane (the bottle on the cloth, the water cube on the floor), which
+  Embree and OptiX decide differently; the scenes now lift them 1 mm (0.01), as groups A and
+  C did for the prism, the didymium blocks and the water tank, and they match.
 
 Everything else prints one line per feature, for example
 
