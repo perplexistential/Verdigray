@@ -267,6 +267,9 @@ struct GpuCamera {
 	int      blades;
 };
 
+// mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
+enum { ADAPT_BASE = 4 };
+
 // everything a launch reads
 struct LaunchParams {
 	// output: per-pixel sums over the samples so far (host divides)
@@ -328,7 +331,10 @@ struct LaunchParams {
 	const GpuStipple* stipples;
 	float*            aovInk;		// sum of the samples whose first hit is ink
 	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
-	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant
+	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant; two passes
+	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample
+	float4*           sampleHi;
+	const unsigned char* refine;	// adaptive pass 2: the pixels that take the rest
 	int               shellBase;	// edge shells: their triangles start here (mask 4)
 	const GpuMotion*  motions;
 	const float*      motionKeys;

@@ -669,6 +669,7 @@ int main( int argc, char* argv[] )
 		gc.focusDist = cam.focusDist;  gc.bladeRot = cam.bladeRot;  gc.blades = cam.blades;
 		GpuRenderOptions go;
 		go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
+		go.adaptive = adaptive;  go.threshold = thrSample;
 		if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
 			cerr << "gpu: no image (see above)" << endl;
 			return 2;

@@ -897,6 +897,41 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 	return true;
 }
 
+// mray.cc refineTile's test, between the passes: a pixel takes the rest of its samples
+//  if its own first samples differ, or its mean differs from a neighbour's
+static bool refineFlags( const DevBuf& dAccum, const DevBuf& dLo, const DevBuf& dHi, DevBuf& dRefine,
+		unsigned nx, unsigned ny, double thr, size_t& count ){
+	const size_t n = (size_t)nx * ny;
+	std::vector<float4> acc( n ), lo( n ), hi( n );
+	CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( lo.data(), dLo.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( hi.data(), dHi.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	auto md = []( double ax, double ay, double az, double bx, double by, double bz ){
+		return std::max( { fabs( ax - bx ), fabs( ay - by ), fabs( az - bz ) } );
+	};
+	std::vector<double> m( 3 * n );
+	for( size_t i = 0; i < n; i++ ){
+		const double w = acc[i].w > 0.0f ? acc[i].w : 1.0;
+		m[3*i] = acc[i].x / w;  m[3*i+1] = acc[i].y / w;  m[3*i+2] = acc[i].z / w;
+	}
+	auto nd = [&]( size_t i, size_t j ){ return md( m[3*i], m[3*i+1], m[3*i+2], m[3*j], m[3*j+1], m[3*j+2] ) > thr; };
+	std::vector<unsigned char> f( n );
+	count = 0;
+	for( unsigned py = 0; py < ny; py++ )
+		for( unsigned px = 0; px < nx; px++ ){
+			const size_t i = px + (size_t)py * nx;
+			bool r = md( lo[i].x, lo[i].y, lo[i].z, hi[i].x, hi[i].y, hi[i].z ) > thr;
+			if( !r && px > 0 )      r = nd( i, i - 1 );
+			if( !r && px + 1 < nx ) r = nd( i, i + 1 );
+			if( !r && py > 0 )      r = nd( i, i - nx );
+			if( !r && py + 1 < ny ) r = nd( i, i + nx );
+			f[i] = r;
+			count += r;
+		}
+	CUDA_CHECK( cudaMemcpy( dRefine.p, f.data(), n, cudaMemcpyHostToDevice ) );
+	return true;
+}
+
 bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& opt,
 		std::vector<gmVector3>& image, std::vector<gmVector3>& aovAlbedo,
 		std::vector<gmVector3>& aovNormal, std::vector<float>& aovInk ){
@@ -1382,7 +1417,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.stipples = dStipples.as<GpuStipple>();
 	P.aovInk = dInk.as<float>();
 	P.nGrid = std::max( 1, (int)std::lround( std::sqrt( (double)P.sampleCount ) ) );
-	P.adaptive = 0;
+	// mray.cc's adaptive sampling: pass 1 takes ADAPT_BASE samples per pixel (one per
+	//  quadrant of the grid), pass 2 the rest where the pixel's samples or its
+	//  neighbours disagree by more than the threshold
+	P.adaptive = opt.adaptive && P.sampleCount > ADAPT_BASE;
+	DevBuf dLo, dHi, dRefine;
+	if( P.adaptive ){
+		if( !dLo.alloc( numPix * sizeof( float4 ) ) || !dHi.alloc( numPix * sizeof( float4 ) )
+				|| !dRefine.alloc( numPix ) ){
+			cerr << "gpu: out of device memory (adaptive)" << endl;
+			return false;
+		}
+		P.sampleLo = dLo.as<float4>();  P.sampleHi = dHi.as<float4>();
+		P.refine = dRefine.as<unsigned char>();
+	}
 	P.shellBase = B.shellBase;
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	DevBuf dMotions, dMotionKeys, dInstBase;
@@ -1412,8 +1460,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	CUDA_CHECK( cudaEventCreate( &e0 ) );
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
 	int lastPct = -1;
+	size_t refined = 0;
 	for( int k = 0; k < P.sampleCount; k++ ){
 		P.sampleIndex = k;
+		if( P.adaptive && k == ADAPT_BASE
+				&& !refineFlags( dAccum, dLo, dHi, dRefine, camIn.numX, camIn.numY, opt.threshold, refined ) )
+			return false;
 		for( unsigned row = 0; row < camIn.numY; ){
 			P.rowStart = row;
 			P.rowCount = std::min( band, camIn.numY - row );
@@ -1435,6 +1487,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
+	if( P.adaptive )
+		cerr << "gpu: " << refined << " of " << numPix << " pixels (" << ( 100.0 * refined / numPix ) << "%) took all "
+			<< P.sampleCount << " samples" << endl;
 
 	// back into mray's buffers
 	std::vector<float4> acc( numPix ), alb, nor;

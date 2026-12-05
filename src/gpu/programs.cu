@@ -1290,6 +1290,16 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 }
 
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, const Aov& aov ){
+	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's own samples
+	if( params.adaptive && params.sampleIndex < ADAPT_BASE ){
+		float4& lo = params.sampleLo[pixel];
+		float4& hi = params.sampleHi[pixel];
+		if( params.sampleIndex == 0 ){ lo = hi = make_float4( c.x, c.y, c.z, 0.0f ); }
+		else{
+			lo = make_float4( fminf( lo.x, c.x ), fminf( lo.y, c.y ), fminf( lo.z, c.z ), 0.0f );
+			hi = make_float4( fmaxf( hi.x, c.x ), fmaxf( hi.y, c.y ), fmaxf( hi.z, c.z ), 0.0f );
+		}
+	}
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
 	if( params.wantAov ){
@@ -1307,6 +1317,8 @@ extern "C" __global__ void __raygen__render(){
 	const unsigned px = idx.x, py = params.rowStart + idx.y;
 	if( px >= cam.numX || py >= cam.numY ) return;
 	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
+	// adaptive pass 2: only the pixels pass 1 flagged
+	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
 
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
@@ -1327,16 +1339,7 @@ extern "C" __global__ void __raygen__render(){
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
 	const float dl = length( r.dRaw );
 	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov );
-
-	float4& a = params.accum[pixel];
-	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
-	if( params.wantAov ){
-		float4& al = params.aovAlbedo[pixel];
-		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
-		float4& nn = params.aovNormal[pixel];
-		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
-		params.aovInk[pixel] += aov.ink;
-	}
+	accumulate( pixel, c, aov );
 }
 
 //////////// caustic photons (photon.cc, on the GPU) ////////////
