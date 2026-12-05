@@ -904,6 +904,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const auto t0 = clock::now();
 	auto ms = []( clock::time_point a ){ return std::chrono::duration<double, std::milli>( clock::now() - a ).count(); };
 
+	// MRT_GPU_TRACE=1: a line at each stage of the set-up (to find where it stops)
+	const bool trace = getenv( "MRT_GPU_TRACE" ) != nullptr;
+	auto stage = [&]( const char* what ){ if( trace ) cerr << "gpu: [trace] " << what << endl; };
 	// the Whitted integrator (group D): castRay per camera sample (programs.cu, whitted.cuh)
 	const bool whitted = scene.settings.integrator != INTEGRATOR_PATH;
 	GpuSceneBuilder B;
@@ -918,6 +921,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return false;
 	}
 
+	stage( "scene exported" );
 	// CUDA and OptiX
 	int devices = 0;
 	if( cudaGetDeviceCount( &devices ) != cudaSuccess || devices == 0 ){
@@ -976,6 +980,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		runs.push_back( Run{ i, j - i, mo, false, true, 0 } );
 		i = j;
 	}
+	stage( "OptiX up" );
 	const bool hasMotion = !B.motions.empty();
 	std::deque<DevBuf> runBufs;		// vertices / centres / radii, GAS, motion transforms
 	const unsigned shellFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
@@ -1098,6 +1103,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  ray type 1): 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query. The
 	//  instance id indexes instBase (its first primitive). Masks: 1 the scene, 2 the hair's
 	//  inside query alone (its own trace), 4 the edge shells (shadow rays and traceClosest)
+	stage( "triangle and sphere runs built" );
 	std::vector<int> instBase;
 	{
 		std::vector<OptixInstance> inst;
@@ -1121,6 +1127,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.instanceArray.numInstances = (unsigned)inst.size();
 		if( !buildGas( ctx, in, ias, hTop ) ) return false;
 	}
+	stage( "instances built" );
 	const double tBuild = ms( t0 ) - tInit;
 
 	// module, program groups, pipeline
@@ -1238,6 +1245,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords ) )
 		return false;
+	stage( "pipeline linked" );
 	OptixShaderBindingTable sbt = {};
 	sbt.raygenRecord = dRg.dptr();
 	sbt.missRecordBase = dMs.dptr();
@@ -1384,8 +1392,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
 	DevBuf dPhotons;
+	stage( "launch parameters set" );
 	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, dPhotons ) )
 		return false;
+	stage( "caustics done" );
 
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
 		<< " ms, pipeline " << (int)tPipeline << " ms; " << P.sampleCount << " samples per pixel (fixed)" << endl;
