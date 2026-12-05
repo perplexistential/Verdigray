@@ -133,6 +133,29 @@ extern "C" __global__ void __closesthit__triangle(){
 	optixSetPayload_4( __float_as_uint( b.y ) );
 }
 
+// spheres are custom primitives: OptiX's built-in sphere reports nothing to a ray that
+//  starts inside it, and the CPU's sphere::intersect reports the far wall (glass refracted
+//  into a sphere, Whitted and path SSS probes, a camera inside a sphere). The nearer root
+//  in [tmin, tmax], else the farther; in object space, so motion transforms apply.
+//  The discriminant as Ray Tracing Gems ch. 7 (Haines et al.), robust far from the sphere
+extern "C" __global__ void __intersection__sphere(){
+	const GpuSphere& S = params.spheres[primIndex()];
+	const float3 o = optixGetObjectRayOrigin(), d = optixGetObjectRayDirection();
+	const float3 oc = o - S.center;
+	const float a = dot( d, d ), b = dot( oc, d ), r2 = S.radius * S.radius;
+	if( !( a > 0.0f ) ) return;
+	const float3 f = oc - d * ( b / a );
+	const float disc = a * ( r2 - dot( f, f ) );
+	if( disc < 0.0f ) return;
+	const float c = dot( oc, oc ) - r2;
+	const float q = -b - copysignf( sqrtf( disc ), b );
+	float t0 = q != 0.0f ? c / q : 0.0f, t1 = q / a;
+	if( t0 > t1 ){ const float tt = t0;  t0 = t1;  t1 = tt; }
+	const float tmin = optixGetRayTmin(), tmax = optixGetRayTmax();
+	if( t0 > tmin && t0 < tmax ) optixReportIntersection( t0, 0 );
+	else if( t1 > tmin && t1 < tmax ) optixReportIntersection( t1, 0 );
+}
+
 extern "C" __global__ void __closesthit__sphere(){
 	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
 	optixSetPayload_1( primIndex() );
