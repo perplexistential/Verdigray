@@ -155,9 +155,13 @@ extern "C" __global__ void __intersection__sphere(){
 	//  root, never the far wall (a ray leaving the surface does not shadow its own sphere);
 	//  an origin inside sees the far root. A near root within 1e-5 r of the origin is the
 	//  surface the ray starts on (c cancels there, about 1e-7 r of float error)
+	//  An origin within del of the surface counts as on it (outside): offsetRay moves a
+	//  ray leaving a sphere about 3e-5 |x| off it, often to the inside (a shadow ray from
+	//  the inner wall toward a light inside), where the CPU's ray starts exactly on it
 	const float tmin = optixGetRayTmin(), tmax = optixGetRayTmax();
-	if( c >= 0.0f ){
-		if( t0 > fmaxf_( tmin, 1e-5f * S.radius / sqrtf( a ) ) && t0 < tmax ) optixReportIntersection( t0, 0 );
+	const float del = 1e-4f * ( S.radius + fmaxf_( fmaxf_( fabsf( o.x ), fabsf( o.y ) ), fabsf( o.z ) ) );
+	if( c >= -2.0f * S.radius * del ){
+		if( t0 > fmaxf_( tmin, 2.0f * del / sqrtf( a ) ) && t0 < tmax ) optixReportIntersection( t0, 0 );
 	}
 	else if( t1 > tmin && t1 < tmax ) optixReportIntersection( t1, 0 );
 }
