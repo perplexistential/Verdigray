@@ -53,7 +53,7 @@ static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int re
 	unsigned mask = 1;
 	float tmax = INF;
 	if( params.hasShells ){
-		const Hit h = traceClosest( o, d, 0.0f, INF );
+		const Hit h = traceClosest( o, d, 0.0f, INF, -1, st.time );
 		if( h.kind == HIT_MISS ) return params.bgW;
 		mask = h.kind == HIT_TRIANGLE && h.prim >= (unsigned)params.shellBase ? 4 : 1;
 		tmax = h.t * ( 1.0f + 1e-5f ) + 1e-6f;
@@ -68,9 +68,9 @@ static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int re
 
 // a shadow test as the CPU's occluded(): every surface blocks, thin-walled sheets too
 //  (tr starts at 0, so a sheet's any-hit lets nothing through; as directIrradiance)
-static __forceinline__ __device__ bool clearW( float3 o, float3 d, float tmax ){
+static __forceinline__ __device__ bool clearW( float time, float3 o, float3 d, float tmax ){
 	float3 tr = f3( 0 );
-	return visible( o, d, tmax, -1, tr );
+	return visible( o, d, tmax, -1, tr, time );
 }
 
 // pow as C's (pow(0, 0) = 1; fast-math powf is NaN there)
@@ -203,7 +203,7 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 		float3 l = Lt.directional ? Lt.direction : normalize( Lt.position - p );
 		float vis;
 		if( !lightIsArea( Lt ) )
-			vis = clearW( leave( p, gn, l ), l, INF ) ? 1.0f : 0.0f;
+			vis = clearW( st.time, leave( p, gn, l ), l, INF ) ? 1.0f : 0.0f;
 		else{
 			const int g = Lt.grid, nRays = g * g;
 			const bool strat = ps.stratify && st.primary;
@@ -219,7 +219,7 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 				const float dist = length( toL );
 				if( dist <= 1e-10f ){ reached++;  continue; }
 				toL = toL / dist;
-				if( clearW( leave( p, gn, toL ), toL, dist * ( 1.0f - 1e-4f ) ) ) reached++;
+				if( clearW( st.time, leave( p, gn, toL ), toL, dist * ( 1.0f - 1e-4f ) ) ) reached++;
 			}
 			vis = (float)reached / nRays;
 		}
@@ -274,7 +274,7 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			wi = normalize( wi );
 			const float3 fc = ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
 			if( sum3( fc ) <= 0.0f ) continue;
-			if( !clearW( leave( p, gn, wi ), wi, INF ) ) continue;
+			if( !clearW( st.time, leave( p, gn, wi ), wi, INF ) ) continue;
 			color += mul( fc, C ) * PI;
 			continue;
 		}
@@ -291,7 +291,7 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			if( sum3( fc ) <= 0.0f ) continue;
 			const float pl = lightPdfToward( Lt, p, wi, dist );
 			if( pl <= 0.0f ) continue;
-			if( !clearW( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+			if( !clearW( st.time, leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
 			const float wgt = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0f;
 			sum += mul( fc, Le ) * ( wgt / pl );
 		}
@@ -313,7 +313,7 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			float tl;
 			if( lightHitBy( params.lights[li], p, wi, tl ) && tl < tLight ){ tLight = tl;  hl = li; }
 		}
-		if( hl >= 0 && clearW( leave( p, gn, wi ), wi, tLight * ( 1.0f - 1e-4f ) ) ){
+		if( hl >= 0 && clearW( st.time, leave( p, gn, wi ), wi, tLight * ( 1.0f - 1e-4f ) ) ){
 			const GpuLight& Lt = params.lights[hl];
 			const int nL = Lt.grid * Lt.grid;
 			const float pl = lightPdfToward( Lt, p, wi, tLight ), pb = ggx::pdfVNDF( woL, wiL, ax, ay );
@@ -422,7 +422,7 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 
 	if( m.metal ){
 		fc = metalW( m, p, gn, n, d, recDepth, st );
-		if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, p ), fc );
+		if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, sh.th.p ), fc );
 		if( w.hatch >= 0 ) return hatchW( m, p, h.t, fc );
 		return fc;
 	}
@@ -448,7 +448,7 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 		const float3 rc = refractW( m, p, gn, n, d, h.t, reflectColor, recDepth, numRays, st );
 		fc = fc + mul( f3( 1 ) - fc, rc );
 	}
-	if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, p ), fc );
+	if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, sh.th.p ), fc );
 	if( w.hatch >= 0 ) return hatchW( m, p, h.t, fc );
 	return fc;
 }
@@ -459,13 +459,13 @@ extern "C" __global__ void __closesthit__whitted(){
 	WCall* c = wcall();
 	Hit h;
 	h.t = optixGetRayTmax();
-	h.prim = optixGetPrimitiveIndex();
+	h.prim = primIndex();
+	h.time = optixGetRayTime();
 	h.b1 = h.b2 = 0.0f;
 	const OptixPrimitiveType pt = optixGetPrimitiveType();
 	if( pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ){
 		const float2 b = optixGetTriangleBarycentrics();
 		h.kind = HIT_TRIANGLE;  h.b1 = b.x;  h.b2 = b.y;
-		if( optixGetInstanceId() == 4 ) h.prim += params.shellBase;	// an edge shell
 	}
 	else if( pt == OPTIX_PRIMITIVE_TYPE_SPHERE )
 		h.kind = HIT_SPHERE;

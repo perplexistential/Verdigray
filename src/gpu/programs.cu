@@ -39,7 +39,13 @@ enum { HIT_TRIANGLE = 0, HIT_SPHERE = 1, HIT_CURVE = 2, HIT_MISS = 0xffffffffu }
 struct Hit {
 	unsigned kind, prim;
 	float t, b1, b2;
+	float time;		// the ray's (motion blur)
 };
+
+// the hit primitive's index in triangles / spheres: the instance's first plus OptiX's
+static __forceinline__ __device__ unsigned primIndex( void ){
+	return optixGetPrimitiveIndex() + (unsigned)params.instBase[optixGetInstanceId()];
+}
 
 // skip: the hair segment the ray leaves (hair.h's hairSkip; -1: none). It goes in
 //  payload 1, where __anyhit__curve reads it; closest-hit then overwrites it with the prim.
@@ -48,19 +54,20 @@ struct Hit {
 //  curves report its far wall): a point query at o on mask 2, the segment boxes, whose
 //  __intersection__curveInside leaves the nearest far wall in payloads 0, 3, 4
 //  (t, prim, u). INF: o is in no strand (or only in the one it leaves)
-static __forceinline__ __device__ float insideStrand( float3 o, float3 d, int skip, unsigned& prim, float& u ){
+static __forceinline__ __device__ float insideStrand( float3 o, float3 d, int skip, unsigned& prim, float& u, float time ){
 	unsigned q0 = __float_as_uint( INF ), q1 = (unsigned)skip, q2 = 0, q3 = 0, q4 = 0;
-	optixTrace( params.handle, o, d, 0.0f, 1e-20f, 0.0f, OptixVisibilityMask( 2 ),
+	optixTrace( params.handle, o, d, 0.0f, 1e-20f, time, OptixVisibilityMask( 2 ),
 		OPTIX_RAY_FLAG_DISABLE_ANYHIT, 0, 1, 0, q0, q1, q2, q3, q4 );
 	prim = q3;  u = __uint_as_float( q4 );
 	return __uint_as_float( q0 );
 }
 
-static __forceinline__ __device__ Hit traceMask( float3 o, float3 d, float tmin, float tmax, int skip, unsigned mask ){
+static __forceinline__ __device__ Hit traceMask( float3 o, float3 d, float tmin, float tmax, int skip, unsigned mask, float time ){
 	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
-	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( mask ),
+	optixTrace( params.handle, o, d, tmin, tmax, time, OptixVisibilityMask( mask ),
 		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
 	Hit h;
+	h.time = time;
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
 	return h;
@@ -77,18 +84,18 @@ static __forceinline__ __device__ int hitSurface( const Hit& h ){
 //  are not hit nearer than the objects listed before it; here: when the nearest hit is not
 //  that polygon. They differ only if an object listed after the polygon lies within the
 //  edge width of it.)
-static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1 ){
-	Hit h = traceMask( o, d, tmin, tmax, skip, 1 );
+static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1, float time = 0.0f ){
+	Hit h = traceMask( o, d, tmin, tmax, skip, 1, time );
 	if( params.curveInside ){
 		unsigned prim;
 		float u;
-		const float te = insideStrand( o, d, skip, prim, u );
+		const float te = insideStrand( o, d, skip, prim, u, time );
 		if( te > tmin && te < tmax && ( h.kind == HIT_MISS || te < h.t ) ){
 			h.t = te;  h.prim = prim;  h.kind = HIT_CURVE;  h.b1 = u;  h.b2 = 0.0f;
 		}
 	}
 	if( params.hasShells ){
-		const Hit s = traceMask( o, d, tmin, h.kind == HIT_MISS ? tmax : h.t, -1, 4 );
+		const Hit s = traceMask( o, d, tmin, h.kind == HIT_MISS ? tmax : h.t, -1, 4, time );
 		if( s.kind == HIT_TRIANGLE
 				&& ( h.kind == HIT_MISS || hitSurface( h ) != params.materials[params.triangles[s.prim].surface].w.shellOwner ) )
 			h = s;
@@ -100,18 +107,18 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 //  Thin-walled sheets (Scene::shadowThrough) let it through: __anyhit__triangle /
 //  __anyhit__sphere multiply tr by 1 - R at each and go on (a product, so the
 //  order any-hit sees them in doesn't matter; each is called once per primitive)
-static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr ){
+static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr, float time = 0.0f ){
 	unsigned occluded = 1, sk = (unsigned)skip;
 	unsigned t0 = __float_as_uint( tr.x ), t1 = __float_as_uint( tr.y ), t2 = __float_as_uint( tr.z );
 	// mask 1 | 4: the scene and the edge shells (accel.h: occluded() sees shells)
-	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 5 ),
+	optixTrace( params.handle, o, d, 0.0f, tmax, time, OptixVisibilityMask( 5 ),
 		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
 		0, 1, 1, occluded, sk, t0, t1, t2 );
 	tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
 	if( occluded == 0 && params.curveInside ){
 		unsigned prim;
 		float u;
-		if( insideStrand( o, d, skip, prim, u ) < tmax ) occluded = 1;
+		if( insideStrand( o, d, skip, prim, u, time ) < tmax ) occluded = 1;
 	}
 	return occluded == 0;
 }
@@ -120,7 +127,7 @@ extern "C" __global__ void __closesthit__triangle(){
 	const float2 b = optixGetTriangleBarycentrics();
 	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
 	// instance 4: the edge shells, stored after the scene's triangles
-	optixSetPayload_1( optixGetPrimitiveIndex() + ( optixGetInstanceId() == 4 ? params.shellBase : 0 ) );
+	optixSetPayload_1( primIndex() );
 	optixSetPayload_2( HIT_TRIANGLE );
 	optixSetPayload_3( __float_as_uint( b.x ) );
 	optixSetPayload_4( __float_as_uint( b.y ) );
@@ -128,7 +135,7 @@ extern "C" __global__ void __closesthit__triangle(){
 
 extern "C" __global__ void __closesthit__sphere(){
 	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
-	optixSetPayload_1( optixGetPrimitiveIndex() );
+	optixSetPayload_1( primIndex() );
 	optixSetPayload_2( HIT_SPHERE );
 }
 
@@ -277,8 +284,8 @@ static __forceinline__ __device__ float3 shellReflectance( const GpuMaterial& m,
 }
 // Scene::shadowThrough: true if light gets from o along d up to tmax; tr *= what the
 //  thin-walled sheets on the way let through (visible()'s any-hit does it)
-static __forceinline__ __device__ bool shadowThrough( float3 o, float3 d, float tmax, int skip, float3& tr ){
-	return visible( o, d, tmax, skip, tr );
+static __forceinline__ __device__ bool shadowThrough( float3 o, float3 d, float tmax, int skip, float3& tr, float time ){
+	return visible( o, d, tmax, skip, tr, time );
 }
 
 // a shadow ray meets a triangle or sphere (scenes with thin-walled sheets only; the
@@ -300,11 +307,11 @@ static __forceinline__ __device__ void shadowAnyHit( int surf, float3 n ){
 	optixIgnoreIntersection();
 }
 extern "C" __global__ void __anyhit__triangle(){
-	const GpuTriangle& T = params.triangles[optixGetPrimitiveIndex()];
+	const GpuTriangle& T = params.triangles[primIndex()];
 	shadowAnyHit( T.surface, T.n );
 }
 extern "C" __global__ void __anyhit__sphere(){
-	const GpuSphere& S = params.spheres[optixGetPrimitiveIndex()];
+	const GpuSphere& S = params.spheres[primIndex()];
 	const float3 d = optixGetWorldRayDirection();
 	const float3 p = optixGetWorldRayOrigin() + d * optixGetRayTmax();
 	shadowAnyHit( S.surface, normalize( p - S.center ) );
@@ -342,7 +349,7 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		// tr starts at 0: shadowAnyHit then finds nothing gets through a thin-walled sheet,
 		//  so sheets block here, as the CPU's occluded() (it has no shadowThrough)
 		float3 tr = f3( 0 );
-		if( !visible( offsetRay( p, n ), l, tMax, -1, tr ) ) continue;
+		if( !visible( offsetRay( p, n ), l, tMax, -1, tr, ps.time ) ) continue;
 		E += Lt.color * ndotl;
 	}
 	return E;
@@ -400,7 +407,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 		float3 from = base;
 		float left = l;
 		for( int guard = 0; guard < 4 * MAX_HITS && nFound < MAX_HITS && left > 0.0f; guard++ ){
-			const Hit hh = traceClosest( from, vz, 0.0f, left, -1 );
+			const Hit hh = traceClosest( from, vz, 0.0f, left, -1, ps.time );
 			if( hh.kind == HIT_MISS ) break;
 			const float3 at = from + vz * hh.t;
 			float3 gn2, n2, t2;
@@ -456,6 +463,38 @@ struct Shade {
 	int surf;
 	TexHit th;
 };
+// surface_t::matrixAtTime: motion mo's keys blended at time (3 rows of 4)
+static __forceinline__ __device__ void motionAt( int mo, float time, float M[12] ){
+	const GpuMotion& g = params.motions[mo];
+	const int seg = g.nKeys - 1;
+	const float s = time * seg;
+	const int i = max( 0, min( (int)s, seg - 1 ) );
+	const float f = s - i;
+	const float* A = params.motionKeys + 12 * ( g.first + i );
+	for( int k = 0; k < 12; k++ ) M[k] = f * A[12 + k] + ( 1.0f - f ) * A[k];
+}
+static __forceinline__ __device__ float3 xformPoint( const float M[12], float3 p ){
+	return f3( M[0] * p.x + M[1] * p.y + M[2] * p.z + M[3],
+	           M[4] * p.x + M[5] * p.y + M[6] * p.z + M[7],
+	           M[8] * p.x + M[9] * p.y + M[10] * p.z + M[11] );
+}
+// the 3 x 3 part's cofactor matrix times n: cross( M a, M b ) = cof( M ) ( a x b ), so a
+//  face normal turns as plane::normalAt's cross product of the moved vertices
+static __forceinline__ __device__ float3 cofactorTimes( const float M[12], float3 n ){
+	const float3 r0 = f3( M[0], M[1], M[2] ), r1 = f3( M[4], M[5], M[6] ), r2 = f3( M[8], M[9], M[10] );
+	const float3 c0 = cross( r1, r2 ), c1 = cross( r2, r0 ), c2 = cross( r0, r1 );
+	return c0 * n.x + c1 * n.y + c2 * n.z;
+}
+// p moved back to where it was at t = 0 (surface_t::objectPoint's matrixAtTime inverse)
+static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 p ){
+	const float3 r0 = f3( M[0], M[1], M[2] ), r1 = f3( M[4], M[5], M[6] ), r2 = f3( M[8], M[9], M[10] );
+	const float3 c0 = cross( r1, r2 ), c1 = cross( r2, r0 ), c2 = cross( r0, r1 );
+	const float det = dot( r0, c0 );
+	const float3 q = p - f3( M[3], M[7], M[11] );
+	// inverse = cof^T / det: (inverse q)_j = dot( c_j, q ) / det
+	return f3( dot( c0, q ), dot( c1, q ), dot( c2, q ) ) / det;
+}
+
 static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float3 d ){
 	Shade s;
 	s.p = o + d * h.t;
@@ -487,6 +526,27 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 	}
 	s.th.p = s.p;
 	s.th.n = s.n;
+	// motion blur: the CPU's intersectors move the surface by matrixAtTime( time ) when
+	//  time > 0: a sphere's normal from its moved centre; a motion_* face's normal turns
+	//  (time_xform keeps the t = 0 normal); textures and stipples read the point moved
+	//  back to t = 0 (objectPoint)
+	if( h.kind != HIT_CURVE && h.time > 0.0f ){
+		const int mo = params.materials[s.surf].motion;
+		if( mo >= 0 ){
+			float M[12];
+			motionAt( mo, h.time, M );
+			if( h.kind == HIT_SPHERE ){
+				const float3 c = xformPoint( M, s.th.center );
+				s.gn = s.n = normalize( s.p - c );
+			}
+			else if( params.motions[mo].turns ){
+				s.gn = normalize( cofactorTimes( M, s.gn ) );
+				s.n = normalize( cofactorTimes( M, s.n ) );
+			}
+			s.th.n = s.n;
+			s.th.p = unmovePoint( M, s.p );
+		}
+	}
 	return s;
 }
 static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
@@ -519,7 +579,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 			wi = wi / dist;
 			if( Lt.directional ) dist = INF;
 			float3 tr = f3( 1 );
-			if( !visible( p, wi, Lt.directional ? INF : dist * ( 1.0f - 1e-4f ), -1, tr ) ) continue;
+			if( !visible( p, wi, Lt.directional ? INF : dist * ( 1.0f - 1e-4f ), -1, tr, ps.time ) ) continue;
 			direct += mul( C, tr ) * ( PI * phaseHG( dot( d, wi ), g ) * mediaTr( params.media, p, wi, dist, ps.rng ) );
 			continue;
 		}
@@ -534,7 +594,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		const float pl = lightPdfToward( Lt, p, wi, dist );
 		if( pl <= 0.0f ) continue;
 		float3 tr = f3( 1 );
-		if( !visible( p, wi, dist * ( 1.0f - 1e-4f ), -1, tr ) ) continue;
+		if( !visible( p, wi, dist * ( 1.0f - 1e-4f ), -1, tr, ps.time ) ) continue;
 		const float3 Le = mul( C, tr ) * ( PI / lightSolidAngle( Lt, p ) );
 		const float f = phaseHG( dot( d, wi ), g );
 		const float w = pl / ( pl + f );
@@ -554,7 +614,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 			wi = wi / dist;
 			const float cosY = -dot( ny, wi );		// one-sided: p must be in front
 			float3 tr = f3( 1 );
-			if( cosY > 1e-6f && visible( p, wi, dist * ( 1.0f - 1e-4f ), -1, tr ) ){
+			if( cosY > 1e-6f && visible( p, wi, dist * ( 1.0f - 1e-4f ), -1, tr, ps.time ) ){
 				const float pe = pA * dist * dist / cosY;
 				const float f = phaseHG( dot( d, wi ), g );
 				const float w = pe / ( pe + f );
@@ -569,7 +629,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		float3 wi;
 		const float3 Le = envSample( params.env, u, v, wi, pe );
 		float3 tr = f3( 1 );
-		if( pe > 0.0f && visible( p, wi, INF, -1, tr ) ){
+		if( pe > 0.0f && visible( p, wi, INF, -1, tr, ps.time ) ){
 			const float f = phaseHG( dot( d, wi ), g );
 			const float w = pe / ( pe + f );
 			direct += mul( Le, tr ) * ( f * mediaTr( params.media, p, wi, INF, ps.rng ) * w / pe );
@@ -585,6 +645,7 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 
 // Scene::tracePath, the GPU's part of it (see the top)
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov ){
+	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
 	int bounces = 0;
@@ -616,7 +677,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// the depth without the sheets crossed: what the camera sees through a bubble
 		//  is still seen directly
 		const int rdepth = depth - shellHops;
-		const Hit h = traceClosest( o, d, 0.0f, INF, skip );
+		const Hit h = traceClosest( o, d, 0.0f, INF, skip, ps.time );
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
@@ -953,7 +1014,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
 				float3 tr = f3( 1 );		// through thin-walled sheets
-				if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr ) ) continue;
+				if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ) continue;
 				// through the fog and volumes to the light (or the fog's side)
 				direct += mul( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI, tr )
 					* shadowMedia( p, wi, Lt.directional ? INF : len, ps );
@@ -980,7 +1041,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
 				float3 tr = f3( 1 );
-				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr ) ) continue;
+				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
 				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hl + mul( ffl, LeS ) * ( w / pl );
 				sum += mul( cl, tr ) * shadowMedia( p, wi, dist, ps );
@@ -1004,7 +1065,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
 				float3 tr = f3( 1 );
 				if( cosY > 1e-6f && sum3( f ) > 0.0f
-						&& shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr ) ){
+						&& shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( mul( f, E ) * ( w / pe * shadowMedia( p, wi, dist, ps ) ), tr );
@@ -1022,7 +1083,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( fl ) f += evalFl( wi ) * flRatio;		// the sky at lamS
 				const float hl = highlight( wi );
 				float3 tr = f3( 1 );
-				if( sum3( f ) + hl > 0.0f && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr ) ){
+				if( sum3( f ) + hl > 0.0f && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * shadowMedia( p, wi, INF, ps );
 				}
@@ -1133,30 +1194,100 @@ static __device__ void pixelPlan( unsigned long long pixel, int k, int& cell, in
 	cell = 0;
 }
 
-// mray.cc samplePixel under Whitted: the cell's jittered point, the time slice, castRay
-static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
+// mray.cc lensPoint: a random point of the aperture (unit disc, or a polygon's fan)
+static __device__ void lensPoint( Rng& rng, double& lx, double& ly ){
+	const GpuCamera& cam = params.cam;
+	if( cam.blades >= 3 ){
+		const double a = 2.0 * PI_D / cam.blades;
+		const int k = min( (int)( rng.uniformD() * cam.blades ), cam.blades - 1 );
+		const double a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		const double r1 = sqrt( rng.uniformD() ), r2 = rng.uniformD();
+		const double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;
+		lx = w0 * cos( a0 ) + w1 * cos( a1 );
+		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+	}
+	else{
+		const double r = sqrt( rng.uniformD() ), th = 2.0 * PI_D * rng.uniformD();
+		lx = r * cos( th );  ly = r * sin( th );
+	}
+}
+// mray.cc lensPointStratified: from this sample's stratified point (DIM_LENS)
+static __device__ void lensPointStratified( const PixelSampler& ps, double& lx, double& ly ){
+	const GpuCamera& cam = params.cam;
+	float uf, vf;
+	ps.stratified2D( DIM_LENS, 0, 1, uf, vf );
+	double u = uf, v = vf;
+	if( cam.blades >= 3 ){
+		const double a = 2.0 * PI_D / cam.blades;
+		const double fu = u * cam.blades;
+		const int k = min( (int)fu, cam.blades - 1 );
+		u = fu - k;
+		const double a0 = cam.bladeRot + k * a, a1 = a0 + a;
+		const double r1 = sqrt( u ), r2 = v;
+		const double w0 = r1 * ( 1.0 - r2 ), w1 = r1 * r2;
+		lx = w0 * cos( a0 ) + w1 * cos( a1 );
+		ly = w0 * sin( a0 ) + w1 * sin( a1 );
+	}
+	else{
+		float x, y;
+		concentricDisc( uf, vf, x, y );
+		lx = x;  ly = y;
+	}
+}
+
+// mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
+//  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
+//  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
+struct CamRay { float3 o, dRaw; };
+static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell, slice;
 	pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
-	const int n = params.nGrid;
+	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	const int ui = cell / n, vi = cell % n;
 	const double x = (double)px + ui * ss + ps.rng.uniformD() * ss,
 	             y = (double)py + vi * ss + ps.rng.uniformD() * ss;
 	double ur = cam.llu + x * cam.ru, vr = cam.llv + y * cam.rv;
+	const double fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
 	if( cam.distortion != 0.0f ){
-		const double fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
 		const double s = 1.0 + cam.distortion * ( fx * fx + fy * fy );
 		ur *= s;  vr *= s;
 	}
-	const float3 dirRaw = cam.U * (float)ur + cam.V * (float)vr + cam.W * cam.wr;
+	CamRay r;
+	r.o = cam.eye;
+	r.dRaw = cam.U * (float)ur + cam.V * (float)vr + cam.W * cam.wr;
 	const double jitter = ps.rng.uniformD();
-	const float time = (float)( ( jitter + slice ) / ( n * n ) );
+	double time = ( jitter + slice ) / nSqrd;
+	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
+	ps.time = (float)time;
+	if( cam.aperture > 0.0f ){
+		double lx, ly;
+		if( ps.stratify ) lensPointStratified( ps, lx, ly );
+		else              lensPoint( ps.rng, lx, ly );
+		if( cam.catEye > 0.0f ){
+			const double ox = cam.catEye * fx, oy = cam.catEye * fy;
+			int tries = 0;
+			while( ( lx - ox ) * ( lx - ox ) + ( ly - oy ) * ( ly - oy ) > 1.0 ){
+				if( ++tries > 32 ){ lx = 0.5 * ox;  ly = 0.5 * oy;  break; }
+				lensPoint( ps.rng, lx, ly );
+			}
+		}
+		const float3 focusPt = cam.eye + r.dRaw * ( cam.focusDist / cam.wr * -1.0f );
+		r.o = cam.eye + cam.U * (float)( lx * cam.aperture ) + cam.V * (float)( ly * cam.aperture );
+		r.dRaw = focusPt - r.o;
+	}
+	return r;
+}
+
+// a Whitted camera sample: castRay from the camera
+static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
+	const CamRay r = cameraSample( px, py, ps );
 	WState st;
-	st.ps = &ps;  st.time = time;
+	st.ps = &ps;  st.time = ps.time;
 	st.primary = 1;  st.hit = 0;  st.ink = 0;
 	st.albedo = params.bgW;  st.normal = f3( 0 );
-	const float3 c = castRayW( cam.eye, dirRaw, 0, st );
+	const float3 c = castRayW( r.o, r.dRaw, 0, st );
 	aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
 	return c;
 }
@@ -1194,21 +1325,11 @@ extern "C" __global__ void __raygen__render(){
 		return;
 	}
 
-	float su, sv;
-	if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, su, sv );
-	else{ su = ps.rng.uniform();  sv = ps.rng.uniform(); }
-	float ur = cam.llu + ( px + su ) * cam.ru, vr = cam.llv + ( py + sv ) * cam.rv;
-	if( cam.distortion != 0.0f ){
-		const float fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
-		const float s = 1.0f + cam.distortion * ( fx * fx + fy * fy );
-		ur *= s;  vr *= s;
-	}
-	const float3 dirRaw = cam.U * ur + cam.V * vr + cam.W * cam.wr;
-	const float3 dir = normalize( dirRaw );
-
+	const CamRay r = cameraSample( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
-	const float3 c = tracePath( cam.eye, dir, length( dirRaw ), 0.0f, ps, aov );
+	const float dl = length( r.dRaw );
+	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov );
 
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );

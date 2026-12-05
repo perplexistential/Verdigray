@@ -42,6 +42,7 @@
 #include "image_texture.h"
 #include "procedural_texture.h"
 #include <array>
+#include <deque>
 
 #include <algorithm>
 #include <chrono>
@@ -181,6 +182,11 @@ class GpuSceneBuilder {
 		std::vector<GpuStipple>          stipples;
 		// edge lines on polygons: each shell's triangles follow the scene's, from shellBase
 		int                              shellBase = 0, numShells = 0;
+		// motion blur: per moving surface its keys (GpuMaterial::motion indexes motions).
+		//  Triangles and spheres are ordered still first, then each moving surface's together
+		//  (edge shells last), so each moving surface is one range under a motion transform
+		std::vector<GpuMotion>           motions;
+		std::vector<float>               motionKeys;
 
 		void build( Scene& scene );
 
@@ -196,6 +202,7 @@ class GpuSceneBuilder {
 		int addProc( const procedural_texture& t );
 		void bound( double* lo, double* hi, const float3& a, float r );
 		GpuMaterial exportMaterial( surface_t* s, Scene& scene );
+		int addMotion( surface_t* s, const gmVector3* sphereCenter );
 		void exportGroupC( Scene& scene );
 		int addCurve( const float* v, int n );
 		void report( void );
@@ -261,6 +268,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		w.edgeColor = F3( m->getEdgeColor() );
 		w.hatch = w.stipple = -1;
 		w.shellOwner = -1;
+		g.motion = -1;
 		if( m->hasHatches() ){
 			hatch_set* hs = m->getHatches();
 			GpuHatch H;
@@ -396,6 +404,35 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	return g;
 }
 
+// a moving surface's time keys (surface_t::timeKey), as 3 x 4 rows; a sphere's as
+//  [s I | T c - s c], s = T[0][0] (see GpuMotion)
+int GpuSceneBuilder::addMotion( surface_t* s, const gmVector3* c ){
+	GpuMotion mo;
+	mo.first = (int)( motionKeys.size() / 12 );
+	mo.nKeys = s->numTimeKeys();
+	mo.turns = c ? 0 : s->turnsNormals();
+	for( int k = 0; k < mo.nKeys; k++ ){
+		const gmMatrix4 T = s->timeKey( k );
+		for( int r = 0; r < 3; r++ )
+			for( int col = 0; col < 4; col++ ){
+				double v;
+				if( !c ) v = T[r][col];
+				else{
+					const double sc = T[0][0];
+					if( col < 3 ) v = r == col ? sc : 0.0;
+					else{
+						double tc = T[r][3];
+						for( int j = 0; j < 3; j++ ) tc += T[r][j] * (*c)[j];
+						v = tc - sc * (*c)[r];
+					}
+				}
+				motionKeys.push_back( (float)v );
+			}
+	}
+	motions.push_back( mo );
+	return (int)motions.size() - 1;
+}
+
 void GpuSceneBuilder::build( Scene& scene ){
 	spectral = scene.spectralOn;
 
@@ -408,9 +445,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 	for( surface_t* s : *scene.getSurfaceList() ){
 		const int surf = index++;
 		materials.push_back( exportMaterial( s, scene ) );
-		if( s->movesWithTime() )
-			note( "motion blur (time_xform, motion_*): drawn where it is at t = 0", "D" );
 		const char* kind = s->name();
+		if( s->movesWithTime() ){
+			gmVector3 c;
+			if( !strcmp( kind, "sphere" ) ) c = ( (sphere*)s )->getCenter();
+			materials.back().motion = addMotion( s, !strcmp( kind, "sphere" ) ? &c : nullptr );
+			if( strcmp( kind, "sphere" ) && strcmp( kind, "polygon" ) )
+				note( std::string( "motion blur on a '" ) + kind + "' (drawn where it is at t = 0)", "D" );
+		}
 		if( !strcmp( kind, "sphere" ) ){
 			sphere* sp = (sphere*)s;
 			GpuSphere g;
@@ -506,6 +548,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 	for( const std::pair<polygon*, int>& sh : shells ){
 		GpuMaterial g = exportMaterial( sh.first, scene );
 		g.w.shellOwner = sh.second;
+		// a shell moves only with motion_* keys (polygon.cc copies those, not time_xform)
+		if( sh.first->movesWithTime() ) g.motion = addMotion( sh.first, nullptr );
 		materials.push_back( g );
 		const int surf = (int)materials.size() - 1;
 		numShells++;
@@ -529,6 +573,24 @@ void GpuSceneBuilder::build( Scene& scene ){
 				for( const float3& v : { t.v0, t.v1, t.v2 } ) bound( sceneLo, sceneHi, v, 0.0f );
 			}
 		}
+	}
+
+	// still first, then each moving surface's (by motion index); shells after the rest
+	{
+		auto key = [&]( size_t i ){
+			return std::make_pair( (int)i >= shellBase, materials[triangles[i].surface].motion );
+		};
+		std::vector<size_t> order( triangles.size() );
+		for( size_t i = 0; i < order.size(); i++ ) order[i] = i;
+		std::stable_sort( order.begin(), order.end(), [&]( size_t a, size_t b ){ return key( a ) < key( b ); } );
+		std::vector<GpuTriangle> t2;
+		std::vector<GpuTriTex> tt2;
+		t2.reserve( triangles.size() );  tt2.reserve( tt.size() );
+		for( size_t i : order ){ t2.push_back( triangles[i] );  tt2.push_back( tt[i] ); }
+		triangles.swap( t2 );  tt.swap( tt2 );
+		std::stable_sort( spheres.begin(), spheres.end(), [&]( const GpuSphere& a, const GpuSphere& b ){
+			return materials[a.surface].motion < materials[b.surface].motion;
+		} );
 	}
 
 	if( wantTriTex ) triTex.swap( tt );
@@ -845,7 +907,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// the Whitted integrator (group D): castRay per camera sample (programs.cu, whitted.cuh)
 	const bool whitted = scene.settings.integrator != INTEGRATOR_PATH;
 	GpuSceneBuilder B;
-	if( camIn.aperture > 0.0 ) B.note( "depth of field (aperture), cat's-eye bokeh: rendered as a pinhole", "D" );
 	B.build( scene );
 	// Whitted's shadow rays are occluded(): a thin-walled sheet blocks them as anything does
 	if( whitted ) B.thinShells = 0;
@@ -886,9 +947,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// geometry: a triangle GAS, a sphere GAS, a hair-curve GAS and the hair's inside
 	//  query (a box per curve segment) under one IAS (instance 0-3 -> SBT records 0-3)
-	DevBuf dTriVerts, dSphereCenters, dSphereRadii, gasTri, gasSph, dInstances, ias, dShellVerts, gasShell;
+	DevBuf dInstances, ias;
 	DevBuf dCurveVerts, dCurveWidths, dCurveIndex, gasCurve, dCurveBoxes, gasCurveIn;
-	OptixTraversableHandle hTri = 0, hSph = 0, hCurve = 0, hCurveIn = 0, hShell = 0, hTop = 0;
+	OptixTraversableHandle hCurve = 0, hCurveIn = 0, hTop = 0;
 	const bool hasCurves = !B.curveSegs.empty();
 	// hair.cc's curves are Embree round B-splines, swept spheres with round ends
 	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
@@ -896,46 +957,79 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  shadowAnyHit), once per primitive so a sheet's 1 - R is taken once per crossing
 	const unsigned geomFlags = B.thinShells ? OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL
 	                                        : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
-	// the scene's triangles, then (instance 4) the edge shells' from B.shellBase
-	auto buildTris = [&]( size_t from, size_t to, DevBuf& dVerts, const unsigned* flags, DevBuf& gas,
-			OptixTraversableHandle& h ) -> bool {
-		std::vector<float3> verts;
-		verts.reserve( ( to - from ) * 3 );
-		for( size_t i = from; i < to; i++ ){
-			const GpuTriangle& t = B.triangles[i];
-			verts.push_back( t.v0 );  verts.push_back( t.v1 );  verts.push_back( t.v2 );
-		}
-		if( !dVerts.upload( verts ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
-		CUdeviceptr vb = dVerts.dptr();
-		OptixBuildInput in = {};
-		in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-		in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-		in.triangleArray.vertexStrideInBytes = sizeof( float3 );
-		in.triangleArray.numVertices = (unsigned)verts.size();
-		in.triangleArray.vertexBuffers = &vb;
-		in.triangleArray.flags = flags;
-		in.triangleArray.numSbtRecords = 1;
-		return buildGas( ctx, in, gas, h );
-	};
-	if( B.shellBase > 0 && !buildTris( 0, (size_t)B.shellBase, dTriVerts, &geomFlags, gasTri, hTri ) ) return false;
+	// triangles and spheres in runs of the same (shell, motion): a GAS each, a moving
+	//  run under an OptixMatrixMotionTransform of its surface's keys (time 0..1)
+	struct Run { size_t first, count; int motion; bool shell, sphere; OptixTraversableHandle h; };
+	std::vector<Run> runs;
+	for( size_t i = 0; i < B.triangles.size(); ){
+		const bool shell = (int)i >= B.shellBase;
+		const int mo = B.materials[B.triangles[i].surface].motion;
+		size_t j = i + 1;
+		while( j < B.triangles.size() && ( (int)j >= B.shellBase ) == shell && B.materials[B.triangles[j].surface].motion == mo ) j++;
+		runs.push_back( Run{ i, j - i, mo, shell, false, 0 } );
+		i = j;
+	}
+	for( size_t i = 0; i < B.spheres.size(); ){
+		const int mo = B.materials[B.spheres[i].surface].motion;
+		size_t j = i + 1;
+		while( j < B.spheres.size() && B.materials[B.spheres[j].surface].motion == mo ) j++;
+		runs.push_back( Run{ i, j - i, mo, false, true, 0 } );
+		i = j;
+	}
+	const bool hasMotion = !B.motions.empty();
+	std::deque<DevBuf> runBufs;		// vertices / centres / radii, GAS, motion transforms
 	const unsigned shellFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
-	if( B.triangles.size() > (size_t)B.shellBase
-			&& !buildTris( (size_t)B.shellBase, B.triangles.size(), dShellVerts, &shellFlags, gasShell, hShell ) )
-		return false;
-	if( !B.spheres.empty() ){
-		std::vector<float3> c;
-		std::vector<float> r;
-		for( const GpuSphere& s : B.spheres ){ c.push_back( s.center );  r.push_back( s.radius ); }
-		if( !dSphereCenters.upload( c ) || !dSphereRadii.upload( r ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
-		CUdeviceptr cb = dSphereCenters.dptr(), rb = dSphereRadii.dptr();
+	for( Run& R : runs ){
 		OptixBuildInput in = {};
-		in.type = OPTIX_BUILD_INPUT_TYPE_SPHERES;
-		in.sphereArray.vertexBuffers = &cb;
-		in.sphereArray.numVertices = (unsigned)c.size();
-		in.sphereArray.radiusBuffers = &rb;
-		in.sphereArray.flags = &geomFlags;
-		in.sphereArray.numSbtRecords = 1;
-		if( !buildGas( ctx, in, gasSph, hSph ) ) return false;
+		std::vector<float3> v;
+		std::vector<float> rad;
+		DevBuf& dv = runBufs.emplace_back();
+		DevBuf& dr = runBufs.emplace_back();
+		CUdeviceptr vb, rb;
+		if( !R.sphere ){
+			v.reserve( R.count * 3 );
+			for( size_t i = R.first; i < R.first + R.count; i++ ){
+				const GpuTriangle& t = B.triangles[i];
+				v.push_back( t.v0 );  v.push_back( t.v1 );  v.push_back( t.v2 );
+			}
+			if( !dv.upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
+			vb = dv.dptr();
+			in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+			in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+			in.triangleArray.vertexStrideInBytes = sizeof( float3 );
+			in.triangleArray.numVertices = (unsigned)v.size();
+			in.triangleArray.vertexBuffers = &vb;
+			in.triangleArray.flags = R.shell ? &shellFlags : &geomFlags;
+			in.triangleArray.numSbtRecords = 1;
+		}
+		else{
+			for( size_t i = R.first; i < R.first + R.count; i++ ){ v.push_back( B.spheres[i].center );  rad.push_back( B.spheres[i].radius ); }
+			if( !dv.upload( v ) || !dr.upload( rad ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
+			vb = dv.dptr();  rb = dr.dptr();
+			in.type = OPTIX_BUILD_INPUT_TYPE_SPHERES;
+			in.sphereArray.vertexBuffers = &vb;
+			in.sphereArray.numVertices = (unsigned)v.size();
+			in.sphereArray.radiusBuffers = &rb;
+			in.sphereArray.flags = &geomFlags;
+			in.sphereArray.numSbtRecords = 1;
+		}
+		DevBuf& gas = runBufs.emplace_back();
+		if( !buildGas( ctx, in, gas, R.h ) ) return false;
+		if( R.motion >= 0 ){
+			const GpuMotion& mo = B.motions[R.motion];
+			const size_t bytes = sizeof( OptixMatrixMotionTransform ) + ( mo.nKeys - 2 ) * 12 * sizeof( float );
+			std::vector<char> host( bytes, 0 );
+			OptixMatrixMotionTransform* mt = (OptixMatrixMotionTransform*)host.data();
+			mt->child = R.h;
+			mt->motionOptions.numKeys = (unsigned short)mo.nKeys;
+			mt->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+			mt->motionOptions.timeBegin = 0.0f;
+			mt->motionOptions.timeEnd = 1.0f;
+			memcpy( mt->transform, &B.motionKeys[12 * mo.first], 12 * sizeof( float ) * mo.nKeys );
+			DevBuf& dm = runBufs.emplace_back();
+			if( !dm.upload( host ) ) return false;
+			OPTIX_CHECK( optixConvertPointerToTraversableHandle( ctx, dm.dptr(), OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM, &R.h ) );
+		}
 	}
 	if( hasCurves ){
 		// round cubic B-splines, the same control points and radii as hair.cc gives Embree.
@@ -1000,25 +1094,26 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		bin.customPrimitiveArray.numSbtRecords = 1;
 		if( !buildGas( ctx, bin, gasCurveIn, hCurveIn ) ) return false;
 	}
+	// instances: SBT offset by geometry type (two records each: ray type 0 and Whitted's
+	//  ray type 1): 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query. The
+	//  instance id indexes instBase (its first primitive). Masks: 1 the scene, 2 the hair's
+	//  inside query alone (its own trace), 4 the edge shells (shadow rays and traceClosest)
+	std::vector<int> instBase;
 	{
 		std::vector<OptixInstance> inst;
 		const float identity[12] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0 };
-		auto add = [&]( OptixTraversableHandle h, unsigned id ){
+		auto add = [&]( OptixTraversableHandle h, unsigned sbt, unsigned mask, int base ){
 			OptixInstance I = {};
 			memcpy( I.transform, identity, sizeof( identity ) );
-			// mask 1: the scene; mask 2: the hair's inside query alone (its own trace);
-			//  mask 4: the edge shells (shadow rays, and traceClosest's second look)
-			// two SBT records each: ray type 0 (path, shadows, probes) and 1 (Whitted's castRay)
-			I.instanceId = id;  I.sbtOffset = 2 * id;  I.visibilityMask = id == 3 ? 2 : id == 4 ? 4 : 1;
+			I.instanceId = (unsigned)instBase.size();  I.sbtOffset = sbt;  I.visibilityMask = mask;
 			I.flags = OPTIX_INSTANCE_FLAG_NONE;
 			I.traversableHandle = h;
 			inst.push_back( I );
+			instBase.push_back( base );
 		};
-		if( hTri ) add( hTri, 0 );
-		if( hSph ) add( hSph, 1 );
-		if( hCurve ) add( hCurve, 2 );
-		if( hCurveIn ) add( hCurveIn, 3 );
-		if( hShell ) add( hShell, 4 );
+		for( const Run& R : runs ) add( R.h, R.sphere ? 2 : 0, R.shell ? 4 : 1, (int)R.first );
+		if( hCurve ) add( hCurve, 4, 1, 0 );
+		if( hCurveIn ) add( hCurveIn, 6, 2, 0 );
 		if( !dInstances.upload( inst ) ) return false;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
@@ -1034,8 +1129,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	modOpt.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
 	modOpt.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
 	OptixPipelineCompileOptions pipeOpt = {};
-	pipeOpt.usesMotionBlur = 0;
-	pipeOpt.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+	// motion blur: instance -> motion transform -> GAS, and every trace carries its time
+	pipeOpt.usesMotionBlur = hasMotion;
+	pipeOpt.traversableGraphFlags = hasMotion ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY
+	                                          : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
 	pipeOpt.numPayloadValues = 5;
 	pipeOpt.numAttributeValues = 2;
 	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
@@ -1131,13 +1228,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms3[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[8], &ms3[2] ) );
 	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
-	// per instance id: 0 triangles, 1 spheres, 2 curves, 3 the curves' inside query,
-	//  4 edge shells (triangles); without hair, 2 and 3 are unused triangle copies
+	// by SBT offset: 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query
+	//  (without hair, 4-7 are unused triangle copies)
 	std::vector<SbtRecord<Empty>> hitRecords{ hg[3], hg[9], hg[4], hg[10] };
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] );
 	DevBuf dRg, dRgPhotons, dMs, dHg;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords ) )
@@ -1210,6 +1306,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	C.ru = (float)camIn.ru;  C.rv = (float)camIn.rv;  C.llu = (float)camIn.llu;  C.llv = (float)camIn.llv;
 	C.wr = (float)camIn.wr;  C.halfDiag = (float)camIn.halfDiag;  C.distortion = (float)camIn.distortion;
 	C.eye = F3( camIn.eye );  C.U = F3( camIn.U );  C.V = F3( camIn.V );  C.W = F3( camIn.W );
+	C.aperture = (float)camIn.aperture;  C.focusDist = (float)camIn.focusDist;
+	C.bladeRot = (float)camIn.bladeRot;  C.blades = camIn.blades;  C.catEye = (float)camIn.catEye;
 	P.handle = hTop;
 	P.materials = dMat.as<GpuMaterial>();
 	P.triangles = dTri.as<GpuTriangle>();
@@ -1274,7 +1372,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.nGrid = std::max( 1, (int)std::lround( std::sqrt( (double)P.sampleCount ) ) );
 	P.adaptive = 0;
 	P.shellBase = B.shellBase;
-	P.hasShells = hShell != 0;
+	P.hasShells = B.shellBase < (int)B.triangles.size();
+	DevBuf dMotions, dMotionKeys, dInstBase;
+	if( !dMotions.upload( B.motions ) || !dMotionKeys.upload( B.motionKeys ) || !dInstBase.upload( instBase ) ){
+		cerr << "gpu: out of device memory (motion)" << endl;
+		return false;
+	}
+	P.motions = dMotions.as<GpuMotion>();
+	P.motionKeys = dMotionKeys.as<float>();
+	P.instBase = dInstBase.as<int>();
 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
 	DevBuf dPhotons;
