@@ -18,6 +18,10 @@ What happens, in 10 s at 24 fps:
 The cigarette and the sparks are simulated here and written as per-frame keyframe tracks;
 their motion blur (motion_sphere / motion_transform over the shutter) is written here too,
 so movie.py runs with its own shutter off.
+
+Render time (XRES=3840 N=6, 36 spp, OIDN, an RTX 4070): 85 s a frame on the GPU, 5.7 h for
+the 240 frames; the hero still (N=12) 285 s. The CPU (12 threads, adaptive up to 36 spp)
+takes ~3x as long per pixel, an estimated ~6.5 min a frame, ~26 h for the film.
 """
 import math, os, random, sys
 import make_alley as M
