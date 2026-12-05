@@ -471,9 +471,12 @@ void polygon::read( std::istream& ins ){
 
 			char* line = new char[1024];
 			ins.getline(line, 1024, '\n');
+			// a trailing `# comment` is not part of the face (it used to add vertex 0
+			//  once per word: atoi of a word is 0), and tabs separate indices as spaces do
+			if( char* hash = strchr( line, '#' ) ) *hash = '\0';
 
 			// access the first token
-			char* token = strtok(line, " ");
+			char* token = strtok(line, " \t\r");
 			while( true )
 			{
 				// 
@@ -500,7 +503,7 @@ void polygon::read( std::istream& ins ){
 				aPlane->addIndex(vertIndex);
 
 				// access the next token of the last str input
-				token = strtok(NULL, " ");
+				token = strtok(NULL, " \t\r");
 			}
 
 			// 
