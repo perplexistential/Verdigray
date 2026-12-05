@@ -56,13 +56,29 @@ static __forceinline__ __device__ float insideStrand( float3 o, float3 d, int sk
 	return __uint_as_float( q0 );
 }
 
-static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1 ){
+static __forceinline__ __device__ Hit traceMask( float3 o, float3 d, float tmin, float tmax, int skip, unsigned mask ){
 	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
-	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( 1 ),
+	optixTrace( params.handle, o, d, tmin, tmax, 0.0f, OptixVisibilityMask( mask ),
 		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
 	Hit h;
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	return h;
+}
+
+// the surface a hit is on (-1: a hair strand, never a polygon)
+static __forceinline__ __device__ int hitSurface( const Hit& h ){
+	return h.kind == HIT_TRIANGLE ? params.triangles[h.prim].surface
+	     : h.kind == HIT_SPHERE ? params.spheres[h.prim].surface : -1;
+}
+
+// accel.h's closest(): the nearest hit; an edge shell (mask 4) only where the ray does not
+//  land on its own polygon. (The CPU's brute loop takes the shell when the polygon's faces
+//  are not hit nearer than the objects listed before it; here: when the nearest hit is not
+//  that polygon. They differ only if an object listed after the polygon lies within the
+//  edge width of it.)
+static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1 ){
+	Hit h = traceMask( o, d, tmin, tmax, skip, 1 );
 	if( params.curveInside ){
 		unsigned prim;
 		float u;
@@ -70,6 +86,12 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 		if( te > tmin && te < tmax && ( h.kind == HIT_MISS || te < h.t ) ){
 			h.t = te;  h.prim = prim;  h.kind = HIT_CURVE;  h.b1 = u;  h.b2 = 0.0f;
 		}
+	}
+	if( params.hasShells ){
+		const Hit s = traceMask( o, d, tmin, h.kind == HIT_MISS ? tmax : h.t, -1, 4 );
+		if( s.kind == HIT_TRIANGLE
+				&& ( h.kind == HIT_MISS || hitSurface( h ) != params.materials[params.triangles[s.prim].surface].w.shellOwner ) )
+			h = s;
 	}
 	return h;
 }
@@ -81,7 +103,8 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr ){
 	unsigned occluded = 1, sk = (unsigned)skip;
 	unsigned t0 = __float_as_uint( tr.x ), t1 = __float_as_uint( tr.y ), t2 = __float_as_uint( tr.z );
-	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 1 ),
+	// mask 1 | 4: the scene and the edge shells (accel.h: occluded() sees shells)
+	optixTrace( params.handle, o, d, 0.0f, tmax, 0.0f, OptixVisibilityMask( 5 ),
 		OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
 		0, 1, 1, occluded, sk, t0, t1, t2 );
 	tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
@@ -96,7 +119,8 @@ static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, 
 extern "C" __global__ void __closesthit__triangle(){
 	const float2 b = optixGetTriangleBarycentrics();
 	optixSetPayload_0( __float_as_uint( optixGetRayTmax() ) );
-	optixSetPayload_1( optixGetPrimitiveIndex() );
+	// instance 4: the edge shells, stored after the scene's triangles
+	optixSetPayload_1( optixGetPrimitiveIndex() + ( optixGetInstanceId() == 4 ? params.shellBase : 0 ) );
 	optixSetPayload_2( HIT_TRIANGLE );
 	optixSetPayload_3( __float_as_uint( b.x ) );
 	optixSetPayload_4( __float_as_uint( b.y ) );
