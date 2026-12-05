@@ -1,0 +1,481 @@
+// *****************************************************************************
+//    file: gpu/whitted.cuh
+// purpose: Group D: the Whitted integrator on the GPU, a port of castRay
+//          (functions.cc), Scene::calcPointColor and what it calls (scene.cc:
+//          calcPhongColor with tone shading, calcReflectColor, calcRefractColor,
+//          calcEdge, calcHatching, calcStippling; metal.cc calcMetalColor), and
+//          the subsurface glow through programs.cu's calcSubsurface.
+//
+// The CPU's Whitted is a true recursion whose colour is not linear in its children
+// (the reflection average drops rays that come back exactly the background, each
+// call clamps to [0,1], hatching thresholds the shaded colour), so it is ported as a
+// recursion: OptiX ray type 1, whose closest-hit program (__closesthit__whitted)
+// shades the hit and traces the reflected and refracted rays from there, as NVIDIA's
+// optixWhitted sample does. The depth limits are the CPU's (recDepth < 10; metal 5).
+//
+// Kept as the CPU has them (2007), so the images match: the highlight's "eye" is the
+// eye's position normalized; the exit refraction uses +dDOTn with the flipped normal;
+// the gloss/blur jitter is drawn from the quarter disc [0,1)^2; directions keep the
+// CPU's lengths where the edge test reads them (ray.get_dir() is not unit).
+// Included by programs.cu (it uses its tracing helpers and params).
+// *****************************************************************************
+
+// one camera sample's Whitted state (mray.cc's thread-local pixSamp)
+struct WState {
+	PixelSampler* ps;
+	float  time;
+	int    primary, hit, ink;		// pixSamp.primary / hit / ink
+	float3 albedo, normal;			// the first hit's, for the denoiser
+};
+// one castRay: its depth, the length of the CPU's ray direction, the colour back
+struct WCall {
+	WState* st;
+	int     recDepth;
+	float   dirLen;
+	float3  color;
+};
+
+static __forceinline__ __device__ WCall* wcall( void ){
+	const uint64_t u = ( (uint64_t)optixGetPayload_0() << 32 ) | optixGetPayload_1();
+	return reinterpret_cast<WCall*>( u );
+}
+
+// castRay: the colour seen along o + t dRaw (dRaw as the CPU's ray holds it), clamped
+//  to [0,1] on a hit (the background as is)
+static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int recDepth, WState& st ){
+	WCall c;
+	c.st = &st;  c.recDepth = recDepth;  c.color = f3( 0 );
+	c.dirLen = length( dRaw );
+	if( !( c.dirLen > 0.0f ) ) return params.bgW;
+	const float3 d = dRaw / c.dirLen;
+	// with edge shells, traceClosest picks the hit (shell or not) and the Whitted ray
+	//  is sent to just that set of surfaces, ending a hair past it
+	//  (a shell from just before it: a nearer shell of an owner traceClosest left out
+	//  must not take its place)
+	unsigned mask = 1;
+	float tmin = 0.0f, tmax = INF;
+	if( params.hasShells ){
+		const Hit h = traceClosest( o, d, 0.0f, INF, -1, st.time );
+		if( h.kind == HIT_MISS ) return params.bgW;
+		mask = h.kind == HIT_TRIANGLE && h.prim >= (unsigned)params.shellBase ? 4 : 1;
+		tmax = h.t * ( 1.0f + 1e-5f ) + 1e-6f;
+		if( mask == 4 ) tmin = fmaxf( 0.0f, h.t * ( 1.0f - 1e-5f ) - 1e-6f );
+	}
+	const uint64_t u = reinterpret_cast<uint64_t>( &c );
+	unsigned a = (unsigned)( u >> 32 ), b = (unsigned)u;
+	c.color = params.bgW;	// (the miss program sets it too)
+	optixTrace( params.handle, o, d, tmin, tmax, st.time, OptixVisibilityMask( mask ),
+		OPTIX_RAY_FLAG_NONE, 1, 1, 2, a, b );
+	return c.color;
+}
+
+// a shadow test as the CPU's occluded(): every surface blocks, thin-walled sheets too
+//  (tr starts at 0, so a sheet's any-hit lets nothing through; as directIrradiance)
+static __forceinline__ __device__ bool clearW( float time, float3 o, float3 d, float tmax ){
+	float3 tr = f3( 0 );
+	return visible( o, d, tmax, -1, tr, time );
+}
+
+// pow as C's (pow(0, 0) = 1; fast-math powf is NaN there)
+static __forceinline__ __device__ float powW( float x, float e ){
+	if( e == 0.0f ) return 1.0f;
+	if( x <= 0.0f ) return 0.0f;
+	return powf( x, e );
+}
+
+// calcReflectColor / calcRefractColor's jitter: a frame around w (the CPU's own way of
+//  picking the helper axis), then a point of the quarter disc [0,1)^2 (rejection)
+static __device__ float3 jitterW( float3 r, float g, Rng& rng ){
+	const float3 w = r / length( r );
+	float3 t = w;
+	if( t.x < t.y ){
+		if( t.x < t.z ) t.x = 1.0f;
+		else t.z = 1.0f;
+	}
+	else if( t.z < t.y ){
+		if( t.z < t.x ) t.z = 1.0f;
+		else t.x = 1.0f;
+	}
+	else t.y = 1.0f;
+	const float3 cr = cross( t, w );
+	const float3 u = cr / length( cr );
+	const float3 v = cross( w, u );
+	double x, y;
+	do {
+		x = rng.uniformD();
+		y = rng.uniformD();
+	} while( x * x + y * y > 1.0 );
+	return r + u * (float)( -( g / 2.0 ) + x * g ) + v * (float)( -( g / 2.0 ) + y * g );
+}
+
+// Leister's sawtooth and union (scene.cc)
+static __forceinline__ __device__ double sawW( double x, double a ){
+	const double q = x / a, b = q - floor( q );
+	return b >= 1.0 ? 0.0 : b;
+}
+static __forceinline__ __device__ double unionW( double x1, double x2 ){
+	return x2 >= 0.0 ? fmax( x1, x2 ) : fmin( x1, -x2 );
+}
+
+// calcHatching: paper or ink from the shaded colour c at p (t: the hit's distance)
+static __device__ float3 hatchW( const GpuMaterial& m, float3 p, float tHit, float3 c ){
+	const GpuHatch& H = params.hatches[m.w.hatch];
+	const double h = ( (double)c.x + c.y + c.z ) / 3.0, thickness = ( h - H.hb ) * H.hf;
+	double un = 0.0, sum = 0.0;
+	for( int i = 0; i < H.n; i++ ){
+		const double f = H.e[i][0] * p.x + H.e[i][1] * p.y + H.e[i][2] * p.z + H.e[i][3];
+		const double b = sawW( f, H.a[i] );
+		const double cb = H.c[i] * b;
+		un = i == 0 ? cb : unionW( un, cb );
+		sum += H.d[i] * b;
+	}
+	if( H.ring ){
+		const double r = sawW( tHit, H.a0 );
+		un = unionW( un, r * H.c0 );
+		sum += r * H.d0;
+	}
+	if( un + sum + thickness >= 0.5 ){
+		float3 paper = H.paper;
+		if( H.paperMix > 0.0f ) paper = paper * ( 1.0f - H.paperMix ) + c * H.paperMix;
+		return paper;
+	}
+	return H.hasInk ? H.ink : m.w.edgeColor;
+}
+
+// pcg3d (Jarzynski & Olano 2020), as scene.cc
+static __forceinline__ __device__ void pcg3dW( uint32_t& x, uint32_t& y, uint32_t& z ){
+	x = x * 1664525u + 1013904223u;  y = y * 1664525u + 1013904223u;  z = z * 1664525u + 1013904223u;
+	x += y * z;  y += z * x;  z += x * y;
+	x ^= x >> 16;  y ^= y >> 16;  z ^= z >> 16;
+	x += y * z;  y += z * x;  z += x * y;
+}
+
+// calcStippling: a dot field in the object's frame (q: the object point at the ray's time)
+static __device__ float3 stippleW( const GpuMaterial& m, float3 q0, float3 c ){
+	const GpuStipple& S = params.stipples[m.w.stipple];
+	const double h = ( (double)c.x + c.y + c.z ) / 3.0;
+	const double ink = 0.5 + S.hf * ( S.hb - h );
+	bool isInk;
+	if( ink <= 0.0 ) isInk = false;
+	else if( ink >= 1.0 ) isInk = true;
+	else{
+		double r = cbrt( 3.0 * ink / ( 4.0 * PI_D ) );
+		if( ink > 0.75 ){
+			double s = ( ink - 0.75 ) / 0.25;
+			s = s * s * ( 3.0 - 2.0 * s );
+			r = r + ( 1.1 - r ) * s;
+		}
+		const double r2 = r * r;
+		const double qx = q0.x / S.spacing, qy = q0.y / S.spacing, qz = q0.z / S.spacing;
+		const double fx = floor( qx ), fy = floor( qy ), fz = floor( qz );
+		const long long cx = (long long)fx, cy = (long long)fy, cz = (long long)fz;
+		const double px = qx - fx, py = qy - fy, pz = qz - fz;
+		const double amp = 0.8 * S.jitter;
+		const uint32_t seed = S.seed;
+		isInk = false;
+		for( int dz = -1; dz <= 1 && !isInk; dz++ )
+		for( int dy = -1; dy <= 1 && !isInk; dy++ )
+		for( int dx = -1; dx <= 1 && !isInk; dx++ ){
+			uint32_t hx = (uint32_t)( cx + dx ) + seed * 0x9E3779B9u,
+			         hy = (uint32_t)( cy + dy ) + seed * 0x85EBCA6Bu,
+			         hz = (uint32_t)( cz + dz );
+			pcg3dW( hx, hy, hz );
+			const double u = 1.0 / 4294967296.0;
+			const double ox = dx + 0.5 + amp * ( hx * u - 0.5 ) - px,
+			             oy = dy + 0.5 + amp * ( hy * u - 0.5 ) - py,
+			             oz = dz + 0.5 + amp * ( hz * u - 0.5 ) - pz;
+			if( ox * ox + oy * oy + oz * oz <= r2 ) isInk = true;
+		}
+	}
+	if( isInk ) return S.hasInk ? S.ink : m.w.edgeColor;
+	float3 paper = S.paper;
+	if( S.paperMix > 0.0f ) paper = paper * ( 1.0f - S.paperMix ) + c * S.paperMix;
+	return paper;
+}
+
+// calcPhongColor: ambient, then each light's diffuse (or tone) and Phong highlight,
+//  dimmed by the share of its shadow rays that get there
+static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 matColor,
+		float diffuseScale, WState& st ){
+	const GpuWhitted& w = m.w;
+	float3 col = mul( w.ambient, matColor );
+	PixelSampler& ps = *st.ps;
+	for( int li = 0; li < params.numLights; li++ ){
+		const GpuLight& Lt = params.lights[li];
+		const float3 lightCol = Lt.color;
+		float3 l = Lt.directional ? Lt.direction : normalize( Lt.position - p );
+		float vis;
+		if( !lightIsArea( Lt ) )
+			vis = clearW( st.time, leave( p, gn, l ), l, INF ) ? 1.0f : 0.0f;
+		else{
+			const int g = Lt.grid, nRays = g * g;
+			const bool strat = ps.stratify && st.primary;
+			int reached = 0;
+			for( int k = 0; k < nRays; k++ ){
+				float u, v;
+				if( strat ) ps.stratified2D( DIM_LIGHT + li, k, nRays, u, v );
+				else{
+					u = ( k % g + ps.rng.uniform() ) / g;
+					v = ( k / g + ps.rng.uniform() ) / g;
+				}
+				float3 toL = lightPointAt( Lt, p, u, v ) - p;
+				const float dist = length( toL );
+				if( dist <= 1e-10f ){ reached++;  continue; }
+				toL = toL / dist;
+				if( clearW( st.time, leave( p, gn, toL ), toL, dist * ( 1.0f - 1e-4f ) ) ) reached++;
+			}
+			vis = (float)reached / nRays;
+		}
+		if( vis <= 0.0f ) continue;
+		float3 diffuse;
+		if( w.tone ){
+			const float3 kCool = f3( 0, 0, w.toneB ) + matColor * w.toneAlpha;
+			const float3 kWarm = f3( w.toneY, w.toneY, 0 ) + matColor * w.toneBeta;
+			const float temp = ( 1.0f + dot( l, normal ) ) / 2.0f;
+			diffuse = kWarm * temp + kCool * ( 1.0f - temp );
+		}
+		else
+			diffuse = mul( matColor, lightCol ) * fmaxf_( 0.0f, dot( normal, l ) );
+		const float3 r = normal * ( 2.0f * dot( normal, l ) ) - l;
+		const float rl = length( r );
+		float specT = rl > 0.0f ? fmaxf_( 0.0f, dot( params.eyeN, r / rl ) ) : 0.0f;
+		specT = powW( specT, m.phongExp );
+		const float3 specular = lightCol * ( specT * m.ks );
+		if( diffuseScale != 1.0f ) diffuse = diffuse * diffuseScale;
+		col += ( diffuse + specular ) * vis;
+	}
+	return col;
+}
+
+// metal.cc calcMetalColor: GGX lit by the lights (area lights MIS with the VNDF rays)
+//  and reflecting the scene through VNDF rays (fewer deeper down)
+static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, float3 nIn, float3 d,
+		int recDepth, WState& st ){
+	enum { METAL_MAX_DEPTH = 5 };
+	Rng& rng = st.ps->rng;
+	const float3 f0 = m.f0;
+	const float ax = m.ax, ay = m.ay;
+	const float3 wo = -d;
+	float3 n = normalize( nIn );
+	if( dot( n, wo ) < 0.0f ) n = -n;
+	const float3 t = metalTangent( m, p, n );
+	const float3 b = cross( n, t );
+	auto toLocal = [&]( float3 v ){ return f3( dot( v, t ), dot( v, b ), dot( v, n ) ); };
+	auto toWorld = [&]( float3 v ){ return t * v.x + b * v.y + n * v.z; };
+	float3 woL = toLocal( wo );
+	if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
+	const int nB = recDepth >= METAL_MAX_DEPTH ? 0 : recDepth == 0 ? m.w.metalSamples
+	             : recDepth == 1 ? max( 1, m.w.metalSamples / 4 ) : 1;
+	float3 color = mul( m.w.ambient, f0 );
+
+	for( int li = 0; li < params.numLights; li++ ){
+		const GpuLight& Lt = params.lights[li];
+		const float3 C = Lt.color;
+		if( !lightIsArea( Lt ) ){
+			float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
+			if( length( wi ) <= 1e-10f ) continue;
+			wi = normalize( wi );
+			const float3 fc = ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
+			if( sum3( fc ) <= 0.0f ) continue;
+			if( !clearW( st.time, leave( p, gn, wi ), wi, INF ) ) continue;
+			color += mul( fc, C ) * PI;
+			continue;
+		}
+		const int g = Lt.grid, nL = g * g;
+		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
+		float3 sum = f3( 0 );
+		for( int k = 0; k < nL; k++ ){
+			const float u = ( k % g + rng.uniform() ) / g, v = ( k / g + rng.uniform() ) / g;
+			float3 dd = lightPointAt( Lt, p, u, v ) - p;
+			const float dist = length( dd );
+			if( dist <= 1e-10f ) continue;
+			const float3 wi = dd / dist, wiL = toLocal( wi );
+			const float3 fc = ggx::evalCos( f0, woL, wiL, ax, ay );
+			if( sum3( fc ) <= 0.0f ) continue;
+			const float pl = lightPdfToward( Lt, p, wi, dist );
+			if( pl <= 0.0f ) continue;
+			if( !clearW( st.time, leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+			const float wgt = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0f;
+			sum += mul( fc, Le ) * ( wgt / pl );
+		}
+		color += sum / (float)nL;
+	}
+
+	float3 refl = f3( 0 );
+	for( int j = 0; j < nB; j++ ){
+		const float u1 = ( j + rng.uniform() ) / nB, u2 = rng.uniform();
+		const float3 wm = ggx::sampleVNDF( woL, ax, ay, u1, u2 );
+		const float3 wiL = wm * ( 2.0f * dot( woL, wm ) ) - woL;
+		if( wiL.z <= 0.0f ) continue;
+		const float3 weight = ggx::schlick( f0, dot( woL, wm ) )
+			* ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
+		const float3 wi = normalize( toWorld( wiL ) );
+		int hl = -1;
+		float tLight = INF;
+		for( int li = 0; li < params.numLights; li++ ){
+			float tl;
+			if( lightHitBy( params.lights[li], p, wi, tl ) && tl < tLight ){ tLight = tl;  hl = li; }
+		}
+		if( hl >= 0 && clearW( st.time, leave( p, gn, wi ), wi, tLight * ( 1.0f - 1e-4f ) ) ){
+			const GpuLight& Lt = params.lights[hl];
+			const int nL = Lt.grid * Lt.grid;
+			const float pl = lightPdfToward( Lt, p, wi, tLight ), pb = ggx::pdfVNDF( woL, wiL, ax, ay );
+			const float wgt = nB * pb / ( nL * pl + nB * pb );
+			refl += mul( weight, Lt.color * ( PI / lightSolidAngle( Lt, p ) ) ) * wgt;
+			continue;
+		}
+		refl += mul( weight, castRayW( leave( p, gn, wi ), wi, recDepth + 1, st ) );
+	}
+	if( nB > 0 ) color += refl / (float)nB;
+	return color;
+}
+
+// calcReflectColor: numRays mirror (or gloss-jittered) rays; rays that come back exactly
+//  the background count for nothing, and the average is over the others
+static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d,
+		int recDepth, int numRays, WState& st ){
+	const float3 r = d - normal * ( 2.0f * dot( d, normal ) );
+	if( m.gloss <= 0.0f ) numRays = 1;
+	float3 avg = f3( 0 );
+	int misses = 0;
+	for( int k = 0; k < numRays; k++ ){
+		const float3 rp = m.gloss > 0.0f ? jitterW( r, m.gloss, st.ps->rng ) : r;
+		float3 c = castRayW( leave( p, gn, rp ), rp, recDepth, st );
+		if( c.x == params.bgW.x && c.y == params.bgW.y && c.z == params.bgW.z ){
+			misses++;
+			c = f3( 0 );
+		}
+		avg += c;
+	}
+	return avg / (float)max( 1, numRays - misses );
+}
+
+// Scene::refractRay
+static __forceinline__ __device__ bool refractRayW( float3 d, float3 n, float ni, float nt, float dDOTn, float3& dir ){
+	float under = 1.0f - ( 1.0f / ( nt * nt ) ) * ( ni * ni ) * ( 1.0f - dDOTn * dDOTn );
+	if( under < 0.0f ) return false;
+	under = sqrtf( under );
+	dir = ( d - n * dDOTn ) * ( ni / nt ) - n * under;
+	return true;
+}
+
+// calcRefractColor: into the glass from outside; out of it (Beer over the hit's
+//  distance), or total internal reflection; Schlick mixes the reflection in
+static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d, float tHit,
+		float3 reflectCol, int recDepth, int numRays, WState& st ){
+	float kr = 1.0f, kg = 1.0f, kb = 1.0f, nt, c;
+	const float dDOTn = dot( d, normal );
+	float3 tdir = f3( 0 );
+	if( dDOTn < 0.0f ){
+		nt = m.refractIndex;
+		refractRayW( d, normal, 1.0f, nt, dDOTn, tdir );
+		c = dot( -d, normal );
+	}
+	else{
+		const float3 e = m.w.ext;
+		kr = expf( -e.x * tHit );  kg = expf( -e.y * tHit );  kb = expf( -e.z * tHit );
+		nt = 1.0f;
+		if( refractRayW( d, -normal, m.refractIndex, 1.0f, dDOTn, tdir ) )
+			c = dot( normalize( tdir ), normal );
+		else
+			return f3( kr * reflectCol.x, kg * reflectCol.y, kb * reflectCol.z );
+	}
+	if( m.w.blur <= 0.0f ) numRays = 1;
+	const float r0 = ( nt - 1.0f ) * ( nt - 1.0f ) / ( ( nt + 1.0f ) * ( nt + 1.0f ) );
+	const float R = r0 + ( 1.0f - r0 ) * powW( 1.0f - c, 5.0f );
+	float3 avg = f3( 0 );
+	const float tl = length( tdir );
+	const float3 t = tl > 0.0f ? tdir / tl : tdir;
+	for( int k = 0; k < numRays; k++ ){
+		const float3 tp = m.w.blur > 0.0f ? jitterW( t, m.w.blur, st.ps->rng ) : t;
+		const float3 tc = castRayW( leave( p, gn, tp ), tp, recDepth, st );
+		avg += f3( kr * ( R * reflectCol.x + ( 1.0f - R ) * tc.x ),
+		           kg * ( R * reflectCol.y + ( 1.0f - R ) * tc.y ),
+		           kb * ( R * reflectCol.z + ( 1.0f - R ) * tc.z ) );
+	}
+	return avg / (float)numRays;
+}
+
+// Scene::calcPointColor at hit h of the ray o + t d (d unit; dirLen: the CPU's |dir|)
+static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float dirLen, int recDepth, WState& st ){
+	const Shade sh = decodeHit( h, o, d );
+	const float3 p = sh.p, gn = sh.gn;
+	const GpuMaterial& m = params.materials[sh.surf];
+	const GpuWhitted& w = m.w;
+	float3 n = sh.n;
+
+	const bool firstHit = st.primary && !st.hit;
+	if( firstHit ){
+		st.hit = 1;
+		st.ink = w.edges || w.hatch >= 0 || w.stipple >= 0;
+		st.normal = normalize( n );
+	}
+	// silhouette edges (spheres): the eye ray grazes the surface
+	if( w.edges && h.kind == HIT_SPHERE ){
+		const float EdotN = dot( d, n ) * dirLen;
+		if( EdotN > -w.edgeWidth && EdotN <= w.edgeWidth ){
+			if( firstHit ) st.albedo = w.edgeColor;
+			return w.edgeColor;
+		}
+	}
+	// the colour, textures and relief (Scene::surfaceAlbedo; may tilt n)
+	const float3 matColor = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, n ) : m.color;
+	float3 fc = matColor;
+	if( firstHit ) st.albedo = matColor;
+
+	if( m.metal ){
+		fc = metalW( m, p, gn, n, d, recDepth, st );
+		if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, sh.th.p ), fc );
+		if( w.hatch >= 0 ) return hatchW( m, p, h.t, fc );
+		return fc;
+	}
+	if( !w.shadingOn ) return fc;
+	if( m.sss > 0.0f ){
+		const float k = m.sss;
+		fc = phongW( m, p, gn, n, matColor, 1.0f - k, st );
+		fc += calcSubsurface( m, sh.surf, p, n, matColor, *st.ps, st.ps->stratify && st.primary ) * k;
+	}
+	else
+		fc = phongW( m, p, gn, n, matColor, 1.0f, st );
+
+	const int numRays = recDepth < 2 ? 5 : 1;
+	st.primary = 0;
+	recDepth++;
+
+	float3 reflectColor = f3( 0 );
+	if( w.reflective && recDepth < 10 ){
+		reflectColor = reflectW( m, p, gn, n, d, recDepth, numRays, st );
+		fc = fc + mul( mul( f3( 1 ) - fc, reflectColor ), m.reflect );
+	}
+	if( w.dielectric && recDepth < 10 ){
+		const float3 rc = refractW( m, p, gn, n, d, h.t, reflectColor, recDepth, numRays, st );
+		fc = fc + mul( f3( 1 ) - fc, rc );
+	}
+	if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, sh.th.p ), fc );
+	if( w.hatch >= 0 ) return hatchW( m, p, h.t, fc );
+	return fc;
+}
+
+extern "C" __global__ void __miss__whitted(){ wcall()->color = params.bgW; }
+
+extern "C" __global__ void __closesthit__whitted(){
+	WCall* c = wcall();
+	Hit h;
+	h.t = optixGetRayTmax();
+	h.prim = primIndex();
+	h.time = optixGetRayTime();
+	h.b1 = h.b2 = 0.0f;
+	const OptixPrimitiveType pt = optixGetPrimitiveType();
+	if( pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ){
+		const float2 b = optixGetTriangleBarycentrics();
+		h.kind = HIT_TRIANGLE;  h.b1 = b.x;  h.b2 = b.y;
+	}
+	else if( pt == OPTIX_PRIMITIVE_TYPE_CUSTOM )		// spheres (__intersection__sphere)
+		h.kind = HIT_SPHERE;
+	else{
+		h.kind = HIT_CURVE;
+		h.b1 = optixGetCurveParameter();
+	}
+	const float3 col = whittedPoint( h, optixGetWorldRayOrigin(), optixGetWorldRayDirection(), c->dirLen, c->recDepth, *c->st );
+	c->color = clamp01( col );
+}

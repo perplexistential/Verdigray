@@ -417,7 +417,13 @@ polygon::polygon( vertexPtrList transformedVerts ){//, planeList planes ){
 	changesWithTime = false;
 }
 
-polygon::~polygon( void ){}
+// a polygon owns its vertices (its faces point into them) and its edge shell
+polygon::~polygon( void ){
+	for( gmVector4* v : vertices ) delete v;
+	vertices.clear();
+	delete edgePoly;
+	edgePoly = NULL;
+}
 
 void polygon::read( std::istream& ins ){
 	string cmd;                    	  // Buffer to hold each command
@@ -471,9 +477,12 @@ void polygon::read( std::istream& ins ){
 
 			char* line = new char[1024];
 			ins.getline(line, 1024, '\n');
+			// a trailing `# comment` is not part of the face (it used to add vertex 0
+			//  once per word: atoi of a word is 0), and tabs separate indices as spaces do
+			if( char* hash = strchr( line, '#' ) ) *hash = '\0';
 
 			// access the first token
-			char* token = strtok(line, " ");
+			char* token = strtok(line, " \t\r");
 			while( true )
 			{
 				// 
@@ -500,7 +509,7 @@ void polygon::read( std::istream& ins ){
 				aPlane->addIndex(vertIndex);
 
 				// access the next token of the last str input
-				token = strtok(NULL, " ");
+				token = strtok(NULL, " \t\r");
 			}
 
 			// 

@@ -42,8 +42,10 @@ lathe.revolve([(0, 0.58), (0.074, 0.58), (0.072, 0.68), (0.055, 0.7), (0, 0.7)],
 # glows from within near the flame: the side is cut into thin rings, each with its own `emission`
 CR, CH = 1.45, 4.6
 NS = 90
-CSIDE = [CH * (1 - (1 - i / float(NS)) ** 1.5) for i in range(NS + 1)]       # ring heights, finer at the top
-CSIDE[-1] = CH - 0.04
+# ring heights, finer at the top, up to where the rim starts (CH - 0.04). They used to run to CH with
+#  the last one forced down to CH - 0.04: that ring was inside out and the two above the rim's start
+#  lay almost on the rim, so the CPU and --gpu picked differently between them (a dark line on --gpu)
+CSIDE = [(CH - 0.04) * (1 - (1 - i / float(NS)) ** 1.5) for i in range(NS + 1)]
 for i in range(NS):
     lathe.revolve([(CR, CSIDE[i]), (CR, CSIDE[i + 1])], os.path.join(mdir, "candle", "side%02d.obj" % i), segments=96)
 # the rim, rounded over, then the wall of the pool and its floor
