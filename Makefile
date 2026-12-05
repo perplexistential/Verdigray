@@ -81,7 +81,7 @@ mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 # GPU=1: programs.cu -> OptiX-IR -> a C array linked into mray (no file to ship beside it)
-build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/shared/*.h)
+build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h)
 	@mkdir -p $(dir $@)
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $<
 build/gpu/programs_ir.c: build/gpu/programs.optixir
