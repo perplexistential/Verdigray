@@ -315,7 +315,9 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		}
 		const float ndotl = dot( n, l );
 		if( ndotl <= 0.0f ) continue;		// facing away: no shadow ray needed
-		float3 tr = f3( 1 );
+		// tr starts at 0: shadowAnyHit then finds nothing gets through a thin-walled sheet,
+		//  so sheets block here, as the CPU's occluded() (it has no shadowThrough)
+		float3 tr = f3( 0 );
 		if( !visible( offsetRay( p, n ), l, tMax, -1, tr ) ) continue;
 		E += Lt.color * ndotl;
 	}
@@ -786,7 +788,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 
 		////////// glass: Fresnel picks reflection or refraction (path.cc) //////////
-		if( m.glass.on ){
+		if( m.glass.on && m.kind != MAT_HAIR ){		// path.cc: !onHair (photon.cc refracts at hair too: tracePhoton keeps glass.on)
 			const bool entering = dot( d, n ) < 0.0f;
 			if( !entering ){	// Beer: the ray crossed the inside
 				beta = mul( beta, beer( m.glass.ext, tHit ) );
@@ -1012,7 +1014,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
 			if( sum3( E ) > 0.0f )
-				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * INV_PI, 0 );
+				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI ), 0 );		// path.cc: ( 1 - sss ) / pi
 		}
 
 		////////// the bounce //////////
@@ -1221,7 +1223,9 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 		const GpuMaterial& m = params.materials[sh.surf];
 		// as tracePath: Whitted-shaded (NPR, unshaded) surfaces end the path
 		if( m.photonStops ) return;
-		if( m.glass.on ){
+		// photon.cc has no thin-walled case: a photon refracts through a sheet as through
+		//  solid glass (the sheet's glass parameters are exported, `on` is off for tracePath)
+		if( m.glass.on || m.kind == MAT_SHEET ){
 			const bool entering = dot( d, n ) < 0.0f;
 			if( !entering ) phi = mul( phi, beer( m.glass.ext, h.t ) );
 			float ior = m.glass.ior;
