@@ -3,7 +3,7 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
-               [--shutter S] [--shutter-steps K] [--resume]
+               [--shutter S] [--shutter-steps K] [--resume] [--gpu]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -37,6 +37,8 @@ between the states (so a turning blade follows its arc in K chords). NOT blurred
 lights, meshes, volumes, materials and vertex lists; the script names any of those that move.
 Frames are rendered with mray --denoise (Open Image Denoise, when mray was built with it),
 so low sample counts come out clean; --no-denoise renders them as sampled.
+--gpu renders every frame on the GPU in ONE mray process (mray --gpu --sequence), so the
+CUDA/OptiX context and the compiled pipeline are made once, not once per frame.
 """
 import argparse, math, os, re, shutil, subprocess, sys, time
 
@@ -201,6 +203,8 @@ def main():
     ap.add_argument("--shutter", type=float, help="motion blur: shutter open for this fraction of a frame (default 0 = off)")
     ap.add_argument("--shutter-steps", type=int, help="straight segments per shutter (default 4, at most 128)")
     ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
+    ap.add_argument("--gpu", action="store_true",
+                    help="render on the GPU (mray --gpu), all frames in one warm process")
     ap.add_argument("--resume", action="store_true",
                     help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
@@ -229,7 +233,7 @@ def main():
     span = max(1, frames - 1) / fps
     warned, warned_still = [], []
 
-    def render(i, t, png):
+    def frame_ray(i, t):
         ray = expand(scene, tracks, t, min(1.0, t / span), i)
         if shutter > 0:
             states = [ray]
@@ -242,21 +246,68 @@ def main():
                 warned_still.append(1)
                 print(f"movie: shutter: these move but are not blurred (frame {i}, shown once): "
                       + ", ".join(still), file=sys.stderr)
+        return ray
+
+    mray_flags = ["--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \
+        (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else [])
+    # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
+    noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
+                       r"|gpu: |gpu render: |sequence: )")
+
+    def say_once(i, err):
+        msgs = [l for l in err.replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
+        if msgs and not warned:
+            warned.append(1)
+            print(f"movie: mray said on frame {i} (shown once):\n  " + "\n  ".join(msgs[:20]), file=sys.stderr)
+
+    def render(i, t, png):
+        ray = frame_ray(i, t)
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
-        cmd = [mray, "--seed", str(seed), "--grain-frame", str(i), "--no-denoise" if a.no_denoise else "--denoise"] + \
-              (["--threads", str(a.threads)] if a.threads else [])
+        cmd = [mray] + mray_flags + ["--grain-frame", str(i)]
         r = subprocess.run(cmd, input=ray.encode(), cwd=os.path.join(ROOT, "scenes"),
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode or not r.stdout:
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
-        # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
-        noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device )")
-        msgs = [l for l in r.stderr.decode().replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
-        if msgs and not warned:
-            warned.append(1)
-            print(f"movie: mray said on frame {i} (shown once):\n  " + "\n  ".join(msgs[:20]), file=sys.stderr)
+        say_once(i, r.stderr.decode())
         subprocess.run(["magick", "-", "-flip", png], input=r.stdout, check=True)
+
+    def render_sequence(todo, progress):
+        """--gpu: the frames (i, png) in one mray --sequence process; each frame's .ray and
+        .ppm sit beside its png until it is converted"""
+        lst = os.path.join(fdir, "sequence.txt")
+        with open(lst, "w") as f:
+            for i, png in todo:
+                ray = frame_ray(i, i / fps)
+                open(png[:-4] + ".ray", "w").write(ray)
+                f.write(f"{png[:-4]}.ray {png[:-4]}.ppm {i}\n")
+        p = subprocess.Popen([mray] + mray_flags + ["--sequence", lst], cwd=os.path.join(ROOT, "scenes"),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        err, current, finished = [], None, 0
+
+        def finish(k):
+            i, png = todo[k]
+            subprocess.run(["magick", png[:-4] + ".ppm", "-flip", png], check=True)
+            os.remove(png[:-4] + ".ppm")
+            if not a.keep_ray:
+                os.remove(png[:-4] + ".ray")
+            say_once(i, "".join(err))
+            progress(k, png)
+
+        for line in p.stderr:
+            if line.startswith("sequence: frame "):
+                if current is not None:
+                    finish(current)
+                    finished += 1
+                current = int(line.split()[2].rstrip(":"))
+                err = []
+            else:
+                err.append(line)
+        if p.wait():
+            die(f"mray --sequence failed (frame {current}), exit {p.returncode}:\n{''.join(err)[-2000:]}")
+        if current is not None:
+            finish(current)
+        os.remove(lst)
 
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if a.still is not None:
@@ -271,19 +322,25 @@ def main():
             if old.startswith("frame_"):
                 os.remove(os.path.join(fdir, old))
     t0 = time.time()
-    done = 0                                  # frames rendered by this run
-    for i in range(frames):
-        png = os.path.join(fdir, f"frame_{i:04d}.png")
-        if os.path.exists(png):               # only with --resume
-            continue
+    done = [0]                                # frames rendered by this run
+    todo = [i for i in range(frames) if not os.path.exists(os.path.join(fdir, f"frame_{i:04d}.png"))]
+
+    def progress(i, part):
+        os.replace(part, os.path.join(fdir, f"frame_{i:04d}.png"))  # a frame on disk is always a whole one
+        done[0] += 1
+        el = time.time() - t0
+        print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / done[0] * (len(todo) - done[0]):4.0f}s left",
+              end="", file=sys.stderr, flush=True)
+
+    if a.gpu and todo:
+        render_sequence([(i, os.path.join(fdir, f"part_{i:04d}.png")) for i in todo],
+                        lambda k, part: progress(todo[k], part))
+    for i in ([] if a.gpu else todo):         # --resume skips the frames on disk
         part = os.path.join(fdir, f"part_{i:04d}.png")
         render(i, i / fps, part)
-        os.replace(part, png)                 # a frame on disk is always a whole one
-        done += 1
-        el = time.time() - t0
-        print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / done * (frames - i - 1):4.0f}s left",
-              end="", file=sys.stderr, flush=True)
+        progress(i, part)
     print(file=sys.stderr)
+    render_seconds = time.time() - t0
 
     # The first encoder that works. Fedora's ffmpeg-free lists libopenh264 but fails to open it
     # unless the openh264 package is installed, so each is tried rather than trusted.
@@ -303,7 +360,8 @@ def main():
         if os.path.exists(out):
             os.remove(out)
         die(f"no encoder worked; last ffmpeg error:\n{r.stderr}")
-    print(f"wrote {out}  ({frames} frames at {fps:g} fps, {codec}, seed {seed}, {time.time() - t0:.0f}s); frames in {fdir}")
+    print(f"wrote {out}  ({frames} frames at {fps:g} fps, {codec}, seed {seed}, {time.time() - t0:.0f}s; "
+          f"frames rendered in {render_seconds:.1f}s{' on the GPU' if a.gpu else ''}); frames in {fdir}")
 
 
 if __name__ == "__main__":
