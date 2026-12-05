@@ -151,10 +151,14 @@ extern "C" __global__ void __intersection__sphere(){
 	const float q = -b - copysignf( sqrtf( disc ), b );
 	float t0 = q != 0.0f ? c / q : 0.0f, t1 = q / a;
 	if( t0 > t1 ){ const float tt = t0;  t0 = t1;  t1 = tt; }
-	// a root within 1e-5 r of the origin is the surface the ray starts on (c = |oc|^2 - r^2
-	//  cancels there, about 1e-7 r of float error), as the CPU's fuzzy inside/outside test
-	const float tmin = fmaxf_( optixGetRayTmin(), 1e-5f * S.radius / sqrtf( a ) ), tmax = optixGetRayTmax();
-	if( t0 > tmin && t0 < tmax ) optixReportIntersection( t0, 0 );
+	// sphere::intersect's rule: an origin outside (or on) the sphere sees only the near
+	//  root, never the far wall (a ray leaving the surface does not shadow its own sphere);
+	//  an origin inside sees the far root. A near root within 1e-5 r of the origin is the
+	//  surface the ray starts on (c cancels there, about 1e-7 r of float error)
+	const float tmin = optixGetRayTmin(), tmax = optixGetRayTmax();
+	if( c >= 0.0f ){
+		if( t0 > fmaxf_( tmin, 1e-5f * S.radius / sqrtf( a ) ) && t0 < tmax ) optixReportIntersection( t0, 0 );
+	}
 	else if( t1 > tmin && t1 < tmax ) optixReportIntersection( t1, 0 );
 }
 
