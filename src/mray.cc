@@ -18,7 +18,10 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
+#include <new>
+#include <sstream>
 #include <thread>
 #include <unistd.h>
 #include <chrono>
@@ -39,6 +42,9 @@ using namespace std;
 #include "lens.h"
 #include "acoustics.h"
 #include <memory>
+#ifdef MRAY_HAVE_GPU
+#include "gpu/gpu_render.h"
+#endif
 
 // pixel isolating bool
 bool testPixel = false;
@@ -83,6 +89,8 @@ static std::atomic<long>   refinedPixels(0);
 // over each pixel's samples; pixels whose first hit is ink (hatching, stippling,
 // edges) keep their own colour (see denoise.cc).
 static bool                stratify = true;
+// --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
+static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
@@ -455,6 +463,13 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --bloom S      glow around bright pixels (0 = off, the default);
 //                  --bloom-radius R, --bloom-threshold T. --glare S: aperture
 //                  spikes, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
+//                  src/gpu/README.md), either integrator, the same samples as the
+//                  CPU. Denoise and post-processing run on the CPU as before
+//   --sequence LIST  render several frames in one process: each line of LIST is
+//                  `scene.ray image.ppm [grain-frame]` (instead of stdin/stdout). With
+//                  --gpu the CUDA/OptiX context and compiled pipelines stay warm from
+//                  frame to frame; movie.py --gpu uses it
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
 //                  movie.py passes it (lens.h)
 //         (a bare number as the first argument is the thread count, as before)
@@ -468,6 +483,7 @@ int main( int argc, char* argv[] )
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0;
 	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
+	std::string sequencePath;		// --sequence: frames listed in a file, one process
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
 		string a = argv[i];
@@ -481,6 +497,14 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
 		else if( a == "--denoise" )		denoiseOpt = 1;
+		else if( a == "--gpu" ){
+#ifdef MRAY_HAVE_GPU
+			useGpu = true;
+#else
+			cerr << "--gpu: this mray was built without GPU support (make GPU=1 OPTIX_DIR=...; src/gpu/README.md)" << endl;
+			return 1;
+#endif
+		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
 		else if( a == "--stratify" && i+1 < argc ){
 			string m = argv[++i];
@@ -513,6 +537,7 @@ int main( int argc, char* argv[] )
 				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
 		}
 		else if( a == "--grain-frame" && i+1 < argc )	grainFrame = strtoull( argv[++i], NULL, 10 );
+		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
@@ -529,179 +554,251 @@ int main( int argc, char* argv[] )
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--grain-frame N]\n"
+				"            [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
 	}
 
-	// Read in the data (through a line counter, so parse warnings name the scene line)
-	{
-		LineCountingBuf lineCounter( cin.rdbuf() );
-		std::streambuf* original = cin.rdbuf( &lineCounter );
-		sceneLineCounter() = &lineCounter;
-		frame_read( cin );
-		sceneLineCounter() = nullptr;
-		cin.rdbuf( original );
+	// one frame from stdin to stdout, or with --sequence each frame its LIST names
+	std::ifstream seqList;
+	if( !sequencePath.empty() ){
+		seqList.open( sequencePath );
+		if( !seqList ){ cerr << "--sequence: cannot read '" << sequencePath << "'" << endl;  return 1; }
 	}
-	cameraInit();
-	RenderSettings& rs = scene.settings;
-	if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
-	if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
-	if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
-	if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
-	if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
-	if( !std::isnan( cliBloom ) )			rs.post.bloom = cliBloom;
-	if( !std::isnan( cliBloomRadius ) )		rs.post.bloomRadius = cliBloomRadius;
-	if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
-	if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
-	if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
-	if( rs.integrator == INTEGRATOR_PATH ){
-		cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
-		scene.buildEmitters();
-		scene.buildFog();
-		scene.buildEnvironment();
-	}
-	else{
-		if( rs.fogDensity > 0.0 )
-			cerr << "fog: ignored (it needs `integrator path`)" << endl;
-		if( scene.numVolumes() > 0 )
-			cerr << "begin_volume: ignored (it needs `integrator path`)" << endl;
-		for( Light* l : *scene.getLightList() )
-			if( l->getIsSpot() ){ cerr << "spot_angle: ignored (it needs `integrator path`)" << endl;  break; }
-		if( !rs.envPath.empty() )
-			cerr << "environment: ignored (it needs `integrator path`)" << endl;
-	}
-
-	// build the ray-query accelerator over the scene's surfaces
-	auto buildStart = std::chrono::steady_clock::now();
-	Accel* accel = makeAccel( accelName, *scene.getSurfaceList() );
-	if( !accel ){
-		cerr << "unknown or unavailable --accel '" << accelName << "'; use "
-			<< availableAccelNames() << endl;
-		return 2;
-	}
-	scene.setAccel( accel );
-	cerr << "accel: " << accel->name() << ", built in "
-		<< std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - buildStart ).count()
-		<< " ms" << endl;
-
-	// --impulse-response: trace the scene's sound and write a WAV, no image
-	if( !ir.path.empty() ){
-		ir.threads = std::max( 1, numThreads );
-		ir.seed = seed;
-		int rc = acoustics::writeImpulseResponse( scene, ir );
-		delete accel;
-		return rc;
-	}
-	// the caustic photon map traces photons through the accelerator
-	if( rs.integrator == INTEGRATOR_PATH )
-		scene.buildCausticMap( std::max( 1, numThreads ), seed );
-	else if( rs.causticPhotons > 0 )
-		cerr << "caustics: ignored (they need `integrator path`)" << endl;
-
-	if( numThreads < 1 )
-		numThreads = 1;
-
-	// set some globals
-	n = view.getSamplingSize();
-	if( n < 1 )
-		n = 1;
-	if( n > MAX_N )
-		n = MAX_N;
-	nSqrd = n*n;
-	sampling_size = 1.0/n;
-
-	const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
-	if( numThreads > numTiles )		// more threads than tiles would idle
-		numThreads = numTiles;
-
-	initBaseCount();
-	finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
-	const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
-	if( denoise && !denoiseAvailable() )
-		cerr << "denoise: mray was built without Open Image Denoise (Fedora: sudo dnf install oidn-devel,"
-			" then make); writing the image without denoising" << endl;
-	wantAov = denoise && denoiseAvailable();
-	if( wantAov ){
-		aovAlbedo.assign( finalImage.size(), gmVector3() );
-		aovNormal.assign( finalImage.size(), gmVector3() );
-		aovInk.assign( finalImage.size(), 0.0f );
-	}
-	if( adaptive ){
-		baseMean.assign( finalImage.size(), gmVector3() );
-		refineFlag.assign( finalImage.size(), 0 );
-	}
-
-	cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << nSqrd
-		<< " samples per pixel (" << ( adaptive ? "adaptive" : "fixed" ) << ") on "
-		<< numThreads << " threads (" << numTiles << " tiles)." << endl;
-
-	runTiles( numThreads, numTiles, adaptive ? "pass 1" : "render", renderTile );
-	if( adaptive ){
-		runTiles( numThreads, numTiles, "pass 2", refineTile );
-		size_t total = finalImage.size();
-		double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
-		cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
-			<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
-	}
-
-	if( wantAov ){
-		auto t0 = std::chrono::steady_clock::now();
-		// path tracing is HDR: keep values over 1 for the tone map
-		const bool hdr = rs.integrator == INTEGRATOR_PATH || rs.tonemap != TONEMAP_NONE;
-		if( denoiseImage( finalImage, aovAlbedo, aovNormal, aovInk, cam.numX, cam.numY, numThreads, hdr ) )
-			cerr << "denoised in " << std::chrono::duration<double, std::milli>(
-					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-	}
-
-	//  Whitted's colours are display values: decoded to linear before a tone map
-	//  (and before bloom, which adds light)
-	if( rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE )
-		for( gmVector3& c : finalImage )
-			c = tonemap::srgbDecode( c );
-
-	// lateral chromatic aberration (lens.h): in the lens, so before bloom
-	if( cam.lens.chromatic != 0.0 ){
-		auto t0 = std::chrono::steady_clock::now();
-		applyChromaticAberration( finalImage, cam.numX, cam.numY, cam.lens.chromatic, numThreads );
-		cerr << "chromatic aberration: " << std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-	}
-
-	// bloom and glare (bloom.h): after the denoiser, before the tone map
-	if( rs.post.on() ){
-		auto t0 = std::chrono::steady_clock::now();
-		applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post, rs.exposure, numThreads );
-		cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-	}
-
-	if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
-		applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
-
-	std::unique_ptr<FilmGrain> grain;
-	if( cam.lens.grain > 0.0 )
-		grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
-
-	// .ppm header, then the pixels in order
-	std::string out;
-	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
-	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
-	// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
-	//  to [0,1] that Whitted's colours (clamped per sample) never needed
-	for( size_t i = 0; i < finalImage.size(); i++ ){
-		gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
-		if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
-		for( int ch = 0; ch < 3; ch++ ){
-			out += std::to_string( (int)( 255 * c[ch] ) );
-			out += ' ';
+	const bool cliAdaptive = adaptive;		// initBaseCount turns it off for a small n
+	const int cliThreads = numThreads;		// capped per frame by its tile count
+	const uint64_t cliGrainFrame = grainFrame;
+	for( int frameNo = 0; ; frameNo++ ){
+		numThreads = cliThreads;
+		grainFrame = cliGrainFrame;
+		std::istream* in = &cin;
+		std::ifstream frameIn;
+		FILE* frameOut = stdout;
+		if( seqList.is_open() ){
+			std::string line, inPath, outPath;
+			while( std::getline( seqList, line ) && line.find_first_not_of( " \t\r" ) == std::string::npos ) {}
+			std::istringstream ls( line );
+			if( !( ls >> inPath >> outPath ) )
+				break;
+			uint64_t g;
+			if( ls >> g ) grainFrame = g;
+			frameIn.open( inPath );
+			frameOut = fopen( outPath.c_str(), "wb" );
+			if( !frameIn || !frameOut ){
+				cerr << "--sequence: cannot read '" << inPath << "' or write '" << outPath << "'" << endl;
+				return 1;
+			}
+			in = &frameIn;
+			// a fresh scene, as a new process would start with (globals are zeroed, then built)
+			if( frameNo > 0 ){
+				scene.freeContents();
+				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
+				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
+				sceneDenoise = false;
+				refinedPixels = 0;
+				adaptive = cliAdaptive;
+			}
+			cerr << "sequence: frame " << frameNo << ": " << inPath << " -> " << outPath << endl;
 		}
-	}
-	fwrite( out.data(), 1, out.size(), stdout );
+		// Read in the data (through a line counter, so parse warnings name the scene line)
+		{
+			LineCountingBuf lineCounter( in->rdbuf() );
+			std::streambuf* original = in->rdbuf( &lineCounter );
+			sceneLineCounter() = &lineCounter;
+			frame_read( *in );
+			sceneLineCounter() = nullptr;
+			in->rdbuf( original );
+		}
+		cameraInit();
+		RenderSettings& rs = scene.settings;
+		if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
+		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
+		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
+		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
+		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
+		if( !std::isnan( cliBloom ) )			rs.post.bloom = cliBloom;
+		if( !std::isnan( cliBloomRadius ) )		rs.post.bloomRadius = cliBloomRadius;
+		if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
+		if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
+		if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
+		if( rs.integrator == INTEGRATOR_PATH ){
+			cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
+			scene.buildEmitters();
+			scene.buildFog();
+			scene.buildEnvironment();
+		}
+		else{
+			if( rs.fogDensity > 0.0 )
+				cerr << "fog: ignored (it needs `integrator path`)" << endl;
+			if( scene.numVolumes() > 0 )
+				cerr << "begin_volume: ignored (it needs `integrator path`)" << endl;
+			for( Light* l : *scene.getLightList() )
+				if( l->getIsSpot() ){ cerr << "spot_angle: ignored (it needs `integrator path`)" << endl;  break; }
+			if( !rs.envPath.empty() )
+				cerr << "environment: ignored (it needs `integrator path`)" << endl;
+		}
 
-	delete accel;
+		// --gpu renders the image on the GPU, which builds its own accelerator
+		const bool gpuImage = useGpu && ir.path.empty();
+
+		// build the ray-query accelerator over the scene's surfaces
+		Accel* accel = NULL;
+		if( !gpuImage ){
+			auto buildStart = std::chrono::steady_clock::now();
+			accel = makeAccel( accelName, *scene.getSurfaceList() );
+			if( !accel ){
+				cerr << "unknown or unavailable --accel '" << accelName << "'; use "
+					<< availableAccelNames() << endl;
+				return 2;
+			}
+			scene.setAccel( accel );
+			cerr << "accel: " << accel->name() << ", built in "
+				<< std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - buildStart ).count()
+				<< " ms" << endl;
+		}
+
+		// --impulse-response: trace the scene's sound and write a WAV, no image
+		if( !ir.path.empty() ){
+			ir.threads = std::max( 1, numThreads );
+			ir.seed = seed;
+			int rc = acoustics::writeImpulseResponse( scene, ir );
+			delete accel;
+			return rc;
+		}
+		// the caustic photon map traces photons through the accelerator
+		if( rs.integrator == INTEGRATOR_PATH && !gpuImage )
+			scene.buildCausticMap( std::max( 1, numThreads ), seed );
+		else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
+			cerr << "caustics: ignored (they need `integrator path`)" << endl;
+
+		if( numThreads < 1 )
+			numThreads = 1;
+
+		// set some globals
+		n = view.getSamplingSize();
+		if( n < 1 )
+			n = 1;
+		if( n > MAX_N )
+			n = MAX_N;
+		nSqrd = n*n;
+		sampling_size = 1.0/n;
+
+		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
+		if( numThreads > numTiles )		// more threads than tiles would idle
+			numThreads = numTiles;
+
+		initBaseCount();
+		finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
+		const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
+		if( denoise && !denoiseAvailable() )
+			cerr << "denoise: mray was built without Open Image Denoise (Fedora: sudo dnf install oidn-devel,"
+				" then make); writing the image without denoising" << endl;
+		wantAov = denoise && denoiseAvailable();
+		if( wantAov ){
+			aovAlbedo.assign( finalImage.size(), gmVector3() );
+			aovNormal.assign( finalImage.size(), gmVector3() );
+			aovInk.assign( finalImage.size(), 0.0f );
+		}
+		if( adaptive ){
+			baseMean.assign( finalImage.size(), gmVector3() );
+			refineFlag.assign( finalImage.size(), 0 );
+		}
+
+	#ifdef MRAY_HAVE_GPU
+		if( gpuImage ){
+			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
+			GpuCameraIn gc;
+			gc.numX = cam.numX;  gc.numY = cam.numY;
+			gc.ru = cam.ru;  gc.rv = cam.rv;  gc.llu = cam.llu;  gc.llv = cam.llv;  gc.wr = cam.wr;
+			gc.halfDiag = cam.halfDiag;  gc.distortion = cam.lens.distortion;
+			gc.eye = cam.eye;  gc.U = cam.U;  gc.V = cam.V;  gc.W = cam.W;
+			gc.aperture = cam.aperture;  gc.catEye = cam.lens.catEye;
+			gc.focusDist = cam.focusDist;  gc.bladeRot = cam.bladeRot;  gc.blades = cam.blades;
+			GpuRenderOptions go;
+			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
+			go.adaptive = adaptive;  go.threshold = thrSample;  go.warm = seqList.is_open();
+			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
+				cerr << "gpu: no image (see above)" << endl;
+				return 2;
+			}
+		}
+		else
+	#endif
+		{
+		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << nSqrd
+			<< " samples per pixel (" << ( adaptive ? "adaptive" : "fixed" ) << ") on "
+			<< numThreads << " threads (" << numTiles << " tiles)." << endl;
+
+		runTiles( numThreads, numTiles, adaptive ? "pass 1" : "render", renderTile );
+		if( adaptive ){
+			runTiles( numThreads, numTiles, "pass 2", refineTile );
+			size_t total = finalImage.size();
+			double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
+			cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
+				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
+		}
+		}
+
+		if( wantAov ){
+			auto t0 = std::chrono::steady_clock::now();
+			// path tracing is HDR: keep values over 1 for the tone map
+			const bool hdr = rs.integrator == INTEGRATOR_PATH || rs.tonemap != TONEMAP_NONE;
+			if( denoiseImage( finalImage, aovAlbedo, aovNormal, aovInk, cam.numX, cam.numY, numThreads, hdr ) )
+				cerr << "denoised in " << std::chrono::duration<double, std::milli>(
+						std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+		}
+
+		//  Whitted's colours are display values: decoded to linear before a tone map
+		//  (and before bloom, which adds light)
+		if( rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE )
+			for( gmVector3& c : finalImage )
+				c = tonemap::srgbDecode( c );
+
+		// lateral chromatic aberration (lens.h): in the lens, so before bloom
+		if( cam.lens.chromatic != 0.0 ){
+			auto t0 = std::chrono::steady_clock::now();
+			applyChromaticAberration( finalImage, cam.numX, cam.numY, cam.lens.chromatic, numThreads );
+			cerr << "chromatic aberration: " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+		}
+
+		// bloom and glare (bloom.h): after the denoiser, before the tone map
+		if( rs.post.on() ){
+			auto t0 = std::chrono::steady_clock::now();
+			applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post, rs.exposure, numThreads );
+			cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+		}
+
+		if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
+			applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
+
+		std::unique_ptr<FilmGrain> grain;
+		if( cam.lens.grain > 0.0 )
+			grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
+
+		// .ppm header, then the pixels in order
+		std::string out;
+		out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
+		out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
+		// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
+		//  to [0,1] that Whitted's colours (clamped per sample) never needed
+		for( size_t i = 0; i < finalImage.size(); i++ ){
+			gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
+			if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
+			for( int ch = 0; ch < 3; ch++ ){
+				out += std::to_string( (int)( 255 * c[ch] ) );
+				out += ' ';
+			}
+		}
+		fwrite( out.data(), 1, out.size(), frameOut );
+
+		delete accel;
+		if( frameOut != stdout ) fclose( frameOut );
+		if( !seqList.is_open() ) break;
+	}
 	return( 0 );
 }

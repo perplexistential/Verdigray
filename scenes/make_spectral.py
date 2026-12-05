@@ -196,7 +196,8 @@ def water():
     b = light("1 6 6", "7 5", "0 -.7 -.7", "daylight", 1.4)
     b += floor(-1, mat(".9 .9 .9")) + wall(-4.5, mat(".9 .9 .9"))
     b += sphere("0 -.35 -2.3", .65, mat(".85 .1 .08", phong=30, spec=.1), "a red ball behind the tank, seen through the water")
-    b += box((-1, -1, -1), (1, 3, 1), GLASS % ("1.33", "water 8"), "the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth)")
+    # 1 mm above the floor (z-fighting at its base otherwise, as the didymium block)
+    b += box((-1, -.999, -1), (1, 3, 1), GLASS % ("1.33", "water 8"), "the tank: 2 x 4 x 2 units of water, 8 m per unit (the colour deepens with depth), 1 mm above the floor")
     b += sphere("2.3 -.3 .5", .7, mat(".9 .9 .9"), "a white ball beside it, for comparison")
     b += sphere("-2.3 -.35 .7", .65, mat(".95 .8 .05", phong=30, spec=.1), "a yellow ball beside it")
     head = ("scenes/spectral_water.ray: row 4, light absorbed by wavelength. A tall tank, 2 x 4 x 2 units of pure water (absorption water 8: 8 m per\n"
@@ -207,7 +208,9 @@ def water():
 def didymium(lamp):
     b = light("0 7 5", "7 5", "0 -.8 -.6", lamp, .9, 25)
     b += floor(-1, mat(".9 .9 .9")) + wall(-4, mat(".45 .45 .47"))
-    b += block((0, -.05, 0), (1.3, .95, .75), 30, GLASS % ("1.55", "didymium 3"), "a thick block of didymium glass (absorption didymium 3), turned 30 degrees")
+    # 1 mm above the floor: a base on the floor's plane is z-fighting, which Embree and
+    # OptiX decide differently (the CPU and --gpu then disagree at the block's foot)
+    b += block((0, -.049, 0), (1.3, .95, .75), 30, GLASS % ("1.55", "didymium 3"), "a thick block of didymium glass (absorption didymium 3), turned 30 degrees, 1 mm above the floor")
     head = ("scenes/spectral_didy_%s.ray: row 4, didymium glass. A thick glass block (refract_index 1.55, absorption didymium 3) on white under one %s\n"
             "lamp, a large soft light. Didymium absorbs a narrow yellow band: lavender in daylight, pinker under tungsten, nearly black under sodium." % (lamp, lamp))
     write("spectral_didy_" + lamp, head, b, "0 1.4 8.5", "0 .2 0", focal=1.5, bounces=8, n=N_GLASS)

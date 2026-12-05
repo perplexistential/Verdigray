@@ -1,0 +1,198 @@
+# scenes/cornell_box.ray: the Cornell box, the canonical ray-tracing test scene.
+# Red left wall, green right wall, white floor / ceiling / back; a rectangular area light in the
+# ceiling (soft shadows, penumbras under the cube and the sphere); a marble cube with subsurface
+# scattering and a glass sphere (refraction, with the red and green walls bending through it).
+# The box is 4 wide, centred on the origin; the front is open and the camera looks in.
+# Render (from scenes/):  ../mray < cornell_box.ray | magick - -flip out.png
+# gpu_core_box.ray: the Cornell box with only the GPU core's features (mrt-59): diffuse walls,
+# a soft-plastic cube, a copper sphere, a small emissive sphere, two area lights and the
+# emissive ceiling panel. `mray --gpu` and the CPU should give the same picture
+# (tools/gpu-sheet.sh). cornell_box.ray itself has glass and subsurface (GPU groups A, D).
+begin_frame
+
+  begin_scene
+    background 0 0 0
+    integrator path
+    max_bounces 4
+    clamp_indirect 10
+
+    begin_light
+      position 0 1.9 0
+      size 1.1 1.1
+      normal 0 -1 0
+      shadow_samples 16
+      color 1.25 1.18 1
+    end_light
+
+    begin_light
+      position 0 1.9 1.5
+      size 3 .8
+      normal 0 -1 -.35
+      shadow_samples 9
+      color 0.55 0.52 0.45
+    end_light
+
+    # floor
+    begin_poly
+      vertex -2 -2 -2
+      vertex 2 -2 -2
+      vertex 2 -2 2
+      vertex -2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .17 .17 .17
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # ceiling
+    begin_poly
+      vertex -2 2 2
+      vertex 2 2 2
+      vertex 2 2 -2
+      vertex -2 2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .4 .4 .39
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # back wall
+    begin_poly
+      vertex -2 2 -2
+      vertex 2 2 -2
+      vertex 2 -2 -2
+      vertex -2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .73 .73 .70
+        ambient .17 .17 .17
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # left wall (red)
+    begin_poly
+      vertex -2 2 2
+      vertex -2 2 -2
+      vertex -2 -2 -2
+      vertex -2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .65 .06 .05
+        ambient .17 .03 .03
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # right wall (green)
+    begin_poly
+      vertex 2 2 -2
+      vertex 2 2 2
+      vertex 2 -2 2
+      vertex 2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .12 .45 .15
+        ambient .03 .17 .05
+        phong 4
+        specular .05
+      end_material
+    end_poly
+
+    # the lamp panel you see in the ceiling (the light itself is the area light just below it).
+    # `emission` makes it a light for `integrator path` (Whitted ignores it; ambient 1 is its glow).
+    begin_poly
+      vertex -0.55 1.985 0.55
+      vertex 0.55 1.985 0.55
+      vertex 0.55 1.985 -0.55
+      vertex -0.55 1.985 -0.55
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 1 .96 .85
+        ambient 1 1 1
+        phong 1
+        specular 0
+        emission 4 3.8 3.3
+      end_material
+    end_poly
+
+    # blue soft-plastic cube, turned 18 degrees
+    begin_poly
+      vertex  1  1  1
+      vertex  1  1 -1
+      vertex -1  1 -1
+      vertex -1  1  1
+      vertex  1 -1  1
+      vertex  1 -1 -1
+      vertex -1 -1 -1
+      vertex -1 -1  1
+      poly 0 1 2 3
+      poly 4 5 1 0
+      poly 7 6 5 4
+      poly 3 2 6 7
+      poly 0 3 7 4
+      poly 1 5 6 2
+      transform 0.66574 0 -0.21631 -0.85
+                0 0.95 0 -1.05
+                0.21631 0 0.66574 -0.75
+                0 0 0 1
+      begin_material
+        color .2 .38 .72
+        ambient .05 .1 .18
+        phong 30
+        plastic
+        roughness 0.3
+      end_material
+    end_poly
+
+    # copper sphere
+    begin_sphere
+      position 0.95 -1.38 0.55
+      radius 0.62
+      begin_material
+        metal copper
+        roughness 0.12
+      end_material
+    end_sphere
+
+    # a small warm emissive sphere (a sampled emitter)
+    begin_sphere
+      position -1.45 -1.75 1.2
+      radius 0.25
+      begin_material
+        color 1 .7 .4
+        ambient 1 .7 .4
+        phong 1
+        specular 0
+        emission 6 3.6 1.6
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 -.1 0
+    eye 0 .5 9.2
+    vwidth 1
+    aspect 1
+    xres 480
+    focal 1.5
+    up 0 1 0
+    n 4
+  end_view
+
+end_frame

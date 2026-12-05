@@ -1,0 +1,348 @@
+// *****************************************************************************
+//    file: gpu/shared/types.h
+// purpose: The scene as the GPU sees it: plain structs that gpu_host.cc fills from
+//          the Scene and copies to the device, and that programs.cu reads. No
+//          pointers to host objects, no virtuals: arrays and indices.
+//
+// Adding a feature (gpu/README.md): put its parameters in GpuMaterial (or a new
+// array in LaunchParams), fill them in gpu_host.cc's material export, and read
+// them in bsdf.h's Bsdf (the one material-dispatch point).
+// *****************************************************************************
+
+#ifndef MRT_GPU_TYPES_H
+#define MRT_GPU_TYPES_H
+
+#include "hd.h"
+#include "groupc_types.h"	// feature group C: spectra and media
+#include <optix_types.h>		// OptixTraversableHandle
+
+namespace mrt {
+
+// how a material is shaded on the GPU (bsdf.h dispatches on it)
+enum MatKind : int {
+	MAT_FLAT = 0,		// no shading: its colour, and the path ends (path.cc's Whitted branch)
+	MAT_PHONG = 1,		// Lambertian diffuse + the Phong highlight + a mirror/gloss lobe
+	MAT_METAL = 2,		// GGX conductor (microfacet.h)
+	MAT_LAYERED = 3,	// plastic / clearcoat / sheen over a diffuse or metal base (principled.h)
+	MAT_HAIR = 8,		// a hair fibre (hair_bsdf.h; gpu/shared/hair.h): begin_hair strands only
+	MAT_SHEET = 9,		// a thin-walled sheet (`thin_walled on` glass; thin_film.h): reflects or
+						//  lets light straight through, no inside (soap bubbles, panes)
+};
+
+enum { SHEEN_E_N = 32 };
+
+//////////// group A: surfaces and light paths ////////////
+
+// a dielectric (path.cc's glass branch; shared/glass.h)
+struct GpuGlass {
+	int    on;				// refract_index > 0 on a dielectric
+	float  ior, abbe, blur;	// abbe > 0: dispersion (spectrum.h)
+	float3 ext;				// refract_extinct, per unit length
+};
+
+// an image on the device (image_texture.h, or a legacy `texture` PPM): w x h RGB, row 0 at v = 1
+struct GpuImage {
+	int w, h;
+	const float* rgb;
+};
+
+// procedural_texture.h, flattened (kind as procedural_texture::Kind)
+enum { PROC_STOPS = 16 };
+struct GpuProcTex {
+	int    kind, octaves, axis, nStops;
+	float  scale, turbulence, rings, bump;
+	float3 offset;
+	float  stopT[PROC_STOPS];
+	float3 stopC[PROC_STOPS];
+};
+
+// a surface's textures (Scene::surfaceAlbedo); image and proc indices, -1 none
+struct GpuSurfTex {
+	int   legacy;				// `texture FILE`: sphere or quad mapping, material::getColor(u, v)
+	int   colorMap, normalMap;	// UV images (meshes with OBJ vt)
+	float normalStrength, uScale, vScale;
+	int   proc;					// begin_texture
+	float objFrame[12];			// world -> object, 3 rows of 4 (surface_t::objectPoint at t = 0)
+};
+
+// a triangle's texture data (parallel to the triangles; only when a texture needs it)
+struct GpuTriTex {
+	float2 uv0, uv1, uv2;
+	float3 t0, t1, t2;			// corner tangents (normal maps)
+	float  tSign;
+	int    hasUV, hasTangent;
+	int    quad;				// a legacy `texture` on a 4-corner face: its p0, U, V
+	float3 q0, qU, qV;
+};
+
+// photon.h's Photon, the same layout (the host's CausticMap balances them)
+struct GpuPhoton {
+	float pos[3], power[3], dir[3];
+	int   axis;
+};
+// the balanced kd-tree of caustic photons (Jensen's implicit tree: node = median of its range)
+struct GpuPhotonMap {
+	const GpuPhoton* photons;
+	int   n, k;
+	float rMax;
+};
+// one launch of photons from one source (photon.cc Scene::buildCausticMap's emit)
+struct GpuPhotonEmit {
+	GpuPhoton* out;
+	unsigned*  count;		// photons stored so far (may pass capacity: then they were dropped)
+	unsigned   capacity;
+	int        source;		// < numLights: that light; == numLights: the emitters
+	unsigned long long first, perSource;	// this launch: photons first .. first + launch size
+	float3     tc;			// the casters' bounding sphere
+	float      tr, sceneR;
+};
+
+//////////// group D: the Whitted integrator and NPR (scene.cc calcPointColor) ////////////
+
+// hatch_set.h: Leister's laminae and the ring / paper / ink settings
+enum { HATCH_LAMINA_MAX = 8 };
+struct GpuHatch {
+	int    n;					// laminae (more than HATCH_LAMINA_MAX: the rest dropped, noted)
+	double e[HATCH_LAMINA_MAX][4];	// plane coefficients (doubles: the sawtooth of a plane far off)
+	double a[HATCH_LAMINA_MAX], c[HATCH_LAMINA_MAX], d[HATCH_LAMINA_MAX];
+	double hb, hf;
+	int    ring;
+	double a0, c0, d0;
+	float3 paper;
+	float  paperMix;
+	int    hasInk;
+	float3 ink;
+};
+// stipple_set.h
+struct GpuStipple {
+	double   spacing, hb, hf, jitter;
+	unsigned seed;
+	float3   paper;
+	float    paperMix;
+	int      hasInk;
+	float3   ink;
+};
+// what calcPointColor reads beyond the path tracer's material
+struct GpuWhitted {
+	int    shadingOn, reflective, dielectric, metalSamples;
+	float3 ambient;
+	int    tone;
+	float  toneB, toneY, toneAlpha, toneBeta;
+	int    edges;
+	float  edgeWidth;
+	float3 edgeColor;
+	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none
+	int    pathWhitted;			// path.cc: Whitted shades it and the path ends (NPR, unshaded)
+	int    shellOwner;			// an edge shell (polygon::getEdgePoly): its polygon's surface; else -1
+	int    triFirst, triCount;	// a polygon with an edge shell: its own triangles (accel.cc's onlyA query)
+	float  blur;				// a dielectric's (also with refract_index 0)
+	float3 ext;
+};
+
+struct GpuMaterial {
+	int    kind;
+	GpuWhitted w;			// group D
+	int    motion;			// motion blur: index into LaunchParams::motions; -1: still
+	float3 color;			// `color`, as written (sRGB when tone mapped; decoded on the device)
+	// Phong
+	float3 reflect;			// `reflectivity`, clamped to [0,1] (0 if not reflective)
+	float  gloss;
+	float  ks;				// `specular` strength
+	float  phongExp;
+	// emission (any kind)
+	int    emits;
+	float3 emission;
+	float  emitPdfA;		// density of a point on it under emitter sampling (0: not sampled)
+	// metal (also a layered material's metal base)
+	int    metal;
+	float3 f0;				// as written (decoded on the device like a colour)
+	float  ax, ay;
+	int    hasTangent, hasBrushCenter;
+	float3 tangent, brushCenter;
+	// layers (principled.h layer_params)
+	int    plastic;
+	float  ior;
+	float  coat, coatAlpha;
+	float  sheen, sheenTint, sheenAlpha;
+	float  sheenE[SHEEN_E_N];
+	// hair (hair_bsdf.h's hair_params, converted on the host)
+	float3 hairSigmaA;		// per unit fibre radius, linear
+	float3 hairAlbedo;		// the denoiser's guide
+	float  hairEta, hairBetaM, hairBetaN, hairAlpha;
+	// thin film (thin_film.h's thin_film_params): on metal / layered, or the sheet itself
+	int    film;
+	float  filmD, filmIor, filmNoiseScale, filmNoiseAmount;
+	float  refractIndex;	// a sheet without a film: a pane of this index
+	// the surface's object frame (surface_t::objectPoint at t = 0, an affine map):
+	//  object point = objO + objX p.x + objY p.y + objZ p.z
+	float3 objO, objX, objY, objZ;
+	// subsurface scattering (Scene::calcSubsurface): the share of the diffuse it takes,
+	//  the profile width per channel, probe samples per shading point
+	float  sss;
+	float3 sssRadius;
+	int    sssSamples;
+	// group A: glass (shared/glass.h), textures and relief (shared/texture.h), caustics (shared/photon.h)
+	GpuGlass   glass;
+	GpuSurfTex tex;
+	int        causticCaster;	// photon.h isCausticCaster
+	int        photonStops;		// Whitted-shaded (NPR, unshaded): a photon ends here, unstored
+};
+
+// one triangle: world-space corners, the face's normal as the CPU stores it (its
+// orientation is the emissive / front side), and optional smooth corner normals
+struct GpuTriangle {
+	float3 v0, v1, v2;
+	float3 n;				// the face (plane) normal
+	float3 n0, n1, n2;		// corner normals (smooth meshes); valid if smooth
+	int    smooth;
+	int    surface;			// index into LaunchParams::materials
+};
+
+// motion blur (surface.h): a moving surface's time keys over the shutter [0,1], key 0 the
+//  identity, blended linearly as surface_t::matrixAtTime. A sphere's keys are
+//  [s I | T c - s c] with s = T[0][0] (sphere::intersect moves the centre by T and scales
+//  the radius by T[0][0]), linear in T, so blending them blends T as the CPU does
+struct GpuMotion {
+	int first;		// its first key in LaunchParams::motionKeys (12 floats each, 3 rows of 4)
+	int nKeys;		// >= 2
+	int turns;		// motion_*: face normals turn with it (time_xform keeps the t = 0 normal)
+};
+
+struct GpuSphere {
+	float3 center;
+	float  radius;
+	int    surface;
+};
+
+// one segment of a begin_hair strand (hair.cc): a round cubic B-spline over
+//  4 control points from `first` (LaunchParams::curvePoints, x y z radius)
+struct GpuCurveSeg {
+	unsigned first;
+	int      strand;		// numbered across all hair blocks (the self-hit rule)
+	int      surface;
+};
+
+// scene.h's Light, flattened (metal.cc's sampling helpers live in lights.h)
+enum LightShape : int { LIGHT_POINT = 0, LIGHT_SPHERE = 1, LIGHT_RECT = 2 };
+struct GpuLight {
+	int    directional;		// DIR_LIGHT: `direction`; else a positional light
+	int    shape;
+	float3 position, direction;
+	float3 color;			// getColor()
+	float3 normal, rectU, rectV;
+	float  width, height, radius;
+	float  falloffDist;
+	int    grid;			// shadow samples are grid x grid at the first hit
+	int    spot;
+	float3 spotDir;
+	float  spotCosOuter, spotCosInner;
+};
+
+// one emissive triangle or sphere (scene.h's Emitter), sampled by power
+struct GpuEmitter {
+	int    sphere;
+	float3 a, b, c;			// triangle corners; sphere: a = centre, b.x = radius
+	float3 emission;
+};
+
+// env.h's EnvMap, flattened: w x h linear RGB, the sampling function and its CDFs
+struct GpuEnv {
+	int    w, h;
+	const float* rgb;		// w * h * 3
+	const float* func;		// w * h
+	const float* condCdf;	// h rows of w + 1
+	const float* margCdf;	// h + 1
+	float  funcInt;
+	float  intensity;
+	float  cosR, sinR;
+};
+
+struct GpuCamera {
+	unsigned numX, numY;
+	float    ru, rv, llu, llv, wr;
+	float3   eye, U, V, W;
+	float    halfDiag, distortion;
+	// the thin lens (mray.cc samplePixel): aperture radius, focus distance, polygon
+	//  blades (0: round) and their rotation (radians), the cat's-eye shift
+	float    aperture, focusDist, bladeRot, catEye;
+	int      blades;
+};
+
+// mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
+enum { ADAPT_BASE = 4 };
+
+// everything a launch reads
+struct LaunchParams {
+	// output: per-pixel sums over the samples so far (host divides)
+	float4*  accum;			// rgb sum, w = samples
+	float4*  aovAlbedo;		// rgb sum
+	float4*  aovNormal;		// xyz sum
+	unsigned rowStart, rowCount;	// this launch's band of rows
+	int      sampleIndex;	// k: the camera sample of every pixel in this launch
+	int      sampleCount;	// n x n: the pixel's total
+	unsigned long long seed;
+	int      stratify;
+	int      wantAov;
+
+	GpuCamera cam;
+	OptixTraversableHandle handle;
+
+	const GpuMaterial* materials;	// one per scene surface
+	const GpuTriangle* triangles;
+	const GpuSphere*   spheres;
+	const GpuCurveSeg* curveSegs;	// begin_hair strands
+	const float4*      curvePoints;
+	const GpuLight*    lights;
+	int                numLights;
+	const GpuEmitter*  emitters;
+	const float*       emitterCdf;	// running sum of area x mean emission
+	int                numEmitters;
+	float              emitterPower;
+	GpuEnv             env;			// w == 0: none
+	int                envVisible;
+
+	// render settings (scene.h RenderSettings)
+	int    maxBounces;
+	float  clampIndirect;
+	int    linear;			// tone mapped: colours are decoded from sRGB
+	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y
+	int    thinShells;		// the scene has thin-walled sheets: shadow rays pass them
+	int    curveInside;		// hair: the strand-inside query is built (programs.cu insideStrand)
+	const int* perm;		// procedural_texture.cc's Perlin permutation table (512)
+
+	// group A
+	const float*      lambdaW;		// spectrum.h's table: BINS x 3 weights, BINS + 1 cdf (glass.h)
+	const float*      lambdaCdf;
+	const GpuImage*   images;
+	const GpuProcTex* procTex;
+	const GpuTriTex*  triTex;		// NULL: no triangle needs one
+	GpuPhotonMap      caustics;		// n == 0: none
+	// photon launches (__raygen__photons; photon.h)
+	GpuPhotonEmit     emit;
+
+	// group C (groupc_types.h): spectral paths, the fog and volumes
+	GpuSpectral       spectral;		// on == 0: an RGB scene
+	GpuMedia          media;		// on == 0: none
+
+	// group D: the Whitted integrator, NPR, the camera
+	int               whitted;		// integrator whitted: castRay per camera sample
+	float3            bgW;			// Whitted's background (Scene::currentBG)
+	float3            eyeN;			// calcPhongColor's `eye.normalize()` (the eye's POSITION, as in 2007)
+	const GpuHatch*   hatches;
+	const GpuStipple* stipples;
+	float*            aovInk;		// sum of the samples whose first hit is ink
+	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
+	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant; two passes
+	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample
+	float4*           sampleHi;
+	const unsigned char* refine;	// adaptive pass 2: the pixels that take the rest
+	int               shellBase;	// edge shells: their triangles start here (mask 4)
+	const GpuMotion*  motions;
+	const float*      motionKeys;
+	const int*        instBase;		// per instance id: its first primitive in triangles / spheres
+	int               hasShells;
+};
+
+} // namespace mrt
+
+#endif

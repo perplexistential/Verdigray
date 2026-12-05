@@ -47,7 +47,7 @@ begin_frame
         specular 0.05
       end_material
     end_poly
-    # a thick block of didymium glass (absorption didymium 3), turned 30 degrees
+    # a thick block of didymium glass (absorption didymium 3), turned 30 degrees, 1 mm above the floor
     begin_poly
       vertex 1 1 1
       vertex 1 1 -1
@@ -63,7 +63,7 @@ begin_frame
       poly 3 2 6 7
       poly 0 3 7 4
       poly 1 5 6 2
-      transform 1.12583 0 0.375 0  0 0.95 0 -0.05  -0.65 0 0.649519 0  0 0 0 1
+      transform 1.12583 0 0.375 0  0 0.95 0 -0.049  -0.65 0 0.649519 0  0 0 0 1
       begin_material
         color .02 .02 .02
         ambient 0 0 0

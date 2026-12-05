@@ -38,6 +38,10 @@ class material{
 	
 		// Tex Mapping
 		gmVector3 getColor(double x, double y);
+		// the `texture` PPM as read (row-major, 0..1) for mray --gpu; NULL = none
+		const gmVector3* getTexMap( void ) const { return texMap; }
+		int getTexWidth( void ) const { return texWidth; }
+		int getTexHeight( void ) const { return texHeight; }
 
 		// Phong Shading
 		void setColor( gmVector3 newCol ){ color = newCol; }
