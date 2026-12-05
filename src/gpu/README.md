@@ -10,7 +10,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | file | what |
 |---|---|
 | `gpu_render.h` | the one entry point mray.cc calls: `gpuRender( scene, camera, options, image, AOVs )` |
-| `gpu_host.cc` | host side: `GpuSceneBuilder` copies the Scene (materials, triangles, spheres, lights, emitters, environment) into flat GPU structs and names every feature it cannot render yet; then the OptiX context, acceleration structures (triangle GAS + built-in sphere GAS under one IAS), pipeline, SBT and the launch loop |
+| `gpu_host.cc` | host side: `GpuSceneBuilder` copies the Scene (materials, triangles, spheres, lights, emitters, environment) into flat GPU structs and names every feature it cannot render yet; then the OptiX context, acceleration structures (triangle GAS + custom-primitive sphere GAS under one IAS), pipeline, SBT and the launch loop |
 | `programs.cu` | device side, compiled to OptiX-IR and embedded in the binary: `__raygen__render` runs path.cc's whole path loop (a megakernel); the closest-hit programs only return the hit |
 | `shared/hd.h` | `MRT_HD` (`__host__ __device__` under nvcc) and the float3 maths |
 | `shared/types.h` | the flat structs shared by host and device: `GpuMaterial`, `GpuTriangle`, `GpuSphere`, `GpuLight`, `GpuEmitter`, `GpuEnv`, `GpuCamera`, `LaunchParams` |
@@ -48,11 +48,14 @@ the HDR environment (importance sampled); first-hit albedo / normal AOVs for the
 Group A (task mrt-61): glass (Fresnel, Beer, `blur`), dispersion (one wavelength per path,
 picked at its first dispersive glass, as path.cc), the caustic photon map, image / legacy /
 procedural textures, bump and normal maps, the relief terminator; displacement is geometry
-made at load time, so it needs nothing here. Known difference: a ray refracted into a
-*sphere* — the CPU starts it at the hit point with no offset, so it finds that sphere again
-at t ~ 0 or not at all, at random (speckles, and glass that looks see-through:
-a4_refract_tex, ass3_original); the GPU offsets the ray and refracts as intended (a CPU
-bug, on the effects queue). dispersion_prism's base lay on the table's plane (z-fighting,
+made at load time, so it needs nothing here. A ray refracted into a *sphere*: the CPU
+starts it on the surface, where sphere::intersect calls it outside and drops the near root
+at t ~ 0, so it sees no far wall (glass that looks see-through: a4_refract_tex,
+ass3_original). Group A took that for a CPU-only bug; it was half a GPU one: OptiX's
+built-in sphere reports nothing to a ray starting inside it. Spheres are now custom
+primitives (`__intersection__sphere`, mrt-64) with sphere::intersect's rule, an origin
+within an offsetRay step of the surface counting as on it, and those scenes match.
+dispersion_prism's base lay on the table's plane (z-fighting,
 decided differently by Embree and OptiX); the scene now lifts it 1 mm. The beam and its
 caustic then match; the prism body is still speckled on the CPU only, likely the same
 unoffset restart on its faces (not verified). Not done here (review, mrt-61): `checker`
@@ -157,11 +160,17 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   does not free the previous frame's scene (Scene's destructor never did); fine for a movie
   of small scenes, memory grows with large meshes.
 - **Debugging:** `MRT_GPU_TRACE=1` prints each set-up stage, to find where a run stops.
-- **Open (mrt-64):** a ray restarting inside a glass *sphere* (the CPU bug of group A) also
-  shows in Whitted: ass3_temporal (bias 122: a small sphere seen only through a sphere with
-  refract_index 1) and desert (7.6) differ inside those spheres only. absorption_paints has a
-  bright band at the glass cube's base (bias ~10-12; the GPU before group D: 10.3, so not
-  from this group).
+- **Spheres** are custom primitives (`__intersection__sphere`): OptiX's built-in sphere
+  reports nothing to a ray that starts inside it (SSS probes, a camera or light inside a
+  sphere). The test follows sphere::intersect: an origin outside or on the sphere (within
+  1e-4 of radius + |x|, past offsetRay's step) sees only the near root, inside the far one.
+  SSS probe restarts step past that band.
+- **Open (mrt-64, final sheet ~/renders/mrt-64-gpu-d/final2):** engraved_city (bias 144:
+  slivers along the towers' edges, the edge-shell Whitted lines); the propeller frame of
+  movie_propeller (141: motion-blurred blades brighter on the GPU); lens_wine / penumbra_wine
+  (47 / 31, at the grapes); subsurface / subsurface_copper (21 / 17: SSS on spheres about 2%
+  darker, no seams). absorption_paints has a bright band at the glass cube's base (bias
+  ~10-12; the GPU before group D: 10.3, so not from this group).
 
 Everything else prints one line per feature, for example
 
