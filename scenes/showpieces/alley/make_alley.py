@@ -26,6 +26,7 @@ REL = "showpieces/alley"            # HERE as seen from scenes/
 OBJ_DIR = os.path.join(HERE, "obj")
 TEX_DIR = os.path.join(HERE, "tex")
 BRICK = "../models/textures/red_brick_03"   # make fetch-textures
+WET_BRICK = 0.72                             # wet brick is darker: every tile variant x this
 
 # ---------------------------------------------------------------- the layout
 LW, RW = -2.1, 2.9          # left and right wall faces (x)
@@ -341,15 +342,16 @@ def brick_variants():
     splashed up from the ground, for the bottom metre), streak (dark runs down from the
     roof and the sills) and soot. Made once from the photo (make fetch-textures)."""
     src = os.path.normpath(os.path.join(HERE, "..", "..", "..", "models", "textures", "red_brick_03_diff_1k.png"))
-    want = [os.path.join(TEX_DIR, "brick_%s.png" % v) for v in BRICK_VARIANTS]
+    names = BRICK_VARIANTS + ("clean",)
+    want = [os.path.join(TEX_DIR, "brick_%s.png" % v) for v in names]
     if all(os.path.exists(p) and os.path.getmtime(p) > os.path.getmtime(__file__) for p in want):
         return
     if not os.path.exists(src):
         sys.exit("make_alley: %s missing: run make fetch-textures" % src)
     w, h, rgb = read_png(src)
     L = 64                                   # the factor is made at L x L and stretched
-    for name, path in zip(BRICK_VARIANTS, want):
-        seed = BRICK_VARIANTS.index(name) * 17 + 3
+    for name, path in zip(names, want):
+        seed = names.index(name) * 17 + 3
         fac = [[1.0] * L for _ in range(L)]  # fac[row from the bottom][column]
         tint = (1.0, 1.0, 1.0)
         for j in range(L):
@@ -357,7 +359,9 @@ def brick_variants():
             for i in range(L):
                 u = (i + 0.5) / L
                 mott = pfbm2(u * 4, v * 4, 4, 4, seed)
-                if name.startswith("base"):
+                if name == "clean":
+                    f = 1.0
+                elif name.startswith("base"):
                     edge = 0.55 + 0.3 * (pfbm2(u * 4, 0.5, 4, 3, seed + 1) - 0.5) * 2
                     f = 0.38 + 0.62 * smoothstep(edge - 0.3, edge + 0.12, v)
                     f *= 0.85 + 0.25 * mott
@@ -389,7 +393,7 @@ def brick_variants():
                 fx_[x] = row[i0] * (1 - tx) + row[(i0 + 1) % L] * tx
             o = y * w * 3
             seg = rgb[o:o + w * 3]
-            out[o:o + w * 3] = bytes(min(255, int(seg[k] * fx_[k // 3] * tint[k % 3])) for k in range(w * 3))
+            out[o:o + w * 3] = bytes(min(255, int(seg[k] * fx_[k // 3] * tint[k % 3] * WET_BRICK)) for k in range(w * 3))
         write_png(path, w, h, out)
         print("  wrote", os.path.relpath(path, HERE))
 
@@ -418,10 +422,11 @@ CONCRETE = mat(
 
 
 def brick_mat(variant):
-    """The grimy panels are the wet ones too: glossier where the water runs and splashes."""
-    tex = "%s_diff_1k.png" % BRICK if variant == "clean" else "%s/tex/brick_%s.png" % (REL, variant)
-    rough = {"base1": 0.14, "base2": 0.14, "streak1": 0.1, "streak2": 0.1}.get(variant, 0.3)
-    return mat("color .4 .25 .2", "plastic", "plastic_ior 1.4", "roughness %g" % rough,
+    """Wet brick: darker (the textures, WET_BRICK) and matte; only the runs of water down the
+    streak panels keep a thin, sharper highlight."""
+    tex = "%s/tex/brick_%s.png" % (REL, variant)
+    rough = {"streak1": 0.28, "streak2": 0.28}.get(variant, 0.5)
+    return mat("color .4 .25 .2", "plastic", "plastic_ior 1.2", "roughness %g" % rough,
                "texture_map %s" % tex, "normal_map %s_nor_gl_1k.png strength 1.2" % BRICK)
 
 
@@ -1118,14 +1123,14 @@ def build_fire_escape():
 LAMP_CONE = (34, 12)          # the shaded lamps' cone: half-angle, soft edge (degrees)
 LAMPS = [
     # x, y, z of the bulb, spectrum, light strength, bulb radiance
-    ((-0.95, 4.35, -14.6), "blackbody 4500", 1.6, (60, 50, 40)),   # the hero lamp, behind the steam: cooler, so the oil has blue to split
+    ((-0.95, 4.35, -14.6), "blackbody 2300", 2.3, (60, 30, 9)),    # the hero lamp, behind the steam (the oil's colours come from the tube)
     ((-1.3, 4.4, -0.6), "blackbody 2100", 0.6, (60, 28, 7)),       # above the frame: the foreground
     ((-1.3, 4.6, -7.0), "blackbody 2200", 0.75, (60, 29, 8)),      # just above the frame
-    ((-1.25, 4.4, -21.5), "incandescent", 0.8, (50, 30, 12)),
-    ((-1.3, 4.5, -28.5), "sodium", 0.55, (40, 22, 4)),
-    ((-1.3, 4.5, -37.0), "sodium", 0.5, (40, 22, 4)),
-    ((-1.3, 4.5, -45.5), "sodium", 0.45, (40, 22, 4)),
-    ((-1.3, 4.5, -54.0), "sodium", 0.45, (40, 22, 4)),
+    ((-1.25, 4.4, -21.5), "blackbody 2200", 0.8, (50, 26, 8)),
+    ((-1.3, 4.5, -28.5), "blackbody 2000", 0.55, (40, 18, 3)),
+    ((-1.3, 4.5, -37.0), "blackbody 2000", 0.5, (40, 18, 3)),
+    ((-1.3, 4.5, -45.5), "blackbody 2000", 0.45, (40, 18, 3)),
+    ((-1.3, 4.5, -54.0), "blackbody 2000", 0.45, (40, 18, 3)),
 ]
 
 
@@ -1201,20 +1206,20 @@ def build_lamps():
         "    begin_light\n      position %.3f 3.6 %.3f\n      radius 0.08\n      falloff 4\n"
         "      spectrum sodium\n      color .5 .5 .5\n      shadow_samples 4\n    end_light\n"
         % (LW - 3.0, (GAP[0] + GAP[1]) / 2))
-    # lit windows up on the right wall: a cool old fluorescent tube behind dirty glass
+    # lit windows up on the right wall: an old tungsten bulb behind dirty glass
     m, frames = Mesh(), Mesh()
     for wz0, wz1, wy0, wy1, c in ((-17.6, -16.2, 3.3, 4.8, .3), (-25.2, -24.0, 4.6, 5.9, .18)):
         out.append(
-            "    # a lit window up on the right wall (cool fluorescent): the one cold light\n"
+            "    # a lit window up on the right wall (tungsten behind dirty glass)\n"
             "    begin_light\n      position %.3f %.3f %.3f\n      size %.2f %.2f\n      normal -1 0 0\n      falloff 3\n"
-            "      spectrum fluorescent\n      color %g %g %g\n      shadow_samples 4\n    end_light\n"
+            "      spectrum blackbody 2600\n      color %g %g %g\n      shadow_samples 4\n    end_light\n"
             % (RW - 0.05, (wy0 + wy1) / 2, (wz0 + wz1) / 2, wz0 - wz1 - 0.1, wy1 - wy0 - 0.1, c, c, c))
         m.quad((RW - 0.01, wy0, wz0), (RW - 0.01, wy0, wz1), (RW - 0.01, wy1, wz1), (RW - 0.01, wy1, wz0))
         frames.box((RW - 0.1, wy0 - 0.08, wz1 - 0.06), (RW, wy0, wz0 + 0.06))           # sill
         frames.box((RW - 0.06, wy1, wz1 - 0.06), (RW, wy1 + 0.1, wz0 + 0.06))           # lintel
         frames.box((RW - 0.04, wy0, (wz0 + wz1) / 2 - 0.025), (RW - 0.01, wy1, (wz0 + wz1) / 2 + 0.025))   # mullion
         frames.box((RW - 0.04, (wy0 + wy1) / 2 - 0.02, wz1), (RW - 0.01, (wy0 + wy1) / 2 + 0.02, wz0))
-    out.append(mesh_block(m.write("window"), glow(1.5, 1.85, 1.75), "the windows' glow"))
+    out.append(mesh_block(m.write("window"), glow(1.9, 1.2, 0.55), "the windows' glow"))
     out.append(mesh_block(frames.write("window_frames"), CONCRETE, "sills, lintels and mullions"))
     return "".join(out)
 
@@ -1234,13 +1239,13 @@ def build_steam(rise=0.6, drift=0.0):
     for i, (lo, hi, dens, sheet, scale, taper, ef, hf, thr) in enumerate((
             # bounds (box), density, flame_sheet T W I (thin sheets of the noise's level set),
             #  noise scale, taper, edge falloff, height falloff, threshold (tears the sheets)
-            ((gx - 0.6, -0.9, gz - 0.65), (gx + 0.75, 4.6, gz + 0.65), 0.6, "0.5 0.035 0.0", 2.6, 0.55, 1.0, 1.4, 0.28),
+            ((gx - 0.6, -0.9, gz - 0.65), (gx + 0.75, 4.6, gz + 0.65), 0.85, "0.5 0.035 0.0", 2.6, 0.55, 1.0, 1.4, 0.28),
             ((gx - 0.35, -0.35, gz - 0.28), (gx + 0.45, 1.3, gz + 0.28), 0.8, "0.5 0.035 0.01", 3.0, 0.0, 1.0, 1.0, 0.2),
     )):
         out.append(
             "    # steam %d: curtains rising from the grate\n"
             "    begin_volume\n      box %.2f %.2f %.2f  %.2f %.2f %.2f\n      density %g\n      albedo .97 .97 .97\n"
-            "      g 0.78\n      density_noise %g 6 2.2\n      noise_stretch 1 0.38 1\n      flame_sheet %s\n"
+            "      g 0.86\n      density_noise %g 6 2.2\n      noise_stretch 1 0.38 1\n      flame_sheet %s\n"
             "      density_threshold %g\n      offset %s %s %d\n      edge_falloff %g\n      height_falloff %g\n"
             "      taper %g\n    end_volume\n"
             % (i + 1, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], dens, scale, sheet, thr,
