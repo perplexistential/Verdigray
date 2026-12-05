@@ -33,6 +33,8 @@ struct GpuRenderOptions {
 	bool     wantAov = false;	// fill albedo / normal for the denoiser
 	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
 	double   threshold = 0.06;	// thrSample = thrNeighbour
+	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
+							//  (mray --sequence: one process renders a movie's frames)
 };
 
 // Renders into image (and the AOVs if wanted); numX * numY entries each, row-major

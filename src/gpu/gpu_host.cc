@@ -897,6 +897,129 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 	return true;
 }
 
+// a compiled pipeline: the module, its program groups and the linked pipeline, for one
+//  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
+struct PipeSet {
+	bool motion = false, curves = false;
+	unsigned depth = 1;
+	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
+	OptixProgramGroup groups[12] = {};
+	std::vector<unsigned> used;
+	OptixPipeline pipeline = nullptr;
+	void destroy( void ){
+		if( pipeline ) optixPipelineDestroy( pipeline );
+		for( unsigned g : used ) if( groups[g] ) optixProgramGroupDestroy( groups[g] );
+		if( module ) optixModuleDestroy( module );
+		pipeline = nullptr;  module = nullptr;  used.clear();
+	}
+};
+// the warm state of GpuRenderOptions::warm: the context and the pipelines made so far
+struct WarmGpu {
+	OptixDeviceContext ctx = nullptr;
+	cudaDeviceProp prop = {};
+	std::deque<PipeSet> pipes;		// a deque: pointers to its entries stay valid
+};
+
+static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
+	auto stage = [&]( const char* what ){ if( trace ) cerr << "gpu: [trace] " << what << endl; };
+	OptixModuleCompileOptions modOpt = {};
+	modOpt.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+	modOpt.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+	modOpt.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
+	OptixPipelineCompileOptions pipeOpt = {};
+	// motion blur: instance -> motion transform -> GAS, and every trace carries its time
+	pipeOpt.usesMotionBlur = P.motion;
+	pipeOpt.traversableGraphFlags = P.motion ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY
+	                                          : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+	pipeOpt.numPayloadValues = 5;
+	pipeOpt.numAttributeValues = 2;
+	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+	pipeOpt.pipelineLaunchParamsVariableName = "params";
+	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
+		| ( P.curves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM : 0 );
+	char log[4096];
+	size_t logSize = sizeof( log );
+	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
+		log, &logSize, &P.module ) );
+	stage( "module compiled" );
+	OptixBuiltinISOptions isOpt = {};
+	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
+	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
+	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &P.sphereModule ) );
+	stage( "sphere module" );
+	if( P.curves ){
+		OptixBuiltinISOptions cOpt = {};
+		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
+		cOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+		cOpt.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;	// as the curve GAS
+		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &P.curveModule ) );
+	}
+
+	// 0 raygen, 1-2 miss, 3-4 triangle and sphere hits, 5 the photon raygen (group A),
+	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
+	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1)
+	OptixProgramGroupDesc desc[12] = {};
+	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+	desc[0].raygen.module = P.module;  desc[0].raygen.entryFunctionName = "__raygen__render";
+	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+	desc[1].miss.module = P.module;  desc[1].miss.entryFunctionName = "__miss__radiance";
+	desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+	desc[2].miss.module = P.module;  desc[2].miss.entryFunctionName = "__miss__shadow";
+	desc[3].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[3].hitgroup.moduleCH = P.module;  desc[3].hitgroup.entryFunctionNameCH = "__closesthit__triangle";
+	desc[3].hitgroup.moduleAH = P.module;  desc[3].hitgroup.entryFunctionNameAH = "__anyhit__triangle";
+	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[4].hitgroup.moduleCH = P.module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+	desc[4].hitgroup.moduleAH = P.module;  desc[4].hitgroup.entryFunctionNameAH = "__anyhit__sphere";
+	desc[4].hitgroup.moduleIS = P.sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
+	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;		// caustic photons (photon.h)
+	desc[5].raygen.module = P.module;  desc[5].raygen.entryFunctionName = "__raygen__photons";
+	desc[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[6].hitgroup.moduleCH = P.module;  desc[6].hitgroup.entryFunctionNameCH = "__closesthit__curve";
+	desc[6].hitgroup.moduleAH = P.module;  desc[6].hitgroup.entryFunctionNameAH = "__anyhit__curve";
+	desc[6].hitgroup.moduleIS = P.curveModule;  desc[6].hitgroup.entryFunctionNameIS = nullptr;
+	desc[7].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;		// the hair's inside query: intersection only
+	desc[7].hitgroup.moduleIS = P.module;  desc[7].hitgroup.entryFunctionNameIS = "__intersection__curveInside";
+	desc[8].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+	desc[8].miss.module = P.module;  desc[8].miss.entryFunctionName = "__miss__whitted";
+	desc[9].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[9].hitgroup.moduleCH = P.module;  desc[9].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
+	desc[10].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[10].hitgroup.moduleCH = P.module;  desc[10].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
+	desc[10].hitgroup.moduleIS = P.sphereModule;  desc[10].hitgroup.entryFunctionNameIS = nullptr;
+	desc[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+	desc[11].hitgroup.moduleCH = P.module;  desc[11].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
+	desc[11].hitgroup.moduleIS = P.curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
+	// without hair, the curve groups are left out (6, 7, 11 unused)
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10 };
+	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
+	OptixProgramGroupOptions pgOpt = {};
+	for( unsigned g : P.used ){
+		logSize = sizeof( log );
+		OPTIX_CHECK( optixProgramGroupCreate( ctx, &desc[g], 1, &pgOpt, log, &logSize, &P.groups[g] ) );
+	}
+	stage( "program groups created" );
+	std::vector<OptixProgramGroup> linked;
+	for( unsigned g : P.used ) linked.push_back( P.groups[g] );
+
+	// Whitted recurses from closest-hit: castRay down to recDepth 10, then a shadow ray
+	//  or probe from the deepest hit (the path tracer alone traces from raygen only)
+	const unsigned traceDepth = P.depth;
+	OptixPipelineLinkOptions linkOpt = {};
+	linkOpt.maxTraceDepth = traceDepth;
+	logSize = sizeof( log );
+	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, linked.data(), (unsigned)linked.size(), log, &logSize, &P.pipeline ) );
+	stage( "pipeline created" );
+	{
+		OptixStackSizes ss = {};
+		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, P.pipeline ) );
+		unsigned dcTrav, dcState, cont;
+		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 0, 0, &dcTrav, &dcState, &cont ) );
+		OPTIX_CHECK( optixPipelineSetStackSize( P.pipeline, dcTrav, dcState, cont, 2 ) );
+	}
+	return true;
+}
+
 // mray.cc refineTile's test, between the passes: a pixel takes the rest of its samples
 //  if its own first samples differ, or its mean differs from a neighbour's
 static bool refineFlags( const DevBuf& dAccum, const DevBuf& dLo, const DevBuf& dHi, DevBuf& dRefine,
@@ -957,31 +1080,36 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 
 	stage( "scene exported" );
-	// CUDA and OptiX
-	int devices = 0;
-	if( cudaGetDeviceCount( &devices ) != cudaSuccess || devices == 0 ){
-		cerr << "gpu: no CUDA device (" << cudaGetErrorString( cudaGetLastError() ) << ")" << endl;
-		return false;
-	}
-	CUDA_CHECK( cudaFree( 0 ) );
-	cudaDeviceProp prop;
-	CUDA_CHECK( cudaGetDeviceProperties( &prop, 0 ) );
-	{
-		const OptixResult r = optixInit();
-		if( r != OPTIX_SUCCESS ){
-			cerr << "gpu: optixInit() failed: " << optixGetErrorName( r ) << endl;
-			if( r == OPTIX_ERROR_LIBRARY_NOT_FOUND || r == OPTIX_ERROR_ENTRY_SYMBOL_NOT_FOUND )
-				cerr << "gpu: the driver's OptiX library libnvoptix.so.1 was not found or is a stub. Under WSL2 the\n"
-					"     Windows driver ships only a loader; see src/gpu/README.md (\"WSL2\")" << endl;
+	// CUDA and OptiX (opt.warm: once per process, kept for the next frame)
+	static WarmGpu warm;
+	OptixDeviceContext ctx = warm.ctx;
+	cudaDeviceProp& prop = warm.prop;
+	if( !ctx ){
+		int devices = 0;
+		if( cudaGetDeviceCount( &devices ) != cudaSuccess || devices == 0 ){
+			cerr << "gpu: no CUDA device (" << cudaGetErrorString( cudaGetLastError() ) << ")" << endl;
 			return false;
 		}
+		CUDA_CHECK( cudaFree( 0 ) );
+		CUDA_CHECK( cudaGetDeviceProperties( &prop, 0 ) );
+		{
+			const OptixResult r = optixInit();
+			if( r != OPTIX_SUCCESS ){
+				cerr << "gpu: optixInit() failed: " << optixGetErrorName( r ) << endl;
+				if( r == OPTIX_ERROR_LIBRARY_NOT_FOUND || r == OPTIX_ERROR_ENTRY_SYMBOL_NOT_FOUND )
+					cerr << "gpu: the driver's OptiX library libnvoptix.so.1 was not found or is a stub. Under WSL2 the\n"
+						"     Windows driver ships only a loader; see src/gpu/README.md (\"WSL2\")" << endl;
+				return false;
+			}
+		}
+		OptixDeviceContextOptions ctxOpt = {};
+		ctxOpt.logCallbackFunction = optixLog;
+		ctxOpt.logCallbackLevel = 4;
+		OPTIX_CHECK( optixDeviceContextCreate( 0, &ctxOpt, &ctx ) );
+		if( opt.warm ) warm.ctx = ctx;
 	}
-	OptixDeviceContextOptions ctxOpt = {};
-	ctxOpt.logCallbackFunction = optixLog;
-	ctxOpt.logCallbackLevel = 4;
-	OptixDeviceContext ctx = nullptr;
-	OPTIX_CHECK( optixDeviceContextCreate( 0, &ctxOpt, &ctx ) );
-	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ optixDeviceContextDestroy( c ); } } ctxGuard{ ctx };
+	// a single frame gives everything back at the end
+	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ if( c ) optixDeviceContextDestroy( c ); } } ctxGuard{ opt.warm ? nullptr : ctx };
 	const double tInit = ms( t0 );		// scene export + CUDA and OptiX start-up (seconds under WSL2 at times)
 
 	// geometry: a triangle GAS, a sphere GAS, a hair-curve GAS and the hair's inside
@@ -1165,105 +1293,23 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	stage( "instances built" );
 	const double tBuild = ms( t0 ) - tInit;
 
-	// module, program groups, pipeline
-	OptixModuleCompileOptions modOpt = {};
-	modOpt.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
-	modOpt.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
-	modOpt.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
-	OptixPipelineCompileOptions pipeOpt = {};
-	// motion blur: instance -> motion transform -> GAS, and every trace carries its time
-	pipeOpt.usesMotionBlur = hasMotion;
-	pipeOpt.traversableGraphFlags = hasMotion ? OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY
-	                                          : OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-	pipeOpt.numPayloadValues = 5;
-	pipeOpt.numAttributeValues = 2;
-	pipeOpt.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
-	pipeOpt.pipelineLaunchParamsVariableName = "params";
-	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE
-		| ( hasCurves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM : 0 );
-	char log[4096];
-	size_t logSize = sizeof( log );
-	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
-		log, &logSize, &module ) );
-	stage( "module compiled" );
-	OptixBuiltinISOptions isOpt = {};
-	isOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_SPHERE;
-	isOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;	// as buildGas
-	OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &isOpt, &sphereModule ) );
-	stage( "sphere module" );
-	if( hasCurves ){
-		OptixBuiltinISOptions cOpt = {};
-		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
-		cOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
-		cOpt.curveEndcapFlags = curveEndcaps;
-		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &curveModule ) );
-	}
-
-	// 0 raygen, 1-2 miss, 3-4 triangle and sphere hits, 5 the photon raygen (group A),
-	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
-	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1)
-	OptixProgramGroupDesc desc[12] = {};
-	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-	desc[0].raygen.module = module;  desc[0].raygen.entryFunctionName = "__raygen__render";
-	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-	desc[1].miss.module = module;  desc[1].miss.entryFunctionName = "__miss__radiance";
-	desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-	desc[2].miss.module = module;  desc[2].miss.entryFunctionName = "__miss__shadow";
-	desc[3].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[3].hitgroup.moduleCH = module;  desc[3].hitgroup.entryFunctionNameCH = "__closesthit__triangle";
-	desc[3].hitgroup.moduleAH = module;  desc[3].hitgroup.entryFunctionNameAH = "__anyhit__triangle";
-	desc[4].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[4].hitgroup.moduleCH = module;  desc[4].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-	desc[4].hitgroup.moduleAH = module;  desc[4].hitgroup.entryFunctionNameAH = "__anyhit__sphere";
-	desc[4].hitgroup.moduleIS = sphereModule;  desc[4].hitgroup.entryFunctionNameIS = nullptr;
-	desc[5].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;		// caustic photons (photon.h)
-	desc[5].raygen.module = module;  desc[5].raygen.entryFunctionName = "__raygen__photons";
-	desc[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[6].hitgroup.moduleCH = module;  desc[6].hitgroup.entryFunctionNameCH = "__closesthit__curve";
-	desc[6].hitgroup.moduleAH = module;  desc[6].hitgroup.entryFunctionNameAH = "__anyhit__curve";
-	desc[6].hitgroup.moduleIS = curveModule;  desc[6].hitgroup.entryFunctionNameIS = nullptr;
-	desc[7].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;		// the hair's inside query: intersection only
-	desc[7].hitgroup.moduleIS = module;  desc[7].hitgroup.entryFunctionNameIS = "__intersection__curveInside";
-	desc[8].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-	desc[8].miss.module = module;  desc[8].miss.entryFunctionName = "__miss__whitted";
-	desc[9].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[9].hitgroup.moduleCH = module;  desc[9].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
-	desc[10].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[10].hitgroup.moduleCH = module;  desc[10].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
-	desc[10].hitgroup.moduleIS = sphereModule;  desc[10].hitgroup.entryFunctionNameIS = nullptr;
-	desc[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-	desc[11].hitgroup.moduleCH = module;  desc[11].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
-	desc[11].hitgroup.moduleIS = curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
-	// without hair, the curve groups are left out (6, 7, 11 unused)
-	std::vector<unsigned> used = { 0, 1, 2, 3, 4, 5, 8, 9, 10 };
-	if( hasCurves ){ used.push_back( 6 );  used.push_back( 7 );  used.push_back( 11 ); }
-	OptixProgramGroupOptions pgOpt = {};
-	OptixProgramGroup groups[12] = {};
-	for( unsigned g : used ){
-		logSize = sizeof( log );
-		OPTIX_CHECK( optixProgramGroupCreate( ctx, &desc[g], 1, &pgOpt, log, &logSize, &groups[g] ) );
-	}
-	stage( "program groups created" );
-	std::vector<OptixProgramGroup> linked;
-	for( unsigned g : used ) linked.push_back( groups[g] );
-
-	// Whitted recurses from closest-hit: castRay down to recDepth 10, then a shadow ray
-	//  or probe from the deepest hit (the path tracer alone traces from raygen only)
+	// module, program groups, pipeline (opt.warm: kept for the next frame that needs the same)
 	const unsigned traceDepth = needWhitted ? 13 : 1;
-	OptixPipelineLinkOptions linkOpt = {};
-	linkOpt.maxTraceDepth = traceDepth;
-	OptixPipeline pipeline = nullptr;
-	logSize = sizeof( log );
-	OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &linkOpt, linked.data(), (unsigned)linked.size(), log, &logSize, &pipeline ) );
-	stage( "pipeline created" );
-	{
-		OptixStackSizes ss = {};
-		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, pipeline ) );
-		unsigned dcTrav, dcState, cont;
-		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 0, 0, &dcTrav, &dcState, &cont ) );
-		OPTIX_CHECK( optixPipelineSetStackSize( pipeline, dcTrav, dcState, cont, 2 ) );
+	PipeSet ownPipe;
+	PipeSet* ps = nullptr;
+	for( PipeSet& w : warm.pipes )
+		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth ) ps = &w;
+	if( !ps ){
+		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;
+		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
+		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
+		else ps = &ownPipe;
 	}
+	// a single frame destroys its pipeline at the end, as it leaves (warm ones stay)
+	struct PipeGuard{ PipeSet* p; ~PipeGuard(){ if( p ) p->destroy(); } } pipeGuard{ opt.warm ? nullptr : ps };
+	const OptixPipeline pipeline = ps->pipeline;
+	OptixProgramGroup* groups = ps->groups;
+	const std::vector<unsigned>& used = ps->used;
 
 	// the shader binding table: no per-record data (everything is in LaunchParams).
 	//  Hit records in pairs per instance: ray type 0, ray type 1 (Whitted)
@@ -1514,9 +1560,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 	}
 
-	optixPipelineDestroy( pipeline );
-	for( unsigned g : used ) optixProgramGroupDestroy( groups[g] );
-	optixModuleDestroy( module );
 	cerr << "gpu: traced in " << (int)tTrace << " ms (" << ( (double)numPix * P.sampleCount / ( tTrace * 1e3 ) )
 		<< " M samples/s); total on the GPU " << (int)ms( t0 ) << " ms" << endl;
 	return true;
