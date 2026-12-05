@@ -417,7 +417,13 @@ polygon::polygon( vertexPtrList transformedVerts ){//, planeList planes ){
 	changesWithTime = false;
 }
 
-polygon::~polygon( void ){}
+// a polygon owns its vertices (its faces point into them) and its edge shell
+polygon::~polygon( void ){
+	for( gmVector4* v : vertices ) delete v;
+	vertices.clear();
+	delete edgePoly;
+	edgePoly = NULL;
+}
 
 void polygon::read( std::istream& ins ){
 	string cmd;                    	  // Buffer to hold each command

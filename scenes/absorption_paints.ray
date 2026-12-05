@@ -35,7 +35,8 @@ begin_frame
       end_material
     end_poly
 
-    # the water: a 1.6-unit cube, 10 m per unit
+    # the water: a 1.6-unit cube, 10 m per unit; lifted 0.01 off the floor (a closed glass
+    #  block resting exactly on the floor's plane is decided differently by Embree and OptiX)
     begin_poly
       vertex  1  1  1
       vertex  1  1 -1
@@ -51,7 +52,7 @@ begin_frame
       poly 3 2 6 7
       poly 0 3 7 4
       poly 1 5 6 2
-      transform 0.8 0 0 -4.2  0 0.8 0 -0.2  0 0 0.8 0  0 0 0 1
+      transform 0.8 0 0 -4.2  0 0.8 0 -0.19  0 0 0.8 0  0 0 0 1
       begin_material
         color .02 .02 .02
         ambient 0 0 0
