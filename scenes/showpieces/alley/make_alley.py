@@ -216,7 +216,7 @@ def newsprint(path, w=512, h=384, seed=3):
     for y in range(h):
         for x in range(w):
             stain = fbm2(x / 70.0, y / 70.0, 4, seed)
-            paper[y * w + x] = 0.80 - 0.22 * max(0.0, stain - 0.45) * 2.2
+            paper[y * w + x] = 0.46 - 0.16 * max(0.0, stain - 0.4) * 2.2     # soaked: grey, stained
     ink = [0.0] * (w * h)
 
     def rect(x0, y0, x1, y1, a=1.0):
@@ -254,7 +254,7 @@ def newsprint(path, w=512, h=384, seed=3):
             y += 6
     px = bytearray(w * h * 3)
     for i in range(w * h):
-        v = paper[i] * (1 - ink[i]) + 0.08 * ink[i]
+        v = paper[i] * (1 - 0.8 * ink[i]) + 0.06 * ink[i]                   # the ink soft with wet
         px[3 * i] = int(255 * min(1, v * 1.00))
         px[3 * i + 1] = int(255 * min(1, v * 0.98))
         px[3 * i + 2] = int(255 * min(1, v * 0.90))
@@ -456,7 +456,7 @@ DOOR_STEEL = mat(
 BAG = mat("color .012 .012 .014", "plastic", "plastic_ior 1.5", "roughness 0.12")
 LAMP_SHADE = mat("color .05 .07 .06", "plastic", "roughness 0.35")
 LAMP_ARM = mat("color .03 .03 .03", "plastic", "roughness 0.4")
-PAPER = mat("color .5 .48 .42", "plastic", "plastic_ior 1.33", "roughness 0.35",
+PAPER = mat("color .5 .48 .42", "plastic", "plastic_ior 1.33", "roughness 0.12",     # wet: glossy
             "texture_map %s/tex/newsprint.png" % REL)
 CAN = mat("metal .75 .74 .72", "roughness 0.22")
 CAN_RED = mat("color .35 .03 .02", "plastic", "plastic_ior 1.5", "roughness 0.2")
@@ -853,7 +853,7 @@ def build_garage():
     return "".join(out)
 
 
-def crumple_sheet(m, cx, cz, ang, W, Hh, amp, seed, lift_fn=None, nu=34, nv=26, y0=0.006):
+def crumple_sheet(m, cx, cz, ang, W, Hh, amp, seed, lift_fn=None, nu=34, nv=26, y0=0.0025):
     grid = []
     for j in range(nv + 1):
         row = []
@@ -864,9 +864,10 @@ def crumple_sheet(m, cx, cz, ang, W, Hh, amp, seed, lift_fn=None, nu=34, nv=26, 
                 + 0.45 * amp * abs(math.sin(u * 11 + 1.2 + 3 * v) * math.sin(v * 8 - 2 * u)) \
                 + 0.5 * amp * max(0.0, 1 - abs(u - 0.52 - 0.1 * v) * 14)        # a hard crease
             lift = lift_fn(u, v) if lift_fn else 0.0
-            y = max(y0, y0 + crumple + lift)
             x = cx + lx * math.cos(ang) - lz * math.sin(ang)
             z = cz + lx * math.sin(ang) + lz * math.cos(ang)
+            # soggy: it lies on the asphalt (or floats on the puddle), only wrinkled
+            y = max(0.0, ground_h(x, z, 0.02)) + y0 + max(0.0, crumple + lift)
             row.append(m.add_v((x, y, z), (u, 1 - v)))
         grid.append(row)
     for j in range(nv):
@@ -990,11 +991,11 @@ def build_props(rnd):
     #  two crumpled balls of it
     newsprint(os.path.join(TEX_DIR, "newsprint.png"))
     m = Mesh()
-    crumple_sheet(m, -0.3, -0.2, math.radians(-18), 0.8, 0.58, 0.045, 17,
-                  lambda u, v: 0.06 * max(0.0, 1 - abs(v - 0.3) * 5) * u * u)
-    crumple_sheet(m, 1.95, -3.2, math.radians(25), 0.6, 0.44, 0.03, 29, nu=20, nv=16)
-    crumple_sheet(m, -1.2, -2.6, math.radians(70), 0.45, 0.35, 0.05, 37, nu=18, nv=14,
-                  lift_fn=lambda u, v: 0.05 * u)
+    crumple_sheet(m, -0.3, -0.2, math.radians(-18), 0.8, 0.58, 0.009, 17,
+                  lambda u, v: 0.012 * max(0.0, u - 0.85) / 0.15, nu=60, nv=44)    # one corner curls
+    crumple_sheet(m, 1.95, -3.2, math.radians(25), 0.6, 0.44, 0.008, 29, nu=30, nv=22)
+    crumple_sheet(m, -1.2, -2.6, math.radians(70), 0.45, 0.35, 0.012, 37, nu=24, nv=18,
+                  lift_fn=lambda u, v: 0.015 * u)
     paper_ball(m, (-1.05, 0.06, -1.25), 0.075, 3)
     paper_ball(m, (2.35, 0.05, -2.9), 0.065, 8)
     out.append(mesh_block_smooth(m.write("newspaper"), PAPER, "soggy newspaper: sheets and crumpled balls"))
@@ -1114,10 +1115,11 @@ def build_fire_escape():
     return mesh_block(m.write("fire_escape"), IRON, "fire escape")
 
 
+LAMP_CONE = (34, 12)          # the shaded lamps' cone: half-angle, soft edge (degrees)
 LAMPS = [
     # x, y, z of the bulb, spectrum, light strength, bulb radiance
     ((-0.95, 4.35, -14.6), "blackbody 4500", 1.6, (60, 50, 40)),   # the hero lamp, behind the steam: cooler, so the oil has blue to split
-    ((-1.3, 4.4, -0.6), "blackbody 2100", 0.9, (60, 28, 7)),       # above the frame: the foreground
+    ((-1.3, 4.4, -0.6), "blackbody 2100", 0.6, (60, 28, 7)),       # above the frame: the foreground
     ((-1.3, 4.6, -7.0), "blackbody 2200", 0.75, (60, 29, 8)),      # just above the frame
     ((-1.25, 4.4, -21.5), "incandescent", 0.8, (50, 30, 12)),
     ((-1.3, 4.5, -28.5), "sodium", 0.55, (40, 22, 4)),
@@ -1142,13 +1144,24 @@ def build_lamps():
             k2 = (k + 1) % segs
             shade.f.append([top[k], top[k2], rim[k2], rim[k]])
         shade.f.append(list(top))
+        # a shaded lamp throws a cone: a pool of light on the street, dark between the lamps,
+        #  the far wall above the pool and the garage side outside it. The hero lamp's cone
+        #  leans toward the camera, so it backlights the steam over the grate
+        if (x, y, z) == LAMPS[0][0]:                      # through the steam, toward the camera
+            gx, gz = GRATE[:2]
+            aim = "%.3f %.3f %.3f" % norm(vsub((gx, 1.2, gz), (x, y, z)))
+        elif z > -2:                                       # the foreground lamp: on the street, not the wall
+            aim = "0.45 -1 -0.15"
+        else:
+            aim = "0.1 -1 0"
         out.append(
             "    # lamp at z %.0f: %s\n"
             "    begin_light\n      position %.3f %.3f %.3f\n      radius 0.075\n      falloff 4\n"
+            "      spot_direction %s\n      spot_angle %g\n      spot_falloff %g\n"
             "      spectrum %s\n      color %.3f %.3f %.3f\n      shadow_samples 4\n    end_light\n"
             "    begin_sphere\n      position %.3f %.3f %.3f\n      radius 0.055\n%s    end_sphere\n"
-            % (z, spec, x, y, z, spec, 0.9 * strength, 0.9 * strength, 0.9 * strength, x, y, z,
-               glow(*bulb)))
+            % (z, spec, x, y, z, aim, LAMP_CONE[0], LAMP_CONE[1], spec, 1.5 * strength, 1.5 * strength, 1.5 * strength,
+               x, y, z, glow(*bulb)))
     out.append(mesh_block(shade.write("lamp_shades"), LAMP_SHADE, "lamp shades"))
     out.append(mesh_block_smooth(arm.write("lamp_arms"), LAMP_ARM, "gooseneck arms"))
     # the wall pack over the back door: low and warm, it reaches under the garage door
@@ -1157,8 +1170,9 @@ def build_lamps():
     out.append(
         "    # the wall pack over the back door (it lights the car's tail under the garage door)\n"
         "    begin_light\n      position %.3f %.3f %.3f\n      radius 0.04\n      falloff 3\n"
-        "      spectrum blackbody 2500\n      color .7 .7 .7\n      shadow_samples 4\n    end_light\n"
-        % (LW + 0.2, yb + 0.33, wz))
+        "      spot_direction %.3f %.3f %.3f\n      spot_angle 16\n      spot_falloff 6\n"
+        "      spectrum blackbody 2500\n      color .9 .9 .9\n      shadow_samples 4\n    end_light\n"
+        % (LW + 0.2, yb + 0.33, wz, *norm(vsub((CAR_TAIL, 0.55, CAR_Z), (LW + 0.2, yb + 0.33, wz)))))
     m = Mesh()
     m.quad((LW + 0.161, yb + 0.37, wz + 0.1), (LW + 0.161, yb + 0.37, wz - 0.1), (LW + 0.161, yb + 0.58, wz - 0.1),
            (LW + 0.161, yb + 0.58, wz + 0.1))
@@ -1220,8 +1234,8 @@ def build_steam(rise=0.6, drift=0.0):
     for i, (lo, hi, dens, sheet, scale, taper, ef, hf, thr) in enumerate((
             # bounds (box), density, flame_sheet T W I (thin sheets of the noise's level set),
             #  noise scale, taper, edge falloff, height falloff, threshold (tears the sheets)
-            ((gx - 0.9, -0.9, gz - 0.95), (gx + 1.0, 5.0, gz + 0.95), 0.9, "0.5 0.04 0.0", 2.2, 0.5, 1.0, 1.2, 0.15),
-            ((gx - 0.4, -0.35, gz - 0.32), (gx + 0.5, 1.5, gz + 0.32), 1.6, "0.5 0.04 0.02", 2.6, 0.0, 1.0, 1.0, 0.1),
+            ((gx - 0.6, -0.9, gz - 0.65), (gx + 0.75, 4.6, gz + 0.65), 0.6, "0.5 0.035 0.0", 2.6, 0.55, 1.0, 1.4, 0.28),
+            ((gx - 0.35, -0.35, gz - 0.28), (gx + 0.45, 1.3, gz + 0.28), 0.8, "0.5 0.035 0.01", 3.0, 0.0, 1.0, 1.0, 0.2),
     )):
         out.append(
             "    # steam %d: curtains rising from the grate\n"
@@ -1242,7 +1256,7 @@ def build_rain(rnd, count, shutter_dt=1 / 48.0, still=True):
         z = EYE[2] - 0.6 - 26 * rnd.random() ** 1.6
         x = rnd.uniform(LW + 0.05, RW - 0.05)
         y = rnd.uniform(0.05, 7.0)
-        r = rnd.uniform(0.0035, 0.0055)
+        r = rnd.uniform(0.0018, 0.003)
         e = vadd((x, y, z), vmul(vel, shutter_dt))
         lines.append(
             "    begin_sphere\n      position %.3f %.3f %.3f\n      radius %.4f\n      motion_sphere %.3f %.3f %.3f %.4f\n%s    end_sphere\n"
@@ -1284,9 +1298,9 @@ def scene(xres=1280, n=8, rain=1400, seed=66, movie=None):
   max_bounces 6
   clamp_indirect 6
   tonemap agx
-  exposure 1.4
+  exposure 1.7
   denoise on
-  fog density 0.008
+  fog density 0.006
   fog_color .85 .84 .82
   fog_g 0.6
   bloom 0.12
