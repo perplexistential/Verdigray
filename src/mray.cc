@@ -568,7 +568,11 @@ int main( int argc, char* argv[] )
 		if( !seqList ){ cerr << "--sequence: cannot read '" << sequencePath << "'" << endl;  return 1; }
 	}
 	const bool cliAdaptive = adaptive;		// initBaseCount turns it off for a small n
+	const int cliThreads = numThreads;		// capped per frame by its tile count
+	const uint64_t cliGrainFrame = grainFrame;
 	for( int frameNo = 0; ; frameNo++ ){
+		numThreads = cliThreads;
+		grainFrame = cliGrainFrame;
 		std::istream* in = &cin;
 		std::ifstream frameIn;
 		FILE* frameOut = stdout;

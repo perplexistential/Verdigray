@@ -252,7 +252,7 @@ def main():
         (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
     noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
-                       r"|gpu: |gpu render: |sequence: )")
+                       r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: )")
 
     def say_once(i, err):
         msgs = [l for l in err.replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
@@ -296,19 +296,25 @@ def main():
             say_once(i, "".join(err))
             progress(k, png)
 
-        for line in p.stderr:
-            if line.startswith("sequence: frame "):
-                if current is not None:
-                    finish(current)
-                    finished += 1
-                current = int(line.split()[2].rstrip(":"))
-                err = []
-            else:
-                err.append(line)
-        if p.wait():
-            die(f"mray --sequence failed (frame {current}), exit {p.returncode}:\n{''.join(err)[-2000:]}")
-        if current is not None:
-            finish(current)
+        try:
+            for line in p.stderr:
+                if line.startswith("sequence: frame "):
+                    if current is not None:
+                        finish(current)
+                        finished += 1
+                    current = int(line.split()[2].rstrip(":"))
+                    err = []
+                else:
+                    err.append(line)
+            if p.wait():
+                frame = todo[current][0] if current is not None else "?"
+                die(f"mray --sequence failed on frame {frame}, exit {p.returncode}:\n{''.join(err)[-2000:]}")
+            if current is not None:
+                finish(current)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
         os.remove(lst)
 
     os.makedirs(os.path.dirname(out), exist_ok=True)
