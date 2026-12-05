@@ -666,6 +666,7 @@ int main( int argc, char* argv[] )
 		gc.halfDiag = cam.halfDiag;  gc.distortion = cam.lens.distortion;
 		gc.eye = cam.eye;  gc.U = cam.U;  gc.V = cam.V;  gc.W = cam.W;
 		gc.aperture = cam.aperture;  gc.catEye = cam.lens.catEye;
+		gc.focusDist = cam.focusDist;  gc.bladeRot = cam.bladeRot;  gc.blades = cam.blades;
 		GpuRenderOptions go;
 		go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
 		if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){

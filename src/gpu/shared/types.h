@@ -141,6 +141,7 @@ struct GpuWhitted {
 struct GpuMaterial {
 	int    kind;
 	GpuWhitted w;			// group D
+	int    motion;			// motion blur: index into LaunchParams::motions; -1: still
 	float3 color;			// `color`, as written (sRGB when tone mapped; decoded on the device)
 	// Phong
 	float3 reflect;			// `reflectivity`, clamped to [0,1] (0 if not reflective)
@@ -194,6 +195,16 @@ struct GpuTriangle {
 	float3 n0, n1, n2;		// corner normals (smooth meshes); valid if smooth
 	int    smooth;
 	int    surface;			// index into LaunchParams::materials
+};
+
+// motion blur (surface.h): a moving surface's time keys over the shutter [0,1], key 0 the
+//  identity, blended linearly as surface_t::matrixAtTime. A sphere's keys are
+//  [s I | T c - s c] with s = T[0][0] (sphere::intersect moves the centre by T and scales
+//  the radius by T[0][0]), linear in T, so blending them blends T as the CPU does
+struct GpuMotion {
+	int first;		// its first key in LaunchParams::motionKeys (12 floats each, 3 rows of 4)
+	int nKeys;		// >= 2
+	int turns;		// motion_*: face normals turn with it (time_xform keeps the t = 0 normal)
 };
 
 struct GpuSphere {
@@ -250,6 +261,10 @@ struct GpuCamera {
 	float    ru, rv, llu, llv, wr;
 	float3   eye, U, V, W;
 	float    halfDiag, distortion;
+	// the thin lens (mray.cc samplePixel): aperture radius, focus distance, polygon
+	//  blades (0: round) and their rotation (radians), the cat's-eye shift
+	float    aperture, focusDist, bladeRot, catEye;
+	int      blades;
 };
 
 // everything a launch reads
@@ -314,7 +329,10 @@ struct LaunchParams {
 	float*            aovInk;		// sum of the samples whose first hit is ink
 	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
 	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant
-	int               shellBase;	// edge shells: their triangles start here (instance 4, mask 4)
+	int               shellBase;	// edge shells: their triangles start here (mask 4)
+	const GpuMotion*  motions;
+	const float*      motionKeys;
+	const int*        instBase;		// per instance id: its first primitive in triangles / spheres
 	int               hasShells;
 };
 

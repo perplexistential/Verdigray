@@ -20,7 +20,9 @@ struct GpuCameraIn {
 	unsigned  numX, numY;
 	double    ru, rv, llu, llv, wr, halfDiag, distortion;
 	gmVector3 eye, U, V, W;
-	double    aperture;		// > 0: depth of field, not on the GPU yet (warned)
+	double    aperture;		// > 0: depth of field (thin lens)
+	double    focusDist, bladeRot;	// bladeRot in radians (mray.cc cam)
+	int       blades;
 	double    catEye;
 };
 

@@ -71,11 +71,33 @@ MRT_HD float unit32( uint32_t a ){
 }
 
 // sampler.h's PixelSampler, per GPU thread
+MRT_HD uint32_t reverseBits32( uint32_t x ){
+	x = ( x << 16 ) | ( x >> 16 );
+	x = ( ( x & 0x00ff00ffu ) << 8 ) | ( ( x & 0xff00ff00u ) >> 8 );
+	x = ( ( x & 0x0f0f0f0fu ) << 4 ) | ( ( x & 0xf0f0f0f0u ) >> 4 );
+	x = ( ( x & 0x33333333u ) << 2 ) | ( ( x & 0xccccccccu ) >> 2 );
+	return ( ( x & 0x55555555u ) << 1 ) | ( ( x & 0xaaaaaaaau ) >> 1 );
+}
+
 struct PixelSampler {
 	bool     stratify = true;
 	uint64_t seed = 0, pixel = 0;
 	int      k = 0, count = 1;
 	Rng      rng;
+	float    time = 0.0f;		// this camera sample's shutter time (every trace carries it)
+
+	// sampler.h shutterTimeStratified: the time stratum from the Owen-scrambled van der
+	//  Corput index, jitter r inside it
+	MRT_HD double shutterTimeStratified( double r ) const {
+		const uint64_t h = hash( DIM_TIME );
+		const uint32_t P = nextPow2( (uint32_t)count ), sd = (uint32_t)h;
+		uint32_t x = reverseBits32( (uint32_t)k );
+		x += sd;               x ^= x * 0x6c50b47cu;
+		x ^= x * 0xb82f1e52u;  x ^= x * 0xc7afe638u;  x ^= x * 0x8d22f6e6u;
+		const uint32_t kk = reverseBits32( x ) & ( P - 1 );
+		const uint32_t st = ( reverseBits32( kk ) ^ (uint32_t)( h >> 32 ) ) / ( (uint32_t)( 0x100000000ull / P ) );
+		return ( st + r ) / P;
+	}
 
 	// 64 bits hashed from (seed, pixel, dim)
 	MRT_HD uint64_t hash( int dim ) const {
