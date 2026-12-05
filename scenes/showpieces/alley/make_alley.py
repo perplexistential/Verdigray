@@ -487,6 +487,13 @@ CAR_PARTS = [
 RAIN = mat("color 1 1 1", "reflectivity .04 .04 .04", "refract_extinct 1 1 1", "refract_index 1.33", "specular 0")
 
 
+def glow(r, g, b):
+    """A glowing surface: black, its emission only. It needs shading on (ambient and phong both given): a
+    material with none is drawn unshaded (the path tracer's Whitted branch), and that
+    ignores emission."""
+    return mat("color 0 0 0", "ambient 0 0 0", "phong 1", "specular 0", "emission %.4g %.4g %.4g" % (r, g, b))
+
+
 # ---------------------------------------------------------------- the pieces
 def mesh_block(path, material, comment, smooth=0):
     return "    # %s\n    begin_mesh\n      file %s\n      smooth %d\n%s    end_mesh\n" % (comment, path, smooth, material)
@@ -1141,7 +1148,7 @@ def build_lamps():
             "      spectrum %s\n      color %.3f %.3f %.3f\n      shadow_samples 4\n    end_light\n"
             "    begin_sphere\n      position %.3f %.3f %.3f\n      radius 0.055\n%s    end_sphere\n"
             % (z, spec, x, y, z, spec, 0.9 * strength, 0.9 * strength, 0.9 * strength, x, y, z,
-               mat("color 0 0 0", "specular 0", "emission %.2f %.2f %.2f" % bulb)))
+               glow(*bulb)))
     out.append(mesh_block(shade.write("lamp_shades"), LAMP_SHADE, "lamp shades"))
     out.append(mesh_block_smooth(arm.write("lamp_arms"), LAMP_ARM, "gooseneck arms"))
     # the wall pack over the back door: low and warm, it reaches under the garage door
@@ -1155,7 +1162,7 @@ def build_lamps():
     m = Mesh()
     m.quad((LW + 0.161, yb + 0.37, wz + 0.1), (LW + 0.161, yb + 0.37, wz - 0.1), (LW + 0.161, yb + 0.58, wz - 0.1),
            (LW + 0.161, yb + 0.58, wz + 0.1))
-    out.append(mesh_block(m.write("wall_pack_lens"), mat("color 0 0 0", "specular 0", "emission 14 9 4"), "the wall pack's lens"))
+    out.append(mesh_block(m.write("wall_pack_lens"), glow(14, 9, 4), "the wall pack's lens"))
     # a side door on the right wall with a bare fluorescent tube over it: the one broad-spectrum,
     #  cool light in the alley. Sodium is nearly one wavelength, so a thin film can't split it; this
     #  tube is placed where its reflection crosses the oil slick (mirror image found with project())
@@ -1167,7 +1174,7 @@ def build_lamps():
         % (RW - 0.09, ty, (tz0 + tz1) / 2, tz0 - tz1))
     m = Mesh()
     m.tube([(RW - 0.07, ty, tz0), (RW - 0.07, ty, tz1)], 0.017, segs=12)
-    out.append(mesh_block_smooth(m.write("side_tube"), mat("color 0 0 0", "specular 0", "emission 2.2 2.6 2.8"),
+    out.append(mesh_block_smooth(m.write("side_tube"), glow(2.2, 2.6, 2.8),
                                  "the tube's glow"))
     m = Mesh()
     m.box((RW - 0.05, ty + 0.03, tz1 - 0.05), (RW, ty + 0.07, tz0 + 0.05))           # the batten
@@ -1193,33 +1200,37 @@ def build_lamps():
         frames.box((RW - 0.06, wy1, wz1 - 0.06), (RW, wy1 + 0.1, wz0 + 0.06))           # lintel
         frames.box((RW - 0.04, wy0, (wz0 + wz1) / 2 - 0.025), (RW - 0.01, wy1, (wz0 + wz1) / 2 + 0.025))   # mullion
         frames.box((RW - 0.04, (wy0 + wy1) / 2 - 0.02, wz1), (RW - 0.01, (wy0 + wy1) / 2 + 0.02, wz0))
-    out.append(mesh_block(m.write("window"), mat("color 0 0 0", "specular 0", "emission 1.5 1.85 1.75"), "the windows' glow"))
+    out.append(mesh_block(m.write("window"), glow(1.5, 1.85, 1.75), "the windows' glow"))
     out.append(mesh_block(frames.write("window_frames"), CONCRETE, "sills, lintels and mullions"))
     return "".join(out)
 
 
-def build_steam(rise=0.6):
-    """Sewer steam up through the grate: thin curtains (the noise's level set, as flame
-    sheets but cold and white), drawn out upward, narrow at the grate and spreading as they
-    rise and drift toward the garage side. Backlit by the hero lamp behind it, the steam
-    scatters forward (g) and glows. `rise` is how far the noise has risen (an expression
-    in a movie)."""
+def build_steam(rise=0.6, drift=0.0):
+    """Sewer steam up through the grate: thin, torn curtains (the noise's level set, as flame
+    sheets but cold and white, at low density so the core stays translucent), drawn out
+    upward, narrow at the grate and spreading as they rise. Backlit by the hero lamp behind
+    it, the steam scatters forward (g) so its edges glow. `rise` is how far the noise has
+    risen and `drift` how far a slight breeze has carried it toward +x (numbers for the
+    still, expressions over t in a movie)."""
     gx, gz, sx, sz = GRATE
-    off = "%.3f" % -rise if isinstance(rise, (int, float)) else "{-(%s)}" % rise
+
+    def ex(v, k):            # -v + k, as a number or a movie.py {expression}
+        return "%.3f" % (k - v) if isinstance(v, (int, float)) else "{%g-(%s)}" % (k, v)
     out = []
-    for i, (lo, hi, dens, sheet, scale, taper, ef, hf) in enumerate((
+    for i, (lo, hi, dens, sheet, scale, taper, ef, hf, thr) in enumerate((
             # bounds (box), density, flame_sheet T W I (thin sheets of the noise's level set),
-            #  noise scale, taper, edge falloff, height falloff
-            ((gx - 0.9, -0.9, gz - 0.95), (gx + 1.0, 5.0, gz + 0.95), 1.6, "0.5 0.03 0.0", 1.4, 0.0, 1.0, 1.2),
-            ((gx - 0.4, -0.35, gz - 0.32), (gx + 0.5, 1.5, gz + 0.32), 2.5, "0.5 0.04 0.02", 2.2, 0.0, 1.0, 1.0),
+            #  noise scale, taper, edge falloff, height falloff, threshold (tears the sheets)
+            ((gx - 0.9, -0.9, gz - 0.95), (gx + 1.0, 5.0, gz + 0.95), 0.9, "0.5 0.04 0.0", 2.2, 0.5, 1.0, 1.2, 0.15),
+            ((gx - 0.4, -0.35, gz - 0.32), (gx + 0.5, 1.5, gz + 0.32), 1.6, "0.5 0.04 0.02", 2.6, 0.0, 1.0, 1.0, 0.1),
     )):
         out.append(
             "    # steam %d: curtains rising from the grate\n"
             "    begin_volume\n      box %.2f %.2f %.2f  %.2f %.2f %.2f\n      density %g\n      albedo .97 .97 .97\n"
-            "      g 0.72\n      density_noise %g 6 1.4\n      noise_stretch 1 0.38 1\n      flame_sheet %s\n"
-            "      density_threshold 0\n      offset %d %s %d\n      edge_falloff %g\n      height_falloff %g\n"
+            "      g 0.78\n      density_noise %g 6 2.2\n      noise_stretch 1 0.38 1\n      flame_sheet %s\n"
+            "      density_threshold %g\n      offset %s %s %d\n      edge_falloff %g\n      height_falloff %g\n"
             "      taper %g\n    end_volume\n"
-            % (i + 1, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], dens, scale, sheet, 13 * i, off, 7 * i, ef, hf, taper))
+            % (i + 1, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2], dens, scale, sheet, thr,
+               ex(drift, 13 * i), ex(rise, 0), 7 * i, ef, hf, taper))
     return "".join(out)
 
 
@@ -1239,22 +1250,35 @@ def build_rain(rnd, count, shutter_dt=1 / 48.0, still=True):
     return "".join(lines)
 
 
-def scene(xres=1280, n=8, rain=1400, seed=66):
+def scene(xres=1280, n=8, rain=1400, seed=66, movie=None):
+    """The scene as .ray text: the still, or with `movie` (alley_movie.py) the movie's
+    scene for movie.py: its animation block, the event's objects and the moving camera,
+    rain and steam as {expressions} over t."""
     rnd = random.Random(seed)
     os.makedirs(TEX_DIR, exist_ok=True)
     parts = []
     for name, f in (("walls", lambda: build_walls(rnd)),
                     ("ground", lambda: build_ground(rnd)), ("grate", build_grate), ("garage", build_garage),
-                    ("props", lambda: build_props(rnd)), ("lamps", build_lamps), ("steam", build_steam),
-                    ("rain", lambda: build_rain(rnd, rain))):
+                    ("props", lambda: build_props(rnd)), ("lamps", build_lamps),
+                    ("steam", (lambda: build_steam(*movie.steam)) if movie else build_steam),
+                    ("rain", (lambda: movie.rain(rnd, rain)) if movie else (lambda: build_rain(rnd, rain)))):
         t0 = time.time()
         parts.append(f())
         print("  %-8s %.1f s" % (name, time.time() - t0))
     body = "".join(parts)
-    return """# scenes/showpieces/alley/alley.ray: the rain-soaked alley (mrt-66), the still
-# Written by scenes/showpieces/alley/make_alley.py (edit that, not this). Needs make fetch-textures.
-# Render (from scenes/):  ../mray --gpu < showpieces/alley/alley.ray > alley.ppm
-begin_frame
+    if movie:
+        body += movie.extra()
+        head = movie.head
+        anim = movie.anim()
+        eye, coi, focus = "{eye}", "{coi}", "{focus}"
+    else:
+        head = ("# scenes/showpieces/alley/alley.ray: the rain-soaked alley (mrt-66), the still\n"
+                "# Written by scenes/showpieces/alley/make_alley.py (edit that, not this). Needs make fetch-textures.\n"
+                "# Render (from scenes/):  ../mray --gpu < showpieces/alley/alley.ray > alley.ppm\n")
+        anim = ""
+        eye, coi, focus = "%.3f %.3f %.3f" % EYE, "%.3f %.3f %.3f" % COI, "3.2"
+    return head + """begin_frame
+%s
 
   integrator path
   max_bounces 6
@@ -1277,8 +1301,8 @@ begin_frame
   end_scene
 
   begin_view
-    eye %.3f %.3f %.3f
-    coi %.3f %.3f %.3f
+    eye %s
+    coi %s
     up 0 1 0
     focal %.3f
     vwidth %.3f
@@ -1286,7 +1310,7 @@ begin_frame
     xres %d
     n %d
     aperture 0.003
-    focus_distance 3.2
+    focus_distance %s
     aperture_blades 7
     bokeh_cat_eye 0.3
     chromatic_aberration 0.0015
@@ -1295,7 +1319,7 @@ begin_frame
   end_view
 
 end_frame
-""" % (body, *EYE, *COI, FOCAL, VWIDTH, ASPECT, xres, n)
+""" % (anim, body, eye, coi, FOCAL, VWIDTH, ASPECT, xres, n, focus)
 
 
 def check():

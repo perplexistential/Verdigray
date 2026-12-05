@@ -3,6 +3,7 @@
 # Render (from scenes/):  ../mray --gpu < showpieces/alley/alley.ray > alley.ppm
 begin_frame
 
+
   integrator path
   max_bounces 6
   clamp_indirect 6
@@ -734,8 +735,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 60.00 50.00 40.00
+        emission 60 50 40
       end_material
     end_sphere
     # lamp at z -1: blackbody 2100
@@ -752,8 +755,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 60.00 28.00 7.00
+        emission 60 28 7
       end_material
     end_sphere
     # lamp at z -7: blackbody 2200
@@ -770,8 +775,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 60.00 29.00 8.00
+        emission 60 29 8
       end_material
     end_sphere
     # lamp at z -22: incandescent
@@ -788,8 +795,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 50.00 30.00 12.00
+        emission 50 30 12
       end_material
     end_sphere
     # lamp at z -28: sodium
@@ -806,8 +815,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 40.00 22.00 4.00
+        emission 40 22 4
       end_material
     end_sphere
     # lamp at z -37: sodium
@@ -824,8 +835,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 40.00 22.00 4.00
+        emission 40 22 4
       end_material
     end_sphere
     # lamp at z -46: sodium
@@ -842,8 +855,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 40.00 22.00 4.00
+        emission 40 22 4
       end_material
     end_sphere
     # lamp at z -54: sodium
@@ -860,8 +875,10 @@ begin_frame
       radius 0.055
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
-        emission 40.00 22.00 4.00
+        emission 40 22 4
       end_material
     end_sphere
     # lamp shades
@@ -899,6 +916,8 @@ begin_frame
       smooth 0
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
         emission 14 9 4
       end_material
@@ -919,6 +938,8 @@ begin_frame
       smooth 1
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
         emission 2.2 2.6 2.8
       end_material
@@ -976,6 +997,8 @@ begin_frame
       smooth 0
       begin_material
         color 0 0 0
+        ambient 0 0 0
+        phong 1
         specular 0
         emission 1.5 1.85 1.75
       end_material
@@ -1001,29 +1024,29 @@ begin_frame
     # steam 1: curtains rising from the grate
     begin_volume
       box -0.25 -0.90 -11.45  1.65 5.00 -9.55
-      density 1.6
+      density 0.9
       albedo .97 .97 .97
-      g 0.72
-      density_noise 1.4 6 1.4
+      g 0.78
+      density_noise 2.2 6 2.2
       noise_stretch 1 0.38 1
-      flame_sheet 0.5 0.03 0.0
-      density_threshold 0
-      offset 0 -0.600 0
+      flame_sheet 0.5 0.04 0.0
+      density_threshold 0.15
+      offset 0.000 -0.600 0
       edge_falloff 1
       height_falloff 1.2
-      taper 0
+      taper 0.5
     end_volume
     # steam 2: curtains rising from the grate
     begin_volume
       box 0.25 -0.35 -10.82  1.15 1.50 -10.18
-      density 2.5
+      density 1.6
       albedo .97 .97 .97
-      g 0.72
-      density_noise 2.2 6 1.4
+      g 0.78
+      density_noise 2.6 6 2.2
       noise_stretch 1 0.38 1
       flame_sheet 0.5 0.04 0.02
-      density_threshold 0
-      offset 13 -0.600 7
+      density_threshold 0.1
+      offset 13.000 -0.600 7
       edge_falloff 1
       height_falloff 1
       taper 0
