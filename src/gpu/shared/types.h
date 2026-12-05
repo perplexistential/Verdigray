@@ -41,9 +41,15 @@ struct GpuGlass {
 };
 
 // an image on the device (image_texture.h, or a legacy `texture` PPM): w x h RGB, row 0 at v = 1
+// an image: level 0 at rgb, and (texture filtering: image_texture::buildPyramid) its
+//  mip levels in the same buffer, level l at rgb + off[l], lw[l] x lh[l] texels
+enum { MIP_MAX = 16 };
 struct GpuImage {
 	int w, h;
 	const float* rgb;
+	int levels;					// 1: no pyramid (texture_filter off, or a legacy PPM)
+	int lw[MIP_MAX], lh[MIP_MAX];
+	unsigned long long off[MIP_MAX];
 };
 
 // procedural_texture.h, flattened (kind as procedural_texture::Kind)
@@ -314,6 +320,7 @@ struct LaunchParams {
 	const float*      lambdaW;		// spectrum.h's table: BINS x 3 weights, BINS + 1 cdf (glass.h)
 	const float*      lambdaCdf;
 	const GpuImage*   images;
+	int               texFilter;	// texture_filter on (texfilter.h): ray differentials, filtered lookups
 	const GpuProcTex* procTex;
 	const GpuTriTex*  triTex;		// NULL: no triangle needs one
 	GpuPhotonMap      caustics;		// n == 0: none

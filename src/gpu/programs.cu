@@ -631,6 +631,7 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 	Shade s;
 	s.p = o + d * h.t;
 	s.th.sphere = false;  s.th.tri = nullptr;  s.th.b1 = h.b1;  s.th.b2 = h.b2;
+	s.th.T = nullptr;  s.th.moved = false;  s.th.fpValid = 0;
 	s.hairT = f3( 0 );
 	if( h.kind == HIT_CURVE ){
 		s.surf = hitGeometry( h, s.p, d, s.gn, s.n, s.hairT );
@@ -648,6 +649,7 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 			}
 		}
 		s.surf = T.surface;
+		s.th.T = &T;
 		if( params.triTex ) s.th.tri = &params.triTex[h.prim];
 	}
 	else{
@@ -655,6 +657,7 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 		s.gn = s.n = normalize( s.p - S.center );
 		s.surf = S.surface;
 		s.th.sphere = true;  s.th.center = S.center;  s.th.radius = S.radius;
+		s.th.fc = S.center;  s.th.fr = S.radius;
 	}
 	s.th.p = s.p;
 	s.th.n = s.n;
@@ -670,6 +673,7 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 			if( h.kind == HIT_SPHERE ){
 				const float3 c = xformPoint( M, s.th.center );
 				s.gn = s.n = normalize( s.p - c );
+				s.th.fc = c;  s.th.fr = M[0] * s.th.radius;		// sphere::intersect's radiusAtT
 			}
 			else if( params.motions[mo].turns ){
 				s.gn = normalize( cofactorTimes( M, s.gn ) );
@@ -677,6 +681,11 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 			}
 			s.th.n = s.n;
 			s.th.p = unmovePoint( M, s.p );
+			s.th.moved = true;
+			const float3 z = unmovePoint( M, f3( 0 ) );
+			s.th.u0 = unmovePoint( M, f3( 1, 0, 0 ) ) - z;
+			s.th.u1 = unmovePoint( M, f3( 0, 1, 0 ) ) - z;
+			s.th.u2 = unmovePoint( M, f3( 0, 0, 1 ) ) - z;
 		}
 	}
 	return s;
@@ -776,7 +785,8 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 }
 
 // Scene::tracePath, the GPU's part of it (see the top)
-static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov ){
+static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
+		RayDiffG rd ){
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
@@ -872,6 +882,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				tShell = 0.0f;
 				o = pm;
 				d = normalize( wi );
+				rd = noDiff();
 				if( depth >= 3 ){
 					const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
 					if( c2 < q ) break;
@@ -925,7 +936,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  ng: path.cc's normal before any bump or normal map
 		const float3 ng = sh.n;
 		float3 n = sh.n;
-		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, n ) : m.color;
+		// texture filtering (texfilter.h): this ray's footprint here
+		TexHit th = sh.th;
+		if( params.texFilter ) tfFootprint( th, rd, p );
+		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n ) : m.color;
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 ){
@@ -944,7 +958,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			st.ps = &ps;  st.time = time;
 			st.primary = depth == 0;  st.hit = 0;  st.ink = 0;
 			st.albedo = aov.albedo;  st.normal = aov.normal;
-			const float3 c = castRayW( o, d * ( depth == 0 ? camDirLen : 1.0f ), rdepth, st );
+			const float3 c = castRayW( o, d * ( depth == 0 ? camDirLen : 1.0f ), rdepth, st, rd );
 			if( depth == 0 && st.hit ){
 				aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
 			}
@@ -980,6 +994,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( reflected ){
 				const float3 wi = d + nn * ( 2.0f * cosI );
 				if( length( wi ) <= 1e-10f ) break;
+				rd = tfTransfer( rd, th, p, nn, entering ? 1.0f : -1.0f,
+					[]( float3 dd, float3 nv, float3& out ){
+						out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
+						return true;
+					} );
 				specular = true;
 				pdfPrev = 0.0f;
 				pPrev = p;
@@ -1035,6 +1054,29 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			bool reflected;
 			if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
 				break;
+			{
+				// texture filtering: a clear bounce carries the differentials (path.cc)
+				const bool entering = dot( d, n ) < 0.0f;
+				const float3 nn = entering ? n : -n;
+				const float sg = entering ? 1.0f : -1.0f;
+				if( reflected )
+					rd = tfTransfer( rd, th, p, nn, sg, []( float3 dd, float3 nv, float3& out ){
+						out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
+						return true;
+					} );
+				else if( m.glass.blur <= 0.0f ){
+					const float eta = entering ? 1.0f / ior : ior;
+					rd = tfTransfer( rd, th, p, nn, sg, [eta]( float3 dd, float3 nv, float3& out ){
+						const float ci = fminf_( 1.0f, -dot( dd, nv ) );
+						const float s2 = eta * eta * fmaxf_( 0.0f, 1.0f - ci * ci );
+						if( s2 >= 1.0f ) return false;
+						out = dd * eta + nv * ( eta * ci - sqrtf( 1.0f - s2 ) );
+						return true;
+					} );
+				}
+				else
+					rd = noDiff();
+			}
 			if( causticCovered && !m.causticCaster )
 				causticCovered = false;		// photons don't come this way
 			specular = true;
@@ -1279,6 +1321,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( max3( beta ) <= 0.0f ) break;
 		pPrev = p;
 		tShell = 0.0f;
+		// texture filtering: a perfect mirror carries the differentials; any other bounce drops them
+		if( b.specular && !b.countsBounce )
+			rd = tfTransfer( rd, th, p, ns, ngFront ? 1.0f : -1.0f, []( float3 dd, float3 nv, float3& out ){
+				out = dd - nv * ( 2.0f * dot( dd, nv ) );
+				return true;
+			} );
+		else
+			rd = noDiff();
 		o = leave( p, gn, b.wi );
 		d = b.wi;
 		// Russian roulette after bounce 3
@@ -1367,7 +1417,7 @@ static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, f
 // mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
 //  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
 //  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
-struct CamRay { float3 o, dRaw; };
+struct CamRay { float3 o, dRaw; RayDiffG diff; };
 static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell, slice;
@@ -1406,6 +1456,28 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 		r.o = cam.eye + cam.U * (float)( lx * cam.aperture ) + cam.V * (float)( ly * cam.aperture );
 		r.dRaw = focusPt - r.o;
 	}
+	// texture filtering: mray.cc's camera ray differentials, max(1/8, 1/n) pixel over
+	r.diff = noDiff();
+	if( params.texFilter ){
+		const double ds = ss > 0.125 ? ss : 0.125;
+		auto pinholeDir = [&]( double xx, double yy ){
+			double u2 = cam.llu + xx * cam.ru, v2 = cam.llv + yy * cam.rv;
+			if( cam.distortion != 0.0f ){
+				const double gx = u2 / cam.halfDiag, gy = v2 / cam.halfDiag;
+				const double s = 1.0 + cam.distortion * ( gx * gx + gy * gy );
+				u2 *= s;  v2 *= s;
+			}
+			return cam.U * (float)u2 + cam.V * (float)v2 + cam.W * cam.wr;
+		};
+		auto aimed = [&]( float3 pd ){
+			if( cam.aperture <= 0.0f ) return pd;
+			return ( cam.eye + pd * ( cam.focusDist / cam.wr * -1.0f ) ) - r.o;
+		};
+		r.diff.ox = r.diff.oy = r.o;
+		r.diff.dx = aimed( pinholeDir( x + ds, y ) );
+		r.diff.dy = aimed( pinholeDir( x, y + ds ) );
+		r.diff.valid = 1;
+	}
 	return r;
 }
 
@@ -1416,7 +1488,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	st.ps = &ps;  st.time = ps.time;
 	st.primary = 1;  st.hit = 0;  st.ink = 0;
 	st.albedo = params.bgW;  st.normal = f3( 0 );
-	const float3 c = castRayW( r.o, r.dRaw, 0, st );
+	const float3 c = castRayW( r.o, r.dRaw, 0, st, r.diff );
 	aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
 	return c;
 }
@@ -1470,7 +1542,7 @@ extern "C" __global__ void __raygen__render(){
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
 	const float dl = length( r.dRaw );
-	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov );
+	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff );
 	accumulate( pixel, c, aov );
 }
 

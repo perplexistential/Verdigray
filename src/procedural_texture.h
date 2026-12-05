@@ -83,6 +83,45 @@ class procedural_texture{
 			return len > 1e-12 ? nb / len : n;
 		}
 
+		// Texture filtering (texfilter.h): the same, filtered over a footprint, the
+		//  object-space change of the point per pixel in x (ox) and y (oy):
+		//  - noise / turbulence keep the octaves finer than half the footprint
+		//    out (pbrt-v3 FBm / Turbulence, after Musgrave's clamping in "Texturing
+		//    & Modeling"): an octave fades out (smoothstep) as it nears that limit;
+		//    turbulence counts a dropped octave at its mean |noise| (0.22, measured);
+		//  - marble veins and wood rings fade to their mean (2/pi, 0.5) as their
+		//    period nears twice the footprint;
+		//  - the checker is box filtered in closed form (pbrt-v3 Checkerboard's
+		//    bumpInt, per axis, the parities combined).
+		//  A footprint finer than the finest octave and features gives value() exactly.
+		double valueFiltered( const gmVector3& objPt, const gmVector3& ox, const gmVector3& oy ) const;
+		gmVector3 colorFiltered( const gmVector3& objPt, const gmVector3& ox, const gmVector3& oy ) const;
+		gmVector3 rampColor( double t ) const;
+		// bumpNormal with the slope's step widened to the footprint (pbrt-v4
+		//  BumpMap: half the footprint) and the pattern filtered by it; fpWorld is
+		//  0.5 (|dp/dx| + |dp/dy|) in world units
+		template<class ToObject>
+		gmVector3 bumpNormalFiltered( gmVector3 n, const gmVector3& p, ToObject toObject,
+				double fpWorld, const gmVector3& ox, const gmVector3& oy ) const {
+			n.normalize();
+			double h = 0.25 / ( _scale * ( 1 << _octaves ) );
+			if( fpWorld > h ) h = fpWorld;
+			gmVector3 g;
+			for( int i = 0; i < 3; i++ ){
+				gmVector3 d( 0, 0, 0 );
+				d[i] = h;
+				g[i] = ( valueFiltered( toObject( p + d ), ox, oy ) - valueFiltered( toObject( p - d ), ox, oy ) ) / ( 2 * h );
+			}
+			g = g / _scale;
+			gmVector3 gt = g - dot( g, n ) * n;
+			gmVector3 tilt = _bump * gt;
+			double tl = tilt.length();
+			if( tl > 2.0 ) tilt = tilt * ( 2.0 / tl );
+			gmVector3 nb = n - tilt;
+			double len = nb.length();
+			return len > 1e-12 ? nb / len : n;
+		}
+
 	private:
 		friend class GpuSceneBuilder;		// mray --gpu copies the parameters (gpu/gpu_host.cc)
 		struct Stop{ double t; gmVector3 c; };
@@ -100,6 +139,9 @@ class procedural_texture{
 
 		double fbm( const gmVector3& q ) const;		// sum of octaves, about -1..1
 		double turb( const gmVector3& q ) const;	// sum of |octaves|, 0..about 1
+		// fbm / turb with only nOct octaves (fractional: the last fades in)
+		double fbmF( const gmVector3& q, double nOct ) const;
+		double turbF( const gmVector3& q, double nOct ) const;
 };
 
 // Perlin fBm at q: `octaves` layers, each twice as fine and half as strong,

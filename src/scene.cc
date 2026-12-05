@@ -15,6 +15,7 @@
 #include "input_line.h"
 #include "spectrum.h"
 #include "sampler.h"
+#include "texfilter.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -351,6 +352,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		double d = 1.0;
 		ins >> d;
 		if( !ins.fail() ) rs.envIntensity = std::max( 0.0, d );
+	}
+	else if( cmd == "texture_filter" ){
+		ins >> v;
+		if( v == "on" )			rs.textureFilter = true;
+		else if( v == "off" )	rs.textureFilter = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": texture_filter: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "environment_visible" ){
 		ins >> v;
@@ -1072,6 +1079,18 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		// initialize the next ray to be cast
 		nextRay.set_origin(ray.get_p());
 		nextRay.set_dir(rPrime);
+		// a sharp mirror carries the ray differentials (texfilter.h)
+		if( glossIndex <= 0 && ray.diff.valid && texfilter::enabled ){
+			const gmVector3 p = ray.get_p();
+			const texfilter::Footprint fp = texfilter::footprint( ray.diff, hit, p );
+			gmVector3 dndx, dndy;
+			texfilter::normalDerivs( hit, p, fp, dndx, dndy );
+			nextRay.diff = texfilter::transfer( ray.diff, p, fp, normal, dndx, dndy,
+				[]( const gmVector3& d, const gmVector3& n, gmVector3& out ){
+					out = d - 2 * ( dot( d, n ) ) * n;
+					return true;
+				} );
+		}
 
 		// using "tempColor" may be unnecessary, but it keeps things clear
 		gmVector3 tempColor = castRay(nextRay, 
@@ -1262,6 +1281,22 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		tRay.set_dir( tPrime );
 		tRay.set_origin( ray.get_p() );
 		//tRay.set_refr_index( nt );
+		// a clear refraction carries the ray differentials (texfilter.h): the offset
+		//  rays bend by refractRay too, with the same arguments
+		if( blurIndex <= 0 && ray.diff.valid && texfilter::enabled ){
+			const gmVector3 p = ray.get_p();
+			const texfilter::Footprint fp = texfilter::footprint( ray.diff, hit, p );
+			gmVector3 dndx, dndy;
+			texfilter::normalDerivs( hit, p, fp, dndx, dndy );
+			const bool entering = dDOTn < 0;
+			tRay.diff = texfilter::transfer( ray.diff, p, fp, hit.getNormal(), dndx, dndy,
+				[&]( const gmVector3& d, const gmVector3& nrm, gmVector3& out ){
+					ray_t tmp;
+					if( !refractRay( d, entering ? nrm : -nrm, n, nt, tmp, dot( d, nrm ) ) ) return false;
+					out = tmp.get_dir();
+					return true;
+				} );
+		}
 
 		// cast a ray and get the transmitted color
 		transmitCol = castRay(tRay, 
@@ -1558,10 +1593,22 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	}
 	// UV images (meshes with OBJ vt; material.h): colour, then the normal map
 	//  tilts the normal in the corner-interpolated tangent frame (mesh.h)
+	// texture filtering (texfilter.h): the footprint of this ray's pixel here; none
+	//  (point samples, as before) when it is off or the ray has no differentials
+	const texfilter::Footprint fp = texfilter::footprint( ray.diff, hit, ray.get_p() );
 	if( surfaceMat->usesUVs() && hit.hasUV() ){
 		const double u = hit.getU() * surfaceMat->getUScale(), v = hit.getV() * surfaceMat->getVScale();
+		double dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
+		const bool filt = fp.valid && texfilter::uvDerivs( hit, fp, dudx, dvdx, dudy, dvdy );
+		if( filt ){
+			const double su = surfaceMat->getUScale(), sv = surfaceMat->getVScale();
+			dudx *= su;  dudy *= su;  dvdx *= sv;  dvdy *= sv;
+		}
+		auto lookup = [&]( image_texture* t ){
+			return filt ? t->filter( u, v, dudx, dvdx, dudy, dvdy ) : t->sample( u, v );
+		};
 		if( image_texture* cm = surfaceMat->getColorMap() )
-			matColor = cm->sample( u, v );
+			matColor = lookup( cm );
 		image_texture* nm = surfaceMat->getNormalMap();
 		if( nm && hit.hasTangent() ){
 			gmVector3 n = hit.getNormal();
@@ -1574,7 +1621,7 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 				if( tl > 1e-12 ){
 					t = t * ( 1.0 / tl );
 					gmVector3 b = cross( n, t ) * hit.getTangentSign();
-					gmVector3 c = nm->sample( u, v );		// OpenGL: x = +u, y = +v
+					gmVector3 c = lookup( nm );		// OpenGL: x = +u, y = +v
 					const double S = surfaceMat->getNormalStrength();
 					// z kept off the surface so the normal never turns past it
 					gmVector3 nb = t * ( ( 2.0 * c[0] - 1.0 ) * S ) + b * ( ( 2.0 * c[1] - 1.0 ) * S )
@@ -1591,10 +1638,21 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	if( surfaceMat->hasProcTexture() ){
 		procedural_texture* pt = surfaceMat->getProcTexture();
 		gmVector3 p = ray.get_p();
-		matColor = pt->color( surface->objectPoint( p, time ) );
-		if( pt->getBump() != 0.0 )
-			hit.setNormal( pt->bumpNormal( hit.getNormal(), p,
-				[&]( const gmVector3& w ){ return surface->objectPoint( w, time ); } ) );
+		auto toObject = [&]( const gmVector3& w ){ return surface->objectPoint( w, time ); };
+		if( fp.valid ){
+			gmVector3 ox, oy;
+			texfilter::objectFootprint( fp, p, toObject, ox, oy );
+			matColor = pt->colorFiltered( toObject( p ), ox, oy );
+			if( pt->getBump() != 0.0 )
+				hit.setNormal( pt->bumpNormalFiltered( hit.getNormal(), p, toObject,
+					0.5 * ( fp.dpdx.length() + fp.dpdy.length() ), ox, oy ) );
+		}
+		else{
+			matColor = pt->color( surface->objectPoint( p, time ) );
+			if( pt->getBump() != 0.0 )
+				hit.setNormal( pt->bumpNormal( hit.getNormal(), p,
+					[&]( const gmVector3& w ){ return surface->objectPoint( w, time ); } ) );
+		}
 	}
 	return matColor;
 }

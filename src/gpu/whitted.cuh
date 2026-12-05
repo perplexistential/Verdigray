@@ -33,6 +33,7 @@ struct WCall {
 	int     recDepth;
 	float   dirLen;
 	float3  color;
+	RayDiffG diff;		// texture filtering: the ray's differentials (texfilter.h)
 };
 
 static __forceinline__ __device__ WCall* wcall( void ){
@@ -42,9 +43,11 @@ static __forceinline__ __device__ WCall* wcall( void ){
 
 // castRay: the colour seen along o + t dRaw (dRaw as the CPU's ray holds it), clamped
 //  to [0,1] on a hit (the background as is)
-static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int recDepth, WState& st ){
+static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int recDepth, WState& st,
+		const RayDiffG& diff = noDiff() ){
 	WCall c;
 	c.st = &st;  c.recDepth = recDepth;  c.color = f3( 0 );
+	c.diff = diff;
 	c.dirLen = length( dRaw );
 	if( !( c.dirLen > 0.0f ) ) return params.bgW;
 	const float3 d = dRaw / c.dirLen;
@@ -333,14 +336,17 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 // calcReflectColor: numRays mirror (or gloss-jittered) rays; rays that come back exactly
 //  the background count for nothing, and the average is over the others
 static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d,
-		int recDepth, int numRays, WState& st ){
+		int recDepth, int numRays, WState& st, const TexHit& th, const RayDiffG& diff ){
 	const float3 r = d - normal * ( 2.0f * dot( d, normal ) );
 	if( m.gloss <= 0.0f ) numRays = 1;
+	// texture filtering: a sharp mirror carries the differentials (Scene::calcReflectColor)
+	const RayDiffG rdiff = m.gloss <= 0.0f ? tfTransfer( diff, th, p, normal, 1.0f,
+		[]( float3 dd, float3 nv, float3& out ){ out = dd - nv * ( 2.0f * dot( dd, nv ) );  return true; } ) : noDiff();
 	float3 avg = f3( 0 );
 	int misses = 0;
 	for( int k = 0; k < numRays; k++ ){
 		const float3 rp = m.gloss > 0.0f ? jitterW( r, m.gloss, st.ps->rng ) : r;
-		float3 c = castRayW( leave( p, gn, rp ), rp, recDepth, st );
+		float3 c = castRayW( leave( p, gn, rp ), rp, recDepth, st, rdiff );
 		if( c.x == params.bgW.x && c.y == params.bgW.y && c.z == params.bgW.z ){
 			misses++;
 			c = f3( 0 );
@@ -362,7 +368,7 @@ static __forceinline__ __device__ bool refractRayW( float3 d, float3 n, float ni
 // calcRefractColor: into the glass from outside; out of it (Beer over the hit's
 //  distance), or total internal reflection; Schlick mixes the reflection in
 static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d, float tHit,
-		float3 reflectCol, int recDepth, int numRays, WState& st ){
+		float3 reflectCol, int recDepth, int numRays, WState& st, const TexHit& th, const RayDiffG& diff ){
 	float kr = 1.0f, kg = 1.0f, kb = 1.0f, nt, c;
 	const float dDOTn = dot( d, normal );
 	float3 tdir = f3( 0 );
@@ -381,6 +387,16 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 			return f3( kr * reflectCol.x, kg * reflectCol.y, kb * reflectCol.z );
 	}
 	if( m.w.blur <= 0.0f ) numRays = 1;
+	// texture filtering: a clear refraction carries the differentials, the offset rays
+	//  bent by refractRayW with the same arguments (Scene::calcRefractColor)
+	RayDiffG tdiff = noDiff();
+	if( m.w.blur <= 0.0f ){
+		const bool entering = dDOTn < 0.0f;
+		const float ni = entering ? 1.0f : m.refractIndex, nto = entering ? m.refractIndex : 1.0f;
+		tdiff = tfTransfer( diff, th, p, normal, 1.0f, [&]( float3 dd, float3 nv, float3& out ){
+			return refractRayW( dd, entering ? nv : -nv, ni, nto, dot( dd, nv ), out );
+		} );
+	}
 	const float r0 = ( nt - 1.0f ) * ( nt - 1.0f ) / ( ( nt + 1.0f ) * ( nt + 1.0f ) );
 	const float R = r0 + ( 1.0f - r0 ) * powW( 1.0f - c, 5.0f );
 	float3 avg = f3( 0 );
@@ -388,7 +404,7 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 	const float3 t = tl > 0.0f ? tdir / tl : tdir;
 	for( int k = 0; k < numRays; k++ ){
 		const float3 tp = m.w.blur > 0.0f ? jitterW( t, m.w.blur, st.ps->rng ) : t;
-		const float3 tc = castRayW( leave( p, gn, tp ), tp, recDepth, st );
+		const float3 tc = castRayW( leave( p, gn, tp ), tp, recDepth, st, tdiff );
 		avg += f3( kr * ( R * reflectCol.x + ( 1.0f - R ) * tc.x ),
 		           kg * ( R * reflectCol.y + ( 1.0f - R ) * tc.y ),
 		           kb * ( R * reflectCol.z + ( 1.0f - R ) * tc.z ) );
@@ -397,7 +413,8 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 }
 
 // Scene::calcPointColor at hit h of the ray o + t d (d unit; dirLen: the CPU's |dir|)
-static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float dirLen, int recDepth, WState& st ){
+static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float dirLen, int recDepth, WState& st,
+		const RayDiffG& diff ){
 	const Shade sh = decodeHit( h, o, d );
 	const float3 p = sh.p, gn = sh.gn;
 	const GpuMaterial& m = params.materials[sh.surf];
@@ -419,7 +436,10 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 		}
 	}
 	// the colour, textures and relief (Scene::surfaceAlbedo; may tilt n)
-	const float3 matColor = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, n ) : m.color;
+	// texture filtering (texfilter.h): this ray's footprint here
+	TexHit th = sh.th;
+	if( params.texFilter ) tfFootprint( th, diff, p );
+	const float3 matColor = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n ) : m.color;
 	float3 fc = matColor;
 	if( firstHit ) st.albedo = matColor;
 
@@ -444,11 +464,11 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 
 	float3 reflectColor = f3( 0 );
 	if( w.reflective && recDepth < 10 ){
-		reflectColor = reflectW( m, p, gn, n, d, recDepth, numRays, st );
+		reflectColor = reflectW( m, p, gn, n, d, recDepth, numRays, st, th, diff );
 		fc = fc + mul( mul( f3( 1 ) - fc, reflectColor ), m.reflect );
 	}
 	if( w.dielectric && recDepth < 10 ){
-		const float3 rc = refractW( m, p, gn, n, d, h.t, reflectColor, recDepth, numRays, st );
+		const float3 rc = refractW( m, p, gn, n, d, h.t, reflectColor, recDepth, numRays, st, th, diff );
 		fc = fc + mul( f3( 1 ) - fc, rc );
 	}
 	if( w.stipple >= 0 ) return stippleW( m, objectPoint( m, sh.th.p ), fc );
@@ -476,6 +496,6 @@ extern "C" __global__ void __closesthit__whitted(){
 		h.kind = HIT_CURVE;
 		h.b1 = optixGetCurveParameter();
 	}
-	const float3 col = whittedPoint( h, optixGetWorldRayOrigin(), optixGetWorldRayDirection(), c->dirLen, c->recDepth, *c->st );
+	const float3 col = whittedPoint( h, optixGetWorldRayOrigin(), optixGetWorldRayDirection(), c->dirLen, c->recDepth, *c->st, c->diff );
 	c->color = clamp01( col );
 }

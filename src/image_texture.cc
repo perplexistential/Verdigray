@@ -4,6 +4,7 @@
 // *************************************************************************
 
 #include "image_texture.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -60,4 +61,139 @@ gmVector3 image_texture::sample( double u, double v ) const {
 	gmVector3 a = texel( x0, y0 ), b = texel( x0 + 1, y0 ),
 			  c = texel( x0, y0 + 1 ), d = texel( x0 + 1, y0 + 1 );
 	return ( a * ( 1 - tx ) + b * tx ) * ( 1 - ty ) + ( c * ( 1 - tx ) + d * tx ) * ty;
+}
+
+////////// texture filtering: the mip pyramid and EWA (pbrt-v4, util/mipmap.cpp) //////////
+
+// One output row/column of an area-weighted box resample from n to m texels
+//  (m < n): output i covers source [i n/m, (i+1) n/m); each source texel it
+//  overlaps is weighted by the overlap, the weights summing to 1.
+struct BoxTap{ int first; std::vector<double> wts; };
+static std::vector<BoxTap> boxTaps( int n, int m ){
+	std::vector<BoxTap> taps( m );
+	const double r = (double)n / m;
+	for( int i = 0; i < m; i++ ){
+		const double a = i * r, b = ( i + 1 ) * r;
+		int j0 = (int)std::floor( a ), j1 = std::min( n - 1, (int)std::ceil( b ) - 1 );
+		taps[i].first = j0;
+		for( int j = j0; j <= j1; j++ ){
+			const double lo = std::max( a, (double)j ), hi = std::min( b, (double)( j + 1 ) );
+			taps[i].wts.push_back( std::max( 0.0, hi - lo ) / r );
+		}
+	}
+	return taps;
+}
+
+void image_texture::buildPyramid( void ) const {
+	std::call_once( mipsOnce, [this]{
+		int sw = w, sh = h;
+		const float* src = rgb.data();
+		while( sw > 1 || sh > 1 ){
+			const int dw = std::max( 1, sw / 2 ), dh = std::max( 1, sh / 2 );
+			const std::vector<BoxTap> tx = boxTaps( sw, dw ), ty = boxTaps( sh, dh );
+			// x, then y, in double
+			std::vector<double> tmp( (size_t)dw * sh * 3 );
+			for( int y = 0; y < sh; y++ )
+				for( int x = 0; x < dw; x++ ){
+					double c[3] = { 0, 0, 0 };
+					const BoxTap& t = tx[x];
+					for( size_t k = 0; k < t.wts.size(); k++ ){
+						const float* p = &src[( (size_t)y * sw + t.first + k ) * 3];
+						for( int ch = 0; ch < 3; ch++ ) c[ch] += t.wts[k] * p[ch];
+					}
+					for( int ch = 0; ch < 3; ch++ ) tmp[( (size_t)y * dw + x ) * 3 + ch] = c[ch];
+				}
+			Level L;
+			L.w = dw;  L.h = dh;
+			L.rgb.resize( (size_t)dw * dh * 3 );
+			for( int y = 0; y < dh; y++ )
+				for( int x = 0; x < dw; x++ ){
+					double c[3] = { 0, 0, 0 };
+					const BoxTap& t = ty[y];
+					for( size_t k = 0; k < t.wts.size(); k++ ){
+						const double* p = &tmp[( (size_t)( t.first + k ) * dw + x ) * 3];
+						for( int ch = 0; ch < 3; ch++ ) c[ch] += t.wts[k] * p[ch];
+					}
+					for( int ch = 0; ch < 3; ch++ ) L.rgb[( (size_t)y * dw + x ) * 3 + ch] = (float)c[ch];
+				}
+			mips.push_back( std::move( L ) );
+			sw = dw;  sh = dh;
+			src = mips.back().rgb.data();
+		}
+	} );
+}
+
+gmVector3 image_texture::texelAt( int level, int x, int y ) const {
+	if( level == 0 ) return texel( x, y );
+	const Level& L = mips[level - 1];
+	x %= L.w; if( x < 0 ) x += L.w;
+	y %= L.h; if( y < 0 ) y += L.h;
+	const float* p = &L.rgb[( (size_t)y * L.w + x ) * 3];
+	return gmVector3( p[0], p[1], p[2] );
+}
+
+// pbrt-v4 MIPMap::EWA at one level; (s, t) in 0..1 image coordinates (t down),
+//  the ellipse axes (ds0, dt0), (ds1, dt1) in the same units
+gmVector3 image_texture::ewa( int level, double s, double t, double ds0, double dt0, double ds1, double dt1 ) const {
+	const int nLevels = 1 + (int)mips.size();
+	if( level >= nLevels )
+		return texelAt( nLevels - 1, 0, 0 );
+	const int lw = levelWidth( level ), lh = levelHeight( level );
+	s = s * lw - 0.5;  t = t * lh - 0.5;
+	ds0 *= lw;  dt0 *= lh;  ds1 *= lw;  dt1 *= lh;
+	// the ellipse's implicit form, never thinner than a texel (the + 1)
+	double A = dt0 * dt0 + dt1 * dt1 + 1;
+	double B = -2 * ( ds0 * dt0 + ds1 * dt1 );
+	double C = ds0 * ds0 + ds1 * ds1 + 1;
+	const double invF = 1 / ( A * C - B * B * 0.25 );
+	A *= invF;  B *= invF;  C *= invF;
+	// its bounding box
+	const double det = -B * B + 4 * A * C, invDet = 1 / det;
+	const double uSqrt = std::sqrt( std::max( 0.0, det * C ) ), vSqrt = std::sqrt( std::max( 0.0, A * det ) );
+	const int s0 = (int)std::ceil( s - 2 * invDet * uSqrt ), s1 = (int)std::floor( s + 2 * invDet * uSqrt );
+	const int t0 = (int)std::ceil( t - 2 * invDet * vSqrt ), t1 = (int)std::floor( t + 2 * invDet * vSqrt );
+	// Gaussian weights inside it (pbrt's MIPFilterLUT, alpha 2, computed instead of tabled)
+	const double e2 = std::exp( -2.0 );
+	gmVector3 sum;
+	double sumW = 0;
+	for( int it = t0; it <= t1; it++ ){
+		const double tt = it - t;
+		for( int is = s0; is <= s1; is++ ){
+			const double ss = is - s;
+			const double r2 = A * ss * ss + B * ss * tt + C * tt * tt;
+			if( r2 < 1 ){
+				const double wgt = std::exp( -2.0 * r2 ) - e2;
+				sum += wgt * texelAt( level, is, it );
+				sumW += wgt;
+			}
+		}
+	}
+	return sumW > 0 ? sum / sumW : texelAt( level, (int)std::floor( s + 0.5 ), (int)std::floor( t + 0.5 ) );
+}
+
+gmVector3 image_texture::filter( double u, double v, double dudx, double dvdx, double dudy, double dvdy ) const {
+	auto sane = []( double d ){ return std::isfinite( d ) ? std::max( -1e8, std::min( 1e8, d ) ) : 0.0; };
+	// image coordinates: t runs down the image (v up), so the v derivatives flip
+	double ds0 = sane( dudx ), dt0 = -sane( dvdx ), ds1 = sane( dudy ), dt1 = -sane( dvdy );
+	if( ds0 * ds0 + dt0 * dt0 < ds1 * ds1 + dt1 * dt1 ){
+		std::swap( ds0, ds1 );  std::swap( dt0, dt1 );
+	}
+	const double major = std::sqrt( ds0 * ds0 + dt0 * dt0 );
+	double minor = std::sqrt( ds1 * ds1 + dt1 * dt1 );
+	if( minor * MAX_ANISO < major && minor > 0 ){
+		const double sc = major / ( minor * MAX_ANISO );
+		ds1 *= sc;  dt1 *= sc;  minor *= sc;
+	}
+	if( minor == 0 || !std::isfinite( u ) || !std::isfinite( v ) )
+		return sample( u, v );
+	buildPyramid();
+	// wrap to [0, 1) (the image tiles); the lookups wrap texel indices too
+	double s = u - std::floor( u ), t = ( 1.0 - v ) - std::floor( 1.0 - v );
+	// the level whose texels are as wide as the minor axis (pbrt: L - 1 + log2(minor))
+	const double lod = std::max( 0.0, std::log2( minor * std::max( w, h ) ) );
+	const int il = (int)std::floor( lod );
+	const double f = lod - il;
+	const gmVector3 a = ewa( il, s, t, ds0, dt0, ds1, dt1 );
+	if( f == 0 ) return a;
+	return a * ( 1 - f ) + ewa( il + 1, s, t, ds0, dt0, ds1, dt1 ) * f;
 }
