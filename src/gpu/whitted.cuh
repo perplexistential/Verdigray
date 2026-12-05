@@ -50,18 +50,21 @@ static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int re
 	const float3 d = dRaw / c.dirLen;
 	// with edge shells, traceClosest picks the hit (shell or not) and the Whitted ray
 	//  is sent to just that set of surfaces, ending a hair past it
+	//  (a shell from just before it: a nearer shell of an owner traceClosest left out
+	//  must not take its place)
 	unsigned mask = 1;
-	float tmax = INF;
+	float tmin = 0.0f, tmax = INF;
 	if( params.hasShells ){
 		const Hit h = traceClosest( o, d, 0.0f, INF, -1, st.time );
 		if( h.kind == HIT_MISS ) return params.bgW;
 		mask = h.kind == HIT_TRIANGLE && h.prim >= (unsigned)params.shellBase ? 4 : 1;
 		tmax = h.t * ( 1.0f + 1e-5f ) + 1e-6f;
+		if( mask == 4 ) tmin = fmaxf( 0.0f, h.t * ( 1.0f - 1e-5f ) - 1e-6f );
 	}
 	const uint64_t u = reinterpret_cast<uint64_t>( &c );
 	unsigned a = (unsigned)( u >> 32 ), b = (unsigned)u;
 	c.color = params.bgW;	// (the miss program sets it too)
-	optixTrace( params.handle, o, d, 0.0f, tmax, st.time, OptixVisibilityMask( mask ),
+	optixTrace( params.handle, o, d, tmin, tmax, st.time, OptixVisibilityMask( mask ),
 		OPTIX_RAY_FLAG_NONE, 1, 1, 2, a, b );
 	return c.color;
 }

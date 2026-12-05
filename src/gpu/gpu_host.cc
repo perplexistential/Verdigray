@@ -593,6 +593,16 @@ void GpuSceneBuilder::build( Scene& scene ){
 		} );
 	}
 
+	// a polygon that owns an edge shell: its own triangles, one run after the sort (still
+	//  surfaces keep their order, a moving one is its own motion run), for the brute loop's
+	//  "own faces" query (programs.cu traceClosest)
+	for( GpuMaterial& m : materials ){ m.w.triFirst = 0;  m.w.triCount = 0; }
+	for( int i = 0; i < shellBase; i++ ){
+		GpuWhitted& w = materials[triangles[i].surface].w;
+		if( w.triCount == 0 ) w.triFirst = i;
+		w.triCount++;
+	}
+
 	if( wantTriTex ) triTex.swap( tt );
 
 	for( Light* l : *scene.getLightList() ){

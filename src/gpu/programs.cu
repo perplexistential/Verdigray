@@ -79,11 +79,71 @@ static __forceinline__ __device__ int hitSurface( const Hit& h ){
 	     : h.kind == HIT_SPHERE ? params.spheres[h.prim].surface : -1;
 }
 
-// accel.h's closest(): the nearest hit; an edge shell (mask 4) only where the ray does not
-//  land on its own polygon. (The CPU's brute loop takes the shell when the polygon's faces
-//  are not hit nearer than the objects listed before it; here: when the nearest hit is not
-//  that polygon. They differ only if an object listed after the polygon lies within the
-//  edge width of it.)
+// the surface a hit is on, hair included (accel.cc's object index: the scene's surface order)
+static __forceinline__ __device__ int hitObject( const Hit& h ){
+	return h.kind == HIT_CURVE ? params.curveSegs[h.prim].surface : hitSurface( h );
+}
+
+// past a hit at t, for walking a ray's hits one by one
+static __forceinline__ __device__ float pastHit( float t ){
+	return t + fmaxf( 1e-5f, fabsf( t ) * 2e-6f );
+}
+
+// surface_t::matrixAtTime and its inverse (defined with decodeHit, below)
+static __forceinline__ __device__ void motionAt( int mo, float time, float M[12] );
+static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 p );
+
+// accel.cc's onlyA query: the nearest hit in [tmin, tmax] on polygon A's own faces (its
+//  triangles, a brute loop: shell owners are small solids). A moving polygon is tested with
+//  the ray moved back to t = 0, where its triangles are stored (t is unchanged by that)
+static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float tmax, float time, float& tHit ){
+	const GpuMaterial& m = params.materials[A];
+	if( m.motion >= 0 && time > 0.0f ){
+		float M[12];
+		motionAt( m.motion, time, M );
+		const float3 o2 = unmovePoint( M, o );
+		d = unmovePoint( M, o + d ) - o2;
+		o = o2;
+	}
+	tHit = INF;
+	for( int i = 0; i < m.w.triCount; i++ ){
+		const GpuTriangle& T = params.triangles[m.w.triFirst + i];
+		const float3 e1 = T.v1 - T.v0, e2 = T.v2 - T.v0;
+		const float3 pv = cross( d, e2 );
+		const float det = dot( e1, pv );
+		if( det == 0.0f ) continue;
+		const float inv = 1.0f / det;
+		const float3 tv = o - T.v0;
+		const float u = dot( tv, pv ) * inv;
+		if( u < 0.0f || u > 1.0f ) continue;
+		const float3 qv = cross( tv, e1 );
+		const float v = dot( d, qv ) * inv;
+		if( v < 0.0f || u + v > 1.0f ) continue;
+		const float t = dot( e2, qv ) * inv;
+		if( t >= tmin && t <= tmax && t < tHit ) tHit = t;
+	}
+	return tHit < INF;
+}
+
+// accel.cc's beforeObject query, as far as traceClosest needs it: the nearest hit in
+//  [tmin, tlim] on an object listed before A (walking the hits one by one); INF if none
+static __device__ float hitBefore( int A, float3 o, float3 d, float tmin, float tlim, float time ){
+	float from = tmin;
+	for( int k = 0; k < 32 && from <= tlim; k++ ){
+		const Hit e = traceMask( o, d, from, tlim, -1, 1, time );
+		if( e.kind == HIT_MISS ) return INF;
+		if( hitObject( e ) < A ) return e.t;
+		from = pastHit( e.t );
+	}
+	return INF;
+}
+
+// accel.h's closest(): the nearest hit, or an edge shell (mask 4) in front of it, as
+//  PrimAccel::closest() reproduces the CPU's brute loop: the shells in front of the nearest
+//  hit, nearest first, the nearest hit's own shell never counting; polygon A's shell
+//  counts if A's own faces are not hit nearer than the nearest hit of the objects listed
+//  before A (bA), and the shell is nearer than bA; else A is excluded and the next shell
+//  is tried (at most 8 owners, as PrimFilter::MAX_EXCLUDE)
 static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tmin, float tmax, int skip = -1, float time = 0.0f ){
 	Hit h = traceMask( o, d, tmin, tmax, skip, 1, time );
 	if( params.curveInside ){
@@ -95,10 +155,29 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 		}
 	}
 	if( params.hasShells ){
-		const Hit s = traceMask( o, d, tmin, h.kind == HIT_MISS ? tmax : h.t, -1, 4, time );
-		if( s.kind == HIT_TRIANGLE
-				&& ( h.kind == HIT_MISS || hitSurface( h ) != params.materials[params.triangles[s.prim].surface].w.shellOwner ) )
-			h = s;
+		const float tm = h.kind == HIT_MISS ? tmax : h.t;
+		int excl[8];
+		int nEx = 0;
+		if( h.kind != HIT_MISS ) excl[nEx++] = hitObject( h );
+		float from = tmin;
+		for( int it = 0; it < 32 && nEx < 8; it++ ){
+			const Hit s = traceMask( o, d, from, tm, -1, 4, time );
+			if( s.kind != HIT_TRIANGLE ) break;
+			const int A = params.materials[params.triangles[s.prim].surface].w.shellOwner;
+			bool excluded = false;
+			for( int i = 0; i < nEx; i++ ) excluded |= excl[i] == A;
+			if( !excluded ){
+				bool counts = true;
+				float at;
+				if( ownFacesHit( A, o, d, tmin, tmax, time, at ) ){
+					const float bA = hitBefore( A, o, d, tmin, fmaxf( at, s.t ) * ( 1.0f + 1e-6f ), time );
+					counts = !( at < bA ) && s.t < bA;
+				}
+				if( counts ){ h = s;  break; }
+				excl[nEx++] = A;
+			}
+			from = pastHit( s.t );
+		}
 	}
 	return h;
 }
@@ -451,8 +530,21 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 			}
 			// past the sphere test's on-the-surface band (__intersection__sphere: 1e-4 of
 			//  the radius + |x|), so a restart inside a sphere sees its far wall
-			const float step = fmaxf_( fmaxf_( 1e-6f, 1e-4f * dMin ),
+			float step = fmaxf_( fmaxf_( 1e-6f, 1e-4f * dMin ),
 				3e-4f * fmaxf_( fmaxf_( fabsf( at.x ), fabsf( at.y ) ), fabsf( at.z ) ) + 3e-4f * dMin );
+			// entering a sphere at a slant, that step goes only step x cos deep, still in
+			//  the band (counted as outside, so the far wall was missed and the probe lost
+			//  its exit point: SSS on spheres ~2% darker). The CPU's band is 1e-10, so
+			//  its 1e-4 d step is inside at any slant but the most grazing. Step until
+			//  3 bands deep, at most to the chord's middle (deepest point)
+			if( hh.kind == HIT_SPHERE ){
+				const float cosI = -dot( vz, n2 );
+				if( cosI > 0.0f ){
+					const float rad = params.spheres[hh.prim].radius;
+					const float del = 1e-4f * ( rad + fmaxf_( fmaxf_( fabsf( at.x ), fabsf( at.y ) ), fabsf( at.z ) ) );
+					step = fmaxf_( step, fminf_( 3.0f * del / cosI, rad * cosI ) );
+				}
+			}
 			const float3 next = at + vz * step;
 			left -= hh.t + step;
 			from = next;

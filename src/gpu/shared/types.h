@@ -134,6 +134,7 @@ struct GpuWhitted {
 	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none
 	int    pathWhitted;			// path.cc: Whitted shades it and the path ends (NPR, unshaded)
 	int    shellOwner;			// an edge shell (polygon::getEdgePoly): its polygon's surface; else -1
+	int    triFirst, triCount;	// a polygon with an edge shell: its own triangles (accel.cc's onlyA query)
 	float  blur;				// a dielectric's (also with refract_index 0)
 	float3 ext;
 };
