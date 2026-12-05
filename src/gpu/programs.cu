@@ -420,7 +420,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	return sum / (float)N;
 }
 
-struct Aov { float3 albedo, normal; };
+struct Aov { float3 albedo, normal; float ink; };
 
 // a hit, decoded: its point, the true (geometric) normal gn, the hit's normal n
 //  (smooth on a smooth mesh, on the face's side) and its surface
@@ -466,6 +466,9 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
 	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0;
 }
+
+#define PI_D 3.14159265358979323846
+#include "whitted.cuh"		// group D: the Whitted integrator and NPR (ray type 1)
 
 //////////// group C: the fog and volumes (path.cc) ////////////
 
@@ -555,7 +558,7 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 }
 
 // Scene::tracePath, the GPU's part of it (see the top)
-static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& aov ){
+static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov ){
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
 	int bounces = 0;
@@ -715,9 +718,18 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 				: m.glass.on ? f3( 1 ) : toLinear( color );
 		}
 
-		// no shading: its colour, and the path ends (path.cc's Whitted branch)
-		if( m.kind == MAT_FLAT ){
-			addRadiance( L, mul( beta, toLinear( clamp01( color ) ) ), rdepth );
+		// path.cc's Whitted branch (NPR, unshaded): calcPointColor shades it and the path
+		//  ends. The same ray again as ray type 1, so the Whitted code lives in one program
+		if( m.w.pathWhitted ){
+			WState st;
+			st.ps = &ps;  st.time = time;
+			st.primary = depth == 0;  st.hit = 0;  st.ink = 0;
+			st.albedo = aov.albedo;  st.normal = aov.normal;
+			const float3 c = castRayW( o, d * ( depth == 0 ? camDirLen : 1.0f ), rdepth, st );
+			if( depth == 0 && st.hit ){
+				aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
+			}
+			addRadiance( L, mul( beta, toLinear( c ) ), rdepth );
 			break;
 		}
 
@@ -1060,6 +1072,81 @@ static __device__ float3 tracePath( float3 o, float3 d, PixelSampler& ps, Aov& a
 	return L;
 }
 
+// mray.cc pixelPlan: sample k of a pixel takes cell `cell` of the n x n grid and shutter
+//  slice `slice`: a Fisher-Yates permutation of the slices and (adaptive) one random cell
+//  per quadrant first, the rest row by row, all from the pixel's stream 0 (the CPU's
+//  generator: the same cells and slices as the CPU)
+static __device__ void pixelPlan( unsigned long long pixel, int k, int& cell, int& slice ){
+	const int n = params.nGrid, N = n * n;
+	Rng r;
+	r.seed( params.seed, pixel, 0 );
+	uint16_t perm[32 * 32];
+	for( int i = 0; i < N; i++ ) perm[i] = (uint16_t)i;
+	for( int i = N - 1; i > 0; i-- ){
+		const int j = r.randInt( 0, i + 1 );
+		const uint16_t t = perm[i];  perm[i] = perm[j];  perm[j] = t;
+	}
+	slice = perm[k];
+	int first[4], count = 0;
+	if( params.adaptive ){
+		for( int qy = 0; qy < 2; qy++ )
+			for( int qx = 0; qx < 2; qx++ ){
+				const int x0 = qx * n / 2, x1 = ( qx + 1 ) * n / 2, y0 = qy * n / 2, y1 = ( qy + 1 ) * n / 2;
+				const int a = r.randInt( x0, x1 );
+				first[count++] = a * n + r.randInt( y0, y1 );
+			}
+		if( k < 4 ){ cell = first[k];  return; }
+	}
+	int left = k - count;
+	for( int c = 0; c < N; c++ ){
+		bool used = false;
+		for( int q = 0; q < count; q++ ) used = used || first[q] == c;
+		if( used ) continue;
+		if( left-- == 0 ){ cell = c;  return; }
+	}
+	cell = 0;
+}
+
+// mray.cc samplePixel under Whitted: the cell's jittered point, the time slice, castRay
+static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
+	const GpuCamera& cam = params.cam;
+	int cell, slice;
+	pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
+	const int n = params.nGrid;
+	const double ss = 1.0 / n;
+	const int ui = cell / n, vi = cell % n;
+	const double x = (double)px + ui * ss + ps.rng.uniformD() * ss,
+	             y = (double)py + vi * ss + ps.rng.uniformD() * ss;
+	double ur = cam.llu + x * cam.ru, vr = cam.llv + y * cam.rv;
+	if( cam.distortion != 0.0f ){
+		const double fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
+		const double s = 1.0 + cam.distortion * ( fx * fx + fy * fy );
+		ur *= s;  vr *= s;
+	}
+	const float3 dirRaw = cam.U * (float)ur + cam.V * (float)vr + cam.W * cam.wr;
+	const double jitter = ps.rng.uniformD();
+	const float time = (float)( ( jitter + slice ) / ( n * n ) );
+	WState st;
+	st.ps = &ps;  st.time = time;
+	st.primary = 1;  st.hit = 0;  st.ink = 0;
+	st.albedo = params.bgW;  st.normal = f3( 0 );
+	const float3 c = castRayW( cam.eye, dirRaw, 0, st );
+	aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
+	return c;
+}
+
+static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, const Aov& aov ){
+	float4& a = params.accum[pixel];
+	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
+	if( params.wantAov ){
+		float4& al = params.aovAlbedo[pixel];
+		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
+		float4& nn = params.aovNormal[pixel];
+		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
+		params.aovInk[pixel] += aov.ink;
+	}
+}
+
 extern "C" __global__ void __raygen__render(){
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
@@ -1074,6 +1161,13 @@ extern "C" __global__ void __raygen__render(){
 	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
 	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );
 
+	if( params.whitted ){
+		Aov aov;
+		const float3 c = whittedSample( px, py, ps, aov );
+		accumulate( pixel, c, aov );
+		return;
+	}
+
 	float su, sv;
 	if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, su, sv );
 	else{ su = ps.rng.uniform();  sv = ps.rng.uniform(); }
@@ -1083,11 +1177,12 @@ extern "C" __global__ void __raygen__render(){
 		const float s = 1.0f + cam.distortion * ( fx * fx + fy * fy );
 		ur *= s;  vr *= s;
 	}
-	const float3 dir = normalize( cam.U * ur + cam.V * vr + cam.W * cam.wr );
+	const float3 dirRaw = cam.U * ur + cam.V * vr + cam.W * cam.wr;
+	const float3 dir = normalize( dirRaw );
 
 	Aov aov;
-	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );
-	const float3 c = tracePath( cam.eye, dir, ps, aov );
+	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
+	const float3 c = tracePath( cam.eye, dir, length( dirRaw ), 0.0f, ps, aov );
 
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
@@ -1096,6 +1191,7 @@ extern "C" __global__ void __raygen__render(){
 		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
 		float4& nn = params.aovNormal[pixel];
 		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
+		params.aovInk[pixel] += aov.ink;
 	}
 }
 

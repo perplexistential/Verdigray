@@ -97,8 +97,49 @@ struct GpuPhotonEmit {
 	float      tr, sceneR;
 };
 
+//////////// group D: the Whitted integrator and NPR (scene.cc calcPointColor) ////////////
+
+// hatch_set.h: Leister's laminae and the ring / paper / ink settings
+enum { HATCH_LAMINA_MAX = 8 };
+struct GpuHatch {
+	int    n;					// laminae (more than HATCH_LAMINA_MAX: the rest dropped, noted)
+	double e[HATCH_LAMINA_MAX][4];	// plane coefficients (doubles: the sawtooth of a plane far off)
+	double a[HATCH_LAMINA_MAX], c[HATCH_LAMINA_MAX], d[HATCH_LAMINA_MAX];
+	double hb, hf;
+	int    ring;
+	double a0, c0, d0;
+	float3 paper;
+	float  paperMix;
+	int    hasInk;
+	float3 ink;
+};
+// stipple_set.h
+struct GpuStipple {
+	double   spacing, hb, hf, jitter;
+	unsigned seed;
+	float3   paper;
+	float    paperMix;
+	int      hasInk;
+	float3   ink;
+};
+// what calcPointColor reads beyond the path tracer's material
+struct GpuWhitted {
+	int    shadingOn, reflective, dielectric, metalSamples;
+	float3 ambient;
+	int    tone;
+	float  toneB, toneY, toneAlpha, toneBeta;
+	int    edges;
+	float  edgeWidth;
+	float3 edgeColor;
+	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none
+	int    pathWhitted;			// path.cc: Whitted shades it and the path ends (NPR, unshaded)
+	float  blur;				// a dielectric's (also with refract_index 0)
+	float3 ext;
+};
+
 struct GpuMaterial {
 	int    kind;
+	GpuWhitted w;			// group D
 	float3 color;			// `color`, as written (sRGB when tone mapped; decoded on the device)
 	// Phong
 	float3 reflect;			// `reflectivity`, clamped to [0,1] (0 if not reflective)
@@ -262,6 +303,16 @@ struct LaunchParams {
 	// group C (groupc_types.h): spectral paths, the fog and volumes
 	GpuSpectral       spectral;		// on == 0: an RGB scene
 	GpuMedia          media;		// on == 0: none
+
+	// group D: the Whitted integrator, NPR, the camera
+	int               whitted;		// integrator whitted: castRay per camera sample
+	float3            bgW;			// Whitted's background (Scene::currentBG)
+	float3            eyeN;			// calcPhongColor's `eye.normalize()` (the eye's POSITION, as in 2007)
+	const GpuHatch*   hatches;
+	const GpuStipple* stipples;
+	float*            aovInk;		// sum of the samples whose first hit is ink
+	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
+	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant
 };
 
 } // namespace mrt

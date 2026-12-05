@@ -53,6 +53,9 @@ struct Rng {
 	}
 	// [0,1): 24 bits, so the float never rounds up to 1
 	MRT_HD float uniform( void ){ return (float)( next() >> 40 ) * ( 1.0f / 16777216.0f ); }
+	// functions.cc randDouble (53 bits) and randInt [lo, hi): the CPU's numbers exactly
+	MRT_HD double uniformD( void ){ return (double)( next() >> 11 ) * ( 1.0 / 9007199254740992.0 ); }
+	MRT_HD int randInt( int lo, int hi ){ return lo + (int)( next() % (uint64_t)( hi - lo ) ); }
 };
 
 MRT_HD uint32_t nextPow2( uint32_t x ){
