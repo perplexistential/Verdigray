@@ -11669,9 +11669,9 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.3
-        texture_map ../models/textures/red_brick_03_diff_1k.png
+        plastic_ior 1.2
+        roughness 0.5
+        texture_map showpieces/alley/tex/brick_clean.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
     end_mesh
@@ -11682,8 +11682,8 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.14
+        plastic_ior 1.2
+        roughness 0.5
         texture_map showpieces/alley/tex/brick_base1.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
@@ -11695,8 +11695,8 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.14
+        plastic_ior 1.2
+        roughness 0.5
         texture_map showpieces/alley/tex/brick_base2.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
@@ -11708,8 +11708,8 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.1
+        plastic_ior 1.2
+        roughness 0.28
         texture_map showpieces/alley/tex/brick_streak1.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
@@ -11721,8 +11721,8 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.1
+        plastic_ior 1.2
+        roughness 0.28
         texture_map showpieces/alley/tex/brick_streak2.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
@@ -11734,8 +11734,8 @@ begin_frame
       begin_material
         color .4 .25 .2
         plastic
-        plastic_ior 1.4
-        roughness 0.3
+        plastic_ior 1.2
+        roughness 0.5
         texture_map showpieces/alley/tex/brick_soot.png
         normal_map ../models/textures/red_brick_03_nor_gl_1k.png strength 1.2
       end_material
@@ -12362,7 +12362,7 @@ begin_frame
         roughness 0.15
       end_material
     end_mesh
-    # lamp at z -15: blackbody 4500
+    # lamp at z -15: blackbody 2300
     begin_light
       position -0.950 4.350 -14.600
       radius 0.075
@@ -12370,8 +12370,8 @@ begin_frame
       spot_direction 0.296 -0.582 0.758
       spot_angle 34
       spot_falloff 12
-      spectrum blackbody 4500
-      color 2.400 2.400 2.400
+      spectrum blackbody 2300
+      color 3.450 3.450 3.450
       shadow_samples 4
     end_light
     begin_sphere
@@ -12382,7 +12382,7 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 60 50 40
+        emission 60 30 9
       end_material
     end_sphere
     # lamp at z -1: blackbody 2100
@@ -12431,7 +12431,7 @@ begin_frame
         emission 60 29 8
       end_material
     end_sphere
-    # lamp at z -22: incandescent
+    # lamp at z -22: blackbody 2200
     begin_light
       position -1.250 4.400 -21.500
       radius 0.075
@@ -12439,7 +12439,7 @@ begin_frame
       spot_direction 0.1 -1 0
       spot_angle 34
       spot_falloff 12
-      spectrum incandescent
+      spectrum blackbody 2200
       color 1.200 1.200 1.200
       shadow_samples 4
     end_light
@@ -12451,10 +12451,10 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 50 30 12
+        emission 50 26 8
       end_material
     end_sphere
-    # lamp at z -28: sodium
+    # lamp at z -28: blackbody 2000
     begin_light
       position -1.300 4.500 -28.500
       radius 0.075
@@ -12462,7 +12462,7 @@ begin_frame
       spot_direction 0.1 -1 0
       spot_angle 34
       spot_falloff 12
-      spectrum sodium
+      spectrum blackbody 2000
       color 0.825 0.825 0.825
       shadow_samples 4
     end_light
@@ -12474,10 +12474,10 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 40 22 4
+        emission 40 18 3
       end_material
     end_sphere
-    # lamp at z -37: sodium
+    # lamp at z -37: blackbody 2000
     begin_light
       position -1.300 4.500 -37.000
       radius 0.075
@@ -12485,7 +12485,7 @@ begin_frame
       spot_direction 0.1 -1 0
       spot_angle 34
       spot_falloff 12
-      spectrum sodium
+      spectrum blackbody 2000
       color 0.750 0.750 0.750
       shadow_samples 4
     end_light
@@ -12497,10 +12497,10 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 40 22 4
+        emission 40 18 3
       end_material
     end_sphere
-    # lamp at z -46: sodium
+    # lamp at z -46: blackbody 2000
     begin_light
       position -1.300 4.500 -45.500
       radius 0.075
@@ -12508,7 +12508,7 @@ begin_frame
       spot_direction 0.1 -1 0
       spot_angle 34
       spot_falloff 12
-      spectrum sodium
+      spectrum blackbody 2000
       color 0.675 0.675 0.675
       shadow_samples 4
     end_light
@@ -12520,10 +12520,10 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 40 22 4
+        emission 40 18 3
       end_material
     end_sphere
-    # lamp at z -54: sodium
+    # lamp at z -54: blackbody 2000
     begin_light
       position -1.300 4.500 -54.000
       radius 0.075
@@ -12531,7 +12531,7 @@ begin_frame
       spot_direction 0.1 -1 0
       spot_angle 34
       spot_falloff 12
-      spectrum sodium
+      spectrum blackbody 2000
       color 0.675 0.675 0.675
       shadow_samples 4
     end_light
@@ -12543,7 +12543,7 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 40 22 4
+        emission 40 18 3
       end_material
     end_sphere
     # lamp shades
@@ -12639,23 +12639,23 @@ begin_frame
       color .5 .5 .5
       shadow_samples 4
     end_light
-    # a lit window up on the right wall (cool fluorescent): the one cold light
+    # a lit window up on the right wall (tungsten behind dirty glass)
     begin_light
       position 2.850 4.050 -16.900
       size -1.50 1.40
       normal -1 0 0
       falloff 3
-      spectrum fluorescent
+      spectrum blackbody 2600
       color 0.3 0.3 0.3
       shadow_samples 4
     end_light
-    # a lit window up on the right wall (cool fluorescent): the one cold light
+    # a lit window up on the right wall (tungsten behind dirty glass)
     begin_light
       position 2.850 5.250 -24.600
       size -1.30 1.20
       normal -1 0 0
       falloff 3
-      spectrum fluorescent
+      spectrum blackbody 2600
       color 0.18 0.18 0.18
       shadow_samples 4
     end_light
@@ -12668,7 +12668,7 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 1.5 1.85 1.75
+        emission 1.9 1.2 0.55
       end_material
     end_mesh
     # sills, lintels and mullions
@@ -12692,9 +12692,9 @@ begin_frame
     # steam 1: curtains rising from the grate
     begin_volume
       box 0.05 -0.90 -11.15  1.40 4.60 -9.85
-      density 0.6
+      density 0.85
       albedo .97 .97 .97
-      g 0.78
+      g 0.86
       density_noise 2.6 6 2.2
       noise_stretch 1 0.38 1
       flame_sheet 0.5 0.035 0.0
@@ -12709,7 +12709,7 @@ begin_frame
       box 0.30 -0.35 -10.78  1.10 1.30 -10.22
       density 0.8
       albedo .97 .97 .97
-      g 0.78
+      g 0.86
       density_noise 3 6 2.2
       noise_stretch 1 0.38 1
       flame_sheet 0.5 0.035 0.01
@@ -30219,8 +30219,8 @@ begin_frame
     focal 0.660
     vwidth 1.000
     aspect 1.77778
-    xres 3840
-    n 6
+    xres 1280
+    n 8
     aperture 0.003
     focus_distance {focus}
     aperture_blades 7
