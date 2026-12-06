@@ -51,6 +51,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -188,6 +189,8 @@ class GpuSceneBuilder {
 		//  (edge shells last), so each moving surface is one range under a motion transform
 		std::vector<GpuMotion>           motions;
 		std::vector<float>               motionKeys;
+		// per surface: a `deforming` mesh (mesh.h), its triangles a run (and a GAS) of their own
+		std::vector<char>                surfDeforming;
 
 		void build( Scene& scene );
 
@@ -474,6 +477,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		const int surf = index++;
 		materials.push_back( exportMaterial( s, scene ) );
 		const char* kind = s->name();
+		surfDeforming.push_back( !strcmp( kind, "polygon" ) && ( (polygon*)s )->isDeforming() );
 		if( s->movesWithTime() ){
 			gmVector3 c;
 			if( !strcmp( kind, "sphere" ) ) c = ( (sphere*)s )->getCenter();
@@ -951,11 +955,38 @@ struct PipeSet {
 		pipeline = nullptr;  module = nullptr;  used.clear();
 	}
 };
-// the warm state of GpuRenderOptions::warm: the context and the pipelines made so far
+// mray --sequence keeps the scene on the device from frame to frame (GpuRenderOptions::warm).
+//  A triangle or sphere run's GAS is kept with the exact bytes it was built from, and the next
+//  frame's run in the same place reuses it when its bytes are the same (a `deforming` mesh is
+//  a run of its own, mesh.h, so a character changing shape rebuilds only its own GAS; the
+//  IAS over the runs is rebuilt each frame, it is a handful of instances). The way Cycles and
+//  the OptiX samples do it: a GAS per geometry, rebuilt only when that geometry changes.
+struct WarmGas {
+	std::vector<unsigned char> key;			// kind, flags, then the build input's bytes
+	std::shared_ptr<DevBuf> input, gas;
+	OptixTraversableHandle h = 0;
+};
+//  The scene's data arrays (triangles, materials, images, ...) are kept by name with a host
+//  copy of what was sent: the same bytes again send nothing, the same size sends only the
+//  MiB that differ (a deforming mesh's triangles in the middle of the scene's), anything else
+//  goes up anew.
+struct WarmData {
+	std::vector<unsigned char> host;
+	std::shared_ptr<DevBuf> dev;
+};
+// a scene data array on the device: its own (one frame) or WarmGpu::data's (warm)
+struct SceneBuf {
+	std::shared_ptr<DevBuf> d;
+	template<class T> T* as( void ) const { return d ? d->as<T>() : nullptr; }
+};
+// the warm state of GpuRenderOptions::warm: the context and the pipelines made so far, and
+//  the last frame's scene on the device
 struct WarmGpu {
 	OptixDeviceContext ctx = nullptr;
 	cudaDeviceProp prop = {};
 	std::deque<PipeSet> pipes;		// a deque: pointers to its entries stay valid
+	std::vector<WarmGas> gas;		// the last frame's triangle and sphere runs, in order
+	std::map<std::string, WarmData> data;
 };
 
 static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
@@ -1162,11 +1193,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  run under an OptixMatrixMotionTransform of its surface's keys (time 0..1)
 	struct Run { size_t first, count; int motion; bool shell, sphere; OptixTraversableHandle h; };
 	std::vector<Run> runs;
+	// a deforming mesh's triangles are a run of their own (WarmGas)
+	auto ownRun = [&]( size_t j ){
+		const int a = B.triangles[j - 1].surface, b = B.triangles[j].surface;
+		return a != b && ( B.surfDeforming[a] || B.surfDeforming[b] );
+	};
 	for( size_t i = 0; i < B.triangles.size(); ){
 		const bool shell = (int)i >= B.shellBase;
 		const int mo = B.materials[B.triangles[i].surface].motion;
 		size_t j = i + 1;
-		while( j < B.triangles.size() && ( (int)j >= B.shellBase ) == shell && B.materials[B.triangles[j].surface].motion == mo ) j++;
+		while( j < B.triangles.size() && ( (int)j >= B.shellBase ) == shell && B.materials[B.triangles[j].surface].motion == mo
+				&& !ownRun( j ) ) j++;
 		runs.push_back( Run{ i, j - i, mo, shell, false, 0 } );
 		i = j;
 	}
@@ -1179,12 +1216,33 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	stage( "OptiX up" );
 	const bool hasMotion = !B.motions.empty();
-	std::deque<DevBuf> runBufs;		// vertices / centres / radii, GAS, motion transforms
+	std::deque<DevBuf> runBufs;		// motion transforms
+	std::vector<WarmGas> gasNow;	// this frame's runs (warm: kept for the next)
+	gasNow.reserve( runs.size() );
+	size_t gasKept = 0;
 	const unsigned shellFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 	for( Run& R : runs ){
 		OptixBuildInput in = {};
 		std::vector<float3> v;
-		DevBuf& dv = runBufs.emplace_back();
+		WarmGas& W = gasNow.emplace_back();
+		W.input = std::make_shared<DevBuf>();
+		W.gas = std::make_shared<DevBuf>();
+		// the cache key: what kind of run, its flags, then the bytes the GAS is built from.
+		//  Kept: compared in place and moved over, so a big static run is not copied each frame.
+		const size_t at = gasNow.size() - 1;
+		bool kept = false;
+		auto keyOf = [&]( const void* p, size_t bytes ){
+			if( !opt.warm ) return;
+			const unsigned char head[3] = { (unsigned char)R.sphere, (unsigned char)R.shell, (unsigned char)B.thinShells };
+			if( at < warm.gas.size() ){
+				const std::vector<unsigned char>& k = warm.gas[at].key;
+				kept = k.size() == 3 + bytes && !memcmp( k.data(), head, 3 ) && ( !bytes || !memcmp( k.data() + 3, p, bytes ) );
+				if( kept ) return;
+			}
+			W.key.assign( head, head + 3 );
+			W.key.insert( W.key.end(), (const unsigned char*)p, (const unsigned char*)p + bytes );
+		};
+		auto reuse = [&]( void ){ return kept; };
 		CUdeviceptr vb;
 		if( !R.sphere ){
 			v.reserve( R.count * 3 );
@@ -1192,8 +1250,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				const GpuTriangle& t = B.triangles[i];
 				v.push_back( t.v0 );  v.push_back( t.v1 );  v.push_back( t.v2 );
 			}
-			if( !dv.upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
-			vb = dv.dptr();
+			keyOf( v.data(), v.size() * sizeof( float3 ) );
+			if( reuse() ){ W = std::move( warm.gas[at] );  R.h = W.h;  gasKept++; }	// (a moved-from entry never matches: no key)
+			else if( !W.input->upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
+			vb = W.input->dptr();
 			in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
 			in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
 			in.triangleArray.vertexStrideInBytes = sizeof( float3 );
@@ -1210,16 +1270,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				const float r = B.spheres[i].radius * ( 1.0f + 1e-6f ) + 1e-7f;
 				boxes.push_back( OptixAabb{ c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r } );
 			}
-			if( !dv.upload( boxes ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
-			vb = dv.dptr();
+			keyOf( boxes.data(), boxes.size() * sizeof( OptixAabb ) );
+			if( reuse() ){ W = std::move( warm.gas[at] );  R.h = W.h;  gasKept++; }	// (a moved-from entry never matches: no key)
+			else if( !W.input->upload( boxes ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
+			vb = W.input->dptr();
 			in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
 			in.customPrimitiveArray.aabbBuffers = &vb;
 			in.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
 			in.customPrimitiveArray.flags = &geomFlags;
 			in.customPrimitiveArray.numSbtRecords = 1;
 		}
-		DevBuf& gas = runBufs.emplace_back();
-		if( !buildGas( ctx, in, gas, R.h ) ) return false;
+		if( !R.h ){
+			if( !buildGas( ctx, in, *W.gas, R.h ) ) return false;
+			W.h = R.h;
+		}
 		if( R.motion >= 0 ){
 			const GpuMotion& mo = B.motions[R.motion];
 			const size_t bytes = sizeof( OptixMatrixMotionTransform ) + ( mo.nKeys - 2 ) * 12 * sizeof( float );
@@ -1236,6 +1300,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			OPTIX_CHECK( optixConvertPointerToTraversableHandle( ctx, dm.dptr(), OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM, &R.h ) );
 		}
 	}
+	if( opt.warm ) warm.gas = std::move( gasNow );
 	if( hasCurves ){
 		// round cubic B-splines, the same control points and radii as hair.cc gives Embree.
 		//  Any-hit stays on (the self-hit rule, __anyhit__curve)
@@ -1378,26 +1443,57 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
-	// scene data and outputs
-	DevBuf dCurveSegs, dCurvePts, dPerm;
+	// scene data (warm: WarmData, only what changed is sent) and outputs
+	size_t sceneBytes = 0, sentBytes = 0;
+	auto put = [&]( SceneBuf& out, const std::string& name, const auto& vec ) -> bool {
+		const unsigned char* src = (const unsigned char*)vec.data();
+		const size_t bytes = vec.size() * sizeof( vec[0] );
+		sceneBytes += bytes;
+		WarmData* w = opt.warm ? &warm.data[name] : nullptr;
+		if( w && w->dev && w->host.size() == bytes ){
+			const size_t CHUNK = (size_t)1 << 20;
+			for( size_t o = 0; o < bytes; o += CHUNK ){
+				const size_t n = std::min( CHUNK, bytes - o );
+				if( !memcmp( &w->host[o], src + o, n ) ) continue;
+				if( cudaMemcpy( (char*)w->dev->p + o, src + o, n, cudaMemcpyHostToDevice ) != cudaSuccess ){
+					w->dev.reset();  w->host.clear();		// half sent: forget it
+					return false;
+				}
+				memcpy( &w->host[o], src + o, n );
+				sentBytes += n;
+			}
+			out.d = w->dev;
+			return true;
+		}
+		if( w ){ w->dev.reset();  w->host.clear(); }		// the old size's buffer goes first
+		auto d = std::make_shared<DevBuf>();
+		if( !d->alloc( bytes ) || ( bytes && cudaMemcpy( d->p, src, bytes, cudaMemcpyHostToDevice ) != cudaSuccess ) )
+			return false;
+		sentBytes += bytes;
+		if( w ){ w->dev = d;  w->host.assign( src, src + bytes ); }
+		out.d = d;
+		return true;
+	};
+	SceneBuf dCurveSegs, dCurvePts, dPerm;
 	const int* perm = perlinPermutation();
-	if( !dCurveSegs.upload( B.curveSegs ) || !dCurvePts.upload( B.curvePoints )
-			|| !dPerm.upload( std::vector<int>( perm, perm + 512 ) ) ){
+	if( !put( dCurveSegs, "CurveSegs", B.curveSegs ) || !put( dCurvePts, "CurvePts", B.curvePoints )
+			|| !put( dPerm, "Perm", std::vector<int>( perm, perm + 512 ) ) ){
 		cerr << "gpu: out of device memory (hair data)" << endl;
 		return false;
 	}
-	DevBuf dMat, dTri, dSph, dLights, dEmit, dCdf, dEnvRgb, dEnvFunc, dEnvCond, dEnvMarg, dAccum, dAlb, dNor, dParams;
-	if( !dMat.upload( B.materials ) || !dTri.upload( B.triangles ) || !dSph.upload( B.spheres )
-			|| !dLights.upload( B.lights ) || !dEmit.upload( B.emitters ) || !dCdf.upload( B.emitterCdf )
-			|| !dEnvRgb.upload( B.envRgb ) || !dEnvFunc.upload( B.envFunc ) || !dEnvCond.upload( B.envCond )
-			|| !dEnvMarg.upload( B.envMarg ) ){
+	SceneBuf dMat, dTri, dSph, dLights, dEmit, dCdf, dEnvRgb, dEnvFunc, dEnvCond, dEnvMarg;
+	DevBuf dAccum, dAlb, dNor, dParams;
+	if( !put( dMat, "Mat", B.materials ) || !put( dTri, "Tri", B.triangles ) || !put( dSph, "Sph", B.spheres )
+			|| !put( dLights, "Lights", B.lights ) || !put( dEmit, "Emit", B.emitters ) || !put( dCdf, "Cdf", B.emitterCdf )
+			|| !put( dEnvRgb, "EnvRgb", B.envRgb ) || !put( dEnvFunc, "EnvFunc", B.envFunc ) || !put( dEnvCond, "EnvCond", B.envCond )
+			|| !put( dEnvMarg, "EnvMarg", B.envMarg ) ){
 		cerr << "gpu: out of device memory (scene data)" << endl;
 		return false;
 	}
 	// group A: images, solid textures, the triangles' texture data, spectrum.h's table
-	std::vector<DevBuf> dImageData( B.images.size() );
+	std::vector<SceneBuf> dImageData( B.images.size() );
 	for( size_t i = 0; i < B.images.size(); i++ ){
-		if( !dImageData[i].upload( B.imageData[i] ) ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
+		if( !put( dImageData[i], "image " + std::to_string( i ), B.imageData[i] ) ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
 		B.images[i].rgb = dImageData[i].as<float>();
 	}
 	std::vector<float> lambdaW( spectrum::BINS * 3 ), lambdaCdf( spectrum::BINS + 1 );
@@ -1408,9 +1504,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		for( int i = 0; i <= spectrum::BINS; i++ ) lambdaCdf[i] = (float)t.cdf[i];
 	}
 	static_assert( spectrum::BINS == LAMBDA_BINS, "glass.h's table size is spectrum.h's" );
-	DevBuf dImages, dProcs, dTriTex, dLambdaW, dLambdaCdf;
-	if( !dImages.upload( B.images ) || !dProcs.upload( B.procs ) || !dTriTex.upload( B.triTex )
-			|| !dLambdaW.upload( lambdaW ) || !dLambdaCdf.upload( lambdaCdf ) ){
+	SceneBuf dImages, dProcs, dTriTex, dLambdaW, dLambdaCdf;
+	if( !put( dImages, "Images", B.images ) || !put( dProcs, "Procs", B.procs ) || !put( dTriTex, "TriTex", B.triTex )
+			|| !put( dLambdaW, "LambdaW", lambdaW ) || !put( dLambdaCdf, "LambdaCdf", lambdaCdf ) ){
 		cerr << "gpu: out of device memory (textures)" << endl;
 		return false;
 	}
@@ -1465,10 +1561,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
 	// group C: the spectral pool and tables, the media
-	DevBuf dSpecPool, dLightSpd, dLightBase, dMatSpec, dFluors, dVolumes, dBlackbody;
-	if( !dSpecPool.upload( B.specPool ) || !dLightSpd.upload( B.lightSpd ) || !dLightBase.upload( B.lightBase )
-			|| !dMatSpec.upload( B.matSpec ) || !dFluors.upload( B.fluors ) || !dVolumes.upload( B.volumes )
-			|| !dBlackbody.upload( B.blackbody ) ){
+	SceneBuf dSpecPool, dLightSpd, dLightBase, dMatSpec, dFluors, dVolumes, dBlackbody;
+	if( !put( dSpecPool, "SpecPool", B.specPool ) || !put( dLightSpd, "LightSpd", B.lightSpd ) || !put( dLightBase, "LightBase", B.lightBase )
+			|| !put( dMatSpec, "MatSpec", B.matSpec ) || !put( dFluors, "Fluors", B.fluors ) || !put( dVolumes, "Volumes", B.volumes )
+			|| !put( dBlackbody, "Blackbody", B.blackbody ) ){
 		cerr << "gpu: out of device memory (spectra, volumes)" << endl;
 		return false;
 	}
@@ -1484,8 +1580,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// a spectral scene's clamp is scaled as path.cc's (Scene::spectralClampScale)
 	P.clampIndirect = (float)( scene.settings.clampIndirect * B.clampScale );
 	// group D: Whitted, NPR
-	DevBuf dHatches, dStipples, dInk;
-	if( !dHatches.upload( B.hatches ) || !dStipples.upload( B.stipples ) || !dInk.alloc( numPix * sizeof( float ) ) ){
+	SceneBuf dHatches, dStipples;
+	DevBuf dInk;
+	if( !put( dHatches, "Hatches", B.hatches ) || !put( dStipples, "Stipples", B.stipples ) || !dInk.alloc( numPix * sizeof( float ) ) ){
 		cerr << "gpu: out of device memory (hatching)" << endl;
 		return false;
 	}
@@ -1519,8 +1616,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
-	DevBuf dMotions, dMotionKeys, dInstBase;
-	if( !dMotions.upload( B.motions ) || !dMotionKeys.upload( B.motionKeys ) || !dInstBase.upload( instBase ) ){
+	SceneBuf dMotions, dMotionKeys, dInstBase;
+	if( !put( dMotions, "Motions", B.motions ) || !put( dMotionKeys, "MotionKeys", B.motionKeys ) || !put( dInstBase, "InstBase", instBase ) ){
 		cerr << "gpu: out of device memory (motion)" << endl;
 		return false;
 	}
@@ -1538,6 +1635,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
 		<< " ms, pipeline " << (int)tPipeline << " ms; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
 		<< " samples per pixel (" << ( P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
+	if( opt.warm ){
+		char mib[64];
+		snprintf( mib, sizeof( mib ), "%.2f of %.2f MiB", sentBytes / 1048576.0, sceneBytes / 1048576.0 );
+		cerr << "gpu: warm: " << ( runs.size() - gasKept ) << " of " << runs.size() << " triangle/sphere acceleration structures built, "
+			<< gasKept << " kept; " << mib << " of scene data sent" << endl;
+	}
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog
 	const auto tRender = clock::now();

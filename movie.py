@@ -3,7 +3,7 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
-               [--shutter S] [--shutter-steps K] [--resume] [--gpu] [--texture-filter on|off]
+               [--shutter S] [--shutter-steps K] [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -24,9 +24,16 @@ The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray
 2. Anywhere in the scene, `{expression}` is replaced per frame by its value. The expression
    is Python arithmetic over the track names, `t` (seconds), `u` (0..1 through the movie),
    `frame`, and math (sin, cos, rad, pi, sqrt, ...). E.g. `position {6*sin(rad(angle))} 4 {6*cos(rad(angle))}`.
+   `{expression:spec}` formats the value with a Python format spec instead, so a file can be
+   named per frame: `file meshes/walker_{frame:04d}.obj` (an integer spec takes the frame a
+   sub-frame shutter time belongs to). That is how a deforming mesh plays: one OBJ per frame,
+   as tools/blender/export_verdigray.py --animation writes them (mark it `deforming`, mesh.h).
+
+Paths in the scene are relative to scenes/ (mray runs from there); --cwd DIR runs it from DIR
+instead, as an exported animation's own directory.
 
 Each frame is expanded to a plain .ray, rendered by ./mray (from scenes/, so textures
-resolve) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
+resolve; see --cwd) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
 Motion blur: `shutter S` in the animation block (or --shutter S) keeps the shutter open for the
 fraction S of the frame interval, from the frame's time on (0.5 = a "180 degree" film shutter;
 default 0 = off, and then the frames are exactly what they were). The scene is expanded at K + 1
@@ -114,13 +121,24 @@ def sample(keys, t):
     return vals[0] if len(vals) == 1 else tuple(vals)
 
 
+SPEC = re.compile(r"[<>=^]?[+\- ]?#?0?\d*[,_]?(?:\.\d+)?[bcdeEfFgGnosxX%]?")
+
+
 def expand(scene, tracks, t, u, frame):
     env = dict(MATH, t=t, u=u, frame=frame)
     env.update({name: sample(keys, t) for name, keys in tracks.items()})
 
     def sub(m):
+        code, spec = m.group(1), None
+        head, colon, tail = code.rpartition(":")
+        if colon and head.strip() and SPEC.fullmatch(tail):     # {expression:spec}
+            code, spec = head, tail
         try:
-            v = eval(m.group(1), {"__builtins__": {}}, env)
+            v = eval(code, {"__builtins__": {}}, env)
+            if spec is not None:
+                if spec[-1:] in tuple("bcdoxXn") and isinstance(v, float):
+                    v = int(math.floor(v + 1e-9))     # a shutter time's frame
+                return format(v, spec)
         except Exception as e:
             die(f"frame {frame}: cannot evaluate {{{m.group(1)}}}: {type(e).__name__}: {e}")
         return " ".join(f"{x:.6g}" for x in v) if isinstance(v, tuple) else f"{v:.6g}"
@@ -207,6 +225,8 @@ def main():
                     help="render on the GPU (mray --gpu), all frames in one warm process")
     ap.add_argument("--texture-filter", choices=["on", "off"],
                     help="mray --texture-filter: off renders the textures point sampled, as before (default: the scene's)")
+    ap.add_argument("--cwd", metavar="DIR",
+                    help="the directory mray runs in, which the scene's paths are relative to (default: scenes/)")
     ap.add_argument("--resume", action="store_true",
                     help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
@@ -223,6 +243,7 @@ def main():
     out = os.path.abspath(a.out or os.path.join(ROOT, "renders", "movies", name + ".mp4"))
     fdir = os.path.splitext(out)[0] + "_frames"
 
+    cwd = os.path.abspath(a.cwd) if a.cwd else os.path.join(ROOT, "scenes")
     mray = os.path.join(ROOT, "mray")
     if not os.access(mray, os.X_OK):
         subprocess.run(["make", "-C", ROOT], check=True)
@@ -255,7 +276,8 @@ def main():
         (["--texture-filter", a.texture_filter] if a.texture_filter else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
     noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
-                       r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: )")
+                       r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: "
+                       r"|gpu: warm: )")
 
     def say_once(i, err):
         msgs = [l for l in err.replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
@@ -268,7 +290,7 @@ def main():
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
         cmd = [mray] + mray_flags + ["--grain-frame", str(i)]
-        r = subprocess.run(cmd, input=ray.encode(), cwd=os.path.join(ROOT, "scenes"),
+        r = subprocess.run(cmd, input=ray.encode(), cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode or not r.stdout:
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
@@ -284,7 +306,7 @@ def main():
                 ray = frame_ray(i, i / fps)
                 open(png[:-4] + ".ray", "w").write(ray)
                 f.write(f"{png[:-4]}.ray {png[:-4]}.ppm {i}\n")
-        p = subprocess.Popen([mray] + mray_flags + ["--sequence", lst], cwd=os.path.join(ROOT, "scenes"),
+        p = subprocess.Popen([mray] + mray_flags + ["--sequence", lst], cwd=cwd,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         err, current, finished = [], None, 0
 

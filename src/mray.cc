@@ -35,6 +35,7 @@ using namespace std;
 //#include "functions.h"
 #include "view.h"
 #include "scene.h"
+#include "mesh.h"
 #include "functions.h"
 #include "input_line.h"
 #include "sampler.h"
@@ -595,7 +596,10 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --sequence LIST  render several frames in one process: each line of LIST is
 //                  `scene.ray image.ppm [grain-frame]` (instead of stdin/stdout). With
 //                  --gpu the CUDA/OptiX context and compiled pipelines stay warm from
-//                  frame to frame; movie.py --gpu uses it
+//                  frame to frame, and so does the scene on the device: geometry and
+//                  data the same as the last frame's are not built or sent again, a
+//                  `deforming` mesh (mesh.h) is rebuilt alone. OBJ files are parsed
+//                  once (CPU and GPU). movie.py --gpu uses it
 //   --texture-filter on|off  filter textures over each pixel's footprint (default
 //                  on; texfilter.h); off: point samples, the old images byte for byte.
 //                  Overrides the scene's `texture_filter`
@@ -701,6 +705,7 @@ int main( int argc, char* argv[] )
 	if( !sequencePath.empty() ){
 		seqList.open( sequencePath );
 		if( !seqList ){ cerr << "--sequence: cannot read '" << sequencePath << "'" << endl;  return 1; }
+		meshSurface::cacheFiles = true;		// static OBJ files parsed once (mesh.h)
 	}
 	const bool cliAdaptive = adaptive;		// initBaseCount turns it off for a small n
 	const int cliThreads = numThreads;		// capped per frame by its tile count
@@ -743,6 +748,7 @@ int main( int argc, char* argv[] )
 			std::streambuf* original = in->rdbuf( &lineCounter );
 			sceneLineCounter() = &lineCounter;
 			frame_read( *in );
+			if( meshSurface::cacheFiles ) meshSurface::endFrame();
 			sceneLineCounter() = nullptr;
 			in->rdbuf( original );
 		}

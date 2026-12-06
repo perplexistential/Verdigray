@@ -141,7 +141,11 @@ class polygon : public surface_t{
 		plane* getFacePtr( int faceIndex ){ return &polyList[faceIndex]; }
 		bool intersectFace( int f, ray_t& ray, double t0, double t1, hit_t& hit, double time );
 
+		// begin_mesh `deforming` (mesh.h): its shape changes from frame to frame of a movie
+		bool isDeforming( void ) const { return deforming; }
+
 	protected:
+		bool deforming = false;
 		vertexPtrList vertices;		// type vector< gmVector4 * >
 		planeList polyList;			// list of faces
 		gmMatrix4 transformMatrix;	// the transformation matrix
