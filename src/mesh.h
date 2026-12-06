@@ -34,7 +34,8 @@
 // low-poly mesh can show small seams here.
 //
 // Prints the triangle count, the world bounding box and the load time to stderr.
-// A mesh does not support edge lines or time_xform (motion blur).
+// A mesh does not support the 2007 edge lines (edge_width) or time_xform (motion
+// blur); ink lines (`edge_pixels`, mray.cc inkSample) work on meshes.
 // *************************************************************************
 
 #ifndef MESH_H

@@ -143,6 +143,16 @@ struct GpuWhitted {
 	int    triFirst, triCount;	// a polygon with an edge shell: its own triangles (accel.cc's onlyA query)
 	float  blur;				// a dielectric's (also with refract_index 0)
 	float3 ext;
+	// mrt-72: banded tone (material.h getToneBands...; 0 = the smooth 2007 tone)
+	int    toneBands;
+	float  toneThresh[7];
+	int    toneLitSet, toneShadowSet;
+	float3 toneLit, toneShadow;
+	float  rimWidth;			// 0: no rim
+	float3 rimColor;
+	// mrt-72: ink lines (`edge_pixels`; mray.cc inkSample)
+	int    ink;
+	float  inkPixels, inkCreaseCos, inkDepth;
 };
 
 struct GpuMaterial {
@@ -348,6 +358,7 @@ struct LaunchParams {
 	const float*      motionKeys;
 	const int*        instBase;		// per instance id: its first primitive in triangles / spheres
 	int               hasShells;
+	int               inkOn;		// mrt-72: some material draws ink lines (programs.cu inkSample)
 };
 
 } // namespace mrt

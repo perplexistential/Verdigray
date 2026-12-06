@@ -70,6 +70,21 @@ class material{
 		double getToneParam_y( void ){ return toneParam_y; }
 		double getToneParam_alpha( void ){ return toneParam_alpha; }
 		double getToneParam_beta( void ){ return toneParam_beta; }
+		// banded (cel) tone shading, mrt-72: `tone_bands N` quantises the tone term
+		//  into N flat bands (0 = the smooth 2007 tone); see calcPhongColor
+		int getToneBands( void ){ return toneBands; }
+		// the band edges in the tone term t = visible x (1 + L.N) / 2, N - 1 of them, rising
+		const double* getToneThresholds( void ){ return toneThresh; }
+		// `tone_lit` / `tone_shadow`: the top and bottom band's colours in place of
+		//  the 2007 warm and cool colours (false: computed from b y alpha beta)
+		bool hasToneLit( void ){ return bToneLit; }
+		bool hasToneShadow( void ){ return bToneShadow; }
+		gmVector3 getToneLit( void ){ return toneLit; }
+		gmVector3 getToneShadow( void ){ return toneShadow; }
+		// `tone_rim W [R G B]`: added where |N.V| < W (0 = none)
+		double getToneRimWidth( void ){ return toneRimWidth; }
+		gmVector3 getToneRimColor( void ){ return toneRimColor; }
+		enum { MAX_TONE_BANDS = 8 };
 
 		// Subsurface scattering (see Scene::calcSubsurface)
 		gmVector3 getSubsurfaceRadius( void ){ return sssRadius; }
@@ -79,6 +94,13 @@ class material{
 		// Silhouette and Contour edges
 		gmVector3 getEdgeColor( void ){ return edgeColor; }
 		double getEdgeThickness( void ){ return edgeWidth; }
+		// ink lines, mrt-72 (`edge_pixels W`): drawn by the camera sample's stencil
+		//  of rays W pixels out (mray.cc inkSample, after Choudhury & Parker 2009) on
+		//  any surface, meshes too; they replace the 2007 edges for this material
+		bool hasInkLines( void ){ return inkPixels > 0.0; }
+		double getInkPixels( void ){ return inkPixels; }
+		double getInkCreaseCos( void ){ return inkCreaseCos; }	// < -1: no crease lines
+		double getInkDepth( void ){ return inkDepth; }
 
 		// Hatching lines
 		hatch_set* getHatches( void ){ return &hatches; }
@@ -175,6 +197,12 @@ class material{
 			   toneParam_y,		// the yellow amount
 			   toneParam_alpha,	// the cool factor
 			   toneParam_beta;	// the warm factor
+		int toneBands;			// 0: smooth (2007)
+		double toneThresh[MAX_TONE_BANDS - 1];
+		bool bToneLit, bToneShadow;
+		gmVector3 toneLit, toneShadow;
+		double toneRimWidth;
+		gmVector3 toneRimColor;
 
 		// subsurface scattering: per-channel profile width d (scene units),
 		//  share of the diffuse it replaces, probe samples per shading point
@@ -205,6 +233,9 @@ class material{
 		// edge-related
 		gmVector3 edgeColor;	// the edge color of this object
 		double edgeWidth;		// the edge width
+		double inkPixels;		// `edge_pixels`: ink line width in pixels (0: off)
+		double inkCreaseCos;	// `edge_crease DEG`: cos of the crease angle (-2: off)
+		double inkDepth;		// `edge_depth F`: a gap of F x distance is a silhouette
 
 		bool bShadingOn;		// this mat has shadows
 		bool bToneShadingOn;	// this mat is tone shaded
