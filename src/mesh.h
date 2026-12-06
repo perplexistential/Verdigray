@@ -21,8 +21,20 @@
 //     subdivide N                      # with displace: split every triangle into 4,
 //                                      #   N times (default 6), so the relief has
 //                                      #   vertices to move; normals then recomputed
+//     deforming                        # optional: the file changes from frame to frame
+//                                      #   of a movie (a skinned character exported per
+//                                      #   frame, tools/blender/export_verdigray.py
+//                                      #   --animation). mray --gpu --sequence keeps it in
+//                                      #   its own acceleration structure, rebuilt each
+//                                      #   frame, while everything else stays built; on the
+//                                      #   CPU it only keeps the file out of the cache below
 //     begin_material ... end_material  # required, as in begin_poly
 //   end_mesh
+//
+// mray --sequence sets meshSurface::cacheFiles: an OBJ file is then parsed once per
+// process (its parse kept, by path, while the file's size and time stay the same), so
+// the static meshes of a movie are not read again for every frame; `deforming` meshes
+// are read each time, and never kept, and a file a frame does not use is let go.
 //
 // With OBJ texture coordinates (`vt`) the faces carry UVs for the material's
 // texture_map / normal_map (material.h); a normal map also gets a tangent per
@@ -48,6 +60,8 @@ class meshSurface : public polygon{
 		const char* begin_tag(void){ return "begin_mesh"; }
 		const char* end_tag(void){ return "end_mesh"; }
 		void read( std::istream& ins );
+		static bool cacheFiles;		// mray --sequence: keep parsed OBJ files (above)
+		static void endFrame( void );	// after each frame's scene is read: drop files it did not use
 	private:
 		std::vector<gmVector3> cornerNormals;	// 3 per face; planes point into this
 		std::vector<double> cornerUVs;			// 6 per face (with UVs)

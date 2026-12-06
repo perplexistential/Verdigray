@@ -148,6 +148,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Render the gallery in one command](https://github.com/perplexistential/Verdigray/wiki/Feature-Render-the-gallery): `make gallery-render` renders a list of scenes into a contact sheet.
 - [Movies](https://github.com/perplexistential/Verdigray/wiki/Feature-Movies): keyframe a few numbers in a scene and get an animation (`movie.py`).
 - [From Blender](https://github.com/perplexistential/Verdigray/wiki/Feature-From-Blender): lay a scene out in Blender, export it with one command, render it here ([details below](#from-blender)).
+- [Animated characters](https://github.com/perplexistential/Verdigray/wiki/Feature-Animated-characters): a skinned figure animated in Blender walks through a movie here, one mesh per frame for what bends and the rest sent once; on the GPU only the bending meshes are rebuilt between frames ([details below](#animation)).
 
 ### Showpieces
 
@@ -229,7 +230,9 @@ make movie                                    # scenes/movie_copper_orbit.ray; M
 ./movie.py scenes/movie_copper_orbit.ray      # -> renders/movies/movie_copper_orbit.mp4, frames beside it
 ```
 
-`movie.py` flags: `--frames N`, `--fps F`, `--seed S`, `--threads T`, `--out PATH.mp4`, `--still SECONDS` (one frame only), `--shutter S` and `--shutter-steps K` (motion blur), `--resume` (keep the frames already rendered), `--keep-ray` (keep each frame's expanded scene), `--no-denoise`. Frames are denoised by default.
+`movie.py` flags: `--frames N`, `--fps F`, `--seed S`, `--threads T`, `--out PATH.mp4`, `--still SECONDS` (one frame only), `--shutter S` and `--shutter-steps K` (motion blur), `--resume` (keep the frames already rendered), `--keep-ray` (keep each frame's expanded scene), `--no-denoise`, `--gpu` (one `mray --gpu --sequence` for the whole movie), `--cwd DIR` (run mray from DIR, which the scene's paths are relative to; `scenes/` by default). Frames are denoised by default.
+
+`{expression}` in a movie scene is replaced each frame by its value; `{expression:spec}` formats it with a Python format spec, so a file can change every frame: `file meshes/walker_{frame:04d}.obj` reads `walker_0000.obj`, `walker_0001.obj`, ... A mesh that changes shape like this is marked `deforming` in its `begin_mesh` block. In `mray --sequence` (which `movie.py --gpu` uses) the other OBJ files are read once for the whole movie, and on the GPU the meshes that did not change keep their acceleration structures and their data on the card from frame to frame; only the deforming ones are rebuilt.
 
 ### The showcase video
 
@@ -301,12 +304,31 @@ Any other surface shader (and a missing material) becomes a grey plastic, and an
 
 - Node maths: mix shaders, node groups, procedural textures, roughness or metallic maps, bump and displacement. Bake them to images first, as far as the table allows.
 - Alpha, subsurface, anisotropy, thin film, partial transmission or metallic (rounded at 0.5), textures on metal or glass.
-- Hair, particles, volumes, point clouds; orthographic or shifted cameras; motion blur and animation (one frame: the saved one).
+- Hair, particles, volumes, point clouds; orthographic or shifted cameras; motion blur. Animation only with `--animation` ([below](#animation)); without it, one frame: the saved one.
 - Per-object ray visibility, light linking, light node trees, area-light spread, a sun's angular size.
 - Area lights are geometry here: one in view shows as a glowing panel (Cycles hides it; the exporter warns), and it blocks light from behind it.
 - The picture is not pixel-identical. Verdigray's AgX is AgX-style, with more contrast than Blender's: a linear 0.01 / 0.03 / 0.18 / 1.0 comes out as 6 / 26 / 118 / 227 of 255 here and 18 / 42 / 118 / 197 in Blender 5.2, so shadows are deeper, highlights brighter and colours stronger.
 
 The structure and unit conversions follow the [Mitsuba 3 Blender add-on](https://github.com/mitsuba-renderer/mitsuba-blender) (`mitsuba_blender/convert/export/`); the code is written for Verdigray, not copied.
+
+**Extra words.** A string custom property `verdigray` on a material is copied into its Verdigray material block, word for word (`;` or a new line between words): that is how I give a Blender material the cel look, e.g. `tone_bands 3; ambient 0 0 0; edge_color .07 .05 .05; edge_pixels 2`. The same property on the scene replaces exported frame settings by keyword, e.g. `integrator whitted; tonemap none`.
+
+### Animation
+
+`--animation` exports the scene's frame range (or `--frames FIRST:LAST`) as a movie for [`movie.py`](#movies):
+
+```sh
+flatpak run --command=/app/blender/blender org.blender.Blender -b walk.blend \
+    --python tools/blender/export_verdigray.py -- out/walk --animation
+./movie.py out/walk/scene.ray --cwd out/walk --gpu
+```
+
+The exporter steps through every frame and compares what it gets. A mesh that is the same on every frame (shape, normals, UVs, place) is written once, as before. A mesh that changes, such as a body bent by an armature, is written once per frame (`meshes/body_0007.obj`), and the scene reads it with `file meshes/body_{frame:04d}.obj` and `deforming`; frames where it holds still share a file. Every other number that changes, such as the camera's place and aim, a light, or a material's colour, becomes a keyframe track with a key on every frame where it changes. This is the idea of Alembic and USD caches: write the topology once and only what moves after it. I chose one plain OBJ per frame because Verdigray already reads OBJ, and a few hundred small files are cheap.
+
+On an RTX 4070 the 48-frame walk takes 0.35 s a frame in one `--sequence` process and 0.70 s with a new process per frame. In front of a 2-million-triangle backdrop it takes 1.45 s a frame, against 1.9 s before this change, sending 0.9 of 176 MB a frame. Movies without `deforming` render exactly as before.
+
+[`tools/blender/make_walker.py`](tools/blender/make_walker.py) builds my test: a simple figure of tubes with a 12-bone armature, walking past a wall, three pillars and a crate. It is all made in the script, and it's mine to give away (CC0).
+
 
 ## Layout
 

@@ -8,8 +8,10 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
+#include <sys/stat.h>
 #include "mesh.h"
 #include "input_line.h"
 
@@ -116,6 +118,63 @@ static bool displaceMesh( const tinyobj::attrib_t& at, const vector<tinyobj::sha
 	return true;
 }
 
+bool meshSurface::cacheFiles = false;
+
+// an OBJ file as tinyobjloader parsed it; with meshSurface::cacheFiles kept by path while
+//  the file's size and modification time stay the same (mesh.h)
+struct ObjFile {
+	tinyobj::attrib_t attrib;
+	vector<tinyobj::shape_t> shapes;
+	string warning;
+	long long size = -1, mtime = -1;
+	mutable unsigned long long frame = 0;	// the last frame that read it
+};
+static map<string, shared_ptr<const ObjFile>> objFiles;
+static unsigned long long objFrame = 0;
+
+// a frame has been read: files it did not use are let go (a per-frame file that was not
+//  marked `deforming` is then kept one frame, not the whole movie)
+void meshSurface::endFrame( void ){
+	for( auto it = objFiles.begin(); it != objFiles.end(); )
+		it = it->second->frame == objFrame ? std::next( it ) : objFiles.erase( it );
+	objFrame++;
+}
+
+static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& cached ){
+	auto& files = objFiles;
+	cached = false;
+	struct stat st;
+	const bool known = stat( path.c_str(), &st ) == 0;
+	const long long size = known ? (long long)st.st_size : -1;
+	const long long mtime = known ? (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
+	if( keep && known ){
+		auto it = files.find( path );
+		if( it != files.end() && it->second->size == size && it->second->mtime == mtime ){
+			cached = true;
+			it->second->frame = objFrame;
+			return it->second;
+		}
+	}
+	tinyobj::ObjReaderConfig cfg;
+	cfg.triangulate = true;
+	cfg.vertex_color = false;
+	tinyobj::ObjReader reader;
+	if( !reader.ParseFromFile( path, cfg ) ){
+		cerr << "Error reading mesh '" << path << "': " << reader.Error() << "; the mesh is dropped" << endl;
+		return nullptr;
+	}
+	auto f = make_shared<ObjFile>();
+	f->attrib = std::move( const_cast<tinyobj::attrib_t&>( reader.GetAttrib() ) );		// the reader is ours, and done
+	f->shapes = std::move( const_cast<vector<tinyobj::shape_t>&>( reader.GetShapes() ) );
+	f->warning = reader.Warning();
+	f->size = size;
+	f->mtime = mtime;
+	f->frame = objFrame;
+	if( keep && known ) files[path] = f;
+	else files.erase( path );
+	return f;
+}
+
 void meshSurface::read( std::istream& ins ){
 	string cmd, path;
 	string dispPath;
@@ -147,6 +206,7 @@ void meshSurface::read( std::istream& ins ){
 		else if( cmd == "rotate" )    ins >> rot[0] >> rot[1] >> rot[2];
 		else if( cmd == "translate" ) ins >> trans[0] >> trans[1] >> trans[2];
 		else if( cmd == "recenter" )  recenter = true;
+		else if( cmd == "deforming" ) deforming = true;
 		else if( cmd == "smooth" ){ int s; ins >> s; smooth = ( s != 0 ); }
 		else if( cmd == "displace" ){
 			ins >> dispPath >> dispAmount;
@@ -177,16 +237,12 @@ void meshSurface::read( std::istream& ins ){
 
 	auto t0 = chrono::steady_clock::now();
 
-	tinyobj::ObjReaderConfig cfg;
-	cfg.triangulate = true;
-	cfg.vertex_color = false;
-	tinyobj::ObjReader reader;
-	if( !reader.ParseFromFile( path, cfg ) ){
-		cerr << "Error reading mesh '" << path << "': " << reader.Error() << "; the mesh is dropped" << endl;
+	bool cached = false;
+	shared_ptr<const ObjFile> obj = readObj( path, cacheFiles && !deforming, cached );
+	if( !obj )
 		return;
-	}
-	if( !reader.Warning().empty() )
-		cerr << "mesh '" << path << "': " << reader.Warning();
+	if( !obj->warning.empty() && !cached )
+		cerr << "mesh '" << path << "': " << obj->warning;
 	// `displace`: a finer, moved copy of the mesh stands in for the file's
 	tinyobj::attrib_t dispAt;
 	vector<tinyobj::shape_t> dispShapes;
@@ -195,14 +251,14 @@ void meshSurface::read( std::istream& ins ){
 		auto dmap = image_texture::load( dispPath );
 		if( !dmap )
 			cerr << "begin_mesh: displace map not read; the mesh is not displaced" << endl;
-		else if( !( displaced = displaceMesh( reader.GetAttrib(), reader.GetShapes(), *dmap,
+		else if( !( displaced = displaceMesh( obj->attrib, obj->shapes, *dmap,
 				dispAmount / scale, subdivide, mat.getUScale(), mat.getVScale(), dispAt, dispShapes ) ) )
 			cerr << "begin_mesh: displace needs texture coordinates (OBJ vt); the mesh is not displaced" << endl;
 		if( displaced && !smooth )
 			cerr << "begin_mesh: displace with smooth 0: the relief is shaded as flat facets" << endl;
 	}
-	const tinyobj::attrib_t& at = displaced ? dispAt : reader.GetAttrib();
-	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : reader.GetShapes();
+	const tinyobj::attrib_t& at = displaced ? dispAt : obj->attrib;
+	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : obj->shapes;
 	const size_t nV = at.vertices.size() / 3;
 
 	// world-space positions: scale, rotate x then y then z, (recenter), translate
@@ -369,6 +425,8 @@ void meshSurface::read( std::istream& ins ){
 
 	double secs = chrono::duration<double>( chrono::steady_clock::now() - t0 ).count();
 	cerr << "mesh '" << path << "': " << polyList.size() << " triangles";
+	if( deforming ) cerr << " (deforming)";
+	if( cached ) cerr << " (file parsed before)";
 	if( degenerate ) cerr << " (" << degenerate << " degenerate dropped)";
 	if( displaced ) cerr << ", displaced (subdivide " << subdivide << ", amount " << dispAmount << ")";
 	if( wantUV ) cerr << ", UVs" << ( wantTangents ? " + tangents" : "" );

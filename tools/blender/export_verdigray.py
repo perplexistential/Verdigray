@@ -6,6 +6,35 @@
 Writes out_dir/scene.ray, meshes/, textures/ and, if needed, an .hdr. Paths in
 the .ray are relative, so render from inside out_dir.
 
+    ... export_verdigray.py -- out_dir --animation [--frames FIRST:LAST]
+
+exports the animation instead (the scene's frame range by default), for movie.py:
+
+    ./movie.py out_dir/scene.ray --cwd out_dir [--gpu]
+
+Every frame is evaluated (armatures, modifiers, shape keys, constraints, drivers) and
+compared with the others, the way an Alembic or USD cache stores a mesh: what never
+changes is written once, what does is written per frame.
+  - A mesh whose evaluated world-space shape changes (a skinned character, or an object
+    that moves: its transform is baked into the vertices) gets one OBJ per frame,
+    meshes/NAME_0000.obj ..., named in the scene as `file meshes/NAME_{frame:04d}.obj`
+    and marked `deforming`, so mray --gpu --sequence rebuilds only its acceleration
+    structure from frame to frame (src/mesh.h). Every other mesh is one OBJ.
+  - Any other number that changes (the camera's eye, look point and up, a light's
+    position or colour, a material value) becomes a movie.py track with a key per frame,
+    and the line reads it: `eye {eye_14}`. Keys sit exactly on the frame times, so each
+    frame gets Blender's value for that frame.
+  - Frame i of the movie is Blender frame FIRST + i, at FPS = render fps / fps_base.
+Not exported: motion blur (movie.py's shutter does not blur meshes), animated world or
+environment maps (frame FIRST's), and objects that appear or vanish mid-shot (an error:
+hide them with a material instead).
+
+A material with a custom property `verdigray` (a string) is written as those lines
+instead of being converted: one material word per line (or separated by `;`), e.g. the
+cel words `tone_bands 3; edge_pixels 2`, which no Blender shader expresses. The scene's
+own `verdigray` property holds frame settings that replace the exported ones word by
+word (`integrator whitted; tonemap none`).
+
 Structure and unit conversions follow the Mitsuba 3 Blender add-on
 (github.com/mitsuba-renderer/mitsuba-blender, mitsuba_blender/convert/export/:
 camera.py, lights.py, mesh.py, materials/principled.py, world.py): walk the
@@ -15,6 +44,7 @@ thin-lens radius = focal length / (2 f-stop). Written for Verdigray, not copied.
 """
 
 import argparse
+import hashlib
 import math
 import os
 import re
@@ -67,6 +97,7 @@ class Exporter:
         self.images = {}
         self.names = set()
         self.blocks = []
+        self.anim = None            # an Animation while --animation evaluates its frames
         os.makedirs(os.path.join(out_dir, "meshes"), exist_ok=True)
 
     def unique(self, base):
@@ -174,6 +205,10 @@ class Exporter:
         if mat is None:
             return self.fallback("a mesh without a material")
         where = "material '%s'" % mat.name
+        raw = mat.get("verdigray")
+        if isinstance(raw, str) and raw.strip():
+            # the material's own Verdigray words, as written (module docstring)
+            return self.block([w.strip() for w in re.split(r"[;\n]", raw) if w.strip()])
         tree = mat.node_tree
         if tree is None:
             return self.block(["color " + num(*srgb(mat.diffuse_color)), "plastic",
@@ -300,26 +335,51 @@ class Exporter:
 
     # --------------------------------------------------------------- meshes
     def write_obj(self, name, verts, uvs, normals, tris):
+        out = ["v %s\n" % num(*p) for p in verts]
+        if uvs is not None:
+            out += ["vt %s\n" % num(*t) for t in uvs]
+        if normals is not None:
+            out += ["vn %s\n" % num(*n) for n in normals]
+        for tri in tris:
+            parts = []
+            for vi, li in tri:
+                if normals is None:
+                    parts.append(str(vi + 1))
+                else:
+                    parts.append("%d/%s/%d" % (vi + 1, li + 1 if uvs is not None else "", li + 1))
+            out.append("f %s\n" % " ".join(parts))
+        text = "".join(out)
+        if self.anim:
+            return self.anim.obj(name, text)
         rel = "meshes/%s.obj" % name
         with open(os.path.join(self.out, rel), "w") as f:
-            f.writelines("v %s\n" % num(*p) for p in verts)
-            if uvs is not None:
-                f.writelines("vt %s\n" % num(*t) for t in uvs)
-            if normals is not None:
-                f.writelines("vn %s\n" % num(*n) for n in normals)
-            for tri in tris:
-                parts = []
-                for vi, li in tri:
-                    if normals is None:
-                        parts.append(str(vi + 1))
-                    else:
-                        parts.append("%d/%s/%d" % (vi + 1, li + 1 if uvs is not None else "", li + 1))
-                f.write("f %s\n" % " ".join(parts))
+            f.write(text)
         return rel
 
     def mesh_block(self, rel, material, smooth=1):
         self.blocks.append(["    begin_mesh", "      file " + rel, "      smooth %d" % smooth]
                            + material + ["    end_mesh"])
+
+    @staticmethod
+    def mesh_signature(me, inst):
+        """A hash of everything an evaluated mesh's OBJ files are made from."""
+        h = hashlib.sha1()
+
+        def add(coll, attr, n, dtype):
+            a = np.empty(len(coll) * n, dtype=dtype)
+            if len(coll):
+                coll.foreach_get(attr, a)
+            h.update(a.tobytes())
+        add(me.vertices, "co", 3, np.float32)
+        add(me.loops, "vertex_index", 1, np.int32)
+        add(me.polygons, "loop_total", 1, np.int32)
+        add(me.polygons, "material_index", 1, np.int32)
+        add(me.corner_normals, "vector", 3, np.float32)
+        layer = me.uv_layers.active
+        if layer:
+            add(layer.uv, "vector", 2, np.float32)
+        h.update(np.array(inst.matrix_world, dtype=np.float64).tobytes())
+        return h.hexdigest()
 
     def mesh(self, inst):
         obj = inst.object
@@ -331,6 +391,20 @@ class Exporter:
             return 0
         total = 0
         try:
+            if self.anim:
+                # the same evaluated mesh (positions, corners, normals, UVs, material slots) in the
+                #  same place as on the first frame: the same OBJ files. Materials are written
+                #  again each frame, so an animated material still becomes a track.
+                sig = self.mesh_signature(me, inst)
+                key = (obj.name, tuple(inst.persistent_id) if inst.is_instance else ())
+                same = self.anim.same_mesh(key, sig)
+                if same is not None:
+                    names, parts, total = same
+                    self.names.update(names)
+                    for rel, mat, thickness in parts:
+                        self.mesh_block(rel, self.material(mat, thickness))
+                    return total
+                names_before, parts = set(self.names), []
             me.calc_loop_triangles()
             if not me.loop_triangles:
                 return 0
@@ -369,6 +443,10 @@ class Exporter:
                 rel = self.write_obj(name, v_out, t_out if uvs is not None else None, n_out, f_out)
                 self.mesh_block(rel, self.material(mat, thickness))
                 total += len(f_out)
+                if self.anim:
+                    parts.append((rel, mat, thickness))
+            if self.anim:
+                self.anim.remember_mesh(key, sig, self.names - names_before, parts, total)
         finally:
             obj.to_mesh_clear()
         return total
@@ -556,13 +634,8 @@ class Exporter:
         return ["  environment environment.hdr"], (0.0, 0.0, 0.0)
 
     # ---------------------------------------------------------------- scene
-    def run(self, samples, width):
-        scene = bpy.context.scene
-        cam = scene.camera
-        if cam is None:
-            raise SystemExit("the scene has no active camera")
-        prepare_for_render(scene)
-        deps = bpy.context.evaluated_depsgraph_get()
+    def settings(self, scene, samples):
+        """(n, the begin_frame settings lines)."""
         cycles = getattr(scene, "cycles", None)
         samples = samples or (cycles.samples if cycles else 64)
         n = max(2, min(16, int(math.ceil(math.sqrt(samples)))))
@@ -572,7 +645,22 @@ class Exporter:
             warn("view transform '%s' exported as AgX" % vs.view_transform)
         if vs.look not in ("None", ""):
             warn("view look '%s' ignored" % vs.look)
+        lines = ["  integrator path",
+                 "  max_bounces %d" % bounces,
+                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 10),
+                 "  tonemap agx",
+                 "  exposure " + num(vs.exposure),
+                 "  denoise on"]
+        # the scene's own `verdigray` property: frame settings that replace (or add to) these
+        raw = scene.get("verdigray")
+        if isinstance(raw, str) and raw.strip():
+            for w in (w.strip() for w in re.split(r"[;\n]", raw)):
+                if w:
+                    lines = [x for x in lines if x.split()[0] != w.split()[0]] + ["  " + w]
+        return n, lines
 
+    def objects(self, scene, deps, cam):
+        """Fill self.blocks with the meshes and lights; the triangle count."""
         triangles = 0
         for inst in deps.object_instances:
             obj = inst.object
@@ -586,30 +674,197 @@ class Exporter:
                 warn("object '%s': %s objects are not supported" % (obj.name, obj.type))
             if obj.type == "MESH" and obj.particle_systems:
                 warn("object '%s': particle systems are not exported" % obj.name)
+        return triangles
 
+    def frame_lines(self, settings, world_lines, view, bg):
+        lines = ["begin_frame"] + settings + world_lines + view
+        lines += ["  begin_scene", "    background " + num(*srgb(bg))]
+        for b in self.blocks:
+            lines += b
+        return lines + ["  end_scene", "end_frame", ""]
+
+    def run(self, samples, width):
+        scene = bpy.context.scene
+        cam = scene.camera
+        if cam is None:
+            raise SystemExit("the scene has no active camera")
+        prepare_for_render(scene)
+        deps = bpy.context.evaluated_depsgraph_get()
+        n, settings = self.settings(scene, samples)
+        triangles = self.objects(scene, deps, cam)
         world_lines, bg = self.world(scene)
         if scene.render.film_transparent:
             world_lines.append("  environment_visible off")
         lines = ["# exported from %s by tools/blender/export_verdigray.py" %
                  os.path.basename(bpy.data.filepath),
-                 "# render from this directory: mray < scene.ray | magick - -flip out.png",
-                 "begin_frame",
-                 "  integrator path",
-                 "  max_bounces %d" % bounces,
-                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 10),
-                 "  tonemap agx",
-                 "  exposure " + num(vs.exposure),
-                 "  denoise on"]
-        lines += world_lines
-        lines += self.camera(scene, cam, width, n)
-        lines += ["  begin_scene", "    background " + num(*srgb(bg))]
-        for b in self.blocks:
-            lines += b
-        lines += ["  end_scene", "end_frame", ""]
+                 "# render from this directory: mray < scene.ray | magick - -flip out.png"]
+        lines += self.frame_lines(settings, world_lines, self.camera(scene, cam, width, n), bg)
         with open(os.path.join(self.out, "scene.ray"), "w") as f:
             f.write("\n".join(lines))
         print("exported %d triangles, %d scene blocks, n %d, %d warning(s) -> %s" %
               (triangles, len(self.blocks), n, len(warnings), os.path.join(self.out, "scene.ray")))
+
+    def run_animation(self, samples, width, first, last):
+        """--animation: every frame evaluated, what changes written per frame (module docstring)."""
+        scene = bpy.context.scene
+        if scene.camera is None:
+            raise SystemExit("the scene has no active camera")
+        if last < first:
+            raise SystemExit("--frames: the last frame is before the first")
+        prepare_for_render(scene)
+        fps = scene.render.fps / scene.render.fps_base
+        n, settings = self.settings(scene, samples)
+        self.anim = Animation(self.out)
+        frames, triangles = [], 0
+        world_lines, bg = None, None
+        for k, f in enumerate(range(first, last + 1)):
+            scene.frame_set(f)
+            deps = bpy.context.evaluated_depsgraph_get()
+            cam = scene.camera
+            self.blocks, self.names = [], set(self.anim.texture_names(self.images))
+            self.anim.frame = k
+            triangles = self.objects(scene, deps, cam)
+            if world_lines is None:            # the world of the first frame
+                world_lines, bg = self.world(scene)
+                if scene.render.film_transparent:
+                    world_lines.append("  environment_visible off")
+            frames.append(self.frame_lines(settings, world_lines, self.camera(scene, cam, width, n), bg))
+            print("frame %d (%d of %d): %d triangles, %d blocks" % (f, k + 1, last - first + 1, triangles,
+                                                                    len(self.blocks)), flush=True)
+        body, tracks = self.anim.merge(frames, fps)
+        header = ["# exported from %s by tools/blender/export_verdigray.py --animation (Blender frames %d-%d)" %
+                  (os.path.basename(bpy.data.filepath), first, last),
+                  "# render: ./movie.py %s --cwd %s [--gpu]   (paths are relative to this directory)" %
+                  (os.path.join(self.out, "scene.ray"), self.out),
+                  "begin_animation",
+                  "  duration %r" % ((last - first + 1) / fps),
+                  "  fps %r" % fps,
+                  "  seed 1"]
+        for name, keys in tracks:
+            header.append("  track " + name)
+            header += ["    key %r %s" % (k / fps, vals) for k, vals in keys]
+            header.append("  end_track")
+        header.append("end_animation")
+        with open(os.path.join(self.out, "scene.ray"), "w") as f:
+            f.write("\n".join(header + body))
+        print("exported %d frames at %g fps: %d meshes per frame (%d deforming, %d OBJ files), %d tracks, "
+              "%d warning(s) -> %s" % (len(frames), fps, *self.anim.counts(), len(tracks), len(warnings),
+                                       os.path.join(self.out, "scene.ray")))
+
+
+class Animation:
+    """--animation's bookkeeping: each mesh file's content per frame (one file while it never
+    changes, one per frame once it does) and the merge of the frames' scene text into one
+    scene plus movie.py tracks."""
+
+    def __init__(self, out):
+        self.out = out
+        self.frame = 0
+        self.files = {}         # mesh name -> [content hash per frame]
+        self.shapes = {}        # (object, instance id) -> (first frame's signature, names, [(file, material, thickness)], triangles)
+
+    @staticmethod
+    def texture_names(images):
+        return {os.path.splitext(os.path.basename(rel))[0] for rel in images.values()}
+
+    def same_mesh(self, key, sig):
+        got = self.shapes.get(key)
+        if got is None or got[0] != sig:
+            return None
+        for name in got[1]:                    # its files: the first frame's content again
+            hashes = self.files.get(name)
+            if hashes is not None and len(hashes) == self.frame:
+                hashes.append(hashes[0])
+        return got[1], got[2], got[3]
+
+    def remember_mesh(self, key, sig, names, parts, triangles):
+        if key not in self.shapes:
+            self.shapes[key] = (sig, set(names), list(parts), triangles)
+
+    def obj(self, name, text):
+        """Store one frame's OBJ text for mesh `name`; the placeholder the scene names it by."""
+        h = hashlib.sha1(text.encode()).hexdigest()[:16]
+        path = os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+        if not os.path.exists(path):
+            with open(path, "w") as f:
+                f.write(text)
+        hashes = self.files.setdefault(name, [])
+        if len(hashes) != self.frame:
+            raise SystemExit("mesh '%s' is not in every frame (frame %d); objects that appear or vanish "
+                             "mid-shot are not supported" % (name, self.frame))
+        hashes.append(h)
+        return "@MESH:%s@" % name
+
+    def counts(self):
+        deforming = sum(1 for hs in self.files.values() if len(set(hs)) > 1)
+        files = sum(len(hs) if len(set(hs)) > 1 else 1 for hs in self.files.values())
+        return len(self.files), deforming, files
+
+    def mesh_files(self, frames):
+        """Each mesh's files under their final names; its `file` line(s) by placeholder."""
+        lines = {}
+        for name, hashes in self.files.items():
+            if len(hashes) != frames:
+                raise SystemExit("mesh '%s' is not in every frame; objects that appear or vanish mid-shot "
+                                 "are not supported" % name)
+            src = lambda h: os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+            if len(set(hashes)) == 1:
+                os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + ".obj"))
+                lines[name] = ["file meshes/%s.obj" % name]
+                continue
+            for k, h in enumerate(hashes):
+                dst = os.path.join(self.out, "meshes", "%s_%04d.obj" % (name, k))
+                if os.path.exists(dst):
+                    os.remove(dst)
+                try:
+                    os.link(src(h), dst)
+                except OSError:
+                    shutil.copyfile(src(h), dst)
+            for h in set(hashes):
+                os.remove(src(h))
+            lines[name] = ["file meshes/%s_{frame:04d}.obj" % name, "deforming"]
+        return lines
+
+    def merge(self, frames, fps):
+        """The frames' scene lines -> (one scene's lines, [(track, [(frame, values)])])."""
+        if len({len(f) for f in frames}) != 1:
+            raise SystemExit("the frames' scenes differ in shape (an object or light appears or vanishes "
+                             "mid-shot); not supported")
+        files = self.mesh_files(len(frames))
+        body, tracks, used = [], [], set()
+        for i, line in enumerate(frames[0]):
+            m = re.match(r"(\s*)file @MESH:(.+)@$", line)
+            if m:
+                body += [m.group(1) + x for x in files[m.group(2)]]
+                continue
+            column = [f[i] for f in frames]
+            if all(x == line for x in column):
+                body.append(line)
+                continue
+            indent = line[:len(line) - len(line.lstrip())]
+            words = [x.split() for x in column]
+            changed = [j for j in range(len(words[0])) if len({len(w) for w in words}) == 1
+                       and len({w[j] for w in words}) > 1]
+            if len({len(w) for w in words}) != 1 or any(not re.fullmatch(r"[-+0-9.eE]+", w[j])
+                                                        for w in words for j in changed):
+                warn("'%s' changes in a way a track cannot hold; the first frame's is used" % line.strip())
+                body.append(line)
+                continue
+            base = re.sub(r"[^A-Za-z0-9_]", "_", words[0][0]) or "v"
+            name = "%s_%d" % (base, i)
+            while name in used:
+                name += "_"
+            used.add(name)
+            out = list(words[0])
+            for c, j in enumerate(changed):
+                out[j] = "{%s[%d]}" % (name, c) if len(changed) > 1 else "{%s}" % name
+            body.append(indent + " ".join(out))
+            vals = [" ".join(w[j] for j in changed) for w in words]
+            # a key per frame; a frame inside a run of equal values adds nothing to a linear track
+            keys = [(k, v) for k, v in enumerate(vals)
+                    if k in (0, len(vals) - 1) or not (vals[k - 1] == v == vals[k + 1])]
+            tracks.append((name, keys))
+        return body, tracks
 
 
 def prepare_for_render(scene):
@@ -641,8 +896,22 @@ def main():
     p.add_argument("out_dir")
     p.add_argument("--samples", type=int, help="samples per pixel (default: the Cycles setting, at most 256)")
     p.add_argument("--width", type=int, help="image width in pixels (default: the render resolution)")
+    p.add_argument("--animation", action="store_true",
+                   help="export the animation for movie.py: static meshes once, deforming ones per frame")
+    p.add_argument("--frames", metavar="FIRST:LAST",
+                   help="with --animation: the Blender frames (default: the scene's frame range)")
     a = p.parse_args(argv)
-    Exporter(os.path.abspath(a.out_dir)).run(a.samples, a.width)
+    ex = Exporter(os.path.abspath(a.out_dir))
+    if a.animation:
+        scene = bpy.context.scene
+        first, last = scene.frame_start, scene.frame_end
+        if a.frames:
+            first, last = (int(x) for x in a.frames.split(":"))
+        ex.run_animation(a.samples, a.width, first, last)
+    else:
+        if a.frames:
+            raise SystemExit("--frames needs --animation")
+        ex.run(a.samples, a.width)
 
 
 if __name__ == "__main__":
