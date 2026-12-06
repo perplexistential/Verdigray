@@ -592,8 +592,23 @@ gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit){
 	return matColor;
 }
 
+// Banded (cel) tone shading, mrt-72: the band of tone term t (0 = the darkest,
+//  1 = the lit band) under the material's N - 1 rising thresholds. As a toon ramp
+//  with constant interpolation (Blender's Shader to RGB into a Constant Color Ramp).
+static double toneBand( material* m, double t ){
+	const int n = m->getToneBands();
+	const double* th = m->getToneThresholds();
+	int k = 0;
+	while( k < n - 1 && t >= th[k] ) k++;
+	return (double)k / ( n - 1 );
+}
+
 gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		gmVector3 matColor, double time, gmVector3 eye, double diffuseScale){
+
+	// banded tone (mrt-72): a shadowed light gives the darkest band rather than
+	//  nothing, so every light adds a band, lit or not; the highlight is hard
+	const bool bands = surfaceMat->hasToneShadingOn() && surfaceMat->getToneBands() > 0;
 
 	/////////////
 	// AMBIENT //
@@ -693,7 +708,7 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 
 		// if the surface is not (fully) occluded from the light by
 		//  another surface, calc the diffuse/specular
-		if( visible > 0.0 )
+		if( visible > 0.0 || bands )
 		{
 			/////////////
 			// DIFFUSE //
@@ -722,9 +737,16 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 				gmVector3 kWarm = gmVector3( kYellow[0] + matColor[0]*beta,
 						kYellow[1] + matColor[1]*beta,
 						kYellow[2] + matColor[2]*beta );
+				// `tone_lit` / `tone_shadow` (mrt-72) name the two ends outright
+				if( surfaceMat->hasToneLit() ) kWarm = surfaceMat->getToneLit();
+				if( surfaceMat->hasToneShadow() ) kCool = surfaceMat->getToneShadow();
 
 				double LdotN = dot( l, normal );
 				double temp = ( 1+LdotN ) / 2;
+				// banded: the light's share that gets here dims t toward the shadow
+				//  band, then t snaps to its band
+				if( bands )
+					temp = toneBand( surfaceMat, temp * visible );
 
 				diffuse = ( kWarm * temp ) + ( kCool * (1-temp) );
 			}
@@ -771,6 +793,9 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			specTemp = max((double)0.0, specTemp);
 			// apply phong's exponent
 			specTemp = pow( specTemp, phongExp );
+			// banded: a hard highlight, on where the smooth one is at least half
+			if( bands )
+				specTemp = specTemp * visible >= 0.5 ? 1.0 : 0.0;
 
 			// calculate the specular light
 			specular = lightCol * ( specTemp * surfaceMat->getSpecularStrength() );
@@ -780,11 +805,22 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 				diffuse = diffuse * diffuseScale;
 
 			// add the two colors into the final, dimmed by any partial shadow
-			if( visible < 1.0 )
+			//  (banded: the shadow is in the band already)
+			if( bands )
+				phongColor += diffuse + specular;
+			else if( visible < 1.0 )
 				phongColor += ( diffuse + specular ) * visible;
 			else
 				phongColor += diffuse + specular;
 		}
+	}
+
+	// banded: the rim light, a flat colour where the surface turns away from the eye
+	if( bands && surfaceMat->getToneRimWidth() > 0.0 ){
+		gmVector3 nn = normal;
+		const double len = nn.length();
+		if( len > 0.0 && fabs( dot( nn / len, ray.get_dir_norm() ) ) < surfaceMat->getToneRimWidth() )
+			phongColor += surfaceMat->getToneRimColor();
 	}
 
 	return phongColor;

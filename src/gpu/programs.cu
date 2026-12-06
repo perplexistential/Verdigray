@@ -1417,7 +1417,7 @@ static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, f
 // mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
 //  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
 //  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
-struct CamRay { float3 o, dRaw; RayDiffG diff; };
+struct CamRay { float3 o, dRaw; RayDiffG diff; double x, y; };
 static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell, slice;
@@ -1434,6 +1434,7 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 		ur *= s;  vr *= s;
 	}
 	CamRay r;
+	r.x = x;  r.y = y;
 	r.o = cam.eye;
 	r.dRaw = cam.U * (float)ur + cam.V * (float)vr + cam.W * cam.wr;
 	const double jitter = ps.rng.uniformD();
@@ -1481,9 +1482,76 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 	return r;
 }
 
+// mrt-72 ink lines: mray.cc inkSample (Choudhury & Parker 2009's stencil of rays W
+//  pixels around the sample), the same rules in the same order. The pinhole direction
+//  through image point (xx, yy), as cameraSample aims its ray
+static __device__ float3 pinholeDirAt( double xx, double yy ){
+	const GpuCamera& cam = params.cam;
+	double u2 = cam.llu + xx * cam.ru, v2 = cam.llv + yy * cam.rv;
+	if( cam.distortion != 0.0f ){
+		const double gx = u2 / cam.halfDiag, gy = v2 / cam.halfDiag;
+		const double s = 1.0 + cam.distortion * ( gx * gx + gy * gy );
+		u2 *= s;  v2 *= s;
+	}
+	return cam.U * (float)u2 + cam.V * (float)v2 + cam.W * cam.wr;
+}
+// true if the camera sample r is ink: c its colour (as path mode or Whitted returns it)
+static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& aov ){
+	const GpuCamera& cam = params.cam;
+	const float3 o = r.o, d = normalize( r.dRaw );
+	const Hit h = traceClosest( o, d, 0.0f, INF, -1, time );
+	if( h.kind == HIT_MISS ) return false;
+	const Shade sh = decodeHit( h, o, d );
+	const int sc = hitObject( h );
+	if( sc < 0 ) return false;
+	const GpuWhitted& w = params.materials[sc].w;
+	if( !w.ink ) return false;
+	const float tc = h.t;
+	const float3 pc = o + d * tc;
+	float3 nc = sh.n;
+	if( length( nc ) > 0.0f ) nc = normalize( nc );
+	if( dot( nc, d ) > 0.0f ) nc = -nc;
+	const float gap = w.inkDepth * tc;
+	bool edge = false;
+	for( int i = 0; i < 8 && !edge; i++ ){
+		// the ring's offsets in float: double sin/cos crash OptiX 9.1's compiler (see README)
+		const float a = i * ( PI / 4.0f );
+		float3 di = pinholeDirAt( r.x + w.inkPixels * cosf( a ), r.y + w.inkPixels * sinf( a ) );
+		if( cam.aperture > 0.0f )
+			di = ( cam.eye + di * ( cam.focusDist / cam.wr * -1.0f ) ) - o;
+		di = normalize( di );
+		const Hit hi = traceClosest( o, di, 0.0f, INF, -1, time );
+		if( hi.kind == HIT_MISS ){ edge = true;  break; }
+		const int si = hitObject( hi );
+		const float3 pi = o + di * hi.t;
+		const float above = dot( nc, pi - pc );
+		if( above < -gap ){ edge = true;  break; }
+		if( si != sc ){
+			const bool inkI = si >= 0 && params.materials[si].w.ink;
+			if( !inkI ? above > gap : above <= gap && sc < si ) edge = true;
+			continue;
+		}
+		if( w.inkCreaseCos >= -1.0f ){
+			float3 ni = decodeHit( hi, o, di ).n;
+			if( length( ni ) > 0.0f ) ni = normalize( ni );
+			if( dot( ni, di ) > 0.0f ) ni = -ni;
+			if( dot( nc, ni ) < w.inkCreaseCos && fabsf( dot( nc, d ) ) < fabsf( dot( ni, di ) ) ) edge = true;
+		}
+	}
+	if( !edge ) return false;
+	c = clamp01( w.edgeColor );
+	aov.albedo = c;  aov.normal = nc;  aov.ink = 1.0f;
+	if( !params.whitted ) c = toLinear( c );
+	return true;
+}
+
 // a Whitted camera sample: castRay from the camera
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
 	const CamRay r = cameraSample( px, py, ps );
+	if( params.inkOn ){
+		float3 c;
+		if( inkSample( r, ps.time, c, aov ) ) return c;
+	}
 	WState st;
 	st.ps = &ps;  st.time = ps.time;
 	st.primary = 1;  st.hit = 0;  st.ink = 0;
@@ -1541,6 +1609,10 @@ extern "C" __global__ void __raygen__render(){
 	const CamRay r = cameraSample( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
+	if( params.inkOn ){
+		float3 c;
+		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
+	}
 	const float dl = length( r.dRaw );
 	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff );
 	accumulate( pixel, c, aov );

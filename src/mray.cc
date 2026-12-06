@@ -27,6 +27,8 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <climits>
 
 using namespace std;
 
@@ -234,6 +236,97 @@ static void pixelPlan( unsigned px, unsigned py, uint16_t* perm, uint16_t* order
 			order[count++] = c;
 }
 
+// Ink lines (mrt-72, `edge_pixels W` in a material): after Choudhury & Parker,
+// "Ray Tracing NPR-Style Feature Lines" (NPAR 2009). A camera sample whose first hit
+// is on such a material also sends a stencil of 8 rays from the same lens point at
+// the same time, aimed W pixels away on a ring around the sample's image point. The
+// sample is ink (the material's `edge_color`) if a stencil ray
+//   - misses (a silhouette against the background);
+//   - hits any surface behind the sample's tangent plane by more than `edge_depth`
+//     x the sample's distance (a silhouette over something farther, the object's
+//     own body included: drawn on the near side);
+//   - hits another object that draws no ink lines and lies in front by more than
+//     that gap (it covers this one; a decal lying on the surface gets no line);
+//   - hits another ink object where the two meet (neither behind the other: an
+//     intersection or contact line), drawn by the one listed first in the scene;
+//   - with `edge_crease DEG`: hits the same object where the normals differ by more
+//     than DEG, and the sample's side faces the eye less (one side of the crease).
+// The width is the ring's radius, constant on screen; each sample decides alone,
+// so the pixel's samples antialias the line. Both integrators; the GPU does the
+// same in programs.cu (inkSample). No such material: none of this runs.
+static bool inkAny = false;		// this frame has a material with `edge_pixels`
+static std::unordered_map<const surface_t*, int> inkOrder;	// the scene's surface order
+static int inkIndex( const surface_t* s ){
+	auto it = inkOrder.find( s );
+	return it == inkOrder.end() ? INT_MAX : it->second;
+}
+
+// the pinhole direction through image point (xx, yy), as samplePixel aims its ray
+static gmVector3 pinholeDirAt( double xx, double yy ){
+	double u2 = cam.llu + xx * cam.ru, v2 = cam.llv + yy * cam.rv;
+	if( cam.lens.distortion != 0.0 ){
+		const double gx = u2 / cam.halfDiag,  gy = v2 / cam.halfDiag;
+		const double s = 1.0 + cam.lens.distortion * ( gx*gx + gy*gy );
+		u2 *= s;   v2 *= s;
+	}
+	return u2*cam.U + v2*cam.V + cam.wr*cam.W;
+}
+
+// true if the camera sample at image point (x, y), leaving o along d at `time`, is
+//  ink; c is then its colour (decoded from sRGB when path traced and tone mapped)
+static bool inkSample( double x, double y, const gmVector3& o, gmVector3 d, double time, gmVector3& c ){
+	const double inf = std::numeric_limits<double>::infinity();
+	d.normalize();
+	ray_t r;
+	r.set_origin( o );   r.set_dir( d );
+	hit_t h;
+	surface_t* s = scene.checkIntersections( r, 0, inf, h, time );
+	if( !s ) return false;
+	material* m = s->getMaterial();
+	if( !m->hasInkLines() ) return false;
+	const double tc = h.getT();
+	const gmVector3 pc = o + d * tc;
+	gmVector3 nc = h.getNormal();
+	if( nc.length() > 0.0 ) nc.normalize();
+	if( dot( nc, d ) > 0.0 ) nc = -nc;
+	const double w = m->getInkPixels(), creaseCos = m->getInkCreaseCos(), gap = m->getInkDepth() * tc;
+	bool edge = false;
+	for( int i = 0; i < 8 && !edge; i++ ){
+		const double a = i * ( M_PI / 4.0 );
+		gmVector3 di = pinholeDirAt( x + w * cos( a ), y + w * sin( a ) );
+		if( cam.aperture > 0 )		// thin lens: through the same focus-plane point's ring
+			di = ( cam.eye + di * ( cam.focusDist / cam.wr * -1.0 ) ) - o;
+		di.normalize();
+		ray_t ri;
+		ri.set_origin( o );   ri.set_dir( di );
+		hit_t hi;
+		surface_t* si = scene.checkIntersections( ri, 0, inf, hi, time );
+		if( !si ){ edge = true;  break; }
+		const gmVector3 pi = o + di * hi.getT();
+		const double above = dot( nc, pi - pc );	// < 0: behind the tangent plane
+		if( above < -gap ){ edge = true;  break; }
+		if( si != s ){
+			if( !si->getMaterial()->hasInkLines() ? above > gap : above <= gap && inkIndex( s ) < inkIndex( si ) )
+				edge = true;
+			continue;
+		}
+		if( creaseCos >= -1.0 ){
+			gmVector3 ni = hi.getNormal();
+			if( ni.length() > 0.0 ) ni.normalize();
+			if( dot( ni, di ) > 0.0 ) ni = -ni;
+			if( dot( nc, ni ) < creaseCos && fabs( dot( nc, d ) ) < fabs( dot( ni, di ) ) ) edge = true;
+		}
+	}
+	if( !edge ) return false;
+	c = m->getEdgeColor();
+	c.clamp( 0.0, 1.0 );
+	pixSamp.hit = true;   pixSamp.ink = true;
+	pixSamp.albedo = c;   pixSamp.normal = nc;
+	if( scene.settings.integrator == INTEGRATOR_PATH && scene.settings.tonemap != TONEMAP_NONE )
+		c = tonemap::srgbDecode( c );
+	return true;
+}
+
 // Sample number k of a pixel: cell `cell` of the n x n grid, shutter slice `slice`.
 static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int k ){
 	// every sample draws from its own stream, so the image does not depend on
@@ -320,6 +413,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.diff.dx = aimed( pinholeDir( x + ds, y ) );
 		thisRay.diff.dy = aimed( pinholeDir( x, y + ds ) );
 		thisRay.diff.valid = true;
+	}
+
+	// ink lines (mrt-72): an ink sample is the line's colour, nothing else
+	if( inkAny ){
+		gmVector3 c;
+		if( inkSample( x, y, thisRay.get_origin(), thisRay.get_dir(), time, c ) ) return c;
 	}
 
 	if( scene.settings.integrator == INTEGRATOR_PATH )
@@ -678,6 +777,16 @@ int main( int argc, char* argv[] )
 				if( l->getIsSpot() ){ cerr << "spot_angle: ignored (it needs `integrator path`)" << endl;  break; }
 			if( !rs.envPath.empty() )
 				cerr << "environment: ignored (it needs `integrator path`)" << endl;
+		}
+
+		// ink lines (mrt-72): does any material draw them?
+		inkAny = false;
+		inkOrder.clear();
+		for( surface_t* s : *scene.getSurfaceList() )
+			if( s->getMaterial()->hasInkLines() ){ inkAny = true;  break; }
+		if( inkAny ){
+			int i = 0;
+			for( surface_t* s : *scene.getSurfaceList() ) inkOrder[s] = i++;
 		}
 
 		// --gpu renders the image on the GPU, which builds its own accelerator

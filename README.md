@@ -89,6 +89,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Stippling](https://github.com/perplexistential/Verdigray/wiki/Feature-Stippling): tone drawn as ink dots that stay put on the object (`begin_stipple`).
 - [Tone shading](https://github.com/perplexistential/Verdigray/wiki/Feature-Tone-shading): a cool-to-warm illustration look.
 - [Silhouette edges](https://github.com/perplexistential/Verdigray/wiki/Feature-Silhouette-edges): an ink outline around each shape (`edge_width`, `edge_color`).
+- [Cel shading and ink lines](https://github.com/perplexistential/Verdigray/wiki/Feature-Cel-shading-and-ink-lines): the 2007 tone shading in a few flat bands, and ink lines of a set width in pixels on any shape, meshes too: silhouettes, creases and where objects meet; both integrators, CPU and GPU (`tone_bands`, `edge_pixels`; [words below](#cel-shading-and-ink-lines)).
 
 ### Shapes and surfaces
 
@@ -191,6 +192,33 @@ end_hatch
 - `#` starts a comment only as its own word (`# like this`). Unknown words in a hatch or lamina block (e.g. `#begin_lamina`) are ignored with a warning on stderr that gives the scene line.
 - `legacy_rings` restores only the ring term. Before the 2026-12 fix, the tone term and `r·d0` were also added once per lamina. A two-lamina scene therefore will not match its old render exactly. A one-lamina scene with f ≥ 0 will match.
 - [`scenes/leister_crosshatch.ray`](scenes/leister_crosshatch.ray) is a minimal cross-hatch example.
+
+### Cel shading and ink lines
+
+Both build on the 2007 words: `tone_bands` bands the [tone shading](https://github.com/perplexistential/Verdigray/wiki/Feature-Tone-shading) (`b y alpha beta`), and `edge_pixels` draws the [edges](https://github.com/perplexistential/Verdigray/wiki/Feature-Silhouette-edges) in `edge_color` a new way. A material without these words renders exactly as before. Examples: [`scenes/cel_shading.ray`](scenes/cel_shading.ray) (the 2007 spheres, banded and inked) and [`scenes/cel_bust.ray`](scenes/cel_bust.ray) (the marble bust, a mesh; set `ambient 0` so the bands carry the shading).
+
+```
+begin_material
+  color .95 .76 .62
+  phong 40
+  specular 0                 # no highlight (banded, a highlight is a hard spot)
+  tone_bands 3               # 2..8 flat bands of the tone term t = visible x (1 + N.L) / 2;
+                             #   turns tone shading on by itself: b, y, alpha, beta not given
+                             #   are 0, 0, 0.5, 1 (shadow = half the colour, lit = the colour)
+  tone_thresholds .3 .6      # optional: where the bands change, N - 1 rising values of t
+                             #   (default: even steps, so 2 bands change at the terminator)
+  tone_lit .95 .76 .62       # optional: the top band's colour (else the 2007 warm colour)
+  tone_shadow .78 .54 .44    # optional: the bottom band's colour (else the 2007 cool colour)
+  tone_rim .25 .9 .9 1       # optional: add R G B (default .25 grey) where |N.V| < W
+  edge_color .08 .06 .05     # the ink, as in 2007
+  edge_pixels 2              # ink lines this many pixels wide; replaces the 2007 edges
+  edge_crease 70             # optional: also where the surface folds by more than DEG
+  edge_depth 0.02            # optional: a gap of this x the distance is a silhouette
+end_material
+```
+
+- **Bands:** each light adds the band its tone term falls in; a light's cast shadow puts the point in the darkest band (2007 tone dropped the light entirely there). Lights are the Whitted ones (directional, point, area), in both integrators; with `integrator path` the banded surface is shaded as the 2007 tone is and the path stops there, while the other materials of the scene are path traced as usual.
+- **Ink lines** (after Choudhury and Parker, ["Ray Tracing NPR-Style Feature Lines"](https://www.sci.utah.edu/~roni/website/research/projects/NPR-lines), NPAR 2009): every camera sample that first hits such a material also sends 8 rays on a ring `edge_pixels` wide around it, from the same lens point at the same time. It is ink if one misses, lands behind the sample's tangent plane (a silhouette, drawn on the near side), lands on an object that draws no lines and covers this one, meets another inked object (an intersection or contact line, drawn by the one listed first), or, with `edge_crease`, lands where the normal turns by more than DEG. The samples of a pixel antialias the line. Lines are drawn on what the camera sees directly, not in reflections. A decal lying on a surface (an object without `edge_pixels`) gets no line around it.
 
 ## Tools
 

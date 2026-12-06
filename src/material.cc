@@ -39,6 +39,9 @@ material::material( void ){
 	// edges
 	edgeColor = gmVector3(0.0, 0.0, 0.0);
 	edgeWidth = 0.3;
+	inkPixels = 0.0;
+	inkCreaseCos = -2.0;
+	inkDepth = 0.02;
 	// reflection/gloss
 	reflectivity = gmVector3();
 	gloss = 0.0;
@@ -54,6 +57,11 @@ material::material( void ){
 	toneParam_y = 0.5;
 	toneParam_alpha = 0.25;
 	toneParam_beta = 0.25;
+	toneBands = 0;
+	for( int i = 0; i < MAX_TONE_BANDS - 1; i++ ) toneThresh[i] = 0.0;
+	bToneLit = bToneShadow = false;
+	toneRimWidth = 0.0;
+	toneRimColor = gmVector3( 0.25, 0.25, 0.25 );
 	// subsurface scattering (off)
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
@@ -68,6 +76,13 @@ material::material( void ){
 }
 
 material::~material( void ){}
+
+// true if the next word on this line is a number (it is not read)
+static bool numberNext( std::istream& ins ){
+	int c;
+	while( ( c = ins.peek() ) == ' ' || c == '\t' || c == '\r' ) ins.get();
+	return c != EOF && ( isdigit( c ) || c == '.' || c == '-' || c == '+' );
+}
 
 void material::read( std::istream& ins ){
 	
@@ -87,6 +102,9 @@ void material::read( std::istream& ins ){
 	bool	seen_y = false;
 	bool	seen_alpha = false;
 	bool	seen_beta = false;
+	bool	seen_bands = false;
+	bool	seen_thresh = false;
+	std::vector<double> threshRead;
 
 	//// initialize private data ////
 	// init the material booleans
@@ -111,6 +129,9 @@ void material::read( std::istream& ins ){
 	// edges
 	edgeColor = gmVector3(0.0, 0.0, 0.0);
 	edgeWidth = 0.3;
+	inkPixels = 0.0;
+	inkCreaseCos = -2.0;
+	inkDepth = 0.02;
 	// reflection/gloss
 	reflectivity = gmVector3();
 	gloss = 0.0;
@@ -126,6 +147,11 @@ void material::read( std::istream& ins ){
 	toneParam_y = 0.5;
 	toneParam_alpha = 0.25;
 	toneParam_beta = 0.25;
+	toneBands = 0;
+	for( int i = 0; i < MAX_TONE_BANDS - 1; i++ ) toneThresh[i] = 0.0;
+	bToneLit = bToneShadow = false;
+	toneRimWidth = 0.0;
+	toneRimColor = gmVector3( 0.25, 0.25, 0.25 );
 	// subsurface scattering (off)
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
@@ -191,6 +217,20 @@ void material::read( std::istream& ins ){
 				bHasEdges = true;
 			}
 		}
+		// ink lines (mrt-72): width in pixels, crease angle, silhouette depth gap
+		else if( cmd == "edge_pixels" ){
+			ins >> inkPixels;
+			if( !( inkPixels >= 0.0 ) ) inkPixels = 0.0;
+		}
+		else if( cmd == "edge_crease" ){
+			double deg;
+			ins >> deg;
+			inkCreaseCos = deg > 0.0 && deg < 180.0 ? cos( deg * M_PI / 180.0 ) : -2.0;
+		}
+		else if( cmd == "edge_depth" ){
+			ins >> inkDepth;
+			if( !( inkDepth > 0.0 ) ) inkDepth = 0.02;
+		}
 		else if( cmd == "edge_color" ){
 			// edge color
 			// get the color
@@ -221,6 +261,40 @@ void material::read( std::istream& ins ){
 		////
 
 		// Tone shading params ////
+		// banded (cel) tone shading (mrt-72)
+		else if( cmd == "tone_bands" ){
+			ins >> toneBands;
+			if( toneBands < 2 ) toneBands = 2;
+			if( toneBands > MAX_TONE_BANDS ) toneBands = MAX_TONE_BANDS;
+			seen_bands = true;
+		}
+		else if( cmd == "tone_thresholds" ){
+			// N - 1 rising values in (0, 1): the numbers on this line (checked below)
+			threshRead.clear();
+			while( numberNext( ins ) && threshRead.size() < MAX_TONE_BANDS ){
+				double x;
+				ins >> x;
+				threshRead.push_back( x );
+			}
+			seen_thresh = true;
+		}
+		else if( cmd == "tone_lit" ){
+			ins >> toneLit;
+			bToneLit = true;
+		}
+		else if( cmd == "tone_shadow" ){
+			ins >> toneShadow;
+			bToneShadow = true;
+		}
+		else if( cmd == "tone_rim" ){
+			// W [R G B]: the colour is optional (numbers following W on its line)
+			ins >> toneRimWidth;
+			gmVector3 rc = toneRimColor;
+			int k = 0;
+			while( k < 3 && numberNext( ins ) ) ins >> rc[k++];
+			if( k == 3 ) toneRimColor = rc;
+			else if( k > 0 ) std::cerr << "tone_rim: W, or W R G B; the colour is ignored" << std::endl;
+		}
 		else if( cmd == "b" ){
 			ins >> toneParam_b;
 			seen_b = true;
@@ -550,6 +624,31 @@ void material::read( std::istream& ins ){
 	// Use Tone Shading for the diffuse component?
 	if( seen_b && seen_y && seen_alpha && seen_beta )
 		bToneShadingOn = true;
+
+	// banded tone (mrt-72): `tone_bands` turns tone shading on by itself; the tone
+	//  parameters not given take the cel defaults (no blue or yellow; the shadow is
+	//  half the colour, the lit band the colour itself)
+	if( seen_bands ){
+		if( !seen_b ) toneParam_b = 0.0;
+		if( !seen_y ) toneParam_y = 0.0;
+		if( !seen_alpha ) toneParam_alpha = 0.5;
+		if( !seen_beta ) toneParam_beta = 1.0;
+		bToneShadingOn = true;
+		// tone_thresholds: N - 1 values rising in (0, 1), else even steps
+		bool ok = seen_thresh && (int)threshRead.size() == toneBands - 1;
+		for( size_t i = 0; ok && i < threshRead.size(); i++ )
+			ok = threshRead[i] > 0.0 && threshRead[i] < 1.0 && ( i == 0 || threshRead[i] > threshRead[i - 1] );
+		if( seen_thresh && !ok )
+			std::cerr << "tone_thresholds: needs " << toneBands - 1 << " values rising in (0, 1); using even steps" << std::endl;
+		for( int i = 0; i < toneBands - 1; i++ )
+			toneThresh[i] = ok ? threshRead[i] : ( i + 1.0 ) / toneBands;
+	}
+	else
+		toneRimWidth = 0.0;		// the rim belongs to the banded tone
+
+	// ink lines replace the 2007 edges (no sphere test, no polygon shell)
+	if( inkPixels > 0.0 )
+		bHasEdges = false;
 
 	// Is this material Refractive?
 	if( seen_extinct && seen_refr_index )

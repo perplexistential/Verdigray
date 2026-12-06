@@ -198,10 +198,19 @@ static __device__ float3 stippleW( const GpuMaterial& m, float3 q0, float3 c ){
 
 // calcPhongColor: ambient, then each light's diffuse (or tone) and Phong highlight,
 //  dimmed by the share of its shadow rays that get there
+// scene.cc toneBand: the band of tone term t under the material's thresholds
+static __forceinline__ __device__ float toneBandW( const GpuWhitted& w, float t ){
+	int k = 0;
+	while( k < w.toneBands - 1 && t >= w.toneThresh[k] ) k++;
+	return (float)k / ( w.toneBands - 1 );
+}
+
+// (dn: the ray's unit direction, for the banded tone's rim)
 static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 matColor,
-		float diffuseScale, WState& st ){
+		float diffuseScale, WState& st, float3 dn ){
 	const GpuWhitted& w = m.w;
 	float3 col = mul( w.ambient, matColor );
+	const bool bands = w.tone && w.toneBands > 0;
 	PixelSampler& ps = *st.ps;
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
@@ -229,12 +238,13 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 			}
 			vis = (float)reached / nRays;
 		}
-		if( vis <= 0.0f ) continue;
+		if( vis <= 0.0f && !bands ) continue;
 		float3 diffuse;
 		if( w.tone ){
-			const float3 kCool = f3( 0, 0, w.toneB ) + matColor * w.toneAlpha;
-			const float3 kWarm = f3( w.toneY, w.toneY, 0 ) + matColor * w.toneBeta;
-			const float temp = ( 1.0f + dot( l, normal ) ) / 2.0f;
+			const float3 kCool = w.toneShadowSet ? w.toneShadow : f3( 0, 0, w.toneB ) + matColor * w.toneAlpha;
+			const float3 kWarm = w.toneLitSet ? w.toneLit : f3( w.toneY, w.toneY, 0 ) + matColor * w.toneBeta;
+			float temp = ( 1.0f + dot( l, normal ) ) / 2.0f;
+			if( bands ) temp = toneBandW( w, temp * vis );
 			diffuse = kWarm * temp + kCool * ( 1.0f - temp );
 		}
 		else
@@ -243,9 +253,14 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 		const float rl = length( r );
 		float specT = rl > 0.0f ? fmaxf_( 0.0f, dot( params.eyeN, r / rl ) ) : 0.0f;
 		specT = powW( specT, m.phongExp );
+		if( bands ) specT = specT * vis >= 0.5f ? 1.0f : 0.0f;
 		const float3 specular = lightCol * ( specT * m.ks );
 		if( diffuseScale != 1.0f ) diffuse = diffuse * diffuseScale;
-		col += ( diffuse + specular ) * vis;
+		col += bands ? diffuse + specular : ( diffuse + specular ) * vis;
+	}
+	if( bands && w.rimWidth > 0.0f ){
+		const float len = length( normal );
+		if( len > 0.0f && fabsf( dot( normal / len, dn ) ) < w.rimWidth ) col += w.rimColor;
 	}
 	return col;
 }
@@ -452,11 +467,11 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 	if( !w.shadingOn ) return fc;
 	if( m.sss > 0.0f ){
 		const float k = m.sss;
-		fc = phongW( m, p, gn, n, matColor, 1.0f - k, st );
+		fc = phongW( m, p, gn, n, matColor, 1.0f - k, st, d );
 		fc += calcSubsurface( m, sh.surf, p, n, matColor, *st.ps, st.ps->stratify && st.primary ) * k;
 	}
 	else
-		fc = phongW( m, p, gn, n, matColor, 1.0f, st );
+		fc = phongW( m, p, gn, n, matColor, 1.0f, st, d );
 
 	const int numRays = recDepth < 2 ? 5 : 1;
 	st.primary = 0;

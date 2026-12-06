@@ -284,6 +284,16 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		w.edges = m->hasEdges();
 		w.edgeWidth = (float)m->getEdgeThickness();
 		w.edgeColor = F3( m->getEdgeColor() );
+		w.toneBands = m->hasToneShadingOn() ? m->getToneBands() : 0;
+		for( int i = 0; i < 7; i++ ) w.toneThresh[i] = (float)m->getToneThresholds()[i];
+		w.toneLitSet = m->hasToneLit();  w.toneShadowSet = m->hasToneShadow();
+		w.toneLit = F3( m->getToneLit() );  w.toneShadow = F3( m->getToneShadow() );
+		w.rimWidth = (float)m->getToneRimWidth();
+		w.rimColor = F3( m->getToneRimColor() );
+		w.ink = m->hasInkLines();
+		w.inkPixels = (float)m->getInkPixels();
+		w.inkCreaseCos = (float)m->getInkCreaseCos();
+		w.inkDepth = (float)m->getInkDepth();
 		w.hatch = w.stipple = -1;
 		w.shellOwner = -1;
 		g.motion = -1;
@@ -1507,6 +1517,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	P.shellBase = B.shellBase;
 	P.hasShells = B.shellBase < (int)B.triangles.size();
+	P.inkOn = 0;
+	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
 	DevBuf dMotions, dMotionKeys, dInstBase;
 	if( !dMotions.upload( B.motions ) || !dMotionKeys.upload( B.motionKeys ) || !dInstBase.upload( instBase ) ){
 		cerr << "gpu: out of device memory (motion)" << endl;

@@ -24,6 +24,7 @@ Thumbs.db
 # downloaded + converted by `make fetch-models` (licence not stated; see models/README.md)
 /models/*.obj
 
+
 # downloaded by `make fetch-hdri` (CC0, Poly Haven; over 5 MB each, so fetched, not committed)
 /models/hdri/
 
