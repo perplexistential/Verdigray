@@ -1,0 +1,85 @@
+# Traced audit: every Verdigray feature, traced or not (mrt-83, 2026-12-06)
+
+Each feature on the wiki's Features page (1-49) is marked:
+
+- **traced**: the effect comes from rays carrying light through the scene and the camera;
+- **approximation**: computed in the ray tracer, but with a model that stands in for the
+  light transport (a fitted profile, a shortcut path, an artistic rule);
+- **image-space**: done to the finished picture, after tracing;
+- **n/a**: not a rendering effect (tooling, speed, a showcase scene).
+
+For every non-traced row: the traced replacement, a citation, and a rough size
+(S = under a day, M = a few days, L = a week or more). "(probed)" means the claim was
+checked against the code in this branch on 2026-12-06; other rows come from the code
+comments and the wiki page and want a probe before a task is cut from them.
+
+The comparison board for the five camera effects is `tools/physical_camera_sheet.sh`
+(image-space left, traced right, render times under each).
+
+| # | Feature | Mark | Why | Traced replacement (citation), size |
+|---|---|---|---|---|
+| 1 | Rays and the camera | traced | Pinhole camera rays per pixel; `lens …` (mrt-76) traces through real glass. | — |
+| 2 | Spheres and polygons | traced | Ray-primitive intersection. | — |
+| 3 | Phong lighting and shading | approximation | Phong is an empirical lobe, not energy conserving; in `integrator path` it is still sampled as a BSDF. | Normalised/energy-conserving microfacet (GGX) as the default (Walter et al. 2007; Burley 2012), keep Phong as a labelled look. M |
+| 4 | Hard shadows | traced | A shadow ray per light. | — |
+| 5 | Mirror reflection | traced | Reflected ray. | — |
+| 6 | Glossy reflection | approximation | 2007 perturbs the mirror ray in a cone (Whitted); path mode samples a microfacet lobe instead. | Path mode already traced; retire the cone jitter or label it (Cook et al. 1984 is the traced form: sample the BRDF). S |
+| 7 | Supersampling | traced | Many rays per pixel, adaptive. | — |
+| 8 | Motion blur | traced | Rays carry a time; transforms interpolated (Cook et al. 1984). | — |
+| 9 | Refraction (glass) | traced | Snell + Fresnel refracted rays. | — |
+| 10 | Image textures | traced | Looked up at the hit; filtering is #46. | — |
+| 11 | Frosted refraction | approximation | Same cone jitter as #6, on the refracted ray. | Rough dielectric BTDF (Walter et al. 2007, "Microfacet models for refraction"). S-M |
+| 12 | Tone shading | approximation | Gooch cool-to-warm is an NPR rule on N·L, by design. | None needed: an art style. Label it "non-photoreal". |
+| 13 | Silhouette edges | approximation (probed: the 2007 edge shortcuts) | 2007 edges from neighbouring-pixel normal/depth tests; mrt-72 added the ray stencil per camera sample (Choudhury & Parker 2009) for ink lines. | Use the ray-stencil edges everywhere and retire the 2007 pixel tests (Choudhury & Parker 2009). S |
+| 14 | Copperplate engraving | approximation | Line patterns drawn from shaded tone per hit (Leister 1994): an NPR style. | None needed: an art style, traced per sample already. |
+| 15 | Speed (threads, adaptive, BVH) | n/a | Acceleration, not an effect. Adaptive sampling is traced (more rays). | — |
+| 16 | Leister check and fixes | n/a | Corrections to #14. | — |
+| 17 | Copper colours | approximation | Ink/paper colours for the engraving style. | None needed: an art style. |
+| 18 | Render the gallery | n/a | Tooling. | — |
+| 19 | Movies | n/a | Tooling; finals now sample to a noise target (mrt-76), denoise opt-in. | — |
+| 20 | OBJ meshes | traced | Triangle intersection. | — |
+| 21 | Soft shadows (area lights) | approximation (probed) | Area lights are sampled for shadows but are **not geometry**: invisible to camera and bounce rays (path.cc header: "themselves are invisible to camera rays"). | Area lights as emissive geometry with MIS between light and BSDF sampling (Veach & Guibas 1995; pbrt-v4 DiffuseAreaLight). M |
+| 22 | Depth of field | approximation | Thin lens with bladed aperture and `bokeh_cat_eye` (an artistic cut of the disc). | `lens dgauss50|wide22|tele250` (mrt-76) traces the real elements (Kolb et al. 1995; pbrt-v4 RealisticCamera). Done on CPU; GPU uncompiled. |
+| 23 | Subsurface scattering | approximation (probed) | Christensen & Burley 2015 diffusion profile (scene.cc 833, material.cc 468): a fitted BSSRDF, not light walking inside. | Volumetric random-walk SSS inside the mesh (Chiang, Wiley & Burley 2016 "Practical and controllable subsurface scattering"; Cycles/Arnold random walk). M-L |
+| 24 | Stippling | approximation | Dots placed from shaded tone: NPR style. | None needed: an art style. |
+| 25 | Path tracing and filmic tone | traced + display step | Path tracing is traced. The tone map (AgX/ACES) is a **display step**: it maps traced radiance to the screen and is not a shortcut. | — (keep; say "display step" in the README). |
+| 26 | Fog | traced | Homogeneous medium, HG phase, free-flight sampling, shadow rays through it (path.cc 79-91, after pbrt). | — |
+| 27 | Penumbra showcase | traced | Showcase of #21's shadows (shares #21's light-not-geometry gap). | see #21 |
+| 28 | Caustics | approximation | Photon map (Jensen 1996) with a density estimate: biased, blurred. | Keep as the fast option; traced alternative: bidirectional / manifold next-event estimation (Veach 1997; Hanika et al. 2015 "Manifold NEE"). L |
+| 29 | Studio and sky lighting | traced | HDR environment importance-sampled. | — |
+| 30 | Clearcoat, sheen, soft plastics | approximation | Layered stack summed by weights (Burley 2012 / principled), not light bouncing between layers. | Stochastic layered BSDF evaluation (Guo et al. 2018 "Position-free Monte Carlo"; pbrt-v4 CoatedDiffuse). M |
+| 31 | Bloom and glare | image-space | A convolution of the finished image (bloom.h). | Bloom from scattering in the lens/eye is a PSF on the camera ray; glare stars: `diffraction on` (mrt-76, Fraunhofer PSF of the aperture per wavelength). Stars done on CPU; veiling glare from the PSF wings is the remaining piece. S-M |
+| 32 | Dispersion | traced | Spectral rays, wavelength-dependent IOR. | — |
+| 33 | Surface relief | approximation | Bump/normal perturbation: the silhouette and self-shadowing stay flat. | Displacement (tessellate or direct ray-displacement intersection; Smits et al. 2000; pbrt-v4 displacement). M |
+| 34 | Smoke, steam, light shafts | traced | Heterogeneous volumes with delta/ratio tracking (volume.h 89-94; Novak et al. 2014). | — |
+| 35 | Hair and fur | traced | Chiang et al. 2016 hair BSDF on traced curves (hair_bsdf.h). | — |
+| 36 | Iridescence | traced | Thin-film interference per wavelength in the BSDF (Belcour & Barla 2017-style). | — |
+| 37a | Lens character: chromatic aberration | image-space (probed) | `chromatic_aberration`: a per-channel scale of the finished image, lateral only (mray.cc, before bloom). | `lens …`: spectral glass gives lateral + longitudinal CA (Kolb et al. 1995). Done on CPU. |
+| 37b | Lens character: vignette | image-space (probed) | `vignette`: an artistic falloff multiplied in; `natural_vignette` is the analytic cos⁴ law. | `lens …`: optical vignetting from the barrel/pupil, natural falloff from the geometry (Kolb et al. 1995). Done on CPU. |
+| 37c | Lens character: bokeh | approximation | Thin-lens bladed aperture + `bokeh_cat_eye`. | `lens …` (see #22). Done on CPU. |
+| 37d | Lens character: distortion | approximation | `lens_distortion`: a radial formula on the camera ray. | `lens …`: distortion from the glass. Done on CPU. |
+| 37e | Lens character: film grain | image-space (probed) | `film_grain`: noise added after the tone map. The new `film_grains` (Newson et al. 2017) is a physical grain model **but still applied to the tone-mapped image** (mray.cc: "the tone-mapped image developed on grains"). | Expose grains per camera sample in linear exposure, before any tone map: each sample's film position and energy develop the grains it hits (Newson et al. 2017's Boolean model, fed by the tracer instead of an image). M |
+| 38 | Fire | traced | Emissive heterogeneous volume (blackbody), delta tracking. | — |
+| 39 | The cheetah | n/a | Showcase scene (fur, SSS: see #23, #35). | — |
+| 40 | From Blender | n/a | Exporter. | — |
+| 41 | Fluorescence | traced | Spectral re-emission at the hit. | — |
+| 42 | Lamps with real spectra | traced | Measured SPDs sampled per wavelength. | — |
+| 43 | Metamerism | traced | Spectral reflectance × SPD. | — |
+| 44 | Absorption and mixing paints | traced | Beer-Lambert per wavelength; Kubelka-Munk mixing in the material. | — |
+| 45 | Dave's eye in the mirrors | n/a | Showcase scene; inherits the marks of what it uses (#23 SSS, #28 caustics, #31 bloom). | — |
+| 46 | Texture filtering | traced | Ray differentials + EWA (Igehy 1999): footprint carried by the ray. | — |
+| 47 | Cel shading and ink lines | approximation | NPR bands and ink, by design; ink lines are a per-sample ray stencil (Choudhury & Parker 2009). | None needed: an art style. |
+| 48 | Animated characters | n/a | Deforming meshes per frame. | — |
+| 49 | The marble bust (finale) | n/a | Showcase; inherits #23 SSS. | — |
+
+## Cross-cutting
+
+| Item | Mark | Why | Traced replacement, size |
+|---|---|---|---|
+| Spot lights in path mode | approximation (probed, partly) | Direct lighting applies the spot cone (path.cc 521); the caustic photon emitter (photon.cc) has no spot term, so spots shoot photons in all directions (hypothesis from the grep; not rendered). | Sample photon directions inside the cone (pbrt-v4 SpotLight::SampleLe). S |
+| Denoise | image-space | OIDN on the finished image; mrt-76 made it opt-in, finals sample to a noise target. | Done (noise target); tune the target. S |
+| Tone map | display step | Maps traced radiance to display values; every renderer has one. | — |
+
+## Count
+
+Rows (#37 split into five): traced 22 (incl. #25, whose tone map is a display step, and #27) · approximation 17 (5 of them art styles by design: #12, #14, #17, #24, #47) · image-space 4 (#31, #37a, #37b, #37e) plus denoise · n/a 9.

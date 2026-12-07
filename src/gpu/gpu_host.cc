@@ -361,6 +361,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		g.emission = F3( m->getEmission() );
 		if( !s->movesWithTime() && scene.emitterPower > 0.0 )
 			g.emitPdfA = (float)( ( m->getEmission()[0] + m->getEmission()[1] + m->getEmission()[2] ) / 3.0 / scene.emitterPower );
+		g.starSampled = scene.starSampled( s );
 	}
 	metal_params* mp = m->getMetal();
 	g.metal = m->isMetal() ? 1 : 0;
@@ -662,6 +663,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		g.sphere = e.sphere;
 		g.a = F3( e.a );  g.b = F3( e.b );  g.c = F3( e.c );
 		g.emission = F3( e.emission );
+		g.star = scene.starSampled( e.surface );
 		emitters.push_back( g );
 	}
 	for( double c : scene.emitterCdf ) emitterCdf.push_back( (float)c );
@@ -945,6 +947,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[12] = {};
@@ -1027,7 +1030,8 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1)
 	OptixProgramGroupDesc desc[12] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-	desc[0].raygen.module = P.module;  desc[0].raygen.entryFunctionName = "__raygen__render";
+	desc[0].raygen.module = P.module;
+	desc[0].raygen.entryFunctionName = P.stars ? "__raygen__renderStars" : "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
 	desc[1].miss.module = P.module;  desc[1].miss.entryFunctionName = "__miss__radiance";
 	desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -1119,6 +1123,42 @@ static bool refineFlags( const DevBuf& dAccum, const DevBuf& dLo, const DevBuf& 
 			count += r;
 		}
 	CUDA_CHECK( cudaMemcpy( dRefine.p, f.data(), n, cudaMemcpyHostToDevice ) );
+	return true;
+}
+
+// mray.cc noiseRound on the device's sums: a pixel goes on while it or a neighbour is
+//  over the target (Cycles' error, Dammertz et al. 2010). active: how many go on
+static bool noiseRoundGpu( const DevBuf& dAccum, const DevBuf& dAccumA, DevBuf& dActive,
+		unsigned nx, unsigned ny, double target, size_t& active ){
+	const size_t n = (size_t)nx * ny;
+	std::vector<float4> acc( n ), half( n );
+	std::vector<unsigned char> act( n );
+	CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( half.data(), dAccumA.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( act.data(), dActive.p, n, cudaMemcpyDeviceToHost ) );
+	std::vector<unsigned char> over( n, 0 );
+	for( size_t i = 0; i < n; i++ ){
+		if( !act[i] || acc[i].w <= 0.0f || half[i].w <= 0.0f ) continue;
+		const double Ir = acc[i].x / acc[i].w, Ig = acc[i].y / acc[i].w, Ib = acc[i].z / acc[i].w;
+		const double Ar = half[i].x / half[i].w, Ag = half[i].y / half[i].w, Ab = half[i].z / half[i].w;
+		const double err = ( fabs( Ir - Ar ) + fabs( Ig - Ag ) + fabs( Ib - Ab ) ) / ( 0.0001 + sqrt( std::max( 0.0, Ir + Ig + Ib ) ) );
+		over[i] = err > target;
+	}
+	active = 0;
+	for( unsigned py = 0; py < ny; py++ )
+		for( unsigned px = 0; px < nx; px++ ){
+			const size_t i = px + (size_t)py * nx;
+			bool on = false;
+			for( int dy = -1; dy <= 1 && !on; dy++ )
+				for( int dx = -1; dx <= 1 && !on; dx++ ){
+					const int qx = (int)px + dx, qy = (int)py + dy;
+					if( qx < 0 || qy < 0 || qx >= (int)nx || qy >= (int)ny ) continue;
+					on = over[qx + (size_t)qy * nx];
+				}
+			act[i] = act[i] && on;
+			active += act[i];
+		}
+	CUDA_CHECK( cudaMemcpy( dActive.p, act.data(), n, cudaMemcpyHostToDevice ) );
 	return true;
 }
 
@@ -1402,9 +1442,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	PipeSet ownPipe;
 	PipeSet* ps = nullptr;
 	for( PipeSet& w : warm.pipes )
-		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth ) ps = &w;
+		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars ) ps = &w;
 	if( !ps ){
-		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;
+		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1536,6 +1576,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	C.eye = F3( camIn.eye );  C.U = F3( camIn.U );  C.V = F3( camIn.V );  C.W = F3( camIn.W );
 	C.aperture = (float)camIn.aperture;  C.focusDist = (float)camIn.focusDist;
 	C.bladeRot = (float)camIn.bladeRot;  C.blades = camIn.blades;  C.catEye = (float)camIn.catEye;
+	// mrt-76: the traced lens and the diffraction table (traced_camera.h)
+	C.traced = camIn.traced;  C.diffract = camIn.diffract;  C.pickLambda = camIn.pickLambda;
+	C.filmScale = (float)camIn.filmScale;  C.diffD = (float)camIn.diffD;
+	C.hero = camIn.hero;  C.stars = camIn.stars;  C.kPsf = (float)camIn.kPsf;
+	if( camIn.traced && camIn.lens ) C.lens = *camIn.lens;
+	DevBuf dPsfRow, dPsfCol;
+	if( camIn.diffract && camIn.psf ){
+		if( !dPsfRow.upload( camIn.psf->rowCdf ) || !dPsfCol.upload( camIn.psf->colCdf ) ){
+			cerr << "gpu: out of device memory (diffraction table)" << endl;
+			return false;
+		}
+		C.psfRow = dPsfRow.as<float>();  C.psfCol = dPsfCol.as<float>();
+		C.psfN = camIn.psf->n;  C.psfPerUnit = camIn.psf->perUnit;
+	}
 	P.handle = hTop;
 	P.materials = dMat.as<GpuMaterial>();
 	P.triangles = dTri.as<GpuTriangle>();
@@ -1607,6 +1661,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  quadrant of the grid), pass 2 the rest where the pixel's samples or its
 	//  neighbours disagree by more than the threshold
 	P.adaptive = opt.adaptive && P.sampleCount > ADAPT_BASE;
+	// mrt-76 noise-target sampling: rounds of 16, 32, 64 ... samples up to noiseMax,
+	//  refine = the pixels still going (mray.cc renderNoiseTarget)
+	P.noiseMode = opt.noiseTarget > 0.0;
+	DevBuf dAccumA;
+	if( P.noiseMode ){
+		P.adaptive = 0;
+		P.sampleCount = std::max( 16, opt.noiseMax );
+		if( !dAccumA.alloc( numPix * sizeof( float4 ) ) ){ cerr << "gpu: out of device memory (noise target)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dAccumA.p, 0, dAccumA.bytes ) );
+		P.accumA = dAccumA.as<float4>();
+	}
 	DevBuf dLo, dHi, dRefine;
 	if( P.adaptive ){
 		if( !dLo.alloc( numPix * sizeof( float4 ) ) || !dHi.alloc( numPix * sizeof( float4 ) )
@@ -1615,6 +1680,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			return false;
 		}
 		P.sampleLo = dLo.as<float4>();  P.sampleHi = dHi.as<float4>();
+		P.refine = dRefine.as<unsigned char>();
+	}
+	if( P.noiseMode ){
+		if( !dRefine.alloc( numPix ) ){ cerr << "gpu: out of device memory (noise target)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dRefine.p, 1, numPix ) );
 		P.refine = dRefine.as<unsigned char>();
 	}
 	P.shellBase = B.shellBase;
@@ -1656,8 +1726,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
 	int lastPct = -1;
 	size_t refined = 0;
+	size_t active = numPix;
+	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	for( int k = 0; k < P.sampleCount; k++ ){
 		P.sampleIndex = k;
+		// noise mode: at 16, 32, 64 ... the error test (mray.cc noiseRound) decides who goes on
+		if( P.noiseMode && k >= 16 && ( k & ( k - 1 ) ) == 0 ){
+			if( !noiseRoundGpu( dAccum, dAccumA, dRefine, camIn.numX, camIn.numY, opt.noiseTarget, active ) ) return false;
+			if( active == 0 ) break;
+		}
+		if( P.noiseMode ) sampled += (double)active;
 		if( P.adaptive && k == ADAPT_BASE
 				&& !refineFlags( dAccum, dLo, dHi, dRefine, camIn.numX, camIn.numY, opt.threshold, refined ) )
 			return false;
@@ -1682,6 +1760,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
+	if( P.noiseMode )
+		cerr << "gpu: noise target " << opt.noiseTarget << ": " << sampled / numPix << " samples per pixel on average; "
+			<< active << " pixels still going at " << P.sampleCount << endl;
 	if( P.adaptive )
 		cerr << "gpu: " << refined << " of " << numPix << " pixels (" << ( 100.0 * refined / numPix ) << "%) took all "
 			<< P.sampleCount << " samples" << endl;

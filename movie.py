@@ -2,7 +2,8 @@
 """Render a movie from one .ray scene plus a description of how things move.
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
-               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS] [--no-denoise]
+               [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
+               [--noise-target T] [--max-samples M] [--denoise]
                [--shutter S] [--shutter-steps K] [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
@@ -42,8 +43,10 @@ position or radius moves, and every polygon whose transform moves, gets those la
 `motion_sphere x y z r` / `motion_transform <4x4>` lines. mray moves them in straight lines
 between the states (so a turning blade follows its arc in K chords). NOT blurred: the camera,
 lights, meshes, volumes, materials and vertex lists; the script names any of those that move.
-Frames are rendered with mray --denoise (Open Image Denoise, when mray was built with it),
-so low sample counts come out clean; --no-denoise renders them as sampled.
+Frames are finals: not denoised. Each pixel is sampled until its noise is under a target
+(mray --noise-target, default 0.02, up to --max-samples 512 per pixel); --noise-target 0
+samples as the scene's n says instead. --denoise runs Open Image Denoise on the frames (a
+fast preview, not a final: the denoiser guesses at what the samples didn't reach).
 --gpu renders every frame on the GPU in ONE mray process (mray --gpu --sequence), so the
 CUDA/OptiX context and the compiled pipeline are made once, not once per frame.
 """
@@ -220,7 +223,12 @@ def main():
     ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
     ap.add_argument("--shutter", type=float, help="motion blur: shutter open for this fraction of a frame (default 0 = off)")
     ap.add_argument("--shutter-steps", type=int, help="straight segments per shutter (default 4, at most 128)")
-    ap.add_argument("--no-denoise", action="store_true", help="don't denoise the frames (mray --denoise is the default)")
+    ap.add_argument("--denoise", action="store_true",
+                    help="preview: denoise the frames with Open Image Denoise (finals are not denoised)")
+    ap.add_argument("--no-denoise", action="store_true", help="(the default now; kept so old commands still run)")
+    ap.add_argument("--noise-target", type=float, default=0.02,
+                    help="sample each pixel until its noise estimate is under this (default 0.02; 0 = the scene's n)")
+    ap.add_argument("--max-samples", type=int, default=512, help="noise target: at most this many samples per pixel (default 512)")
     ap.add_argument("--gpu", action="store_true",
                     help="render on the GPU (mray --gpu), all frames in one warm process")
     ap.add_argument("--texture-filter", choices=["on", "off"],
@@ -271,11 +279,12 @@ def main():
                       + ", ".join(still), file=sys.stderr)
         return ray
 
-    mray_flags = ["--seed", str(seed), "--no-denoise" if a.no_denoise else "--denoise"] + \
+    mray_flags = ["--seed", str(seed), "--denoise" if a.denoise else "--no-denoise"] + \
+        (["--noise-target", str(a.noise_target), "--max-samples", str(a.max_samples)] if a.noise_target > 0 else []) + \
         (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else []) + \
         (["--texture-filter", a.texture_filter] if a.texture_filter else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
-    noise = re.compile(r"\s*(pass \d|render: |Rendering |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
+    noise = re.compile(r"\s*(pass \d|render: |Rendering |samples \d+-\d+ |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
                        r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: "
                        r"|gpu: warm: )")
 

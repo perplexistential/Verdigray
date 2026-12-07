@@ -14,6 +14,7 @@
 
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
+#include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -169,6 +170,7 @@ struct GpuMaterial {
 	int    emits;
 	float3 emission;
 	float  emitPdfA;		// density of a point on it under emitter sampling (0: not sampled)
+	int    starSampled;		// mrt-85: Scene::starSampled (camDirect)
 	// metal (also a layered material's metal base)
 	int    metal;
 	float3 f0;				// as written (decoded on the device like a colour)
@@ -262,6 +264,7 @@ struct GpuEmitter {
 	int    sphere;
 	float3 a, b, c;			// triangle corners; sphere: a = centre, b.x = radius
 	float3 emission;
+	int    star;			// mrt-85: the stars sample it (Scene::starSampled)
 };
 
 // env.h's EnvMap, flattened: w x h linear RGB, the sampling function and its CDFs
@@ -285,6 +288,18 @@ struct GpuCamera {
 	//  blades (0: round) and their rotation (radians), the cat's-eye shift
 	float    aperture, focusDist, bladeRot, catEye;
 	int      blades;
+	// mrt-76 (mray.cc Camera): the traced lens, diffraction, the camera's wavelength
+	int      traced, diffract, pickLambda;
+	float    filmScale, diffD;
+	// mrt-85 (mray.cc Camera): four wavelengths per camera ray (hero), the stars'
+	//  next-event estimation, film mm per (lambda / D) per nm
+	int      hero, stars;
+	float    kPsf;
+	optics::LensSystem lens;
+	const float* psfRow;		// the diffraction table (camera_optics.h samplePsf)
+	const float* psfCol;
+	int      psfN;
+	float    psfPerUnit;
 };
 
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
@@ -298,7 +313,11 @@ struct LaunchParams {
 	float4*  aovNormal;		// xyz sum
 	unsigned rowStart, rowCount;	// this launch's band of rows
 	int      sampleIndex;	// k: the camera sample of every pixel in this launch
-	int      sampleCount;	// n x n: the pixel's total
+	int      sampleCount;	// n x n: the pixel's total (noise mode: max_samples)
+	// mrt-76 noise-target sampling (mray.cc renderNoiseTarget): refine = the pixels
+	//  still sampling; accumA sums the even-numbered samples
+	int      noiseMode;
+	float4*  accumA;
 	unsigned long long seed;
 	int      stratify;
 	int      wantAov;

@@ -1,0 +1,409 @@
+// *****************************************************************************
+//    file: traced_camera.cc
+// purpose: The traced camera's host set-up (traced_camera.h): the built-in lens
+//          prescriptions, focusing, the exit pupil bounds, the f-number, the
+//          exposure normalisation, and the diffraction table.
+//
+// Focusing and the exit pupil follow pbrt-v4's RealisticCamera (src/pbrt/cameras.cpp:
+// ComputeCardinalPoints, ComputeThickLensApproximation, FocusThickLens,
+// BoundExitPupil; Apache 2.0, (c) Matt Pharr, Wenzel Jakob, Greg Humphreys).
+// *****************************************************************************
+
+#include "traced_camera.h"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <thread>
+
+using namespace optics;
+typedef V3<double> D3;
+
+// ---------------------------------------------------------------------------
+// The built-in prescriptions. Radii, spacings, n_d and clear apertures are the
+// lens files of pbrt-v4-scenes (lenses/*.dat), which take them from Warren J.
+// Smith, "Modern Lens Design" (MLD), scaled to the focal length in the name.
+// MLD's tables give n_d only, so V_d (the Abbe number, for the dispersion) is:
+//   dgauss50: from the patent itself, US 2,673,491 (Tronnier), its table of
+//             n_d / V_d per lens, matched to MLD's n_d;
+//   wide22, tele250: ASSUMED, MLD's source patents not to hand: each element a
+//             common catalogue glass of that n_d, crown (high V) for the positive
+//             elements and flint (low V) for the negative ones of each achromat.
+// Columns: radius, thickness to the next, n_d, V_d, clear aperture DIAMETER (mm).
+// ---------------------------------------------------------------------------
+struct BuiltinLens { const char* name; const char* about; const char* table; };
+static const BuiltinLens builtins[] = {
+	{ "dgauss50", "double Gauss 50 mm f/2 (Tronnier, US 2,673,491; MLD p. 312)",
+		"29.475 3.76 1.67 47.1 25.2\n"
+		"84.83 0.12 1 0 25.2\n"
+		"19.275 4.025 1.67 47.1 23\n"
+		"40.77 3.275 1.699 30.1 23\n"
+		"12.75 5.705 1 0 18\n"
+		"0 4.5 0 0 17.1\n"
+		"-14.495 1.18 1.603 38.4 17\n"
+		"40.77 6.065 1.658 57.0 20\n"
+		"-20.385 0.19 1 0 20\n"
+		"437.065 3.22 1.717 48.1 20\n"
+		"-39.73 0 1 0 20\n" },
+	// V_d assumed: N-BAK2 59.7; N-LAF34 49.6 + a 1.617 flint 36.6; the 1.617
+	//  menisci 36.6; N-LAK8 53.8 + N-SF6 25.4
+	{ "wide22", "wide angle 22 mm, 38 degree half field (Nakamura; MLD p. 360)",
+		"35.98738 1.21638 1.54 59.7 23.716\n"
+		"11.69718 9.9957 1 0 17.996\n"
+		"13.08714 5.12622 1.772 49.6 12.364\n"
+		"-22.63294 1.76924 1.617 36.6 9.812\n"
+		"71.05802 0.8184 1 0 9.152\n"
+		"0 2.27766 0 0 8.756\n"
+		"-9.58584 2.43254 1.617 36.6 8.184\n"
+		"-11.28864 0.11506 1 0 9.152\n"
+		"-166.7765 3.09606 1.713 53.8 10.648\n"
+		"-7.5911 1.32682 1.805 25.4 11.44\n"
+		"-16.7662 3.98068 1 0 12.276\n"
+		"-7.70286 1.21638 1.617 36.6 13.42\n"
+		"-11.97328 0 1 0 17.996\n" },
+	// V_d assumed: crown 60 + flint 38 in front; flint 44 + N-SK14 60.6 behind
+	{ "tele250", "telephoto 250 mm f/5.6 (Sigler super achromat; MLD p. 175)",
+		"54.6275 12.52 1.529 60 47.5\n"
+		"-86.365 3.755 1.599 38 44.5\n"
+		"271.7625 2.8175 1 0 41.5\n"
+		"0 67.4125 0 0 40.5\n"
+		"-32.13 3.755 1.613 44 31.5\n"
+		"49.5325 12.52 1.603 60.6 33.5\n"
+		"-50.945 0 1 0 37\n" },
+};
+
+static bool parseLens( std::istream& in, LensSystem& L, std::string& err ){
+	L.count = 0;
+	std::string line;
+	while( std::getline( in, line ) ){
+		const size_t h = line.find( '#' );
+		if( h != std::string::npos ) line.erase( h );
+		std::istringstream ls( line );
+		double r, t, nd, V, ap;
+		if( !( ls >> r ) ) continue;
+		if( !( ls >> t >> nd >> V >> ap ) ){ err = "lens: a line needs radius thickness n_d V_d aperture"; return false; }
+		if( L.count >= MAX_ELEMENTS ){ err = "lens: more than 32 interfaces"; return false; }
+		LensElement& e = L.e[L.count++];
+		e.radius = (float)r;  e.thickness = (float)t;  e.nd = (float)nd;  e.abbe = (float)V;  e.apRadius = (float)( 0.5 * ap );
+		if( nd == 0.0 && r != 0.0 ){ err = "lens: the stop (n_d 0) must have radius 0"; return false; }
+		if( nd == 0.0 ) L.stopIndex = L.count - 1;
+	}
+	if( L.count < 2 ){ err = "lens: no interfaces"; return false; }
+	return true;
+}
+
+// lens-space trace from the scene side toward the film (pbrt-v4 TraceLensesFromScene),
+//  at n_d; xStop: the ray's height where it crosses the stop
+static bool traceFromScene( const LensSystem& L, D3 o, D3 d, D3& oOut, D3& dOut, double* xStop = nullptr ){
+	double z = -L.frontZ;
+	for( int i = 0; i < L.count; i++ ){
+		const LensElement& e = L.e[i];
+		const bool stop = e.nd == 0.0f;
+		double t;
+		D3 n;
+		if( stop || e.radius == 0.0f ){
+			if( d.z == 0.0 ) return false;
+			t = ( z - o.z ) / d.z;
+			n = v3<double>( 0, 0, d.z < 0 ? 1 : -1 );
+		}
+		else if( !intersectSphere<double>( e.radius, z + e.radius, o, d, t, n ) ) return false;
+		const D3 p = o + d * t;
+		if( p.x * p.x + p.y * p.y > (double)e.apRadius * e.apRadius && !( stop && xStop ) ) return false;
+		if( stop && xStop ) *xStop = p.x;
+		o = p;
+		if( !stop ){
+			const double etaI = etaAfter<double>( L, i - 1, 0.0 ), etaT = etaAfter<double>( L, i, 0.0 );
+			D3 w;
+			if( !refract<double>( normalized( d * -1.0 ), n, etaT / etaI, w ) ) return false;
+			d = w;
+		}
+		z += e.thickness;
+	}
+	oOut = o;  dOut = d;
+	return true;
+}
+
+static void setZ( LensSystem& L ){
+	L.rearZ = L.e[L.count - 1].thickness;
+	double s = 0.0;
+	for( int i = 0; i < L.count; i++ ) s += L.e[i].thickness;
+	L.frontZ = (float)s;
+}
+
+// pbrt-v4 ComputeCardinalPoints / ComputeThickLensApproximation, in lens space:
+//  pz, fz [0] the film side's principal plane and focal point, [1] the scene side's
+static bool thickLens( const LensSystem& L, double x, double pz[2], double fz[2] ){
+	D3 o, d;
+	if( !traceFromScene( L, v3<double>( x, 0, -L.frontZ - 1.0 ), v3<double>( 0, 0, 1 ), o, d ) ) return false;
+	double tf = -o.x / d.x, tp = ( x - o.x ) / d.x;
+	fz[0] = o.z + d.z * tf;  pz[0] = o.z + d.z * tp;
+	if( !traceFromFilm<double>( L, v3<double>( x, 0, -L.rearZ + 1.0 ), v3<double>( 0, 0, -1 ), 0.0, o, d ) ) return false;
+	tf = -o.x / d.x;  tp = ( x - o.x ) / d.x;
+	fz[1] = o.z + d.z * tf;  pz[1] = o.z + d.z * tp;
+	return true;
+}
+
+// pbrt-v4 FocusThickLens: the rear element's distance from the film that focuses a
+//  plane `dist` mm in front of the film
+static bool focusThickLens( LensSystem& L, double dist, double x, double& rear ){
+	double pz[2], fz[2];
+	if( !thickLens( L, x, pz, fz ) ) return false;
+	// (pbrt's pz, fz are lens-space z too: it negates camera space's)
+	const double Pz0 = pz[0], Fz0 = fz[0], Pz1 = pz[1];
+	const double f = Fz0 - Pz0, z = -dist;
+	const double c = ( Pz1 - z - Pz0 ) * ( Pz1 - z - 4.0 * f - Pz0 );
+	if( c <= 0.0 ) return false;
+	const double delta = 0.5 * ( Pz1 - z + Pz0 - sqrt( c ) );
+	rear = L.e[L.count - 1].thickness + delta;
+	return true;
+}
+
+// the entrance pupil: lens-space z where the chief ray (through the stop's centre),
+//  entering at a small angle, crosses the axis; and the pupil's magnification of the
+//  stop (entrance pupil radius / stop radius), from a paraxial ray parallel to the axis
+static bool entrancePupil( const LensSystem& L, double& zPupil, double& mag ){
+	if( L.stopIndex < 0 ) return false;
+	const double sStop = L.e[L.stopIndex].apRadius;
+	// magnification: parallel ray at height h, its height at the stop
+	{
+		const double h = 1e-3 * sStop;
+		D3 o, d;
+		double xs = 0.0;
+		if( !traceFromScene( L, v3<double>( h, 0, -L.frontZ - 1.0 ), v3<double>( 0, 0, 1 ), o, d, &xs ) || xs == 0.0 ) return false;
+		mag = h / xs;
+	}
+	// chief ray: secant on the entry height h so its height at the stop is 0
+	const double th = 0.01, sx = -sin( th ), cz = cos( th );
+	const double z0 = -L.frontZ - 1.0;
+	auto xAt = [&]( double h, double& xs ){
+		D3 o, d;
+		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs );
+	};
+	double h0 = 0.0, h1 = 0.1 * L.e[0].apRadius, x0, x1;
+	if( !xAt( h0, x0 ) || !xAt( h1, x1 ) ) return false;
+	for( int it = 0; it < 40 && fabs( x1 ) > 1e-12; it++ ){
+		if( x1 == x0 ) break;
+		const double h2 = h1 - x1 * ( h1 - h0 ) / ( x1 - x0 );
+		h0 = h1;  x0 = x1;  h1 = h2;
+		if( !xAt( h1, x1 ) ) return false;
+	}
+	// the entering ray x(t) = h1 + sx t crosses the axis at t = -h1 / sx
+	zPupil = z0 + cz * ( -h1 / sx );
+	return true;
+}
+
+// pbrt-v4 BoundExitPupil, for each film radius bin, on threads
+static void boundExitPupil( LensSystem& L ){
+	double rearR = L.e[L.count - 1].apRadius;
+	const int side = 256, N = side * side;
+	const double lo = -1.5 * rearR, hi = 1.5 * rearR;
+	auto bin = [&]( int b ){
+		const double x0 = L.filmHalfDiag * b / PUPIL_BINS, x1 = L.filmHalfDiag * ( b + 1 ) / PUPIL_BINS;
+		double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
+		for( int i = 0; i < N; i++ ){
+			const double fx = x0 + ( x1 - x0 ) * ( i + 0.5 ) / N;
+			// a jittered grid over the rear element's projected square
+			const double u = ( ( i % side ) + 0.5 ) / side, v = ( ( i / side ) + 0.5 ) / side;
+			const double px = lo + u * ( hi - lo ), py = lo + v * ( hi - lo );
+			if( px >= bx0 && px <= bx1 && py >= by0 && py <= by1 ) continue;
+			const D3 pf = v3<double>( fx, 0, 0 ), pr = v3<double>( px, py, -L.rearZ );
+			D3 o, d;
+			// all wavelengths: the bounds of the d line, F and C lines together
+			bool ok = false;
+			for( double lam : { 587.6, 486.1, 656.3, 400.0, 700.0 } )
+				if( traceFromFilm<double>( L, pf, normalized( pr - pf ), lam, o, d ) ){ ok = true;  break; }
+			if( !ok ) continue;
+			bx0 = std::min( bx0, px );  by0 = std::min( by0, py );
+			bx1 = std::max( bx1, px );  by1 = std::max( by1, py );
+		}
+		float* p = L.pupil[b];
+		if( bx0 > bx1 ){ p[0] = p[1] = p[2] = p[3] = 0.0f;  return; }
+		const double grow = 2.0 * ( hi - lo ) * sqrt( 2.0 ) / side;
+		p[0] = (float)( bx0 - grow );  p[1] = (float)( by0 - grow );
+		p[2] = (float)( bx1 + grow );  p[3] = (float)( by1 + grow );
+	};
+	const int T = std::max( 1, std::min( (int)std::thread::hardware_concurrency(), 16 ) );
+	std::vector<std::thread> th;
+	for( int t = 0; t < T; t++ )
+		th.emplace_back( [&, t]{ for( int b = t; b < PUPIL_BINS; b += T ) bin( b ); } );
+	for( auto& t : th ) t.join();
+}
+
+bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
+		double aspect, int blades, double bladeRot, TracedLens& out, std::string& err ){
+	LensSystem& L = out.L;
+	L = defaultLensSystem();
+	bool found = false;
+	for( const BuiltinLens& b : builtins )
+		if( s.lens == b.name ){
+			std::istringstream in( b.table );
+			if( !parseLens( in, L, err ) ) return false;
+			found = true;
+		}
+	if( !found ){
+		std::ifstream in( s.lens );
+		if( !in ){ err = "lens: '" + s.lens + "' is neither dgauss50, wide22, tele250 nor a readable file"; return false; }
+		if( !parseLens( in, L, err ) ) return false;
+	}
+	if( L.stopIndex < 0 ){ err = "lens: the prescription has no aperture stop (a line `0 t 0 0 diameter`)"; return false; }
+	L.mmPerUnit = (float)s.mmPerUnit;
+	L.blades = blades >= 3 ? blades : 0;
+	L.bladeRot = (float)bladeRot;
+	const double wideOpen = L.e[L.stopIndex].apRadius;
+	L.stopRadius = (float)wideOpen;
+	if( L.e[L.count - 1].thickness <= 0.0f ) L.e[L.count - 1].thickness = 50.0f;	// a start for focusing
+	setZ( L );
+
+	// focal length (pbrt: f = fz[0] - pz[0]), and the film (lens_film, or 35 mm full
+	//  frame's 43.27 mm diagonal at the view's aspect)
+	double pz[2], fz[2];
+	const double xPar = 1e-3 * wideOpen;
+	if( !thickLens( L, xPar, pz, fz ) ){ err = "lens: a paraxial ray does not get through"; return false; }
+	out.focalLength = fz[0] - pz[0];
+	if( !( out.focalLength > 0.0 ) ){ err = "lens: no positive focal length"; return false; }
+	double filmW;
+	if( s.filmWidth > 0.0 ) filmW = s.filmWidth;
+	else filmW = 43.2666 * aspect / sqrt( 1.0 + aspect * aspect );	// 35 mm full frame's diagonal
+	L.filmHalfX = (float)( 0.5 * filmW );
+	L.filmHalfY = (float)( 0.5 * filmW / aspect );
+	L.filmHalfDiag = (float)sqrt( (double)L.filmHalfX * L.filmHalfX + (double)L.filmHalfY * L.filmHalfY );
+
+	// focus: the distance is from the eye (the entrance pupil), pbrt's from the film;
+	//  the pupil moves with the lens, so twice round
+	const double focusMm = focusDist > 0.0 ? focusDist * s.mmPerUnit : 1e7;
+	for( int pass = 0; pass < 3; pass++ ){
+		double zp, mag;
+		if( !entrancePupil( L, zp, mag ) ){ err = "lens: no chief ray through the stop"; return false; }
+		double rear;
+		if( !focusThickLens( L, focusMm - zp, xPar, rear ) || rear <= 0.0 ){
+			err = "lens: cannot focus at " + std::to_string( focusMm ) + " mm (too close for this lens)";
+			return false;
+		}
+		L.e[L.count - 1].thickness = (float)rear;
+		setZ( L );
+	}
+	double zp, mag;
+	if( !entrancePupil( L, zp, mag ) ){ err = "lens: no chief ray through the stop"; return false; }
+	L.pupilZ = (float)zp;
+
+	// the f-number: entrance pupil diameter = f / N
+	const double openN = out.focalLength / ( 2.0 * wideOpen * mag );
+	if( s.fstop > 0.0 ){
+		if( s.fstop < openN )
+			std::cerr << "lens_fstop " << s.fstop << ": this lens opens to f/" << openN << " only" << std::endl;
+		else L.stopRadius = (float)( out.focalLength / ( 2.0 * s.fstop * mag ) );
+	}
+	out.pupilDiameter = 2.0 * L.stopRadius * mag;
+	out.fNumber = out.focalLength / out.pupilDiameter;
+
+	boundExitPupil( L );
+
+	// exposure: the film centre's mean weight comes to 1 (a pinhole's brightness)
+	{
+		L.weightNorm = 1.0f;
+		const int side = 256;
+		double sum = 0.0;
+		for( int j = 0; j < side; j++ )
+			for( int i = 0; i < side; i++ ){
+				D3 o, d;
+				double w;
+				if( generateRay<double>( L, 0.0, 0.0, ( i + 0.5 ) / side, ( j + 0.5 ) / side, 587.6, o, d, w ) ) sum += w;
+			}
+		if( !( sum > 0.0 ) ){ err = "lens: no light reaches the film centre"; return false; }
+		L.weightNorm = (float)( side * side / sum );
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// The diffraction table. The far-field (Fraunhofer) pattern of an aperture A is
+// |F{A}|^2 at spatial frequency (fx, fy) = angle / lambda (Goodman, Introduction to
+// Fourier Optics, 3rd ed., section 4.3). With the aperture's diameter D spread over
+// n / PAD cells of an n x n grid, cell k of the transform is the angle k lambda /
+// (D PAD): PAD cells per lambda / D, whatever the wavelength, so one table serves
+// every wavelength (the camera scales the draw by lambda / D).
+// ---------------------------------------------------------------------------
+static void fft1( std::complex<double>* a, int n, int stride ){
+	for( int i = 1, j = 0; i < n; i++ ){
+		int bit = n >> 1;
+		for( ; j & bit; bit >>= 1 ) j ^= bit;
+		j ^= bit;
+		if( i < j ) std::swap( a[i * stride], a[j * stride] );
+	}
+	for( int len = 2; len <= n; len <<= 1 ){
+		const double ang = -2.0 * M_PI / len;
+		const std::complex<double> wl( cos( ang ), sin( ang ) );
+		for( int i = 0; i < n; i += len ){
+			std::complex<double> w( 1.0, 0.0 );
+			for( int k = 0; k < len / 2; k++ ){
+				const std::complex<double> u = a[( i + k ) * stride], v = a[( i + k + len / 2 ) * stride] * w;
+				a[( i + k ) * stride] = u + v;
+				a[( i + k + len / 2 ) * stride] = u - v;
+				w *= wl;
+			}
+		}
+	}
+}
+
+void buildPsfTable( int blades, double bladeRot, PsfTable& t ){
+	// mrt-85: 2048 cells at 2 per lambda / D (the Nyquist rate of |FT|^2, whose band is
+	//  twice the aperture's), so the table reaches +-512 lambda / D: the stars' streaks
+	//  fall off as 1 / r^2 and are still there far out from a bright lamp
+	const int n = 2048, PAD = 2, SS = 4;
+	const double R = 0.5 * n / PAD;				// the aperture's radius in cells
+	LensSystem shape = defaultLensSystem();						// insideStop's polygon test
+	shape.stopRadius = (float)R;
+	shape.blades = blades >= 3 ? blades : 0;
+	shape.bladeRot = (float)bladeRot;
+	std::vector<std::complex<double>> a( (size_t)n * n );
+	for( int y = 0; y < n; y++ )
+		for( int x = 0; x < n; x++ ){
+			const double cx = x - 0.5 * n, cy = y - 0.5 * n;
+			if( cx * cx + cy * cy > ( R + 2 ) * ( R + 2 ) ) continue;
+			int in = 0;
+			for( int j = 0; j < SS; j++ )
+				for( int i = 0; i < SS; i++ )
+					in += insideStop<double>( shape, cx + ( i + 0.5 ) / SS - 0.5, cy + ( j + 0.5 ) / SS - 0.5 );
+			// x (-1)^(x+y) centres the transform at n / 2
+			a[(size_t)y * n + x] = (double)in / ( SS * SS ) * ( ( x + y ) & 1 ? -1.0 : 1.0 );
+		}
+	{
+		const int T = std::max( 1, std::min( (int)std::thread::hardware_concurrency(), 16 ) );
+		auto pass = [&]( bool rows ){
+			std::vector<std::thread> th;
+			for( int k = 0; k < T; k++ )
+				th.emplace_back( [&, k]{
+					for( int i = k; i < n; i += T )
+						rows ? fft1( &a[(size_t)i * n], n, 1 ) : fft1( &a[i], n, n );
+				} );
+			for( auto& x : th ) x.join();
+		};
+		pass( true );
+		pass( false );
+	}
+	t.n = n;
+	t.perUnit = (float)PAD;
+	t.rowCdf.assign( n + 1, 0.0f );
+	t.colCdf.assign( (size_t)n * ( n + 1 ), 0.0f );
+	std::vector<double> rowSum( n, 0.0 );
+	for( int y = 0; y < n; y++ ){
+		double s = 0.0;
+		float* c = &t.colCdf[(size_t)y * ( n + 1 )];
+		std::vector<double> acc( n + 1, 0.0 );
+		for( int x = 0; x < n; x++ ){
+			s += std::norm( a[(size_t)y * n + x] );
+			acc[x + 1] = s;
+		}
+		rowSum[y] = s;
+		for( int x = 0; x <= n; x++ ) c[x] = s > 0.0 ? (float)( acc[x] / s ) : (float)x / n;
+		c[n] = 1.0f;
+	}
+	double total = 0.0;
+	std::vector<double> racc( n + 1, 0.0 );
+	for( int y = 0; y < n; y++ ){ total += rowSum[y];  racc[y + 1] = total; }
+	for( int y = 0; y <= n; y++ ) t.rowCdf[y] = (float)( racc[y] / total );
+	t.rowCdf[n] = 1.0f;
+}
