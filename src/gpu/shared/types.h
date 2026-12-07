@@ -14,6 +14,7 @@
 
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
+#include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -282,6 +283,14 @@ struct GpuCamera {
 	//  blades (0: round) and their rotation (radians), the cat's-eye shift
 	float    aperture, focusDist, bladeRot, catEye;
 	int      blades;
+	// mrt-76 (mray.cc Camera): the traced lens, diffraction, the camera's wavelength
+	int      traced, diffract, pickLambda;
+	float    filmScale, diffD;
+	optics::LensSystem lens;
+	const float* psfRow;		// the diffraction table (camera_optics.h samplePsf)
+	const float* psfCol;
+	int      psfN;
+	float    psfPerUnit;
 };
 
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
@@ -295,7 +304,11 @@ struct LaunchParams {
 	float4*  aovNormal;		// xyz sum
 	unsigned rowStart, rowCount;	// this launch's band of rows
 	int      sampleIndex;	// k: the camera sample of every pixel in this launch
-	int      sampleCount;	// n x n: the pixel's total
+	int      sampleCount;	// n x n: the pixel's total (noise mode: max_samples)
+	// mrt-76 noise-target sampling (mray.cc renderNoiseTarget): refine = the pixels
+	//  still sampling; accumA sums the even-numbered samples
+	int      noiseMode;
+	float4*  accumA;
 	unsigned long long seed;
 	int      stratify;
 	int      wantAov;

@@ -786,7 +786,7 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 
 // Scene::tracePath, the GPU's part of it (see the top)
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
-		RayDiffG rd ){
+		RayDiffG rd, float camLambda, float3 camBeta ){
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
@@ -807,7 +807,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  as w(lambda) / pdf x k x W(lambda)
 	float lambda = 0.0f;
 	const GpuSpectral& S = params.spectral;
-	if( S.on ){
+	if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
+		lambda = camLambda;
+		beta = camBeta;
+	}
+	else if( S.on ){
 		float ul, unused;
 		ps.sample2D( 0, PSLOT_LAMBDA, ul, unused );
 		lambda = cameraWavelength( S, params.lambdaW, params.lambdaCdf, ul, beta );
@@ -1417,16 +1421,45 @@ static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, f
 // mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
 //  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
 //  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
-struct CamRay { float3 o, dRaw; RayDiffG diff; double x, y; };
+struct CamRay {
+	float3 o, dRaw; RayDiffG diff; double x, y;
+	// mrt-76: the camera's wavelength (0: none) and its throughput, the lens's weight
+	//  (0: the lens blocked the ray)
+	float lambda; float3 lbeta; float weight;
+};
+
+// mrt-76 (mray.cc diffractDir): bend d by a draw from the aperture's diffraction pattern
+static __device__ float3 diffractDir( float3 d, float lambda, PixelSampler& ps ){
+	const GpuCamera& cam = params.cam;
+	float u, v;
+	if( ps.stratify ) ps.stratified2D( DIM_DIFFRACT, 0, 1, u, v );
+	else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+	float sx, sy;
+	optics::samplePsf<float>( cam.psfRow, cam.psfCol, cam.psfN, cam.psfPerUnit, u, v, sx, sy );
+	const float a = lambda * 1e-6f / cam.diffD;
+	d = normalize( d );
+	const float3 e1 = normalize( cam.U - d * dot( cam.U, d ) );
+	const float3 e2 = cross( e1, d );
+	return d + e1 * ( sx * a ) + e2 * ( sy * a );
+}
 static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
-	int cell, slice;
-	pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
+	int cell = 0, slice = 0;
+	if( !params.noiseMode ) pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
-	const int ui = cell / n, vi = cell % n;
-	const double x = (double)px + ui * ss + ps.rng.uniformD() * ss,
-	             y = (double)py + vi * ss + ps.rng.uniformD() * ss;
+	double x, y;
+	if( params.noiseMode ){		// mray.cc noise-target sampling: the sub-pixel point from DIM_PIXEL
+		float u, v;
+		if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, u, v );
+		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+		x = px + (double)u;  y = py + (double)v;
+	}
+	else{
+		const int ui = cell / n, vi = cell % n;
+		x = (double)px + ui * ss + ps.rng.uniformD() * ss;
+		y = (double)py + vi * ss + ps.rng.uniformD() * ss;
+	}
 	double ur = cam.llu + x * cam.ru, vr = cam.llv + y * cam.rv;
 	const double fx = ur / cam.halfDiag, fy = vr / cam.halfDiag;
 	if( cam.distortion != 0.0f ){
@@ -1440,8 +1473,36 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 	const double jitter = ps.rng.uniformD();
 	double time = ( jitter + slice ) / nSqrd;
 	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
+	if( params.noiseMode ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
 	ps.time = (float)time;
-	if( cam.aperture > 0.0f ){
+	// mrt-76: the camera's wavelength (traced lens, diffraction), then the traced lens
+	r.lambda = 0.0f;  r.lbeta = f3( 1 );  r.weight = 1.0f;
+	if( cam.pickLambda ){
+		float u, unused;
+		if( ps.stratify ) ps.stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
+		else u = (float)ps.rng.uniformD();
+		if( params.spectral.on && !params.whitted )
+			r.lambda = cameraWavelength( params.spectral, params.lambdaW, params.lambdaCdf, u, r.lbeta );
+		else
+			r.lambda = sampleWavelength( params.lambdaW, params.lambdaCdf, u, r.lbeta );
+	}
+	if( cam.traced ){
+		float u, v;
+		if( ps.stratify ) ps.stratified2D( DIM_LENS, 0, 1, u, v );
+		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+		optics::V3<float> lo, ld;
+		float w;
+		if( !optics::generateRay<float>( cam.lens, (float)( -ur * cam.filmScale ), (float)( -vr * cam.filmScale ), u, v, r.lambda, lo, ld, w ) ){
+			r.weight = 0.0f;
+			r.diff = noDiff();
+			return r;
+		}
+		r.weight = w;
+		const float s = 1.0f / cam.lens.mmPerUnit, zp = cam.lens.pupilZ;
+		r.o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s;
+		r.dRaw = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
+	}
+	else if( cam.aperture > 0.0f ){
 		float lx, ly;
 		if( ps.stratify ) lensPointStratified( ps, lx, ly );
 		else              lensPoint( ps.rng, lx, ly );
@@ -1457,6 +1518,7 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 		r.o = cam.eye + cam.U * (float)( lx * cam.aperture ) + cam.V * (float)( ly * cam.aperture );
 		r.dRaw = focusPt - r.o;
 	}
+	if( cam.diffract ) r.dRaw = diffractDir( r.dRaw, r.lambda, ps );
 	// texture filtering: mray.cc's camera ray differentials, max(1/8, 1/n) pixel over
 	r.diff = noDiff();
 	if( params.texFilter ){
@@ -1470,7 +1532,9 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 			}
 			return cam.U * (float)u2 + cam.V * (float)v2 + cam.W * cam.wr;
 		};
+		const float3 dUnit = normalize( r.dRaw ), p0 = normalize( pinholeDir( x, y ) );
 		auto aimed = [&]( float3 pd ){
+			if( cam.traced ) return dUnit + normalize( pd ) - p0;
 			if( cam.aperture <= 0.0f ) return pd;
 			return ( cam.eye + pd * ( cam.focusDist / cam.wr * -1.0f ) ) - r.o;
 		};
@@ -1517,7 +1581,9 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 		// the ring's offsets in float: double sin/cos crash OptiX 9.1's compiler (see README)
 		const float a = i * ( PI / 4.0f );
 		float3 di = pinholeDirAt( r.x + w.inkPixels * cosf( a ), r.y + w.inkPixels * sinf( a ) );
-		if( cam.aperture > 0.0f )
+		if( cam.traced )
+			di = d + normalize( di ) - normalize( pinholeDirAt( r.x, r.y ) );
+		else if( cam.aperture > 0.0f )
 			di = ( cam.eye + di * ( cam.focusDist / cam.wr * -1.0f ) ) - o;
 		di = normalize( di );
 		const Hit hi = traceClosest( o, di, 0.0f, INF, -1, time );
@@ -1548,6 +1614,7 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 // a Whitted camera sample: castRay from the camera
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
 	const CamRay r = cameraSample( px, py, ps );
+	if( r.weight <= 0.0f ){ aov.albedo = params.bgW;  aov.normal = f3( 0 );  aov.ink = 0.0f;  return f3( 0 ); }
 	if( params.inkOn ){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ) return c;
@@ -1558,7 +1625,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	st.albedo = params.bgW;  st.normal = f3( 0 );
 	const float3 c = castRayW( r.o, r.dRaw, 0, st, r.diff );
 	aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
-	return c;
+	return params.cam.pickLambda ? mul( c, r.lbeta ) * r.weight : c;
 }
 
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, const Aov& aov ){
@@ -1574,6 +1641,10 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
+	if( params.noiseMode && !( params.sampleIndex & 1 ) ){		// the even half (mray.cc noiseTile)
+		float4& h = params.accumA[pixel];
+		h = make_float4( h.x + c.x, h.y + c.y, h.z + c.z, h.w + 1.0f );
+	}
 	if( params.wantAov ){
 		float4& al = params.aovAlbedo[pixel];
 		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
@@ -1591,6 +1662,8 @@ extern "C" __global__ void __raygen__render(){
 	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
 	// adaptive pass 2: only the pixels pass 1 flagged
 	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
+	// noise-target sampling: only the pixels still sampling
+	if( params.noiseMode && !params.refine[pixel] ) return;
 
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
@@ -1609,12 +1682,13 @@ extern "C" __global__ void __raygen__render(){
 	const CamRay r = cameraSample( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
+	if( r.weight <= 0.0f ){ accumulate( pixel, f3( 0 ), aov );  return; }	// the lens blocked it
 	if( params.inkOn ){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
 	const float dl = length( r.dRaw );
-	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff );
+	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, r.lbeta ) * r.weight;
 	accumulate( pixel, c, aov );
 }
 

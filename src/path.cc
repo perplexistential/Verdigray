@@ -597,7 +597,12 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 
 ///////////// the integrator ///////////////////////////////////////////////
 
-gmVector3 Scene::tracePath( ray_t& camRay, double time ){
+double Scene::cameraWavelength( double u, gmVector3& beta ){
+	if( spectralOn && settings.integrator == INTEGRATOR_PATH ) return spectral::cameraWavelength( u, beta );
+	return spectrum::sampleWavelength( u, beta );
+}
+
+gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
 	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
@@ -627,7 +632,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda)
 	double lambda = 0.0;
-	if( spectralOn ){
+	if( camLambda > 0.0 ){		// the traced camera's (mrt-76)
+		lambda = camLambda;
+		beta = *camBeta;
+	}
+	else if( spectralOn ){
 		double ul, unused;
 		sample2D( 0, PSLOT_LAMBDA, ul, unused );
 		lambda = spectral::cameraWavelength( ul, beta );

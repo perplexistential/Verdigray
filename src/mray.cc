@@ -44,6 +44,8 @@ using namespace std;
 #include "tonemap.h"
 #include "bloom.h"
 #include "lens.h"
+#include "traced_camera.h"
+#include "film_grains.h"
 #include "acoustics.h"
 #include <memory>
 #ifdef MRAY_HAVE_GPU
@@ -112,8 +114,23 @@ struct Camera {
 	int       blades;
 	LensSettings lens;
 	double    halfDiag;		// of the viewport, at the focal length
+	// mrt-76 (traced_camera.h): the traced lens; the camera picks each ray's
+	//  wavelength (traced lens or diffraction); diffraction's pupil diameter (mm)
+	bool      traced = false, diffract = false, pickLambda = false;
+	double    filmScale = 1;	// film mm per viewport unit (image inverted: negated)
+	double    diffD = 0;
 };
 static Camera cam;
+static TracedLens tracedLens;	// cam.traced
+static PsfTable   psfTable;		// cam.diffract
+static int        psfBlades = -1;	// the table's blades and rotation, kept from frame to frame
+static double     psfRot = 0;
+
+// mrt-76 noise-target sampling (see renderNoiseTarget): `noise_target T` in the frame
+//  or --noise-target T; up to `max_samples` / --max-samples (default 1024)
+static double     noiseTarget = 0.0;
+static int        noiseMax = 1024;
+static bool       noiseMode = false;
 
 static void cameraInit( void ){
 	cam.numX = view.getNumXPixels();   cam.numY = view.getNumYPixels();
@@ -128,6 +145,86 @@ static void cameraInit( void ){
 	cam.lens = view.getLens();
 	cam.halfDiag = 0.5 * sqrt( view.getVPu() * view.getVPu() + view.getVPv() * view.getVPv() );
 	cam.blades = view.getApertureBlades();   cam.bladeRot = view.getApertureRotation() * M_PI / 180.0;
+
+	// mrt-76: the traced lens and diffraction
+	const TracedCameraSettings& ts = view.getTraced();
+	cam.traced = cam.diffract = cam.pickLambda = false;
+	cam.filmScale = 1;  cam.diffD = 0;
+	if( !ts.lens.empty() ){
+		std::string err;
+		auto t0 = std::chrono::steady_clock::now();
+		if( !buildTracedLens( ts, view.getFocusDistance(), view.getAspectRatio(), cam.blades, cam.bladeRot, tracedLens, err ) )
+			cerr << err << "; rendering without the lens" << endl;
+		else{
+			cam.traced = true;
+			const optics::LensSystem& L = tracedLens.L;
+			// the viewport (at the focal length) the lens's paraxial field fills: the
+			//  pinhole directions ink lines and texture footprints aim by
+			const double f = tracedLens.focalLength, vf = -cam.wr;
+			const double vpu = 2.0 * vf * L.filmHalfX / f, vpv = 2.0 * vf * L.filmHalfY / f;
+			cam.ru = vpu / cam.numX;   cam.rv = vpv / cam.numY;
+			cam.llu = -0.5 * vpu + 0.5 * cam.ru;   cam.llv = -0.5 * vpv + 0.5 * cam.rv;
+			cam.halfDiag = 0.5 * sqrt( vpu * vpu + vpv * vpv );
+			cam.filmScale = f / vf;
+			if( cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 || cam.aperture > 0.0 )
+				cerr << "lens: lens_distortion, bokeh_cat_eye and aperture are ignored (the glass does them)" << endl;
+			cam.lens.distortion = 0.0;   cam.lens.catEye = 0.0;   cam.aperture = 0.0;
+			cam.pickLambda = true;
+			cam.diffD = tracedLens.pupilDiameter;
+			cerr << "lens: " << ts.lens << ", f " << f << " mm, f/" << tracedLens.fNumber << ", film "
+				<< 2.0 * L.filmHalfX << " x " << 2.0 * L.filmHalfY << " mm, focus "
+				<< ( view.getFocusDistance() > 0.0 ? view.getFocusDistance() : INFINITY ) << " (" << ts.mmPerUnit
+				<< " mm per unit); set up in " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+		}
+	}
+	if( ts.diffraction ){
+		if( !cam.traced && cam.aperture > 0.0 ) cam.diffD = 2.0 * cam.aperture * ts.mmPerUnit;
+		if( cam.diffD <= 0.0 )
+			cerr << "diffraction: needs `lens` or an `aperture`; ignored" << endl;
+		else{
+			cam.diffract = cam.pickLambda = true;
+			const int b = cam.blades >= 3 ? cam.blades : 0;
+			if( b != psfBlades || cam.bladeRot != psfRot ){
+				auto t0 = std::chrono::steady_clock::now();
+				buildPsfTable( b, cam.bladeRot, psfTable );
+				psfBlades = b;   psfRot = cam.bladeRot;
+				cerr << "diffraction: the aperture's PSF in " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+			}
+			cerr << "diffraction: pupil " << cam.diffD << " mm; lambda / D at 550 nm = "
+				<< 550e-6 / cam.diffD << " rad" << endl;
+		}
+	}
+}
+
+// mrt-76: bend a camera ray by a draw from the aperture's diffraction pattern at
+//  wavelength lambda (nm): (sx, sy) lambda / D radians across the ray, U and V's way
+static gmVector3 diffractDir( gmVector3 d, double lambda ){
+	double u, v;
+	if( pixSamp.stratify ) stratified2D( DIM_DIFFRACT, 0, 1, u, v );
+	else{ u = randDouble();  v = randDouble(); }
+	double sx, sy;
+	optics::samplePsf<double>( psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit, u, v, sx, sy );
+	const double a = lambda * 1e-6 / cam.diffD;
+	d.normalize();
+	gmVector3 e1 = cam.U - d * dot( cam.U, d );
+	e1.normalize();
+	const gmVector3 e2 = cross( e1, d );
+	return d + e1 * ( sx * a ) + e2 * ( sy * a );
+}
+
+// mrt-76: the traced lens's ray for image point (ur, vr) (viewport units), lens sample
+//  (u, v), wavelength lambda; false if the glass blocks it. weight: pbrt's, normalised
+static bool tracedRay( double ur, double vr, double u, double v, double lambda, gmVector3& o, gmVector3& d, double& weight ){
+	optics::V3<double> lo, ld;
+	if( !optics::generateRay<double>( tracedLens.L, -ur * cam.filmScale, -vr * cam.filmScale, u, v, lambda, lo, ld, weight ) )
+		return false;
+	const double s = 1.0 / tracedLens.L.mmPerUnit, zp = tracedLens.L.pupilZ;
+	// lens space: x, y as U, V; -z is forward (-W); the entrance pupil is the eye
+	o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s;
+	d = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
+	return true;
 }
 
 // A point on the lens, as (right, up) offsets in units of the aperture radius: uniform
@@ -168,6 +265,9 @@ static void lensPointStratified( double& lx, double& ly ){
 		concentricDisc( u, v, lx, ly );
 }
 
+static double sceneNoiseTarget = 0.0;	// the frame's `noise_target`
+static int    sceneNoiseMax = 0;		// the frame's `max_samples`
+
 /*****************************************************************************/
 /*****************************************************************************/
 static void frame_read( istream& ins )
@@ -193,6 +293,9 @@ static void frame_read( istream& ins )
 			else if( v == "off" || v == "0" )	sceneDenoise = false;
 			else cerr << "denoise: on or off, not '" << v << "'" << endl;
 		}
+		// `noise_target T` and `max_samples M` (mrt-76): sample each pixel until its noise is under T
+		else if( cmd == "noise_target" ) { ins >> sceneNoiseTarget; }
+		else if( cmd == "max_samples" )  { ins >> sceneNoiseMax; }
 		// integrator / max_bounces / tonemap / exposure, also allowed in the frame
 		else if( readRenderSetting( cmd, ins, scene.settings ) ) {}
 		// Read in the thread options
@@ -295,7 +398,12 @@ static bool inkSample( double x, double y, const gmVector3& o, gmVector3 d, doub
 	for( int i = 0; i < 8 && !edge; i++ ){
 		const double a = i * ( M_PI / 4.0 );
 		gmVector3 di = pinholeDirAt( x + w * cos( a ), y + w * sin( a ) );
-		if( cam.aperture > 0 )		// thin lens: through the same focus-plane point's ring
+		if( cam.traced ){			// the traced lens: the sample's ray, turned as the pinhole's would be
+			gmVector3 p0 = pinholeDirAt( x, y );
+			p0.normalize();   di.normalize();
+			di = d + di - p0;
+		}
+		else if( cam.aperture > 0 )	// thin lens: through the same focus-plane point's ring
 			di = ( cam.eye + di * ( cam.focusDist / cam.wr * -1.0 ) ) - o;
 		di.normalize();
 		ray_t ri;
@@ -338,13 +446,22 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	pixSamp.stratify = stratify;
 	pixSamp.primary = true;
 	pixSamp.seed = seed;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
-	pixSamp.k = k;   pixSamp.count = nSqrd;
+	pixSamp.k = k;   pixSamp.count = noiseMode ? noiseMax : nSqrd;
 	pixSamp.hit = false;   pixSamp.ink = false;
 	pixSamp.albedo = scene.getBGColor();   pixSamp.normal = gmVector3();
 
-	int ui = cell / n, vi = cell % n;
-	double x = (double)px + ui * sampling_size + randDouble() * sampling_size,
-		   y = (double)py + vi * sampling_size + randDouble() * sampling_size;
+	double x, y;
+	if( noiseMode ){		// noise-target sampling: the sub-pixel point from its own Sobol dimension
+		double u, v;
+		if( stratify ) stratified2D( DIM_PIXEL, 0, 1, u, v );
+		else{ u = randDouble();  v = randDouble(); }
+		x = px + u;   y = py + v;
+	}
+	else{
+		int ui = cell / n, vi = cell % n;
+		x = (double)px + ui * sampling_size + randDouble() * sampling_size;
+		y = (double)py + vi * sampling_size + randDouble() * sampling_size;
+	}
 
 	double ur = cam.llu + x * cam.ru,
 		   vr = cam.llv + y * cam.rv;
@@ -367,11 +484,33 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// multiple of 2^m (the adaptive pass's first 4 too) cover the whole shutter
 	if( stratify && scene.settings.integrator == INTEGRATOR_PATH && nSqrd > 1 )
 		time = shutterTimeStratified( jitter );
+	if( noiseMode ) time = stratify ? shutterTimeStratified( jitter ) : jitter;
+
+	// mrt-76: the camera picks the ray's wavelength (traced lens, diffraction)
+	double lambda = 0.0, camWeight = 1.0;
+	gmVector3 lbeta( 1, 1, 1 );
+	if( cam.pickLambda ){
+		double u, unused;
+		if( stratify ) stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
+		else u = randDouble();
+		lambda = scene.cameraWavelength( u, lbeta );
+	}
+	// the traced lens: from the film point through the glass (camera_optics.h)
+	if( cam.traced ){
+		double u, v;
+		if( stratify ) stratified2D( DIM_LENS, 0, 1, u, v );
+		else{ u = randDouble();  v = randDouble(); }
+		gmVector3 o, d;
+		if( !tracedRay( ur, vr, u, v, lambda, o, d, camWeight ) )
+			return gmVector3();		// the lens blocks it: vignetting
+		thisRay.set_origin( o );
+		thisRay.set_dir( d );
+	}
 
 	// thin lens: leave from a random point of the lens, aimed at where the pinhole ray
 	// meets the focus plane, so that plane stays sharp and everything else blurs. Drawn
 	// after the time, so scenes without an aperture draw exactly the numbers they always did.
-	if( cam.aperture > 0 ){
+	else if( cam.aperture > 0 ){
 		double lx, ly;
 		if( stratify ) lensPointStratified( lx, ly );
 		else           lensPoint( lx, ly );
@@ -391,6 +530,10 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.set_dir( focusPt - o );
 	}
 
+	// diffraction (mrt-76): the ray bends by a draw from the aperture's pattern
+	if( cam.diffract )
+		thisRay.set_dir( diffractDir( thisRay.get_dir(), lambda ) );
+
 	// texture filtering (texfilter.h): the rays max(1/8, 1/n) pixel over in x and y
 	//  (pbrt-v4's camera ray differentials, scaled by max(1/8, 1/sqrt(spp))), from
 	//  the same lens point, aimed as this pixel position's ray is
@@ -406,7 +549,10 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			return u2*cam.U + v2*cam.V + cam.wr*cam.W;
 		};
 		const gmVector3 o = thisRay.get_origin();
-		auto aimed = [&]( const gmVector3& pd ){
+		gmVector3 dUnit = thisRay.get_dir(), p0 = pinholeDir( x, y );
+		dUnit.normalize();   p0.normalize();
+		auto aimed = [&]( gmVector3 pd ){
+			if( cam.traced ){ pd.normalize();  return dUnit + pd - p0; }
 			if( cam.aperture <= 0 ) return pd;
 			return ( cam.eye + pd * ( cam.focusDist / cam.wr * -1.0 ) ) - o;
 		};
@@ -422,6 +568,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		if( inkSample( x, y, thisRay.get_origin(), thisRay.get_dir(), time, c ) ) return c;
 	}
 
+	if( cam.pickLambda ){
+		if( scene.settings.integrator == INTEGRATOR_PATH )
+			return scene.tracePath( thisRay, time, lambda, &lbeta ) * camWeight;
+		const gmVector3 c = castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
+		return gmVector3( c[0] * lbeta[0], c[1] * lbeta[1], c[2] * lbeta[2] ) * camWeight;
+	}
 	if( scene.settings.integrator == INTEGRATOR_PATH )
 		return scene.tracePath( thisRay, time );
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
@@ -531,6 +683,102 @@ static void refineTile( int tile ){
 	refinedPixels += refined;
 }
 
+// ---------------------------------------------------------------------------
+// Noise-target sampling (mrt-76): `noise_target T` / --noise-target T. Every pixel
+// takes samples in rounds (16, then doubling: 32, 64, ... up to max_samples) until
+// its noise estimate is under T; then it stops. The estimate is Cycles' (Blender),
+// after Dammertz, Hanika, Keller and Lensch, "A Hierarchical Automatic Stopping
+// Condition for Monte Carlo Global Illumination" (WSCG 2010): with I the mean of
+// all the pixel's samples and A the mean of its even-numbered half,
+//     error = ( |I_r - A_r| + |I_g - A_g| + |I_b - A_b| ) / ( 0.0001 + sqrt( I_r + I_g + I_b ) )
+// (|I - A| is half the difference of the two halves' means: a noise estimate; the
+// square root makes it relative, as the eye sees noise). A pixel goes on while it,
+// or any of its 8 neighbours, is over T (Cycles too widens the unconverged region
+// by a pixel), so a lone pixel that converged by luck on a noisy edge does not stop.
+// The sub-pixel point and the shutter time come from their own Sobol dimensions, so
+// any round's samples, and their halves, are evenly spread.
+// ---------------------------------------------------------------------------
+static std::vector<gmVector3> nzSum, nzSumA;
+static std::vector<int>       nzCount;
+static std::vector<uint8_t>   nzActive;
+static int nzK0 = 0, nzK1 = 0;
+
+static void noiseTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	for( unsigned py = y0; py < y1; py++ )
+		for( unsigned px = x0; px < x1; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+			if( !nzActive[i] ) continue;
+			for( int k = nzK0; k < nzK1; k++ ){
+				const gmVector3 c = samplePixel( px, py, 0, 0, k );
+				nzSum[i] += c;
+				if( !( k & 1 ) ) nzSumA[i] += c;
+				if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
+			}
+			nzCount[i] += nzK1 - nzK0;
+		}
+}
+
+// the error test between rounds; returns how many pixels go on
+static size_t noiseRound( double target ){
+	const size_t N = (size_t)cam.numX * cam.numY;
+	std::vector<uint8_t> over( N, 0 );
+	for( size_t i = 0; i < N; i++ ){
+		if( !nzActive[i] ) continue;
+		const double n = nzCount[i], nA = ( n + 1 ) / 2;		// even-numbered samples of 0 .. n-1
+		const gmVector3 I = nzSum[i] / n, A = nzSumA[i] / std::floor( nA );
+		const double err = ( fabs( I[0] - A[0] ) + fabs( I[1] - A[1] ) + fabs( I[2] - A[2] ) )
+			/ ( 0.0001 + sqrt( std::max( 0.0, I[0] + I[1] + I[2] ) ) );
+		over[i] = err > target;
+	}
+	size_t active = 0;
+	for( unsigned py = 0; py < cam.numY; py++ )
+		for( unsigned px = 0; px < cam.numX; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+			bool on = false;
+			for( int dy = -1; dy <= 1 && !on; dy++ )
+				for( int dx = -1; dx <= 1 && !on; dx++ ){
+					const int qx = (int)px + dx, qy = (int)py + dy;
+					if( qx < 0 || qy < 0 || qx >= (int)cam.numX || qy >= (int)cam.numY ) continue;
+					on = over[qx + (size_t)qy*cam.numX];
+				}
+			nzActive[i] = nzActive[i] && on;
+			active += nzActive[i];
+		}
+	return active;
+}
+
+static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) );
+
+static void renderNoiseTarget( int numThreads, int numTiles ){
+	const size_t N = (size_t)cam.numX * cam.numY;
+	nzSum.assign( N, gmVector3() );   nzSumA.assign( N, gmVector3() );
+	nzCount.assign( N, 0 );   nzActive.assign( N, 1 );
+	size_t active = N;
+	nzK0 = 0;
+	double total = 0.0;
+	while( active > 0 && nzK0 < noiseMax ){
+		nzK1 = std::min( noiseMax, nzK0 == 0 ? 16 : 2 * nzK0 );
+		char what[64];
+		snprintf( what, sizeof( what ), "samples %d-%d (%zu pixels)", nzK0, nzK1 - 1, active );
+		runTiles( numThreads, numTiles, what, noiseTile );
+		total += (double)active * ( nzK1 - nzK0 );
+		nzK0 = nzK1;
+		if( nzK0 < noiseMax ) active = noiseRound( noiseTarget );
+	}
+	size_t atMax = 0;
+	for( size_t i = 0; i < N; i++ ){
+		const double n = std::max( 1, nzCount[i] );
+		finalImage[i] = nzSum[i] / n;
+		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
+		atMax += nzCount[i] >= noiseMax;
+	}
+	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average; "
+		<< atMax << " pixels (" << 100.0 * atMax / N << "%) took all " << noiseMax << endl;
+}
+
 // Run work(tile) for every tile on numThreads threads; the calling thread reports
 // progress meanwhile, and wakes the moment the last tile is finished.
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) ){
@@ -604,7 +852,10 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  on; texfilter.h); off: point samples, the old images byte for byte.
 //                  Overrides the scene's `texture_filter`
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
-//                  movie.py passes it (lens.h)
+//                  movie.py passes it (lens.h, film_grains.h)
+//   --noise-target T  sample each pixel until its noise estimate is under T (e.g.
+//                  0.01; 0 = off), up to --max-samples M (default 1024); overrides
+//                  the frame's `noise_target` / `max_samples` (renderNoiseTarget)
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -616,6 +867,8 @@ int main( int argc, char* argv[] )
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0;
 	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
+	double cliNoiseTarget = -1.0;	// --noise-target (-1: as the frame says)
+	int cliNoiseMax = 0;
 	std::string sequencePath;		// --sequence: frames listed in a file, one process
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
@@ -676,6 +929,8 @@ int main( int argc, char* argv[] )
 				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
 		}
 		else if( a == "--grain-frame" && i+1 < argc )	grainFrame = strtoull( argv[++i], NULL, 10 );
+		else if( a == "--noise-target" && i+1 < argc )	cliNoiseTarget = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--max-samples" && i+1 < argc )	cliNoiseMax = std::max( 1, atoi( argv[++i] ) );
 		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
@@ -694,6 +949,7 @@ int main( int argc, char* argv[] )
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
+				"            [--noise-target T [--max-samples M]]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
@@ -737,6 +993,7 @@ int main( int argc, char* argv[] )
 				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
 				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
 				sceneDenoise = false;
+				sceneNoiseTarget = 0.0;  sceneNoiseMax = 0;
 				refinedPixels = 0;
 				adaptive = cliAdaptive;
 			}
@@ -846,6 +1103,14 @@ int main( int argc, char* argv[] )
 			numThreads = numTiles;
 
 		initBaseCount();
+		// noise-target sampling (mrt-76): rounds of doubling sample counts, so a power of 2
+		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
+		noiseMode = noiseTarget > 0.0;
+		if( noiseMode ){
+			const int m = cliNoiseMax > 0 ? cliNoiseMax : sceneNoiseMax > 0 ? sceneNoiseMax : 1024;
+			noiseMax = (int)nextPow2( (uint32_t)std::max( 16, std::min( m, 1 << 16 ) ) );
+			adaptive = false;
+		}
 		finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 		const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
 		if( denoise && !denoiseAvailable() )
@@ -861,6 +1126,8 @@ int main( int argc, char* argv[] )
 			baseMean.assign( finalImage.size(), gmVector3() );
 			refineFlag.assign( finalImage.size(), 0 );
 		}
+		if( cam.pickLambda && rs.integrator == INTEGRATOR_PATH && !scene.isSpectralOn() )
+			cerr << "lens/diffraction: each camera ray carries one wavelength (RGB weights of its colour)" << endl;
 
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
@@ -872,9 +1139,13 @@ int main( int argc, char* argv[] )
 			gc.eye = cam.eye;  gc.U = cam.U;  gc.V = cam.V;  gc.W = cam.W;
 			gc.aperture = cam.aperture;  gc.catEye = cam.lens.catEye;
 			gc.focusDist = cam.focusDist;  gc.bladeRot = cam.bladeRot;  gc.blades = cam.blades;
+			gc.traced = cam.traced;  gc.diffract = cam.diffract;  gc.pickLambda = cam.pickLambda;
+			gc.filmScale = cam.filmScale;  gc.diffD = cam.diffD;
+			gc.lens = &tracedLens.L;  gc.psf = &psfTable;
 			GpuRenderOptions go;
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
 			go.adaptive = adaptive;  go.threshold = thrSample;  go.warm = seqList.is_open();
+			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
 				cerr << "gpu: no image (see above)" << endl;
 				return 2;
@@ -883,10 +1154,13 @@ int main( int argc, char* argv[] )
 		else
 	#endif
 		{
-		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << nSqrd
-			<< " samples per pixel (" << ( adaptive ? "adaptive" : "fixed" ) << ") on "
+		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << ( noiseMode ? noiseMax : nSqrd )
+			<< " samples per pixel (" << ( noiseMode ? "noise target" : adaptive ? "adaptive" : "fixed" ) << ") on "
 			<< numThreads << " threads (" << numTiles << " tiles)." << endl;
 
+		if( noiseMode )
+			renderNoiseTarget( numThreads, numTiles );
+		else
 		runTiles( numThreads, numTiles, adaptive ? "pass 1" : "render", renderTile );
 		if( adaptive ){
 			runTiles( numThreads, numTiles, "pass 2", refineTile );
@@ -931,6 +1205,18 @@ int main( int argc, char* argv[] )
 		if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
 			applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
 
+		// the film's grains (mrt-76, film_grains.h): the tone-mapped image developed on grains
+		std::vector<gmVector3> developed;
+		if( view.getFilmGrains().on() ){
+			auto t0 = std::chrono::steady_clock::now();
+			developed.resize( finalImage.size() );
+			for( size_t i = 0; i < finalImage.size(); i++ )
+				developed[i] = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
+			developFilm( developed, cam.numX, cam.numY, view.getFilmGrains(), seed, grainFrame, numThreads );
+			cerr << "film grains: " << std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+		}
+
 		std::unique_ptr<FilmGrain> grain;
 		if( cam.lens.grain > 0.0 )
 			grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
@@ -942,7 +1228,7 @@ int main( int argc, char* argv[] )
 		// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
 		//  to [0,1] that Whitted's colours (clamped per sample) never needed
 		for( size_t i = 0; i < finalImage.size(); i++ ){
-			gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
+			gmVector3 c = developed.empty() ? tonemap::apply( finalImage[i], rs.tonemap, rs.exposure ) : developed[i];
 			if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
 			for( int ch = 0; ch < 3; ch++ ){
 				out += std::to_string( (int)( 255 * c[ch] ) );

@@ -37,6 +37,8 @@ void view_t::read( istream& ins )
 	// thin lens off unless the view block asks for it
 	aperture = 0; focus_distance = 0; aperture_blades = 0; aperture_rotation = 0;
 	lens = LensSettings();
+	traced = TracedCameraSettings();
+	grains = FilmGrainSettings();
 
     // Loop and read until we reach the end of the view construct
     while( !ins.eof() && !seen_end_tag ) 
@@ -71,6 +73,23 @@ void view_t::read( istream& ins )
 		while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
 		if( isdigit( ins.peek() ) || ins.peek() == '.' ) ins >> lens.grainSize;
 	}
+	// mrt-76: the traced camera and the film (traced_camera.h, film_grains.h)
+	else if( cmd == "lens" )        { ins >> traced.lens; }
+	else if( cmd == "lens_fstop" )  { ins >> traced.fstop; }
+	else if( cmd == "lens_film" )   { ins >> traced.filmWidth; }
+	else if( cmd == "lens_units" )  { ins >> traced.mmPerUnit; }
+	else if( cmd == "diffraction" ) {
+		string v;  ins >> v;
+		if( v == "on" || v == "1" )        traced.diffraction = true;
+		else if( v == "off" || v == "0" )  traced.diffraction = false;
+		else cerr << "diffraction: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "film_grains" ) {
+		ins >> grains.radius;
+		// the spread is optional: only a number on the same line
+		while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
+		if( isdigit( ins.peek() ) || ins.peek() == '.' ) ins >> grains.spread;
+	}
 	recoverBadNumber( ins, "begin_view", cmd );
     }
     
@@ -88,6 +107,9 @@ void view_t::read( istream& ins )
     lens.vignette = std::min( std::max( lens.vignette, 0.0 ), 1.0 );
     lens.naturalVignette = std::min( std::max( lens.naturalVignette, 0.0 ), 1.0 );
     lens.grain = std::max( lens.grain, 0.0 );
+    if( traced.mmPerUnit <= 0.0 ) cerr << "lens_units: must be positive; using 1000" << endl, traced.mmPerUnit = 1000.0;
+    grains.radius = std::max( grains.radius, 0.0 );
+    grains.spread = std::max( grains.spread, 0.0 );
 
     // Calculate the private parameters that depend on what was read in above
     viewport_v = viewport_u / aspect_ratio;

@@ -11,6 +11,8 @@
 #include <iostream>
 #include <gmVec3.h>
 #include "lens.h"
+#include "traced_camera.h"
+#include "film_grains.h"
 
 class view_t 
 {
@@ -52,6 +54,9 @@ public:
   double getApertureRotation( void ){ return aperture_rotation; }
   // lens character (lens.h)
   const LensSettings& getLens( void ){ return lens; }
+  // the traced camera and the film (mrt-76; traced_camera.h, film_grains.h)
+  const TracedCameraSettings& getTraced( void ){ return traced; }
+  const FilmGrainSettings& getFilmGrains( void ){ return grains; }
 
 private:
   // Parameters calculated from public items
@@ -74,6 +79,8 @@ private:
   int       aperture_blades; // 0 = round lens, >= 3 = regular polygon with this many sides
   double    aperture_rotation; // polygon rotation, degrees
   LensSettings lens;           // cat's-eye bokeh, distortion, colour, vignette, grain
+  TracedCameraSettings traced; // lens, lens_fstop, lens_film, lens_units, diffraction
+  FilmGrainSettings grains;    // film_grains
 
 };
 
