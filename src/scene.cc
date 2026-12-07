@@ -136,6 +136,14 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "shadow_samples" ){
 			ins >> samples;
 		}
+		// `geometry off`: the old sampled-only light (scene.h, mrt-86)
+		else if( cmd == "geometry" ){
+			std::string v;
+			ins >> v;
+			if( v == "on" )			geometryOpt = 1;
+			else if( v == "off" )	geometryOpt = 0;
+			else warnLight( "geometry: on or off, not '" + v + "'; ignored" );
+		}
 		// a spotlight: the cone's axis, half-angle and soft edge (degrees)
 		else if( cmd == "spot_direction" ){
 			ins >> spotDir;
@@ -212,9 +220,66 @@ void Light::read( std::istream& ins ){
 	}
 }
 
+// traced geometry or not, and the reference distance (scene.h, mrt-86)
+void Light::prepare( const gmVector3& coi ){
+	traced = isArea() && geometryOpt != 0 && sampleArea() > 1e-12;
+	if( !traced ) return;
+	if( falloffDist > 0.0 )
+		refD2 = falloffDist * falloffDist;
+	else{
+		gmVector3 w = coi - position;
+		refD2 = dot( w, w );
+		if( refD2 <= 1e-12 ) refD2 = 1.0;		// the light sits on the coi: 1 unit
+	}
+}
+
+gmVector3 Light::surfacePoint( double u, double v, gmVector3& n, double& area ){
+	if( shape == RECT ){
+		n = normal;
+		area = width * height;
+		return position + rectU * ( ( u - 0.5 ) * width ) + rectV * ( ( v - 0.5 ) * height );
+	}
+	double z = 1.0 - 2.0 * u, rr = sqrt( std::max( 0.0, 1.0 - z * z ) ), ph = 2.0 * M_PI * v;
+	n = gmVector3( rr * cos( ph ), rr * sin( ph ), z );
+	area = 4.0 * M_PI * radius * radius;
+	return position + n * radius;
+}
+
+// the ray o + t d (d unit) against the traced shape, nearest t in (t0, t1)
+bool Light::intersect( const gmVector3& o, const gmVector3& d, double t0, double t1,
+		double& t, bool& front ){
+	if( !traced ) return false;
+	if( shape == RECT ){
+		double denom = dot( d, normal );
+		// a ray (nearly) in the panel's plane does not hit it: such a ray from a point
+		//  on that plane would otherwise shadow it with itself (GPU floats: garbage t)
+		if( fabs( denom ) < 1e-6 ) return false;
+		t = dot( position - o, normal ) / denom;
+		if( !( t > t0 && t < t1 ) ) return false;
+		gmVector3 q = o + d * t - position;
+		if( fabs( dot( q, rectU ) ) > 0.5 * width || fabs( dot( q, rectV ) ) > 0.5 * height )
+			return false;
+		front = denom < 0.0;		// the ray comes from the normal's side
+		return true;
+	}
+	// sphere: |o + t d - c|^2 = r^2 (pbrt-v4 Sphere::BasicIntersect, in doubles)
+	gmVector3 oc = o - position;
+	double b = dot( oc, d ), c = dot( oc, oc ) - radius * radius;
+	double disc = b * b - c;
+	if( disc < 0.0 ) return false;
+	double sq = sqrt( disc );
+	double tn = -b - sq, tf = -b + sq;
+	if( tn > t0 && tn < t1 ) t = tn;
+	else if( tf > t0 && tf < t1 ) t = tf;
+	else return false;
+	front = c > 0.0;		// from outside; the inside is black
+	return true;
+}
+
 // Point k (0..grid^2-1) of a stratified grid over the light: one jittered point
-// in each cell of [0,1]^2, mapped onto the light. A sphere light is sampled as
-// the disc through its centre facing p (the sphere's silhouette, seen from p).
+// in each cell of [0,1]^2, mapped onto the light. An untraced sphere light is
+// sampled as the disc through its centre facing p (the sphere's silhouette,
+// seen from p); a traced one by the cone of directions to it (pointAt).
 gmVector3 Light::samplePoint( const gmVector3& p, int k ){
 	double u = ( k % grid + randDouble() ) / grid,
 		   v = ( k / grid + randDouble() ) / grid;
@@ -235,6 +300,28 @@ gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 	gmVector3 a = cross( ref, w );
 	a.normalize();
 	gmVector3 b = cross( w, a );
+	if( traced ){
+		if( len <= radius ){
+			// p inside: uniform on the whole sphere (pdfToward converts the area density)
+			double z = 1.0 - 2.0 * u, rr = sqrt( std::max( 0.0, 1.0 - z * z ) ), ph = 2.0 * M_PI * v;
+			return position + ( gmVector3( 1, 0, 0 ) * ( rr * cos( ph ) ) + gmVector3( 0, 1, 0 ) * ( rr * sin( ph ) )
+				+ gmVector3( 0, 0, 1 ) * z ) * radius;
+		}
+		// uniform in the cone of directions from p to the sphere, then the point it
+		//  reaches on the near side (pbrt-v4 Sphere::Sample(ctx, u), section 6.2.4)
+		double sin2Max = radius * radius / ( len * len ), sinMax = sqrt( sin2Max );
+		double cosMax = sqrt( std::max( 0.0, 1.0 - sin2Max ) );
+		double cosT = ( cosMax - 1.0 ) * u + 1.0, sin2T = 1.0 - cosT * cosT;
+		if( sin2Max < 0.00068523 ){		// a small, far sphere: the Taylor form (pbrt)
+			sin2T = sin2Max * u;
+			cosT = sqrt( 1.0 - sin2T );
+		}
+		// the angle at the centre between -w and the point
+		double cosA = sin2T / sinMax + cosT * sqrt( std::max( 0.0, 1.0 - sin2T / sin2Max ) );
+		double sinA = sqrt( std::max( 0.0, 1.0 - cosA * cosA ) ), ph = 2.0 * M_PI * v;
+		gmVector3 nrm = a * ( sinA * cos( ph ) ) + b * ( sinA * sin( ph ) ) - w * cosA;
+		return position + nrm * radius;
+	}
 	double r = radius * sqrt( u ), th = 2.0 * M_PI * v;
 	return position + a * ( r * cos( th ) ) + b * ( r * sin( th ) );
 }
@@ -244,6 +331,48 @@ gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 
 //////////////////// Scene //////////////////////
 Scene::Scene(){ hasTwoBGColors = false; }
+
+// which lights are traced geometry (mrt-86); called once the view is read
+void Scene::prepareLights( const gmVector3& coi, const gmVector3& eye ){
+	tracedLights.clear();
+	int i = 0;
+	for( Light* l : lightsInScene ){
+		i++;
+		l->prepare( coi );
+		if( !l->isTraced() ) continue;
+		tracedLights.push_back( l );
+		// a big soft "fill" sphere around the camera: now it is seen from inside (black)
+		if( !l->emitsToward( eye ) && !l->isRect() )
+			cerr << "warning: light " << i << ": the camera is inside this sphere light, which is now"
+				" traced geometry (its inside is black); `geometry off` keeps the old invisible light" << endl;
+	}
+}
+
+bool Scene::lightBlocks( ray_t& ray, double t0, double t1 ){
+	const gmVector3 o = ray.get_origin(), d = ray.get_dir_norm();
+	const bool finite = !std::isinf( t1 );
+	const double tEnd = finite ? t1 * ( 1.0 - 1e-6 ) : t1;
+	const gmVector3 e = finite ? o + d * t1 : o;
+	const double tol = 1e-3 * t1 + 1e-9;
+	double t;
+	bool front;
+	for( Light* l : tracedLights ){
+		if( finite && l->holds( e, tol ) ) continue;		// the light this ray is aimed at
+		if( l->intersect( o, d, t0, tEnd, t, front ) ) return true;
+	}
+	return false;
+}
+
+Light* Scene::nearestLight( const gmVector3& o, const gmVector3& d, double t0, double t1,
+		double& t, bool& front ){
+	Light* hit = NULL;
+	for( Light* l : tracedLights ){
+		double tl;
+		bool fl;
+		if( l->intersect( o, d, t0, t1, tl, fl ) ){ t1 = tl;  t = tl;  front = fl;  hit = l; }
+	}
+	return hit;
+}
 
 bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSettings& rs ){
 	std::string v;
@@ -365,6 +494,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.envVisible = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": environment_visible: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "light_sampling" ){
+		ins >> v;
+		if( v == "on" )			rs.lightSampling = true;
+		else if( v == "off" )	rs.lightSampling = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": light_sampling: on or off, not '" << v << "'" << endl;
+	}
 	else
 		return false;
 	return true;
@@ -390,6 +525,7 @@ void Scene::freeContents( void ){
 	surfacesInScene.clear();
 	for( Light* l : lightsInScene ) delete l;
 	lightsInScene.clear();
+	tracedLights.clear();
 	emitters.clear();
 	delete caustics;
 	caustics = NULL;
@@ -875,6 +1011,7 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 		Light* light = *it;
 		gmVector3 l;
 		double tMax = std::numeric_limits<double>::infinity();
+		double scale = 1.0;		// a traced light falls off (Light::colorScale)
 		if( light->getIdentity() == DIR_LIGHT )
 			l = light->getVector();
 		else{
@@ -888,6 +1025,12 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 			if( dist <= gmEPSILON ) continue;
 			l = l / dist;
 			if( light->isArea() ) tMax = dist - gmEPSILON;
+			// path mode: a traced light falls off; Whitted keeps its no-falloff
+			//  model for every term (its diffuse beside this has none either)
+			if( light->isTraced() && settings.integrator == INTEGRATOR_PATH ){
+				if( !light->emitsToward( p ) ) continue;
+				scale = light->colorScale( p, l, dist );
+			}
 		}
 		double ndotl = dot( n, l );
 		if( ndotl <= 0.0 )
@@ -895,7 +1038,10 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 		shadowRay.set_dir( l );
 		if( occluded( shadowRay, gmEPSILON, tMax, time ) )
 			continue;
-		E += light->getColor() * ndotl;
+		if( light->isTraced() && settings.integrator == INTEGRATOR_PATH )
+			E += light->getColor() * ( ndotl * scale );
+		else
+			E += light->getColor() * ndotl;
 	}
 	return E;
 }

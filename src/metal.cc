@@ -44,8 +44,23 @@ gmVector3 Light::sampleNormal( const gmVector3& p ){
 }
 
 // solid-angle density of a direction wi from p to a uniform point on the
-// light 'dist' away (both faces emit, as the shadow code assumes)
+// light 'dist' away (both faces emit, as the shadow code assumes). A traced
+// sphere: pointAt's cone (pbrt-v4 Sphere::PDF), or from inside, uniform area
 double Light::pdfToward( const gmVector3& p, const gmVector3& wi, double dist ){
+	if( traced && shape == SPHERE ){
+		gmVector3 w = position - p;
+		double d2 = dot( w, w ), r2 = radius * radius;
+		if( d2 <= r2 ){
+			gmVector3 n = p + wi * dist - position;
+			double c = fabs( dot( n, wi ) ) / radius;
+			if( c <= 1e-9 ) return 0.0;
+			return dist * dist / ( 4.0 * M_PI * r2 * c );
+		}
+		double sin2Max = r2 / d2;
+		double oneMinusCos = sin2Max < 0.00068523 ? 0.5 * sin2Max
+			: 1.0 - sqrt( std::max( 0.0, 1.0 - sin2Max ) );
+		return 1.0 / ( 2.0 * M_PI * oneMinusCos );
+	}
 	double a = sampleArea(), c = fabs( dot( sampleNormal( p ), wi ) );
 	if( a <= 1e-12 || c <= 1e-9 ) return 0.0;
 	return dist * dist / ( a * c );
@@ -53,6 +68,10 @@ double Light::pdfToward( const gmVector3& p, const gmVector3& wi, double dist ){
 
 // does the ray p + t wi (wi unit) hit the light's shape? t > 0 on a hit
 bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
+	if( traced ){		// its emitting side only; a back is black (castRay, path.cc)
+		bool front;
+		return intersect( p, wi, gmEPSILON, std::numeric_limits<double>::infinity(), t, front ) && front;
+	}
 	if( !isArea() || sampleArea() <= 1e-12 ) return false;
 	gmVector3 nrm = sampleNormal( p );
 	double denom = dot( wi, nrm );
@@ -67,7 +86,9 @@ bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
 
 // solid angle the light covers from p (its centre's projected area / d^2); the
 //  light's radiance is getColor() pi / solidAngle(p): the same light from any distance
+//  A traced light (mrt-86): the fixed A / Dref^2, so Le = pi C Dref^2 / A everywhere
 double Light::solidAngle( const gmVector3& p ){
+	if( traced ) return sampleArea() / refD2;
 	gmVector3 w = position - p;
 	double d2 = dot( w, w );
 	if( d2 <= 1e-12 ) return 2.0 * M_PI;

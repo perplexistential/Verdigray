@@ -19,6 +19,7 @@ begin_frame
       shadow_samples 4
       spectrum daylight
       color 1.000 1.000 1.000
+      falloff 4.77
     end_light
 
     # booth 2: incandescent
@@ -29,6 +30,7 @@ begin_frame
       shadow_samples 4
       spectrum incandescent
       color 1.370 1.370 1.370
+      falloff 3.29
     end_light
 
     # booth 3: sodium
@@ -39,6 +41,7 @@ begin_frame
       shadow_samples 4
       spectrum sodium
       color 0.381 0.381 0.381
+      falloff 4.77
     end_light
 
     # floor

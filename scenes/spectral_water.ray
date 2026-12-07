@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 16
       spectrum daylight
       color 1.400 1.400 1.400
+      falloff 11.2
     end_light
     # floor
     begin_poly

@@ -372,6 +372,31 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 				tracePhoton( o, -w, phi, false, out );
 				return;
 			}
+			// a traced light (scene.h, mrt-86): a uniform point on its surface, a
+			//  direction in the cone to the target, flux Le cos / (pdfA pdfW N);
+			//  physical, as an emissive surface: no path-length factor (unfold off)
+			if( L->isTraced() ){
+				gmVector3 nl;
+				double area;
+				gmVector3 o = L->surfacePoint( randDouble(), randDouble(), nl, area );
+				gmVector3 axis = tc - o;
+				double dist = axis.length();
+				double cosMax = -1.0;
+				if( dist > tr ){
+					axis = axis / dist;
+					cosMax = sqrt( std::max( 0.0, 1.0 - ( tr / dist ) * ( tr / dist ) ) );
+				}
+				else
+					axis = nl;
+				gmVector3 d = sampleCone( axis, cosMax, u, v );
+				const double c = dot( nl, d );
+				if( c <= 0.0 )
+					return;		// leaves through the back (or into the sphere)
+				const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
+				const gmVector3 Le = C * ( M_PI / L->solidAngle( o ) );
+				tracePhoton( o + nl * ( 1e-6 * ( 1.0 + dist ) ), d, Le * ( c * area / ( pdf * (double)perSource ) ), false, out );
+				return;
+			}
 			// point or area light: a point on it, then a direction in the cone to the target
 			gmVector3 o = L->isArea() ? L->pointAt( tc, randDouble(), randDouble() ) : L->getVector();
 			gmVector3 axis = tc - o;

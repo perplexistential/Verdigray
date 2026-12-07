@@ -30,11 +30,14 @@ LAMPS = {"daylight": ("daylight", 1.0), "candle": ("candle", 3.3), "sodium": ("s
          "fluorescent": ("fluorescent", 0.51), "incandescent": ("incandescent", 1.37)}
 
 
-def light(pos, size, normal, lamp, scale=1.0, samples=16):
+# falloff: the distance at which the traced panel (mrt-86) gives a white card facing it the
+#  colour C: set so the subject keeps the brightness the old non-falling light gave it
+def light(pos, size, normal, lamp, scale=1.0, samples=16, falloff=None):
     spec, c = LAMPS[lamp]
     c *= scale
     return ("    begin_light\n      position %s\n      size %s\n      normal %s\n      shadow_samples %d\n"
-            "      spectrum %s\n      color %.3f %.3f %.3f\n    end_light\n" % (pos, size, normal, samples, spec, c, c, c))
+            "      spectrum %s\n      color %.3f %.3f %.3f\n%s    end_light\n"
+            % (pos, size, normal, samples, spec, c, c, c, "      falloff %s\n" % falloff if falloff else ""))
 
 
 def quad(v, material, comment=None):
@@ -114,14 +117,14 @@ def fluor(uv):
     if uv:
         b += ("    # the blacklight tube: a long glowing bar (dim violet to the eye), and the UV-A lamp under it\n"
               "    begin_light\n      position 0 1.7 -2.6\n      size 6 .5\n      normal 0 -1 .35\n      shadow_samples 16\n"
-              "      spectrum blacklight\n      color 5 5 5\n    end_light\n"
+              "      spectrum blacklight\n      color 5 5 5\n      falloff 4.52\n    end_light\n"
               "    begin_light\n      position -2 5 5\n      size 3 3\n      normal 0 -.6 -1\n      shadow_samples 4\n"
-              "      spectrum daylight\n      color .012 .012 .012\n    end_light\n")
+              "      spectrum daylight\n      color .012 .012 .012\n      falloff 13.3\n    end_light\n")
         tube = "        color .6 .55 .75\n        ambient 0 0 0\n        emission .9 .35 2.2\n"
     else:
         b += ("    # ordinary light: a big soft daylight lamp (the tube is off)\n"
               "    begin_light\n      position 0 5 2\n      size 5 4\n      normal 0 -1 -.25\n      shadow_samples 16\n"
-              "      spectrum daylight\n      color 1.2 1.2 1.2\n    end_light\n")
+              "      spectrum daylight\n      color 1.2 1.2 1.2\n      falloff 7.27\n    end_light\n")
         tube = "        color .75 .75 .78\n        ambient .1 .1 .1\n"
     b += box((-3, 1.55, -2.95), (3, 1.85, -2.65), tube, "the tube fitting (lit violet when the blacklight is on)")
     b += floor(-1, mat(".16 .1 .07", phong=10, spec=.1)).replace("floor", "dark wooden desk")
@@ -156,7 +159,7 @@ fluor(True)
 
 # ---------------------------------------------------------------- row 2: lamp colours
 def still_life(lamp):
-    b = light("0 3.3 .6", "3.4 2.4", "0 -1 0", lamp)
+    b = light("0 3.3 .6", "3.4 2.4", "0 -1 0", lamp, falloff="5.75")
     b += floor(-1, mat(".7 .7 .7")) + wall(-3, mat(".75 .75 .75"))
     b += box((-1.0, -1, -.7), (1.0, -.93, 1.3), mat(".9 .9 .9", phong=60, spec=.2), "a white plate")
     b += sphere("-.3 -.52 .3", .42, mat(".75 .04 .03", phong=60, spec=.25), "a red apple")
@@ -174,7 +177,7 @@ for lamp in ("daylight", "candle", "sodium", "fluorescent"):
 
 # ---------------------------------------------------------------- row 3: metamerism
 def meta(lamp):
-    b = light("0 3 6.5", "4 3", "0 -.55 -1", lamp)
+    b = light("0 3 6.5", "4 3", "0 -.55 -1", lamp, falloff="8.6")
     b += quad(["-30 8 -2", "30 8 -2", "30 -30 -2", "-30 -30 -2"], mat(".4 .4 .4"), "neutral grey backdrop")
     b += quad(["-1.15 1.0 0", "-.05 1.0 0", "-.05 -.9 0", "-1.15 -.9 0"],
               mat(".5 .5 .5", "        " + REFL_A + "\n"), "swatch A (left): reflectance A, a 50% grey in daylight")
@@ -193,7 +196,7 @@ for lamp in ("daylight", "incandescent", "sodium"):
 
 # ---------------------------------------------------------------- row 4: absorption and paint
 def water():
-    b = light("1 6 6", "7 5", "0 -.7 -.7", "daylight", 1.4)
+    b = light("1 6 6", "7 5", "0 -.7 -.7", "daylight", 1.4, falloff="11.2")
     b += floor(-1, mat(".9 .9 .9")) + wall(-4.5, mat(".9 .9 .9"))
     b += sphere("0 -.35 -2.3", .65, mat(".85 .1 .08", phong=30, spec=.1), "a red ball behind the tank, seen through the water")
     # 1 mm above the floor (z-fighting at its base otherwise, as the didymium block)
@@ -206,7 +209,7 @@ def water():
 
 
 def didymium(lamp):
-    b = light("0 7 5", "7 5", "0 -.8 -.6", lamp, .9, 25)
+    b = light("0 7 5", "7 5", "0 -.8 -.6", lamp, .9, 25, falloff="11.1")
     b += floor(-1, mat(".9 .9 .9")) + wall(-4, mat(".45 .45 .47"))
     # 1 mm above the floor: a base on the floor's plane is z-fighting, which Embree and
     # OptiX decide differently (the CPU and --gpu then disagree at the block's foot)
@@ -222,7 +225,7 @@ for lamp in ("daylight", "incandescent", "sodium"):
 
 
 def paints():
-    b = light("0 2.5 8", "7 4", "0 -.35 -1", "daylight", 1.2)
+    b = light("0 2.5 8", "7 4", "0 -.35 -1", "daylight", 1.2, falloff="10.4")
     b += quad(["-30 8 -2", "30 8 -2", "30 -30 -2", "-30 -30 -2"], mat(".88 .88 .88"), "white backdrop")
     cells = [("-2.85", ".0 .45 .7", "", "1: the blue paint"),
              ("-.95", ".98 .85 .1", "", "2: the yellow paint"),

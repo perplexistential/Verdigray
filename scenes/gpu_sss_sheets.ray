@@ -24,14 +24,18 @@ begin_frame
       normal 0 -1 0
       shadow_samples 16
       color 1.25 1.18 1
+      falloff 3.33
     end_light
 
+    # the fill: in front of the open box, out of frame, aimed in (a traced panel
+    #  under the ceiling would show its back); falloff: the subject keeps its old brightness
     begin_light
-      position 0 1.9 1.5
+      position 0 2.7 4.2
       size 3 .8
-      normal 0 -1 -.35
+      normal 0 -.5 -1
       shadow_samples 9
       color 0.55 0.52 0.45
+      falloff 8.41
     end_light
 
     # floor

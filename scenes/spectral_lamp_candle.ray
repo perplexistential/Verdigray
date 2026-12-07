@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 16
       spectrum candle
       color 3.300 3.300 3.300
+      falloff 5.75
     end_light
     # floor
     begin_poly

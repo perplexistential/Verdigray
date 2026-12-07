@@ -24,6 +24,7 @@ begin_frame
       radius 0.7
       shadow_samples 4
       color 1.35 1.02 0.70
+      falloff 7.9
     end_light
 
     # the paper sweep

@@ -651,6 +651,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 		g.spot = l->isSpot;
 		g.spotDir = F3( l->spotDir );
 		g.spotCosOuter = (float)l->spotCosOuter;  g.spotCosInner = (float)l->spotCosInner;
+		g.traced = l->traced;
+		g.refD2 = (float)l->refD2;
 		lights.push_back( g );
 	}
 
@@ -1550,6 +1552,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.env.rgb = dEnvRgb.as<float>();  P.env.func = dEnvFunc.as<float>();
 	P.env.condCdf = dEnvCond.as<float>();  P.env.margCdf = dEnvMarg.as<float>();
 	P.envVisible = scene.settings.envVisible;
+	P.numTraced = 0;
+	for( const GpuLight& g : B.lights ) P.numTraced += g.traced ? 1 : 0;
+	P.lightSampling = scene.settings.lightSampling;
 	P.maxBounces = scene.settings.maxBounces;
 	P.clampIndirect = (float)scene.settings.clampIndirect;
 	P.linear = scene.settings.tonemap != TONEMAP_NONE;

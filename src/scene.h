@@ -41,6 +41,21 @@ class EnvMap;
 // Shadow rays go to jittered points on the light (per-thread RNG, so --seed
 // fixes them); the fraction that reach it scales the diffuse and specular.
 // Without a size a light is the original point light, bit for bit.
+//
+// A light with a size is traced geometry (mrt-86): a real sphere or a one-sided
+// Lambertian rectangle (opaque from both sides, emitting on its `normal` side)
+// with a fixed radiance, so camera, mirror, glass and bounce rays see it, it
+// casts shadows of its own, and its direct light falls off as 1 / d^2. As
+// pbrt-v4's DiffuseAreaLight on a Sphere or bilinear patch, sampled by
+// next-event estimation and combined with BSDF sampling by MIS (Veach 1997;
+// Mitsuba 3's `area` emitter on a shape is the same idea).
+// Its radiance is Le = pi C Dref^2 / A (A = w h, or pi r^2 for a sphere): the
+// light gives a white surface facing it Dref away the colour C, as the old
+// light did at every distance. Dref = `falloff D` if given, else the light's
+// distance to the view's `coi` (the subject keeps its brightness).
+//   geometry off       the old sampled-only light, bit for bit: invisible to
+//                      camera rays, no shadows of its own, the same light at
+//                      every distance (Le = pi C / Omega(p) per receiver)
 class Light{
 	public:
 		Light( );
@@ -53,6 +68,38 @@ class Light{
 
 		// does this light have a size (soft shadows)?
 		bool isArea( void ){ return identity == POS_LIGHT && shape != POINT; }
+		// is it traced geometry (mrt-86; set by prepare(), after the view is read)?
+		bool isTraced( void ){ return traced; }
+		bool isRect( void ){ return shape == RECT; }
+		// is q on the traced shape, within tol? (a shadow ray's end on its own light)
+		bool holds( const gmVector3& q, double tol ){
+			if( shape == RECT ){
+				gmVector3 w = q - position;
+				return fabs( dot( w, normal ) ) <= tol && fabs( dot( w, rectU ) ) <= 0.5 * width + tol
+					&& fabs( dot( w, rectV ) ) <= 0.5 * height + tol;
+			}
+			return fabs( ( q - position ).length() - radius ) <= tol;
+		}
+		// a uniform point on the whole traced shape (photon emission): its normal
+		//  (the emitting side) and the shape's area (1 / the density)
+		gmVector3 surfacePoint( double u, double v, gmVector3& n, double& area );
+		// decides isTraced() and the reference distance (see the top): coi is the
+		//  view's centre of interest
+		void prepare( const gmVector3& coi );
+		// a traced light hit by o + t d (d unit) in (t0, t1): t and whether the
+		//  emitting side faces o (a rectangle's back and a sphere seen from inside
+		//  are black)
+		bool intersect( const gmVector3& o, const gmVector3& d, double t0, double t1,
+				double& t, bool& front );
+		// the share of getColor() a receiver at p gets per unit of light sample
+		//  (wi, dist, its pdf): 1 for an untraced light (no falloff); Le / (pi pdf C)
+		//  for a traced one. Scales the non-radiometric terms (Phong highlight,
+		//  subsurface) so they fall off with the light
+		double colorScale( const gmVector3& p, const gmVector3& wi, double dist ){
+			if( !traced ) return 1.0;
+			double pl = pdfToward( p, wi, dist );
+			return pl > 0.0 ? 1.0 / ( solidAngle( p ) * pl ) : 0.0;
+		}
 		// shadow rays per shading point (an n x n grid, n = gridN())
 		int gridN( void ){ return grid; }
 		// the k-th of gridN()^2 stratified points on the light, seen from p
@@ -69,9 +116,15 @@ class Light{
 		double solidAngle( const gmVector3& p );
 
 		// path tracing: a rectangle light emits on its `normal` side only (a
-		//  ceiling lamp does not light the ceiling); Whitted's are two-sided
+		//  ceiling lamp does not light the ceiling); Whitted's are two-sided.
+		//  A traced sphere lights only what is outside it
 		bool emitsToward( const gmVector3& p ){
-			return shape != RECT || dot( normal, p - position ) > 0.0;
+			if( shape == RECT ) return dot( normal, p - position ) > 0.0;
+			if( traced ){
+				gmVector3 w = p - position;
+				return dot( w, w ) > radius * radius;
+			}
+			return true;
 		}
 
 		// a spotlight (`spot_angle`, path tracing only): the share of the light
@@ -124,6 +177,11 @@ class Light{
 		bool isSpot = false;
 		gmVector3 spotDir = gmVector3( 0, -1, 0 );
 		double spotCosOuter = -1.0, spotCosInner = -1.0;
+		// traced geometry (mrt-86): `geometry on|off` (-1: not given = on), the
+		//  result of prepare(), and Dref^2 (see the top)
+		int geometryOpt = -1;
+		bool traced = false;
+		double refD2 = 1.0;
 };
 
 typedef list<surface_t*> surfaceList;
@@ -137,6 +195,11 @@ typedef list<surface_t*> surfaceList;
 //   environment_visible on|off   (path only; env.h)
 //   bloom S   bloom_radius R   bloom_threshold T   glare S   glare_streaks N
 //     (post-process, either integrator; bloom.h)
+//   light_sampling on|off   (path only) off: traced lights are not sampled by
+//     next-event estimation, only found by BSDF bounces (a brute-force
+//     reference for checking the MIS estimator; slow and noisy). Compare on
+//     materials without a Phong highlight (`specular 0`) or subsurface: those
+//     terms exist only as light samples, so brute force has none of them
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
 // --tonemap / --exposure / --bloom... / --glare...
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -167,6 +230,8 @@ struct RenderSettings {
 	// texture filtering over each pixel's footprint (texfilter.h); off = point
 	//  samples, the renderer as it was
 	bool       textureFilter = true;
+	// path: next-event estimation of the traced lights (off: brute force, see above)
+	bool       lightSampling = true;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
@@ -211,8 +276,21 @@ class Scene{
 
 		// true if anything blocks 'ray' in [t0,t1] (shadow rays)
 		bool occluded(ray_t& ray, double t0, double t1, double time){
-			return accel->occluded(ray, t0, t1, time);
+			if( accel->occluded(ray, t0, t1, time) ) return true;
+			return !tracedLights.empty() && lightBlocks( ray, t0, t1 );
 		}
+
+		// traced lights (Light::isTraced; mrt-86), set by prepareLights() once the
+		//  view is read. lightBlocks: does one of them cut the ray in (t0, t1)?
+		//  A shadow ray to a point on a light is not stopped by that light: the
+		//  light whose surface holds the ray's end (within 1e-3 of t1) is skipped,
+		//  since near the panel's plane t is a ratio of two small numbers (and t1 is
+		//  shrunk by 1e-6 of itself). nearestLight: the first one on the ray
+		void prepareLights( const gmVector3& coi, const gmVector3& eye );
+		bool lightBlocks( ray_t& ray, double t0, double t1 );
+		Light* nearestLight( const gmVector3& o, const gmVector3& d, double t0, double t1,
+				double& t, bool& front );
+		bool hasTracedLights( void ){ return !tracedLights.empty(); }
 
 		// the ray-query backend; set once after read(), before rendering
 		void setAccel( Accel* a ){ accel = a; }
@@ -357,6 +435,7 @@ class Scene{
 
 		list<surface_t*> surfacesInScene;
 		list<Light*> lightsInScene;
+		std::vector<Light*> tracedLights;
 		Accel* accel = NULL;
 
 		gmVector3 background1;

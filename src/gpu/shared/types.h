@@ -252,6 +252,9 @@ struct GpuLight {
 	int    spot;
 	float3 spotDir;
 	float  spotCosOuter, spotCosInner;
+	// traced geometry (scene.h Light::isTraced, mrt-86) and its Dref^2
+	int    traced;
+	float  refD2;
 };
 
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
@@ -316,6 +319,8 @@ struct LaunchParams {
 	float              emitterPower;
 	GpuEnv             env;			// w == 0: none
 	int                envVisible;
+	int                numTraced;		// lights with `traced` set (0: none of mrt-86 runs)
+	int                lightSampling;	// RenderSettings::lightSampling (0: brute force)
 
 	// render settings (scene.h RenderSettings)
 	int    maxBounces;
