@@ -119,7 +119,16 @@ struct Camera {
 	bool      traced = false, diffract = false, pickLambda = false;
 	double    filmScale = 1;	// film mm per viewport unit (image inverted: negated)
 	double    diffD = 0;
+	// mrt-85: the PSF's scale on the film, film units (traced: mm; else viewport units)
+	//  per (lambda / D) per nm of wavelength; four wavelengths per camera ray unless the
+	//  scene is spectral (path.cc follows one)
+	double    kPsf = 0;
+	bool      hero = false;
+	// the stars (camera_optics.h starNee): the camera samples the emitters through the
+	//  PSF's tail, beyond STAR_CORE lambda / D
+	bool      stars = false;
 };
+static const double STAR_CORE = optics::STAR_CORE;
 static Camera cam;
 static TracedLens tracedLens;	// cam.traced
 static PsfTable   psfTable;		// cam.diffract
@@ -149,7 +158,7 @@ static void cameraInit( void ){
 	// mrt-76: the traced lens and diffraction
 	const TracedCameraSettings& ts = view.getTraced();
 	cam.traced = cam.diffract = cam.pickLambda = false;
-	cam.filmScale = 1;  cam.diffD = 0;
+	cam.filmScale = 1;  cam.diffD = 0;  cam.kPsf = 0;
 	if( !ts.lens.empty() ){
 		std::string err;
 		auto t0 = std::chrono::steady_clock::now();
@@ -192,39 +201,84 @@ static void cameraInit( void ){
 				cerr << "diffraction: the aperture's PSF in " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 			}
+			// mrt-85: the PSF is drawn on the film (Goodman ch. 6: the image of a point is
+			//  the pupil's Fraunhofer pattern, lambda / D wide in angle, so lambda / D x the
+			//  film's distance per radian on the film)
+			if( cam.traced ){
+				// film mm per radian at the centre, from a ray 0.5 mm off the axis through the
+				//  middle of its exit pupil bounds, at 550 nm
+				optics::V3<double> o, d;
+				double w;
+				cam.kPsf = 0.0;
+				if( optics::generateRay<double>( tracedLens.L, 0.5, 0.0, 0.5, 0.5, 550.0, o, d, w ) && d.z != 0.0 )
+					cam.kPsf = 1e-6 / cam.diffD * 0.5 / fabs( atan2( d.x, -d.z ) );
+				if( !( cam.kPsf > 0.0 ) || !std::isfinite( cam.kPsf ) ) cam.kPsf = 1e-6 / cam.diffD * tracedLens.focalLength;
+			}
+			else cam.kPsf = 1e-6 / cam.diffD * -cam.wr;
 			cerr << "diffraction: pupil " << cam.diffD << " mm; lambda / D at 550 nm = "
-				<< 550e-6 / cam.diffD << " rad" << endl;
+				<< 550e-6 / cam.diffD << " rad, " << 550.0 * cam.kPsf << ( cam.traced ? " mm" : " units" )
+				<< " on the film" << endl;
 		}
 	}
 }
 
-// mrt-76: bend a camera ray by a draw from the aperture's diffraction pattern at
-//  wavelength lambda (nm): (sx, sy) lambda / D radians across the ray, U and V's way
-static gmVector3 diffractDir( gmVector3 d, double lambda ){
-	double u, v;
-	if( pixSamp.stratify ) stratified2D( DIM_DIFFRACT, 0, 1, u, v );
-	else{ u = randDouble();  v = randDouble(); }
-	double sx, sy;
-	optics::samplePsf<double>( psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit, u, v, sx, sy );
-	const double a = lambda * 1e-6 / cam.diffD;
-	d.normalize();
-	gmVector3 e1 = cam.U - d * dot( cam.U, d );
-	e1.normalize();
-	const gmVector3 e2 = cross( e1, d );
-	return d + e1 * ( sx * a ) + e2 * ( sy * a );
+// mrt-85, after the integrator, the emitters and the fog are set up: four wavelengths
+//  per camera ray (hero-wavelength sampling; a spectral scene's path tracer follows
+//  one, so there the camera keeps the one), and the stars' sampling
+static void cameraSpectralInit( void ){
+	cam.hero = cam.pickLambda && !( scene.isSpectralOn() && scene.settings.integrator == INTEGRATOR_PATH );
+	cam.stars = cam.hero && cam.traced && cam.diffract && scene.settings.integrator == INTEGRATOR_PATH
+		&& scene.starsSampled();
+	if( cam.diffract && cam.traced && !cam.stars && scene.settings.integrator == INTEGRATOR_PATH )
+		cerr << "diffraction: the lamps are not sampled through the PSF (a spectral scene, fog or volumes, or no"
+			" emissive surfaces): only camera rays find the stars" << endl;
 }
 
-// mrt-76: the traced lens's ray for image point (ur, vr) (viewport units), lens sample
-//  (u, v), wavelength lambda; false if the glass blocks it. weight: pbrt's, normalised
-static bool tracedRay( double ur, double vr, double u, double v, double lambda, gmVector3& o, gmVector3& d, double& weight ){
-	optics::V3<double> lo, ld;
-	if( !optics::generateRay<double>( tracedLens.L, -ur * cam.filmScale, -vr * cam.filmScale, u, v, lambda, lo, ld, weight ) )
-		return false;
-	const double s = 1.0 / tracedLens.L.mmPerUnit, zp = tracedLens.L.pupilZ;
-	// lens space: x, y as U, V; -z is forward (-W); the entrance pupil is the eye
-	o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s;
-	d = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
-	return true;
+// mrt-85: the stars (camera_optics.h starNee): one point on the emitters, the rear-plane
+//  point uniform in the pixel point's exit pupil bounds, and for each wavelength the film
+//  point whose ray reaches it; its PSF density in the tail over the draw's density
+static gmVector3 starNee( double fx0, double fy0, const double* lams, const double* lbs, double u, double v, double time ){
+	double e0, e1, e2, unused;
+	if( pixSamp.stratify ){ stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
+	else{ e0 = randDouble();  e1 = randDouble();  e2 = randDouble(); }
+	gmVector3 y, ny, E;
+	double pA;
+	if( !scene.starEmitter( e0, e1, e2, y, ny, pA, E ) || !( pA > 0.0 ) ) return gmVector3();
+	const optics::LensSystem& L = tracedLens.L;
+	double area0;
+	const optics::V3<double> pr = optics::sampleExitPupil<double>( L, fx0, fy0, u, v, area0 );
+	auto V = []( const gmVector3& a ){ return optics::v3<double>( a[0], a[1], a[2] ); };
+	optics::LensFrame<double> F;
+	// relative to the eye (the GPU's float Newton keeps its precision far from the origin)
+	F.eye = optics::v3<double>( 0, 0, 0 );  F.U = V( cam.U );  F.V = V( cam.V );  F.W = V( cam.W );
+	F.unitsPerMm = 1.0 / L.mmPerUnit;  F.pupilZ = L.pupilZ;
+	const optics::PsfView P = { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit };
+	gmVector3 out;
+	for( int k = 0; k < optics::HERO_N; k++ ){
+		double fx, fy, jac;
+		optics::V3<double> ow, dw, o2, d2;
+		if( !optics::solveFilmFor<double>( L, F, V( y - cam.eye ), V( ny ), pr.x, pr.y, lams[k], fx0, fy0, fx, fy, ow, dw, jac ) )
+			continue;
+		const double pd = optics::psfTail<double>( P, cam.kPsf, lams[k], STAR_CORE, fx0, fy0, fx, fy );
+		if( !( pd > 0.0 ) ) continue;
+		const optics::V3<double> pf = optics::v3<double>( fx, fy, 0.0 );
+		if( !optics::traceFromFilm<double>( L, pf, optics::normalized( pr - pf ), lams[k], o2, d2 ) ) continue;
+		const gmVector3 o = cam.eye + gmVector3( ow.x, ow.y, ow.z );
+		gmVector3 wi = y - o;
+		const double dist = wi.length();
+		wi = wi / dist;
+		if( !( -dot( ny, wi ) > 0.0 ) ) continue;		// the emitter's front only, as the camera ray sees it
+		ray_t sr;
+		sr.set_origin( o );   sr.set_dir( wi );
+		if( scene.occluded( sr, 0.0, dist * ( 1.0 - 1e-6 ), time ) ) continue;
+		const double w = pd * optics::filmWeight<double>( L, fx, fy, pr.x, pr.y ) * area0 / ( pA * jac ) / optics::HERO_N;
+		out += gmVector3( E[0] * lbs[3 * k] * w, E[1] * lbs[3 * k + 1] * w, E[2] * lbs[3 * k + 2] * w );
+	}
+	return out;
+}
+
+static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
 }
 
 // A point on the lens, as (right, up) offsets in units of the aperture radius: uniform
@@ -486,31 +540,66 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		time = shutterTimeStratified( jitter );
 	if( noiseMode ) time = stratify ? shutterTimeStratified( jitter ) : jitter;
 
-	// mrt-76: the camera picks the ray's wavelength (traced lens, diffraction)
+	// mrt-76: the camera picks the ray's wavelength (traced lens, diffraction).
+	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
 	double lambda = 0.0, camWeight = 1.0;
-	gmVector3 lbeta( 1, 1, 1 );
+	gmVector3 lbeta( 1, 1, 1 ), wHero( 1, 1, 1 ), wMis( 1, 1, 1 ), wSkip, stars;
+	double lams[optics::HERO_N], lbs[3 * optics::HERO_N];
 	if( cam.pickLambda ){
 		double u, unused;
 		if( stratify ) stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
 		else u = randDouble();
 		lambda = scene.cameraWavelength( u, lbeta );
+		for( int k = 0; k < optics::HERO_N; k++ ){
+			gmVector3 f = lbeta;
+			lams[k] = k == 0 ? lambda : scene.cameraWavelength( optics::heroU( u, k ), f );
+			for( int c = 0; c < 3; c++ ) lbs[3 * k + c] = f[c];
+		}
 	}
-	// the traced lens: from the film point through the glass (camera_optics.h)
+	double su = 0.0, sv = 0.0;		// the diffraction draw
+	if( cam.diffract ){
+		if( stratify ) stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
+		else{ su = randDouble();  sv = randDouble(); }
+	}
+	const optics::PsfView psfView = { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit };
+	// the traced lens: from the film point through the glass (camera_optics.h heroLens)
 	if( cam.traced ){
 		double u, v;
 		if( stratify ) stratified2D( DIM_LENS, 0, 1, u, v );
 		else{ u = randDouble();  v = randDouble(); }
-		gmVector3 o, d;
-		if( !tracedRay( ur, vr, u, v, lambda, o, d, camWeight ) )
-			return gmVector3();		// the lens blocks it: vignetting
-		thisRay.set_origin( o );
-		thisRay.set_dir( d );
+		// the pixel on the film (mm; the film is the image turned over)
+		const double ur0 = cam.llu + px * cam.ru, vr0 = cam.llv + py * cam.rv;
+		const double rect[4] = { -( ur0 + cam.ru ) * cam.filmScale, -( vr0 + cam.rv ) * cam.filmScale,
+			-ur0 * cam.filmScale, -vr0 * cam.filmScale };
+		optics::V3<double> lo, ld;
+		double wh[3], wm[3], ws[3];
+		const double fx0 = -ur * cam.filmScale, fy0 = -vr * cam.filmScale;
+		// the stars first: they don't depend on the camera ray getting through
+		if( cam.stars ) stars = starNee( fx0, fy0, lams, lbs, u, v, time );
+		if( !optics::heroLens<double>( tracedLens.L, cam.diffract ? &psfView : nullptr, cam.kPsf,
+				fx0, fy0, rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, cam.stars ? STAR_CORE : 0.0, ws ) )
+			return stars;		// the lens blocks it: vignetting
+		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
+		if( cam.stars ) wSkip = gmVector3( ws[0], ws[1], ws[2] );
+		const double s = 1.0 / tracedLens.L.mmPerUnit, zp = tracedLens.L.pupilZ;
+		// lens space: x, y as U, V; -z is forward (-W); the entrance pupil is the eye
+		thisRay.set_origin( cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s );
+		thisRay.set_dir( cam.U * ld.x + cam.V * ld.y + cam.W * ld.z );
 	}
+	// diffraction with the thin lens (mrt-76, mrt-85): the image point moves by a draw from
+	//  the aperture's pattern on the film, before the lens
+	else if( cam.diffract ){
+		double dx, dy, wh[3], wm[3];
+		optics::heroPsf<double>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm );
+		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
+		thisRay.set_dir( ( ur + dx )*cam.U + ( vr + dy )*cam.V + cam.wr*cam.W );
+	}
+	else if( cam.pickLambda ) wHero = wMis = lbeta;
 
 	// thin lens: leave from a random point of the lens, aimed at where the pinhole ray
 	// meets the focus plane, so that plane stays sharp and everything else blurs. Drawn
 	// after the time, so scenes without an aperture draw exactly the numbers they always did.
-	else if( cam.aperture > 0 ){
+	if( !cam.traced && cam.aperture > 0 ){
 		double lx, ly;
 		if( stratify ) lensPointStratified( lx, ly );
 		else           lensPoint( lx, ly );
@@ -529,10 +618,6 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.set_origin( o );
 		thisRay.set_dir( focusPt - o );
 	}
-
-	// diffraction (mrt-76): the ray bends by a draw from the aperture's pattern
-	if( cam.diffract )
-		thisRay.set_dir( diffractDir( thisRay.get_dir(), lambda ) );
 
 	// texture filtering (texfilter.h): the rays max(1/8, 1/n) pixel over in x and y
 	//  (pbrt-v4's camera ray differentials, scaled by max(1/8, 1/sqrt(spp))), from
@@ -569,10 +654,18 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	}
 
 	if( cam.pickLambda ){
-		if( scene.settings.integrator == INTEGRATOR_PATH )
+		const bool path = scene.settings.integrator == INTEGRATOR_PATH;
+		if( !cam.hero )			// a spectral scene: the hero alone, its throughput spectral.h's
 			return scene.tracePath( thisRay, time, lambda, &lbeta ) * camWeight;
-		const gmVector3 c = castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
-		return gmVector3( c[0] * lbeta[0], c[1] * lbeta[1], c[2] * lbeta[2] ) * camWeight;
+		// mrt-85: radiance the four wavelengths share takes wMis, what only the hero's
+		//  path could carry (after a dispersive glass) wHero
+		if( path ){
+			const gmVector3 one( 1, 1, 1 );
+			gmVector3 pre, direct;
+			const gmVector3 c = scene.tracePath( thisRay, time, lambda, &one, &pre, cam.stars ? &direct : nullptr );
+			return mul( wMis, pre ) - mul( wSkip, direct ) + mul( wHero, c - pre ) + stars;
+		}
+		return mul( wMis, castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 ) );
 	}
 	if( scene.settings.integrator == INTEGRATOR_PATH )
 		return scene.tracePath( thisRay, time );
@@ -1041,6 +1134,7 @@ int main( int argc, char* argv[] )
 			if( !rs.envPath.empty() )
 				cerr << "environment: ignored (it needs `integrator path`)" << endl;
 		}
+		cameraSpectralInit();
 
 		// ink lines (mrt-72): does any material draw them?
 		inkAny = false;
@@ -1126,8 +1220,9 @@ int main( int argc, char* argv[] )
 			baseMean.assign( finalImage.size(), gmVector3() );
 			refineFlag.assign( finalImage.size(), 0 );
 		}
-		if( cam.pickLambda && rs.integrator == INTEGRATOR_PATH && !scene.isSpectralOn() )
-			cerr << "lens/diffraction: each camera ray carries one wavelength (RGB weights of its colour)" << endl;
+		if( cam.pickLambda )
+			cerr << "lens/diffraction: " << ( cam.hero ? "four wavelengths per camera ray (hero-wavelength sampling)"
+				: "one wavelength per camera ray (the spectral scene's path follows one)" ) << endl;
 
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
@@ -1141,6 +1236,7 @@ int main( int argc, char* argv[] )
 			gc.focusDist = cam.focusDist;  gc.bladeRot = cam.bladeRot;  gc.blades = cam.blades;
 			gc.traced = cam.traced;  gc.diffract = cam.diffract;  gc.pickLambda = cam.pickLambda;
 			gc.filmScale = cam.filmScale;  gc.diffD = cam.diffD;
+			gc.hero = cam.hero;  gc.stars = cam.stars;  gc.kPsf = cam.kPsf;
 			gc.lens = &tracedLens.L;  gc.psf = &psfTable;
 			GpuRenderOptions go;
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
@@ -1205,14 +1301,16 @@ int main( int argc, char* argv[] )
 		if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
 			applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
 
-		// the film's grains (mrt-76, film_grains.h): the tone-mapped image developed on grains
-		std::vector<gmVector3> developed;
+		// the film's grains (mrt-76, mrt-85; film_grains.h): the film-plane exposure (linear,
+		//  before any tone map) develops the grains; the film is the tone map
 		if( view.getFilmGrains().on() ){
 			auto t0 = std::chrono::steady_clock::now();
-			developed.resize( finalImage.size() );
-			for( size_t i = 0; i < finalImage.size(); i++ )
-				developed[i] = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
-			developFilm( developed, cam.numX, cam.numY, view.getFilmGrains(), seed, grainFrame, numThreads );
+			// without a tone map the image holds display values (both integrators): to linear and back
+			const bool enc = rs.tonemap == TONEMAP_NONE;
+			if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
+			developFilm( finalImage, cam.numX, cam.numY, view.getFilmGrains(), rs.exposure, seed, grainFrame, numThreads );
+			if( enc ) for( gmVector3& c : finalImage )
+				for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
 			cerr << "film grains: " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
@@ -1228,7 +1326,7 @@ int main( int argc, char* argv[] )
 		// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
 		//  to [0,1] that Whitted's colours (clamped per sample) never needed
 		for( size_t i = 0; i < finalImage.size(); i++ ){
-			gmVector3 c = developed.empty() ? tonemap::apply( finalImage[i], rs.tonemap, rs.exposure ) : developed[i];
+			gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
 			if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
 			for( int ch = 0; ch < 3; ch++ ){
 				out += std::to_string( (int)( 255 * c[ch] ) );

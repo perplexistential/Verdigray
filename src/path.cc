@@ -602,7 +602,26 @@ double Scene::cameraWavelength( double u, gmVector3& beta ){
 	return spectrum::sampleWavelength( u, beta );
 }
 
-gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta ){
+bool Scene::starSampled( surface_t* s ){
+	if( emitterPdfArea( s ) <= 0.0 ) return false;
+	if( strcmp( s->name(), "sphere" ) && strcmp( s->name(), "polygon" ) ) return false;	// buildEmitters'
+	material* m = s->getMaterial();
+	const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+	return !npr && ( m->isMetal() || m->hasShadingOn() || m->isLayered() );	// tracePath's emission branch
+}
+
+bool Scene::starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector3& ny, double& pdfA, gmVector3& E ){
+	if( !starsSampled() ) return false;
+	double target = u0 * emitterPower;
+	size_t i = std::lower_bound( emitterCdf.begin(), emitterCdf.end(), target ) - emitterCdf.begin();
+	if( i >= emitters.size() ) i = emitters.size() - 1;
+	if( !starSampled( emitters[i].surface ) ) return false;	// the camera rays'
+	E = sampleEmitter( gmVector3(), u0, u1, u2, y, ny, pdfA );
+	return true;
+}
+
+gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
+		gmVector3* camDirect ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
 	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
@@ -632,6 +651,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda)
 	double lambda = 0.0;
+	// mrt-85: camSplit gets the radiance gathered before the path's first event that
+	//  depends on the wavelength (a dispersive refraction): up to there the camera's
+	//  four wavelengths share the path, after it only the hero holds
+	bool splitDone = false;
+	if( camDirect ) *camDirect = gmVector3();
 	if( camLambda > 0.0 ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = *camBeta;
@@ -860,6 +884,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 			}
 			addRadiance( L, mul( beta, m->getEmission() ) * w, rdepth, clampMax );
+			// the stars' share (starNee tests the emitter's front by its geometric normal)
+			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ) *camDirect = mul( beta, m->getEmission() ) * w;
 		}
 
 		////////// glass: Fresnel picks reflection or refraction //////////
@@ -878,6 +904,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				break;
 			double ior = m->getRefractIndex();
 			if( m->isDispersive() && !sheet ){
+				if( camSplit && !splitDone ){ *camSplit = L;  splitDone = true; }
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
 				if( lambda <= 0.0 ){
@@ -1374,5 +1401,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			beta = beta / ( 1.0 - q );
 		}
 	}
+	if( camSplit && !splitDone ) *camSplit = L;
 	return L;
 }

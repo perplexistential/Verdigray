@@ -51,6 +51,8 @@ enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
 	// mrt-76: noise-target sampling's sub-pixel point, the camera's wavelength, the
 	//  diffraction draw (the GPU's sampling.h has the same numbers)
 	DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
+	// mrt-85: the camera's next-event estimation for the stars (a point on an emitter)
+	DIM_STAR_A = 7, DIM_STAR_B = 8,
 	DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){

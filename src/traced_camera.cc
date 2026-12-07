@@ -235,7 +235,7 @@ static void boundExitPupil( LensSystem& L ){
 bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		double aspect, int blades, double bladeRot, TracedLens& out, std::string& err ){
 	LensSystem& L = out.L;
-	L = LensSystem();
+	L = defaultLensSystem();
 	bool found = false;
 	for( const BuiltinLens& b : builtins )
 		if( s.lens == b.name ){
@@ -349,9 +349,12 @@ static void fft1( std::complex<double>* a, int n, int stride ){
 }
 
 void buildPsfTable( int blades, double bladeRot, PsfTable& t ){
-	const int n = 1024, PAD = 4, SS = 4;
+	// mrt-85: 2048 cells at 2 per lambda / D (the Nyquist rate of |FT|^2, whose band is
+	//  twice the aperture's), so the table reaches +-512 lambda / D: the stars' streaks
+	//  fall off as 1 / r^2 and are still there far out from a bright lamp
+	const int n = 2048, PAD = 2, SS = 4;
 	const double R = 0.5 * n / PAD;				// the aperture's radius in cells
-	LensSystem shape;							// insideStop's polygon test
+	LensSystem shape = defaultLensSystem();						// insideStop's polygon test
 	shape.stopRadius = (float)R;
 	shape.blades = blades >= 3 ? blades : 0;
 	shape.bladeRot = (float)bladeRot;

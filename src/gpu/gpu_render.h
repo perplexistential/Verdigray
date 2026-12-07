@@ -28,6 +28,9 @@ struct GpuCameraIn {
 	// mrt-76: the traced lens (camera_optics.h), diffraction, the camera's wavelength
 	bool      traced = false, diffract = false, pickLambda = false;
 	double    filmScale = 1, diffD = 0;
+	// mrt-85: four wavelengths per camera ray, the stars (mray.cc cameraSpectralInit)
+	bool      hero = false, stars = false;
+	double    kPsf = 0;
 	const optics::LensSystem* lens = nullptr;
 	const PsfTable* psf = nullptr;
 };

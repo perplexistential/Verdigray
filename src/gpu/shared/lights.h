@@ -89,8 +89,9 @@ MRT_HD float lightSolidAngle( const GpuLight& L, float3 p ){
 
 // a point y (normal ny) on the emitters, chosen by power then uniformly by area;
 //  returns its emission, pdfA its density per unit area
+//  (picked: which emitter, if wanted)
 MRT_HD float3 sampleEmitter( const LaunchParams& P, float u0, float u1, float u2,
-		float3& y, float3& ny, float& pdfA ){
+		float3& y, float3& ny, float& pdfA, int* picked = nullptr ){
 	const float target = u0 * P.emitterPower;
 	int lo = 0, hi = P.numEmitters;		// first cdf >= target (std::lower_bound)
 	while( lo < hi ){
@@ -98,6 +99,7 @@ MRT_HD float3 sampleEmitter( const LaunchParams& P, float u0, float u1, float u2
 		if( P.emitterCdf[mid] < target ) lo = mid + 1; else hi = mid;
 	}
 	int i = lo < P.numEmitters ? lo : P.numEmitters - 1;
+	if( picked ) *picked = i;
 	const GpuEmitter& e = P.emitters[i];
 	if( e.sphere ){
 		float z = 1.0f - 2.0f * u1, r = sqrtf( fmaxf_( 0.0f, 1.0f - z * z ) ), phi = 2.0f * PI * u2;

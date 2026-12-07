@@ -20,7 +20,8 @@
 namespace mrt {
 
 // sampler.h's dimensions, and the GPU's sub-pixel position
-enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6, DIM_LIGHT = 16 };
+enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
+	DIM_STAR_A = 7, DIM_STAR_B = 8, DIM_LIGHT = 16 };
 // path.cc's: dimension PDIM_BASE + depth * PDIM_PER_DEPTH + slot
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,

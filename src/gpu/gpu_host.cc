@@ -361,6 +361,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		g.emission = F3( m->getEmission() );
 		if( !s->movesWithTime() && scene.emitterPower > 0.0 )
 			g.emitPdfA = (float)( ( m->getEmission()[0] + m->getEmission()[1] + m->getEmission()[2] ) / 3.0 / scene.emitterPower );
+		g.starSampled = scene.starSampled( s );
 	}
 	metal_params* mp = m->getMetal();
 	g.metal = m->isMetal() ? 1 : 0;
@@ -660,6 +661,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		g.sphere = e.sphere;
 		g.a = F3( e.a );  g.b = F3( e.b );  g.c = F3( e.c );
 		g.emission = F3( e.emission );
+		g.star = scene.starSampled( e.surface );
 		emitters.push_back( g );
 	}
 	for( double c : scene.emitterCdf ) emitterCdf.push_back( (float)c );
@@ -943,6 +945,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[12] = {};
@@ -1025,7 +1028,8 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1)
 	OptixProgramGroupDesc desc[12] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-	desc[0].raygen.module = P.module;  desc[0].raygen.entryFunctionName = "__raygen__render";
+	desc[0].raygen.module = P.module;
+	desc[0].raygen.entryFunctionName = P.stars ? "__raygen__renderStars" : "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
 	desc[1].miss.module = P.module;  desc[1].miss.entryFunctionName = "__miss__radiance";
 	desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -1436,9 +1440,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	PipeSet ownPipe;
 	PipeSet* ps = nullptr;
 	for( PipeSet& w : warm.pipes )
-		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth ) ps = &w;
+		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars ) ps = &w;
 	if( !ps ){
-		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;
+		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1573,6 +1577,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// mrt-76: the traced lens and the diffraction table (traced_camera.h)
 	C.traced = camIn.traced;  C.diffract = camIn.diffract;  C.pickLambda = camIn.pickLambda;
 	C.filmScale = (float)camIn.filmScale;  C.diffD = (float)camIn.diffD;
+	C.hero = camIn.hero;  C.stars = camIn.stars;  C.kPsf = (float)camIn.kPsf;
 	if( camIn.traced && camIn.lens ) C.lens = *camIn.lens;
 	DevBuf dPsfRow, dPsfCol;
 	if( camIn.diffract && camIn.psf ){
