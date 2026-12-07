@@ -785,8 +785,10 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 }
 
 // Scene::tracePath, the GPU's part of it (see the top)
+//  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
+//  dispersive refraction, camDirect an emitter's the camera ray sees directly
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
-		RayDiffG rd, float camLambda, float3 camBeta ){
+		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, float3* camDirect = nullptr ){
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
@@ -807,6 +809,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  as w(lambda) / pdf x k x W(lambda)
 	float lambda = 0.0f;
 	const GpuSpectral& S = params.spectral;
+	bool splitDone = false;
+	if( camDirect ) *camDirect = f3( 0 );
 	if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = camBeta;
@@ -979,6 +983,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				w = pdfPrev / ( pdfPrev + pe );
 			}
 			addRadiance( L, mul( beta, m.emission ) * w, rdepth );
+			// the stars' share (starNee tests the emitter's front by its geometric normal)
+			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ) *camDirect = mul( beta, m.emission ) * w;
 		}
 
 		////////// a thin-walled sheet (path.cc's glass branch, `sheet`): its RGB
@@ -1040,6 +1046,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;
 			float ior = m.glass.ior;
 			if( m.glass.abbe > 0.0f ){
+				if( camSplit && !splitDone ){ *camSplit = L;  splitDone = true; }
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
 				if( lambda <= 0.0f ){
@@ -1342,6 +1349,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			beta = beta / ( 1.0f - q );
 		}
 	}
+	if( camSplit && !splitDone ) *camSplit = L;
 	return L;
 }
 
@@ -1426,22 +1434,63 @@ struct CamRay {
 	// mrt-76: the camera's wavelength (0: none) and its throughput, the lens's weight
 	//  (0: the lens blocked the ray)
 	float lambda; float3 lbeta; float weight;
+	// mrt-85 (mray.cc samplePixel): the four wavelengths' weights for radiance they
+	//  share (wMis), the hero's alone (wHero), the stars' part of a directly seen
+	//  emitter (wSkip) and the stars themselves
+	float3 wHero, wMis, wSkip, stars;
 };
 
-// mrt-76 (mray.cc diffractDir): bend d by a draw from the aperture's diffraction pattern
-static __device__ float3 diffractDir( float3 d, float lambda, PixelSampler& ps ){
+// mrt-85 (mray.cc starNee, camera_optics.h): the stars. One point on the emitters, the
+//  rear-plane point uniform in the pixel point's exit pupil bounds, and for each
+//  wavelength the film point whose ray reaches it; its PSF density in the tail over the
+//  draw's density
+static __device__ float3 starNee( float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
-	float u, v;
-	if( ps.stratify ) ps.stratified2D( DIM_DIFFRACT, 0, 1, u, v );
-	else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
-	float sx, sy;
-	optics::samplePsf<float>( cam.psfRow, cam.psfCol, cam.psfN, cam.psfPerUnit, u, v, sx, sy );
-	const float a = lambda * 1e-6f / cam.diffD;
-	d = normalize( d );
-	const float3 e1 = normalize( cam.U - d * dot( cam.U, d ) );
-	const float3 e2 = cross( e1, d );
-	return d + e1 * ( sx * a ) + e2 * ( sy * a );
+	float e0, e1, e2, unused;
+	if( ps.stratify ){ ps.stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
+	else{ e0 = (float)ps.rng.uniformD();  e1 = (float)ps.rng.uniformD();  e2 = (float)ps.rng.uniformD(); }
+	if( params.numEmitters <= 0 ) return f3( 0 );
+	float3 y, ny;
+	float pA;
+	int picked;
+	const float3 E = sampleEmitter( params, e0, e1, e2, y, ny, pA, &picked );
+	if( !params.emitters[picked].star || !( pA > 0.0f ) ) return f3( 0 );	// the camera rays' (Scene::starEmitter)
+	const optics::LensSystem& L = cam.lens;
+	float area0;
+	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, fx0, fy0, u, v, area0 );
+	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
+	optics::LensFrame<float> F;
+	// relative to the eye: float keeps its precision far from the origin
+	F.eye = optics::v3<float>( 0, 0, 0 );  F.U = V( cam.U );  F.V = V( cam.V );  F.W = V( cam.W );
+	F.unitsPerMm = 1.0f / L.mmPerUnit;  F.pupilZ = L.pupilZ;
+	const optics::PsfView P = { cam.psfRow, cam.psfCol, cam.psfN, cam.psfPerUnit };
+	float3 out = f3( 0 );
+	for( int k = 0; k < optics::HERO_N; k++ ){
+		float fx, fy, jac;
+		optics::V3<float> ow, dw, o2, d2;
+		if( !optics::solveFilmFor<float>( L, F, V( y - cam.eye ), V( ny ), pr.x, pr.y, lams[k], fx0, fy0, fx, fy, ow, dw, jac ) )
+			continue;
+		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy );
+		if( !( pd > 0.0f ) ) continue;
+		const optics::V3<float> pf = optics::v3<float>( fx, fy, 0.0f );
+		if( !optics::traceFromFilm<float>( L, pf, optics::normalized( pr - pf ), lams[k], o2, d2 ) ) continue;
+		const float3 o = cam.eye + f3( ow.x, ow.y, ow.z );
+		float3 wi = y - o;
+		const float dist = length( wi );
+		wi = wi / dist;
+		if( !( -dot( ny, wi ) > 0.0f ) ) continue;		// the emitter's front only, as the camera ray sees it
+		// nothing at all in between (Scene::occluded: a thin sheet blocks it too, as it
+		//  would keep the camera ray from seeing the emitter at depth 0)
+		if( traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind != HIT_MISS ) continue;
+		const float w = pd * optics::filmWeight<float>( L, fx, fy, pr.x, pr.y ) * area0 / ( pA * jac ) / optics::HERO_N;
+		out = out + f3( E.x * lbs[3 * k] * w, E.y * lbs[3 * k + 1] * w, E.z * lbs[3 * k + 2] * w );
+	}
+	return out;
 }
+//  STARS: the stars' next-event estimation (starNee) is compiled in. Only the stars'
+//  raygen (__raygen__renderStars) has it: inlined into the plain one it changed the
+//  compiler's choices elsewhere, and old scenes moved by a level (mrt-85)
+template<bool STARS>
 static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
@@ -1475,34 +1524,70 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
 	if( params.noiseMode ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
 	ps.time = (float)time;
-	// mrt-76: the camera's wavelength (traced lens, diffraction), then the traced lens
+	// mrt-76: the camera's wavelength (traced lens, diffraction), then the traced lens.
+	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
 	r.lambda = 0.0f;  r.lbeta = f3( 1 );  r.weight = 1.0f;
+	r.wHero = r.wMis = f3( 1 );  r.wSkip = r.stars = f3( 0 );
+	float lams[optics::HERO_N], lbs[3 * optics::HERO_N];
 	if( cam.pickLambda ){
 		float u, unused;
 		if( ps.stratify ) ps.stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
 		else u = (float)ps.rng.uniformD();
-		if( params.spectral.on && !params.whitted )
-			r.lambda = cameraWavelength( params.spectral, params.lambdaW, params.lambdaCdf, u, r.lbeta );
-		else
-			r.lambda = sampleWavelength( params.lambdaW, params.lambdaCdf, u, r.lbeta );
+		// Scene::cameraWavelength
+		auto wavelength = [&]( float uu, float3& b ){
+			return params.spectral.on && !params.whitted
+				? cameraWavelength( params.spectral, params.lambdaW, params.lambdaCdf, uu, b )
+				: sampleWavelength( params.lambdaW, params.lambdaCdf, uu, b );
+		};
+		r.lambda = wavelength( u, r.lbeta );
+		for( int k = 0; k < optics::HERO_N; k++ ){
+			float3 f = r.lbeta;
+			lams[k] = k == 0 ? r.lambda : wavelength( optics::heroU( u, k ), f );
+			lbs[3 * k] = f.x;  lbs[3 * k + 1] = f.y;  lbs[3 * k + 2] = f.z;
+		}
 	}
+	float su = 0.0f, sv = 0.0f;		// the diffraction draw
+	if( cam.diffract ){
+		if( ps.stratify ) ps.stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
+		else{ su = (float)ps.rng.uniformD();  sv = (float)ps.rng.uniformD(); }
+	}
+	const optics::PsfView psfView = { cam.psfRow, cam.psfCol, cam.psfN, cam.psfPerUnit };
 	if( cam.traced ){
 		float u, v;
 		if( ps.stratify ) ps.stratified2D( DIM_LENS, 0, 1, u, v );
 		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+		// the pixel on the film (mm; the film is the image turned over)
+		const double ur0 = cam.llu + (double)px * cam.ru, vr0 = cam.llv + (double)py * cam.rv;
+		const float rect[4] = { (float)( -( ur0 + cam.ru ) * cam.filmScale ), (float)( -( vr0 + cam.rv ) * cam.filmScale ),
+			(float)( -ur0 * cam.filmScale ), (float)( -vr0 * cam.filmScale ) };
+		const float fx0 = (float)( -ur * cam.filmScale ), fy0 = (float)( -vr * cam.filmScale );
+		// the stars first: they don't depend on the camera ray getting through
+		if( STARS && cam.stars ) r.stars = starNee( fx0, fy0, lams, lbs, u, v, ps );
 		optics::V3<float> lo, ld;
-		float w;
-		if( !optics::generateRay<float>( cam.lens, (float)( -ur * cam.filmScale ), (float)( -vr * cam.filmScale ), u, v, r.lambda, lo, ld, w ) ){
-			r.weight = 0.0f;
+		float w, wh[3], wm[3], ws[3];
+		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
+				u, v, su, sv, lo, ld, w, wh, wm, cam.stars ? (float)optics::STAR_CORE : 0.0f, ws ) ){
+			r.weight = 0.0f;		// the lens blocks it: vignetting (the stars stay)
 			r.diff = noDiff();
 			return r;
 		}
 		r.weight = w;
+		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
+		if( cam.stars ) r.wSkip = f3( ws[0], ws[1], ws[2] );
 		const float s = 1.0f / cam.lens.mmPerUnit, zp = cam.lens.pupilZ;
 		r.o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s;
 		r.dRaw = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
 	}
-	else if( cam.aperture > 0.0f ){
+	// diffraction with the thin lens (mrt-85): the image point moves by a draw from the
+	//  aperture's pattern on the film, before the lens
+	else if( cam.diffract ){
+		float dx, dy, wh[3], wm[3];
+		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm );
+		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
+		r.dRaw = cam.U * (float)( ur + dx ) + cam.V * (float)( vr + dy ) + cam.W * cam.wr;
+	}
+	else if( cam.pickLambda ) r.wHero = r.wMis = r.lbeta;
+	if( !cam.traced && cam.aperture > 0.0f ){
 		float lx, ly;
 		if( ps.stratify ) lensPointStratified( ps, lx, ly );
 		else              lensPoint( ps.rng, lx, ly );
@@ -1518,7 +1603,6 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 		r.o = cam.eye + cam.U * (float)( lx * cam.aperture ) + cam.V * (float)( ly * cam.aperture );
 		r.dRaw = focusPt - r.o;
 	}
-	if( cam.diffract ) r.dRaw = diffractDir( r.dRaw, r.lambda, ps );
 	// texture filtering: mray.cc's camera ray differentials, max(1/8, 1/n) pixel over
 	r.diff = noDiff();
 	if( params.texFilter ){
@@ -1613,7 +1697,7 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 
 // a Whitted camera sample: castRay from the camera
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
-	const CamRay r = cameraSample( px, py, ps );
+	const CamRay r = cameraSample<false>( px, py, ps );
 	if( r.weight <= 0.0f ){ aov.albedo = params.bgW;  aov.normal = f3( 0 );  aov.ink = 0.0f;  return f3( 0 ); }
 	if( params.inkOn ){
 		float3 c;
@@ -1625,7 +1709,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	st.albedo = params.bgW;  st.normal = f3( 0 );
 	const float3 c = castRayW( r.o, r.dRaw, 0, st, r.diff );
 	aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
-	return params.cam.pickLambda ? mul( c, r.lbeta ) * r.weight : c;
+	return params.cam.pickLambda ? mul( c, r.wMis ) : c;
 }
 
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, const Aov& aov ){
@@ -1654,7 +1738,9 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 }
 
-extern "C" __global__ void __raygen__render(){
+// the camera's samples (mray.cc samplePixel); STARS: with the stars (cameraSample)
+template<bool STARS>
+static __device__ __forceinline__ void renderSample(){
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
 	const unsigned px = idx.x, py = params.rowStart + idx.y;
@@ -1679,18 +1765,30 @@ extern "C" __global__ void __raygen__render(){
 		return;
 	}
 
-	const CamRay r = cameraSample( px, py, ps );
+	const CamRay r = cameraSample<STARS>( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
-	if( r.weight <= 0.0f ){ accumulate( pixel, f3( 0 ), aov );  return; }	// the lens blocked it
+	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
 	if( params.inkOn ){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
 	const float dl = length( r.dRaw );
-	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, r.lbeta ) * r.weight;
-	accumulate( pixel, c, aov );
+	// mrt-85 (mray.cc samplePixel): radiance the four wavelengths share takes wMis, what
+	//  only the hero's path could carry (after a dispersive glass) wHero. One call site:
+	//  a second one changed the compiler's inlining, and old scenes moved by a level
+	const bool hero = cam.pickLambda && cam.hero;
+	float3 pre = f3( 0 ), direct = f3( 0 );
+	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
+		hero ? &pre : nullptr, hero && cam.stars ? &direct : nullptr );
+	if( hero )
+		accumulate( pixel, mul( r.wMis, pre ) - mul( r.wSkip, direct ) + mul( r.wHero, c - pre ) + r.stars, aov );
+	else
+		accumulate( pixel, c * r.weight, aov );
 }
+extern "C" __global__ void __raygen__render(){ renderSample<false>(); }
+// mrt-85: the traced camera with diffraction sampling the lamps (GpuCamera::stars)
+extern "C" __global__ void __raygen__renderStars(){ renderSample<true>(); }
 
 //////////// caustic photons (photon.cc, on the GPU) ////////////
 

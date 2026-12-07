@@ -1,25 +1,30 @@
 #!/bin/sh
-# The traced-vs-image-space boards (mrt-83): for each camera effect, the old image-space
+# The traced-vs-image-space boards (mrt-83, mrt-85): for each camera effect, the old image-space
 # option (left: the pinhole plus that one word, applied to the finished picture) beside the
 # traced camera that produces it in the ray tracer (right), same scene (lens_wine plus one
 # bright tiny lamp, scenes/make_physical_camera.py --effects) and the same view, with each
 # render's wall time under it. One render per panel; the traced dgauss50 f/2 render serves
 # the CA, vignette and bokeh boards, since the glass makes all three at once.
 #   tools/physical_camera_sheet.sh [outdir] [xres] [n] [threads]
-# Needs magick. Writes OUTDIR/sheet.png (default ~/renders/mrt-83-traced) and the panels.
+# The traced camera follows four wavelengths per ray (hero-wavelength sampling, mrt-85).
+# Needs magick. Writes OUTDIR/sheet.png (default ~/renders/mrt-85-camera) and the panels.
+# COMPOSE=1: no renders, the sheet again from the panels and OUTDIR/times.txt.
 set -e
 export LC_ALL=C
 command -v bc >/dev/null || { echo "physical_camera_sheet: needs bc" >&2; exit 1; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 make >/dev/null
-out=${1:-$HOME/renders/mrt-83-traced}
+out=${1:-$HOME/renders/mrt-85-camera}
 xres=${2:-640}
 n=${3:-5}
 threads=$4
 mkdir -p "$out"
-python3 scenes/make_physical_camera.py --effects "$out" "$xres" "$n"
+[ "${COMPOSE:-0}" = 1 ] || { python3 scenes/make_physical_camera.py --effects "$out" "$xres" "$n";  rm -f "$out/times.txt"; }
 render() {	# name
+	if [ "${COMPOSE:-0}" = 1 ]; then
+		eval "t_$1=$(awk -v n="$1" '$1 == n { print $2 }' "$out/times.txt")";  return
+	fi
 	t0=$(date +%s.%N)
 	rm -f "$out/$1.png" "$out/$1.ppm"
 	# the picture to a file first, so a failed mray stops the sheet (sh has no pipefail)
@@ -33,6 +38,7 @@ render() {	# name
 	magick "$out/$1.ppm" -flip "$out/$1.png" && rm -f "$out/$1.ppm"
 	secs=$(printf '%.1f' "$(echo "$(date +%s.%N) - $t0" | bc)")
 	echo "$1: $secs s"
+	echo "$1 $secs" >> "$out/times.txt"
 	eval "t_$1=$secs"
 }
 for s in ca_image vignette_image bokeh_image glare_image grain_image lens_traced stars_traced grain_traced; do
@@ -56,10 +62,10 @@ row() {	# file, title, left, left label, right, right label
 }
 row 1 "Chromatic aberration (top-left corner, 4x)" \
 	ca_image_crop "image-space: chromatic_aberration 0.004 (lateral only): ${t_ca_image} s" \
-	ca_traced_crop "traced: dgauss50 f/2 glass, lateral + longitudinal (DOF too): ${t_lens_traced} s"
+	ca_traced_crop "traced: dgauss50 f/2 glass, 4 wavelengths per ray, lateral + longitudinal: ${t_lens_traced} s"
 row 2 "Glare stars around the bright lamp" \
 	glare_image "image-space: glare 0.25, 6 streaks (bloom.h convolution): ${t_glare_image} s" \
-	stars_traced "traced: dgauss50 f/16, diffraction on (Fraunhofer PSF per wavelength): ${t_stars_traced} s"
+	stars_traced "traced: dgauss50 f/16, Fraunhofer PSF, lamps sampled through it: ${t_stars_traced} s"
 row 3 "Vignette" \
 	vignette_image "image-space: vignette 0.55 (artistic falloff formula): ${t_vignette_image} s" \
 	lens_traced "traced: dgauss50 f/2, optical vignetting from the glass: ${t_lens_traced} s (same render)"
@@ -67,8 +73,8 @@ row 4 "Bokeh (4x)" \
 	bokeh_image_crop "approximation: thin lens, 6 blades, bokeh_cat_eye 0.35: ${t_bokeh_image} s" \
 	bokeh_traced_crop "traced: dgauss50 f/2, cat's eye from the lens barrel: ${t_lens_traced} s (same render)"
 row 5 "Film grain (centre, 4x)" \
-	grain_image_crop "image-space: film_grain 0.017 1.6 (noise after the tone map): ${t_grain_image} s" \
-	grain_traced_crop "film_grains 0.1 0.3 (Newson 2017 grains, on the tone-mapped image): ${t_grain_traced} s"
+	grain_image_crop "image-space: film_grain 0.017 1.6 (after the tone map): ${t_grain_image} s" \
+	grain_traced_crop "film_grains 0.1 0.3: grains exposed in the film (one-hit), scanned: ${t_grain_traced} s"
 magick "$out/row_1.png" "$out/row_2.png" "$out/row_3.png" "$out/row_4.png" "$out/row_5.png" -append \
 	-gravity north -background white -pointsize 28 -splice 0x44 \
 	-annotate +0+6 "Verdigray: image-space (left) vs traced (right), ${xres} px, $((n * n)) spp fixed, $(nproc) cpus" \

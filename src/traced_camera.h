@@ -47,7 +47,7 @@ struct TracedCameraSettings {
 
 // What mray.cc and the GPU need, besides the LensSystem.
 struct TracedLens {
-	optics::LensSystem L;
+	optics::LensSystem L = optics::defaultLensSystem();
 	double focalLength = 0;		// effective, mm
 	double pupilDiameter = 0;	// entrance pupil, mm
 	double fNumber = 0;

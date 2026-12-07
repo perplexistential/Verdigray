@@ -34,7 +34,7 @@ base = base.replace("  denoise on\n", "")
 
 # one very bright, very small lamp among the others: a street light far off
 bright = """    begin_sphere
-      position -2.6 4.25 -7.9
+      position -3.34 1.30 -6.74
       radius 0.006
       begin_material
         color .2 .2 .2

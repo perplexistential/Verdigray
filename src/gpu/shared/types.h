@@ -170,6 +170,7 @@ struct GpuMaterial {
 	int    emits;
 	float3 emission;
 	float  emitPdfA;		// density of a point on it under emitter sampling (0: not sampled)
+	int    starSampled;		// mrt-85: Scene::starSampled (camDirect)
 	// metal (also a layered material's metal base)
 	int    metal;
 	float3 f0;				// as written (decoded on the device like a colour)
@@ -260,6 +261,7 @@ struct GpuEmitter {
 	int    sphere;
 	float3 a, b, c;			// triangle corners; sphere: a = centre, b.x = radius
 	float3 emission;
+	int    star;			// mrt-85: the stars sample it (Scene::starSampled)
 };
 
 // env.h's EnvMap, flattened: w x h linear RGB, the sampling function and its CDFs
@@ -286,6 +288,10 @@ struct GpuCamera {
 	// mrt-76 (mray.cc Camera): the traced lens, diffraction, the camera's wavelength
 	int      traced, diffract, pickLambda;
 	float    filmScale, diffD;
+	// mrt-85 (mray.cc Camera): four wavelengths per camera ray (hero), the stars'
+	//  next-event estimation, film mm per (lambda / D) per nm
+	int      hero, stars;
+	float    kPsf;
 	optics::LensSystem lens;
 	const float* psfRow;		// the diffraction table (camera_optics.h samplePsf)
 	const float* psfCol;
