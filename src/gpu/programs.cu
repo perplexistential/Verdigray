@@ -182,6 +182,26 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 	return h;
 }
 
+// a traced light in the way of o + t d, t in (0, tmax) (Scene::lightBlocks): tmax is
+//  shrunk, and the light whose surface holds the ray's end (its target) is skipped.
+//  Not inlined: visible() is inlined everywhere, and growing it changed the megakernel's
+//  code (and images by a level) for scenes without traced lights
+static __device__ __noinline__ bool tracedLightBlocks( float3 o, float3 d, float tmax ){
+	const bool finite = tmax < INF;
+	const float tEnd = finite ? tmax * ( 1.0f - 1e-4f ) : INF;
+	const float3 e = o + d * ( finite ? tmax : 0.0f );
+	const float tol = 1e-3f * ( finite ? tmax : 0.0f ) + 1e-6f;
+	float t;
+	bool front;
+	for( int i = 0; i < params.numLights; i++ ){
+		const GpuLight& Lt = params.lights[i];
+		if( !Lt.traced ) continue;
+		if( finite && lightHolds( Lt, e, tol ) ) continue;	// the light this ray is aimed at
+		if( lightIntersect( Lt, o, d, 0.0f, tEnd, t, front ) ) return true;
+	}
+	return false;
+}
+
 // true if nothing blocks o + t d for t in (0, tmax)
 //  Thin-walled sheets (Scene::shadowThrough) let it through: __anyhit__triangle /
 //  __anyhit__sphere multiply tr by 1 - R at each and go on (a product, so the
@@ -199,6 +219,8 @@ static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, 
 		float u;
 		if( insideStrand( o, d, skip, prim, u, time ) < tmax ) occluded = 1;
 	}
+	// traced lights cast shadows (Scene::lightBlocks)
+	if( occluded == 0 && params.numTraced > 0 && tracedLightBlocks( o, d, tmax ) ) occluded = 1;
 	return occluded == 0;
 }
 
@@ -440,6 +462,7 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		const GpuLight& Lt = params.lights[li];
 		float3 l;
 		float tMax = INF;
+		float scale = 1.0f;
 		if( Lt.directional )
 			l = Lt.direction;
 		else{
@@ -455,6 +478,10 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 			if( dist <= 1e-10f ) continue;
 			l = l / dist;
 			if( lightIsArea( Lt ) ) tMax = dist * ( 1.0f - 1e-4f );
+			if( Lt.traced && !params.whitted ){		// path: falls off (scene.cc directIrradiance)
+				if( !lightEmitsToward( Lt, p ) ) continue;
+				scale = lightColorScale( Lt, p, l, dist );
+			}
 		}
 		const float ndotl = dot( n, l );
 		if( ndotl <= 0.0f ) continue;		// facing away: no shadow ray needed
@@ -462,7 +489,7 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		//  so sheets block here, as the CPU's occluded() (it has no shadowThrough)
 		float3 tr = f3( 0 );
 		if( !visible( offsetRay( p, n ), l, tMax, -1, tr, ps.time ) ) continue;
-		E += Lt.color * ndotl;
+		E += Lt.color * ( ndotl * scale );		// scale 1: exact, the old sum's bits
 	}
 	return E;
 }
@@ -726,6 +753,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		}
 		// area light: one point, MIS with the phase function
 		if( !lightEmitsToward( Lt, p ) ) continue;
+		if( Lt.traced && !params.lightSampling ) continue;	// brute force
 		float u, v;
 		ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
 		float3 wi = lightPointAt( Lt, p, u, v ) - p;
@@ -824,15 +852,25 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
 
-		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		// a light on the way (path.cc): an untraced one is invisible to the camera ray
+		//  itself and its back lets the ray past; a traced one (mrt-86) is seen by
+		//  every ray and its back (or inside) is black
 		int hl = -1;
 		float tl = tHit;
+		bool hlFront = true;
 		if( rdepth > 0 ){
 			for( int i = 0; i < params.numLights; i++ ){
 				float t;
 				const GpuLight& Lt = params.lights[i];
+				if( Lt.traced ) continue;
 				if( lightHitBy( Lt, pPrev, d, t ) && t < tl && lightEmitsToward( Lt, pPrev ) ){ tl = t;  hl = i; }
 			}
+		}
+		if( params.numTraced > 0 ){
+			float t;
+			bool front;
+			const int i = nearestTracedLight( params, o, d, 0.0f, tl, t, front );
+			if( i >= 0 ){ tl = t;  hl = i;  hlFront = front; }
 		}
 
 		////////// the fog and volumes: does the ray scatter before what it reaches? //////////
@@ -893,12 +931,16 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 
 		if( hl >= 0 ){
+			const GpuLight& Lt = params.lights[hl];
+			if( rdepth == 0 )		// the camera sees the lamp: the denoiser's albedo is its colour
+				aov.albedo = hlFront ? clamp01( Lt.color ) : f3( 0 );
+			if( !hlFront )
+				break;		// a traced light's back: opaque and black
 			if( causticCovered && specular )
 				break;		// in the caustic map already
-			const GpuLight& Lt = params.lights[hl];
 			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
 			float w = 1.0f;
-			if( !specular ){
+			if( !specular && !( Lt.traced && !params.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a medium vertex: 1)
 				const int nL = ( rdepth == 1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
@@ -1176,6 +1218,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			// the dye's share: this light at lamS
 			const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
+			if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
 			if( !lightIsArea( Lt ) ){
 				float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
 				const float len = length( wi );
@@ -1217,7 +1260,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float3 tr = f3( 1 );
 				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
-				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hl + mul( ffl, LeS ) * ( w / pl );
+				// the Phong highlight falls off with a traced light (Light::colorScale)
+				const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
+				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
 				sum += mul( cl, tr ) * shadowMedia( p, wi, dist, ps );
 			}
 			direct += sum / (float)nL;
@@ -1728,6 +1773,30 @@ extern "C" __global__ void __raygen__photons(){
 			const float r = E.tr * sqrtf( u ), ph = 2.0f * PI * v;
 			const float3 o = E.tc + w * ( 2.0f * E.sceneR + E.tr ) + a * ( r * cosf( ph ) ) + b * ( r * sinf( ph ) );
 			tracePhoton( o, -w, C * ( PI * PI * E.tr * E.tr / perSource ), false, rng );
+			return;
+		}
+		// a traced light (photon.cc): a uniform point on it, a direction in the cone,
+		//  flux Le cos / (pdfA pdfW N), physical (unfold off)
+		if( Lt.traced ){
+			float3 nl;
+			float area;
+			const float a = rng.uniform(), b = rng.uniform();
+			const float3 o = lightSurfacePoint( Lt, a, b, nl, area );
+			float3 axis = E.tc - o;
+			const float dist = length( axis );
+			float cosMax = -1.0f;
+			if( dist > E.tr ){
+				axis = axis / dist;
+				cosMax = sqrtf( fmaxf_( 0.0f, 1.0f - ( E.tr / dist ) * ( E.tr / dist ) ) );
+			}
+			else
+				axis = nl;
+			const float3 d = sampleCone( axis, cosMax, u, v );
+			const float c = dot( nl, d );
+			if( c <= 0.0f ) return;		// leaves through the back (or into the sphere)
+			const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+			const float3 Le = C * ( PI / lightSolidAngle( Lt, o ) );
+			tracePhoton( offsetRay( o, nl ), d, Le * ( c * area / ( pdf * perSource ) ), false, rng );
 			return;
 		}
 		// point or area light: a point on it, then a direction in the cone to the target

@@ -21,7 +21,48 @@ MRT_HD bool lightIsArea( const GpuLight& L ){ return !L.directional && L.shape !
 MRT_HD float3 lightVector( const GpuLight& L ){ return L.directional ? L.direction : L.position; }
 
 MRT_HD bool lightEmitsToward( const GpuLight& L, float3 p ){
-	return L.shape != LIGHT_RECT || dot( L.normal, p - L.position ) > 0.0f;
+	if( L.shape == LIGHT_RECT ) return dot( L.normal, p - L.position ) > 0.0f;
+	if( L.traced ){
+		const float3 w = p - L.position;
+		return dot( w, w ) > L.radius * L.radius;
+	}
+	return true;
+}
+
+// a traced light (scene.cc Light::intersect): o + t d (d unit) in (t0, t1), and
+//  whether the emitting side faces o
+//  (one called copy, MRT_HD_CALL: inlining it at every call changed the megakernel's
+//  code for scenes without traced lights, and their images by a level here and there)
+MRT_HD_CALL bool lightIntersect( const GpuLight& L, float3 o, float3 d, float t0, float t1, float& t, bool& front ){
+	if( !L.traced ) return false;
+	if( L.shape == LIGHT_RECT ){
+		const float denom = dot( d, L.normal );
+		if( fabsf( denom ) < 1e-6f ) return false;		// in the panel's plane (scene.cc)
+		t = dot( L.position - o, L.normal ) / denom;
+		if( !( t > t0 && t < t1 ) ) return false;
+		const float3 q = o + d * t - L.position;
+		if( fabsf( dot( q, L.rectU ) ) > 0.5f * L.width || fabsf( dot( q, L.rectV ) ) > 0.5f * L.height )
+			return false;
+		front = denom < 0.0f;
+		return true;
+	}
+	// sphere: b and c about the centre; the robust discriminant of pbrt-v4
+	//  (Sphere::BasicIntersect, after Haines et al., Ray Tracing Gems ch. 7) for floats
+	const float3 oc = o - L.position;
+	const float b = dot( oc, d ), c = dot( oc, oc ) - L.radius * L.radius;
+	const float3 perp = oc - d * b;
+	const float disc = L.radius * L.radius - dot( perp, perp );
+	if( disc < 0.0f ) return false;
+	const float sq = sqrtf( disc );
+	const float q = b > 0.0f ? -( b + sq ) : -( b - sq );
+	float tn = q, tf = c / q;
+	if( q == 0.0f ){ tn = -sq;  tf = sq; }
+	if( tn > tf ){ const float x = tn;  tn = tf;  tf = x; }
+	if( tn > t0 && tn < t1 ) t = tn;
+	else if( tf > t0 && tf < t1 ) t = tf;
+	else return false;
+	front = c > 0.0f;
+	return true;
 }
 
 MRT_HD float lightSpot( const GpuLight& L, float3 p ){
@@ -46,6 +87,21 @@ MRT_HD float3 lightPointAt( const GpuLight& L, float3 p, float u, float v ){
 	w = w / len;
 	float3 a, b;
 	frameAround( w, a, b );
+	if( L.traced ){
+		if( len <= L.radius ){		// inside: uniform on the sphere
+			const float z = 1.0f - 2.0f * u, rr = sqrtf( fmaxf_( 0.0f, 1.0f - z * z ) ), ph = 2.0f * PI * v;
+			return L.position + f3( rr * cosf( ph ), rr * sinf( ph ), z ) * L.radius;
+		}
+		// the cone of directions to the sphere (pbrt-v4 Sphere::Sample(ctx, u))
+		const float sin2Max = L.radius * L.radius / ( len * len ), sinMax = sqrtf( sin2Max );
+		const float cosMax = sqrtf( fmaxf_( 0.0f, 1.0f - sin2Max ) );
+		float cosT = ( cosMax - 1.0f ) * u + 1.0f, sin2T = 1.0f - cosT * cosT;
+		if( sin2Max < 0.00068523f ){ sin2T = sin2Max * u;  cosT = sqrtf( 1.0f - sin2T ); }
+		const float cosA = sin2T / sinMax + cosT * sqrtf( fmaxf_( 0.0f, 1.0f - sin2T / sin2Max ) );
+		const float sinA = sqrtf( fmaxf_( 0.0f, 1.0f - cosA * cosA ) ), ph = 2.0f * PI * v;
+		const float3 nrm = a * ( sinA * cosf( ph ) ) + b * ( sinA * sinf( ph ) ) - w * cosA;
+		return L.position + nrm * L.radius;
+	}
 	float r = L.radius * sqrtf( u ), th = 2.0f * PI * v;
 	return L.position + a * ( r * cosf( th ) ) + b * ( r * sinf( th ) );
 }
@@ -60,11 +116,27 @@ MRT_HD float3 lightSampleNormal( const GpuLight& L, float3 p ){
 	return len > 1e-10f ? w / len : f3( 0, 1, 0 );
 }
 MRT_HD float lightPdfToward( const GpuLight& L, float3 p, float3 wi, float dist ){
+	if( L.traced && L.shape == LIGHT_SPHERE ){
+		const float3 w = L.position - p;
+		const float d2 = dot( w, w ), r2 = L.radius * L.radius;
+		if( d2 <= r2 ){
+			const float c = fabsf( dot( p + wi * dist - L.position, wi ) ) / L.radius;
+			if( c <= 1e-9f ) return 0.0f;
+			return dist * dist / ( 4.0f * PI * r2 * c );
+		}
+		const float sin2Max = r2 / d2;
+		const float oneMinusCos = sin2Max < 0.00068523f ? 0.5f * sin2Max : 1.0f - sqrtf( fmaxf_( 0.0f, 1.0f - sin2Max ) );
+		return 1.0f / ( 2.0f * PI * oneMinusCos );
+	}
 	float a = lightSampleArea( L ), c = fabsf( dot( lightSampleNormal( L, p ), wi ) );
 	if( a <= 1e-12f || c <= 1e-9f ) return 0.0f;
 	return dist * dist / ( a * c );
 }
 MRT_HD bool lightHitBy( const GpuLight& L, float3 p, float3 wi, float& t ){
+	if( L.traced ){		// its emitting side only
+		bool front;
+		return lightIntersect( L, p, wi, 1e-6f, INF, t, front ) && front;
+	}
 	if( !lightIsArea( L ) || lightSampleArea( L ) <= 1e-12f ) return false;
 	float3 nrm = lightSampleNormal( L, p );
 	float denom = dot( wi, nrm );
@@ -77,12 +149,53 @@ MRT_HD bool lightHitBy( const GpuLight& L, float3 p, float3 wi, float& t ){
 	return length( q ) <= L.radius;
 }
 MRT_HD float lightSolidAngle( const GpuLight& L, float3 p ){
+	if( L.traced ) return lightSampleArea( L ) / L.refD2;
 	float3 w = L.position - p;
 	float d2 = dot( w, w );
 	if( d2 <= 1e-12f ) return 2.0f * PI;
 	float c = fabsf( dot( lightSampleNormal( L, p ), w ) ) / sqrtf( d2 );
 	if( L.falloffDist > 0.0f ) d2 = L.falloffDist * L.falloffDist;
 	return fminf_( 2.0f * PI, fmaxf_( 1e-6f, lightSampleArea( L ) * c / d2 ) );
+}
+
+// Light::holds: q on the traced shape within tol (a shadow ray's end on its own light)
+MRT_HD bool lightHolds( const GpuLight& L, float3 q, float tol ){
+	const float3 w = q - L.position;
+	if( L.shape == LIGHT_RECT )
+		return fabsf( dot( w, L.normal ) ) <= tol && fabsf( dot( w, L.rectU ) ) <= 0.5f * L.width + tol
+			&& fabsf( dot( w, L.rectV ) ) <= 0.5f * L.height + tol;
+	return fabsf( length( w ) - L.radius ) <= tol;
+}
+
+// Light::colorScale: 1 untraced; Le / (pi pdf C) for a traced light
+MRT_HD float lightColorScale( const GpuLight& L, float3 p, float3 wi, float dist ){
+	if( !L.traced ) return 1.0f;
+	const float pl = lightPdfToward( L, p, wi, dist );
+	return pl > 0.0f ? 1.0f / ( lightSolidAngle( L, p ) * pl ) : 0.0f;
+}
+
+// Light::surfacePoint: uniform on the whole traced shape, its normal and area
+MRT_HD float3 lightSurfacePoint( const GpuLight& L, float u, float v, float3& n, float& area ){
+	if( L.shape == LIGHT_RECT ){
+		n = L.normal;
+		area = L.width * L.height;
+		return L.position + L.rectU * ( ( u - 0.5f ) * L.width ) + L.rectV * ( ( v - 0.5f ) * L.height );
+	}
+	const float z = 1.0f - 2.0f * u, rr = sqrtf( fmaxf_( 0.0f, 1.0f - z * z ) ), ph = 2.0f * PI * v;
+	n = f3( rr * cosf( ph ), rr * sinf( ph ), z );
+	area = 4.0f * PI * L.radius * L.radius;
+	return L.position + n * L.radius;
+}
+
+// Scene::nearestLight: the first traced light on o + t d in (t0, t1); -1: none
+MRT_HD int nearestTracedLight( const LaunchParams& P, float3 o, float3 d, float t0, float t1, float& t, bool& front ){
+	int hit = -1;
+	for( int i = 0; i < P.numLights; i++ ){
+		float tl;
+		bool fl;
+		if( lightIntersect( P.lights[i], o, d, t0, t1, tl, fl ) ){ t1 = tl;  t = tl;  front = fl;  hit = i; }
+	}
+	return hit;
 }
 
 //////////// emissive surfaces (path.cc sampleEmitter) ////////////

@@ -268,6 +268,7 @@ write("volumes_spot", frame("volumes_spot", "a spotlight's cone in haze (spot_an
       spot_angle 22
       spot_falloff 4
       shadow_samples 4
+      falloff 2.97
     end_light
 
     # the stage: a floor and a back wall (they hold the fog's box)

@@ -51,6 +51,20 @@ static __forceinline__ __device__ float3 castRayW( float3 o, float3 dRaw, int re
 	c.dirLen = length( dRaw );
 	if( !( c.dirLen > 0.0f ) ) return params.bgW;
 	const float3 d = dRaw / c.dirLen;
+	// a traced light in front (functions.cc castRay, mrt-86): the lamp's radiance,
+	//  clamped; a rectangle's back shows too (Whitted lights both ways), a sphere's
+	//  inside is black
+	if( params.numTraced > 0 ){
+		float tl;
+		bool front;
+		const int li = nearestTracedLight( params, o, d, 0.0f, INF, tl, front );
+		float3 tr = f3( 0 );		// as clearW (below): sheets block too
+		if( li >= 0 && visible( o, d, tl, -1, tr, st.time ) ){
+			const GpuLight& Lt = params.lights[li];
+			if( !front && Lt.shape != LIGHT_RECT ) return f3( 0 );
+			return clamp01( Lt.color * ( PI / lightSolidAngle( Lt, o ) ) );
+		}
+	}
 	// with edge shells, traceClosest picks the hit (shell or not) and the Whitted ray
 	//  is sent to just that set of surfaces, ending a hair past it
 	//  (a shell from just before it: a nearer shell of an owner traceClosest left out

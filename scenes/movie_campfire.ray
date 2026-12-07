@@ -38,6 +38,7 @@ begin_frame
       blackbody 2050 {9*(1 + 0.10*sin(2*pi*3*t) + 0.06*sin(2*pi*5*t + 1.3) + 0.04*sin(2*pi*7*t + 0.4))}
       falloff 1
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     # the flames in front of the logs: a weaker light low on the camera's side
     begin_light
@@ -46,6 +47,7 @@ begin_frame
       blackbody 1950 1.17
       falloff 1
       shadow_samples 1
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # the ground: bare earth

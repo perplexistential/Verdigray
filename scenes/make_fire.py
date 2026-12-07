@@ -313,6 +313,7 @@ def campfire(anim):
       blackbody 2050 %s
       falloff 1
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     # the flames in front of the logs: a weaker light low on the camera's side
     begin_light
@@ -321,6 +322,7 @@ def campfire(anim):
       blackbody 1950 %g
       falloff 1
       shadow_samples 1
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # the ground: bare earth
@@ -494,6 +496,7 @@ def candle(anim):
       color %s %s %s
       falloff 10
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 """ % (base + dy, r, flick(s), flick(round(s * .62, 4)), flick(round(s * .28, 4)))
                      for dy, r, s in ((0.80, 0.45, 0.50), (1.50, 0.60, 0.85), (2.50, 0.60, 0.55)))
@@ -553,6 +556,7 @@ def candle(anim):
       color .34 .21 .10
       falloff 10
       shadow_samples 3
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     begin_light
       position 14 26 22
@@ -560,6 +564,7 @@ def candle(anim):
       color .11 .078 .058
       falloff 36
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # the table

@@ -753,6 +753,8 @@ int main( int argc, char* argv[] )
 			in->rdbuf( original );
 		}
 		cameraInit();
+		// sized lights become traced geometry, their radiance set from the coi (mrt-86)
+		scene.prepareLights( view.getCoi(), view.getEye() );
 		RenderSettings& rs = scene.settings;
 		if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
 		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;

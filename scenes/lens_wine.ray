@@ -22,6 +22,7 @@ begin_frame
       normal .91 -.12 -.40
       shadow_samples 64
       color 3.6 2.9 2.0
+      falloff 13.5
     end_light
 
     # weak cool fill
@@ -30,6 +31,7 @@ begin_frame
       radius 3
       shadow_samples 9
       color 0.12 0.15 0.22
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # table top, glossy wood

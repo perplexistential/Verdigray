@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 25
       spectrum sodium
       color 0.342 0.342 0.342
+      falloff 11.1
     end_light
     # floor
     begin_poly

@@ -233,6 +233,8 @@ gmVector3 Scene::shellReflectance( surface_t* s, material* m, const gmVector3& p
 bool Scene::shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr ){
 	if( !thinShells )
 		return !occluded( ray, t0, t1, time );
+	if( !tracedLights.empty() && lightBlocks( ray, t0, t1 ) )
+		return false;		// a traced light in the way (mrt-86)
 	const gmVector3 d = ray.get_dir_norm(), o = ray.get_origin();
 	for( int k = 0; k < 32; k++ ){
 		hit_t hit;
@@ -538,6 +540,7 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 		}
 		// area light: one point, MIS with the phase function
 		if( !light->emitsToward( p ) ) continue;
+		if( light->isTraced() && !settings.lightSampling ) continue;	// brute force
 		double u, v;
 		sample2D( depth, PSLOT_LIGHT + li, u, v );
 		gmVector3 wi = light->pointAt( p, u, v ) - p;
@@ -651,15 +654,26 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			hairSkip::clear();
 		const gmVector3 d = ray.get_dir_norm();
 
-		// a light on the way (invisible to the camera ray itself, as in Whitted)
+		// a light on the way. An untraced light (`geometry off`) is invisible to the
+		//  camera ray itself, as in Whitted, and its back lets the ray past; a traced
+		//  one (mrt-86) is seen by every ray, and its back (or inside) is black
 		Light* hl = NULL;
 		double tl = tHit;
+		bool hlFront = true;
 		if( rdepth > 0 ){
 			for( Light* l : lightsInScene ){
 				double t;
+				if( l->isTraced() ) continue;
 				// a rectangle light's back emits nothing; the ray goes on past it
 				if( l->hitBy( pPrev, d, t ) && t < tl && l->emitsToward( pPrev ) ){ tl = t; hl = l; }
 			}
+		}
+		if( !tracedLights.empty() ){
+			double t;
+			bool front;
+			// from the ray's own origin (past any thin-walled sheets), as tHit is
+			Light* l = nearestLight( ray.get_origin(), d, depth == 0 ? 0.0 : gmEPSILON, tl, t, front );
+			if( l ){ tl = t;  hl = l;  hlFront = front; }
 		}
 
 		////////// fog and volumes: does the ray scatter before what it reaches? //////////
@@ -733,15 +747,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 		}
 
-		if( rdepth > 0 ){
-			if( hl ){
+		if( hl && ( rdepth > 0 || hl->isTraced() ) ){
+			{
+				if( rdepth == 0 ){
+					// the camera sees the lamp: the denoiser's albedo is its colour
+					gmVector3 a = hlFront ? hl->getColor() : gmVector3();
+					a.clamp( 0.0, 1.0 );
+					pixSamp.albedo = a;
+				}
+				if( !hlFront )
+					break;		// a traced light's back: opaque and black
 				if( causticCovered && specular )
 					break;		// in the caustic map already
 				gmVector3 Le = lightAt( hl, lambda, lambda ) * ( M_PI / hl->solidAngle( pPrev ) );
 				if( hl->getIsSpot() )
 					Le = Le * hl->spot( pPrev );
 				double w = 1.0;
-				if( !specular ){
+				if( !specular && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
 					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
@@ -1118,6 +1140,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 			}
 			// the dye's share: this light at lamS (spectral.h)
 			const gmVector3 Cs = fl ? lightAt( light, lamS, lambda ) * sp : gmVector3();
+			if( light->isTraced() && !settings.lightSampling )
+				continue;		// brute force: found by the bounces only
 			if( !light->isArea() ){
 				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
 				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
@@ -1169,6 +1193,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time ){
 				gmVector3 tr( 1, 1, 1 );
 				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfB( wi ) );
+				// the Phong highlight falls off with a traced light (Light::colorScale)
+				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
 				gmVector3 cl = mul( f, Le ) * ( w / pl ) + C * h;
 				if( fl ) cl += mul( ffl, LeS ) * ( w / pl );
 				if( thinShells ) cl = mul( cl, tr );

@@ -20,6 +20,22 @@ gmVector3 castRay(ray_t& thisRay, double t0, double t1,
 	surface_t* hitSurface = scene.checkIntersections(thisRay, t0, t1, hit, time);
 	//material* hitSurfaceMat = hitSurface.getMaterial();
 
+	// a traced light in front (scene.h, mrt-86): camera, mirror and glass rays see
+	//  the lamp, its radiance clamped as a surface's colour is. Whitted lights
+	//  both ways, so a rectangle's back shows too; a sphere's inside is black
+	if( scene.hasTracedLights() ){
+		double tl;
+		bool front;
+		Light* l = scene.nearestLight( thisRay.get_origin(), thisRay.get_dir_norm(), t0,
+				hitSurface ? hit.getT() : t1, tl, front );
+		if( l ){
+			if( !front && !l->isRect() ) return gmVector3( 0, 0, 0 );
+			gmVector3 c = l->getColor() * ( M_PI / l->solidAngle( thisRay.get_origin() ) );
+			c.clamp( 0.0, 1.0 );
+			return c;
+		}
+	}
+
 	// if we didn't hit anything
 	if( hitSurface == NULL ){
 		finalColor = scene.backgroundToward( thisRay.get_dir_norm() );

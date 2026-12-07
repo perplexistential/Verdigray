@@ -1,0 +1,141 @@
+# scenes/area_lights.ray: area lights as traced geometry (mrt-86). A warm rectangle panel and a
+# cool sphere lamp hang in the frame; a mirror ball and a brushed aluminium plate reflect them, and
+# a matte ball and a block take their soft shadows. The same light is what the camera sees, what
+# the mirror and the plate reflect, and what casts the penumbras.
+# Render: ./render.sh scenes/area_lights.ray out.png   (Whitted: MRAY_FLAGS="--integrator whitted")
+# Brute force (no light sampling, for checking): add `light_sampling off` under the integrator.
+begin_frame
+
+  integrator path
+  max_bounces 4
+  clamp_indirect 10
+  tonemap agx
+  exposure 0
+
+  begin_scene
+    background .03 .03 .035
+
+    # warm panel, up on the left, turned toward the middle of the scene
+    begin_light
+      position -2.5 1.75 -1.8
+      size 2.2 1.1
+      normal .56 -.70 .44
+      shadow_samples 16
+      color 1.7 1.45 1.1
+    end_light
+
+    # cool sphere lamp, up on the right
+    begin_light
+      position 2.4 1.6 -1.0
+      radius 0.4
+      shadow_samples 16
+      color .55 .7 1.0
+    end_light
+
+    # floor: matte grey
+    begin_poly
+      vertex -30 -1 -30
+      vertex  30 -1 -30
+      vertex  30 -1  30
+      vertex -30 -1  30
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .55 .55 .55
+        ambient 0 0 0
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # back wall
+    begin_poly
+      vertex -30 -1 -5
+      vertex  30 -1 -5
+      vertex  30 20 -5
+      vertex -30 20 -5
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .45 .45 .48
+        ambient 0 0 0
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+    # brushed aluminium plate on the floor: glossy, so the lamps' highlights take their shapes
+    begin_poly
+      vertex -3.2 -0.99 -3.6
+      vertex  3.2 -0.99 -3.6
+      vertex  3.2 -0.99  0.2
+      vertex -3.2 -0.99  0.2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        metal aluminium
+        roughness 0.12
+      end_material
+    end_poly
+
+    # mirror ball
+    begin_sphere
+      position -0.4 -0.05 -1.2
+      radius 0.95
+      begin_material
+        metal silver
+        roughness 0.0
+      end_material
+    end_sphere
+
+    # matte red ball
+    begin_sphere
+      position 1.5 -0.5 0.9
+      radius 0.5
+      begin_material
+        color .75 .2 .15
+        ambient 0 0 0
+        phong 20
+        specular .2
+      end_material
+    end_sphere
+
+    # matte block, turned
+    begin_poly
+      vertex -1.4  0.2  1.6
+      vertex -0.6  0.2  1.9
+      vertex -0.3  0.2  1.1
+      vertex -1.1  0.2  0.8
+      vertex -1.4 -1.0  1.6
+      vertex -0.6 -1.0  1.9
+      vertex -0.3 -1.0  1.1
+      vertex -1.1 -1.0  0.8
+      poly 0 1 2 3
+      poly 7 6 5 4
+      poly 4 5 1 0
+      poly 5 6 2 1
+      poly 6 7 3 2
+      poly 7 4 0 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .8 .78 .7
+        ambient 0 0 0
+        phong 5
+        specular 0
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi    0 -0.2 -0.6
+    eye    0.6 1.6 8.5
+    vwidth 1
+    aspect 1.5
+    xres   600
+    focal  1.2
+    up     0 1 0
+    n      16
+  end_view
+
+end_frame

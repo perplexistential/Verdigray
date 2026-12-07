@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 25
       spectrum incandescent
       color 1.233 1.233 1.233
+      falloff 11.1
     end_light
     # floor
     begin_poly

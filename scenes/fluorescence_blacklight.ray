@@ -19,6 +19,7 @@ begin_frame
       shadow_samples 16
       spectrum blacklight
       color 6 6 6
+      falloff 4.4
     end_light
 
     # a faint daylight fill, so the balls without a dye still show
@@ -29,6 +30,7 @@ begin_frame
       shadow_samples 9
       spectrum daylight
       color .05 .05 .05
+      falloff 9.69
     end_light
 
     begin_poly

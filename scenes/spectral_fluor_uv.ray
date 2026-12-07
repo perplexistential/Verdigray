@@ -19,6 +19,7 @@ begin_frame
       shadow_samples 16
       spectrum blacklight
       color 5 5 5
+      falloff 4.52
     end_light
     begin_light
       position -2 5 5
@@ -27,6 +28,7 @@ begin_frame
       shadow_samples 4
       spectrum daylight
       color .012 .012 .012
+      falloff 13.3
     end_light
     # the tube fitting (lit violet when the blacklight is on)
     begin_poly

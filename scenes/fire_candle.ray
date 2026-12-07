@@ -25,6 +25,7 @@ begin_frame
       color 0.5 0.31 0.14
       falloff 10
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     begin_light
       position 0 6.24 0
@@ -32,6 +33,7 @@ begin_frame
       color 0.85 0.527 0.238
       falloff 10
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     begin_light
       position 0 7.24 0
@@ -39,6 +41,7 @@ begin_frame
       color 0.55 0.341 0.154
       falloff 10
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # what the room gives back: a faint warm fill from high in front, softening the shadows
@@ -48,6 +51,7 @@ begin_frame
       color .34 .21 .10
       falloff 10
       shadow_samples 3
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
     begin_light
       position 14 26 22
@@ -55,6 +59,7 @@ begin_frame
       color .11 .078 .058
       falloff 36
       shadow_samples 2
+      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
     end_light
 
     # the table

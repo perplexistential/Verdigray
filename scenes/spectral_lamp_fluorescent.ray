@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 16
       spectrum fluorescent
       color 0.510 0.510 0.510
+      falloff 5.75
     end_light
     # floor
     begin_poly

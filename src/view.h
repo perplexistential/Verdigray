@@ -43,6 +43,7 @@ public:
   gmVector3 getVectorV( void ){ return v; }
   gmVector3 getVectorW( void ){ return w; }
   gmVector3 getEye( void ){ return eye; }
+  gmVector3 getCoi( void ){ return coi; }
   int getSamplingSize( void ){ return n; }
   double getAspectRatio( void ){ return aspect_ratio; }
   // thin lens (optional; aperture 0 = pinhole)

@@ -16,6 +16,7 @@ begin_frame
       shadow_samples 16
       spectrum incandescent
       color 1.370 1.370 1.370
+      falloff 8.6
     end_light
     # neutral grey backdrop
     begin_poly
