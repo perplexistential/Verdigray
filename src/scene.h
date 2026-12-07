@@ -309,7 +309,27 @@ class Scene{
 		gmVector3 backgroundToward( const gmVector3& dir );
 
 		// path tracing (path.cc): the radiance arriving along a camera ray
-		gmVector3 tracePath( ray_t& ray, double time );
+		// camLambda > 0 (mrt-76, the traced camera): the camera picked the path's
+		//  wavelength, and camBeta is its throughput (cameraWavelength)
+		// camSplit (mrt-85, hero wavelengths): set to the radiance gathered before the
+		//  path's first wavelength-dependent event (all of it if there is none)
+		gmVector3 tracePath( ray_t& ray, double time, double camLambda = 0.0, const gmVector3* camBeta = nullptr,
+				gmVector3* camSplit = nullptr, gmVector3* camDirect = nullptr );
+		// camDirect (mrt-85, the stars): the emission of a sampled emitter (emitterPdfArea
+		//  > 0) the camera ray hits first. starEmitter: a point on the emitters for the
+		//  camera's next-event estimation (camera_optics.h starNee), false if there is
+		//  none to sample or the scene has fog or volumes (then the camera rays do it all)
+		bool starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector3& ny, double& pdfA, gmVector3& E );
+		bool starsSampled( void ) const { return !emitters.empty() && !mediaOn; }
+		// a surface the stars sample: in the emitter list (a still sphere or polygon) and
+		//  shaded by the path's emission (not Whitted's: NPR or plain materials), so the
+		//  camera ray's camDirect and starNee cover the same lamps (gpu_host.cc too)
+		bool starSampled( surface_t* s );
+		// a camera ray's wavelength from u, and the throughput it starts with: a
+		//  spectral scene's (spectral.h cameraWavelength), else hero-wavelength RGB
+		//  weights (spectrum.h sampleWavelength), whose mean is (1, 1, 1)
+		double cameraWavelength( double u, gmVector3& beta );
+		bool isSpectralOn( void ) const { return spectralOn; }
 		// collect the emissive surfaces for direct sampling; after read()
 		void buildEmitters( void );
 		int numEmitters( void ){ return (int)emitters.size(); }
