@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <vector>
 #include <gm.h>
+#include "../traced_camera.h"
 
 class Scene;
 
@@ -24,6 +25,11 @@ struct GpuCameraIn {
 	double    focusDist, bladeRot;	// bladeRot in radians (mray.cc cam)
 	int       blades;
 	double    catEye;
+	// mrt-76: the traced lens (camera_optics.h), diffraction, the camera's wavelength
+	bool      traced = false, diffract = false, pickLambda = false;
+	double    filmScale = 1, diffD = 0;
+	const optics::LensSystem* lens = nullptr;
+	const PsfTable* psf = nullptr;
 };
 
 struct GpuRenderOptions {
@@ -33,6 +39,8 @@ struct GpuRenderOptions {
 	bool     wantAov = false;	// fill albedo / normal for the denoiser
 	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
 	double   threshold = 0.06;	// thrSample = thrNeighbour
+	double   noiseTarget = 0.0;	// > 0: noise-target sampling (mray.cc renderNoiseTarget)
+	int      noiseMax = 1024;		//  up to this many samples (a power of 2)
 	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
 							//  (mray --sequence: one process renders a movie's frames)
 };

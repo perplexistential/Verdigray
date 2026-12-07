@@ -47,7 +47,11 @@ struct PixelSampler {
 extern thread_local PixelSampler pixSamp;
 
 // sample dimensions: each gets its own scramble
-enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_LIGHT = 16 /* + light index */ };
+enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
+	// mrt-76: noise-target sampling's sub-pixel point, the camera's wavelength, the
+	//  diffraction draw (the GPU's sampling.h has the same numbers)
+	DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
+	DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){
 	uint32_t p = 1;

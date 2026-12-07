@@ -231,7 +231,14 @@ class Scene{
 		gmVector3 backgroundToward( const gmVector3& dir );
 
 		// path tracing (path.cc): the radiance arriving along a camera ray
-		gmVector3 tracePath( ray_t& ray, double time );
+		// camLambda > 0 (mrt-76, the traced camera): the camera picked the path's
+		//  wavelength, and camBeta is its throughput (cameraWavelength)
+		gmVector3 tracePath( ray_t& ray, double time, double camLambda = 0.0, const gmVector3* camBeta = nullptr );
+		// a camera ray's wavelength from u, and the throughput it starts with: a
+		//  spectral scene's (spectral.h cameraWavelength), else hero-wavelength RGB
+		//  weights (spectrum.h sampleWavelength), whose mean is (1, 1, 1)
+		double cameraWavelength( double u, gmVector3& beta );
+		bool isSpectralOn( void ) const { return spectralOn; }
 		// collect the emissive surfaces for direct sampling; after read()
 		void buildEmitters( void );
 		int numEmitters( void ){ return (int)emitters.size(); }
