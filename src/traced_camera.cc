@@ -407,3 +407,65 @@ void buildPsfTable( int blades, double bladeRot, PsfTable& t ){
 	for( int y = 0; y <= n; y++ ) t.rowCdf[y] = (float)( racc[y] / total );
 	t.rowCdf[n] = 1.0f;
 }
+
+// ---------------------------------------------------------------------------
+// mrt-92: the glare table. The eye's PSF (Vos 1984; Spencer, Shirley, Zimmerman and
+// Greenberg, "Physically-Based Glare Effects for Digital Images", SIGGRAPH 1995),
+// photopic, per steradian with theta in degrees:
+//   PSF = 0.384 f0 + 0.478 f1 + 0.138 f2,  f0 = 2.61e6 exp(-(theta/0.02)^2),
+//   f1 = 20.91 / (theta + 0.02)^3,  f2 = 72.37 / (theta + 0.02)^2
+// f0 is the core (0.02 degrees: under a pixel), f1 + f2 the wings. Each bin's mass is
+// the wings integrated over its solid angle (2 pi sin theta dtheta, Simpson), the CDF
+// their running sum, and the density the bin's share over its solid angle
+// (4 pi (h1 - h0)), constant across the bin as glareScatter draws it.
+// ---------------------------------------------------------------------------
+void buildGlareTable( GlareTable& t ){
+	const int n = 1024, SIMP = 16;
+	const double deg = M_PI / 180.0, a = 0.02 * deg, thMax = 90.0 * deg;
+	const double ds = log1p( thMax / a ) / n;
+	auto wings = []( double thRad ){
+		const double th = thRad * 180.0 / M_PI + 0.02;
+		return 0.478 * 20.91 / ( th * th * th ) + 0.138 * 72.37 / ( th * th );
+	};
+	auto edge = [&]( int i ){ return i == n ? thMax : a * expm1( i * ds ); };
+	std::vector<double> mass( n );
+	double total = 0.0;
+	for( int i = 0; i < n; i++ ){
+		const double t0 = edge( i ), t1 = edge( i + 1 ), hstep = ( t1 - t0 ) / SIMP;
+		double m = 0.0;
+		for( int k = 0; k <= SIMP; k++ ){
+			const double th = t0 + k * hstep;
+			const double f = wings( th ) * 2.0 * M_PI * sin( th );
+			m += f * ( k == 0 || k == SIMP ? 1.0 : ( k & 1 ) ? 4.0 : 2.0 );
+		}
+		mass[i] = m * hstep / 3.0;
+		total += mass[i];
+	}
+	// the core's mass, for the wings' share of the whole PSF
+	double core = 0.0;
+	{
+		const int N = 4096;
+		const double t1 = 0.2 * deg, hstep = t1 / N;
+		for( int k = 0; k <= N; k++ ){
+			const double th = k * hstep, x = th / deg / 0.02;
+			const double f = 2.61e6 * exp( -x * x ) * 2.0 * M_PI * sin( th );
+			core += f * ( k == 0 || k == N ? 1.0 : ( k & 1 ) ? 4.0 : 2.0 );
+		}
+		core *= 0.384 * hstep / 3.0;
+	}
+	t.n = n;   t.a = (float)a;   t.ds = (float)ds;
+	t.cdf.assign( n + 1, 0.0f );   t.h.assign( n + 1, 0.0f );   t.dens.assign( n, 0.0f );
+	double acc = 0.0;
+	for( int i = 0; i <= n; i++ ){
+		const double s = sin( 0.5 * edge( i ) );
+		t.h[i] = (float)( s * s );
+		t.cdf[i] = (float)( acc / total );
+		if( i < n ){
+			const double s1 = sin( 0.5 * edge( i + 1 ) );
+			t.dens[i] = (float)( mass[i] / total / ( 4.0 * M_PI * ( s1 * s1 - s * s ) ) );
+			acc += mass[i];
+		}
+	}
+	t.cdf[n] = 1.0f;
+	t.wingMass = total / ( total + core );
+}

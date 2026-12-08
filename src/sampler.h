@@ -53,6 +53,9 @@ enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
 	DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
 	// mrt-85: the camera's next-event estimation for the stars (a point on an emitter)
 	DIM_STAR_A = 7, DIM_STAR_B = 8,
+	// mrt-92: the veiling glare's draw (scatter or not, the angle, the azimuth), and its
+	//  next-event estimation (a point on an emitter)
+	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11,
 	DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){

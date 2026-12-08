@@ -193,8 +193,9 @@ typedef list<surface_t*> surfaceList;
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 //   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
 //   environment_visible on|off   (path only; env.h)
-//   bloom S   bloom_radius R   bloom_threshold T   glare S   glare_streaks N
-//     (post-process, either integrator; bloom.h)
+//   bloom S|eye   glare S   (mrt-92: traced in the camera, either integrator;
+//     bloom.h). bloom_image on / glare_image on: the image-space post-process
+//     instead, with bloom_radius R   bloom_threshold T   glare_streaks N
 //   light_sampling on|off   (path only) off: traced lights are not sampled by
 //     next-event estimation, only found by BSDF bounces (a brute-force
 //     reference for checking the MIS estimator; slow and noisy). Compare on
@@ -225,7 +226,8 @@ struct RenderSettings {
 	double     envRotate = 0.0;					// degrees about +y
 	double     envIntensity = 1.0;
 	bool       envVisible = true;				// camera rays see it (else: background)
-	// bloom and glare on the finished image, before the tone map (bloom.h)
+	// bloom and glare: traced in the camera, or (bloom_image / glare_image) on the
+	//  finished image, before the tone map (bloom.h)
 	BloomSettings post;
 	// texture filtering over each pixel's footprint (texfilter.h); off = point
 	//  samples, the renderer as it was
@@ -317,13 +319,25 @@ class Scene{
 		// camSplit (mrt-85, hero wavelengths): set to the radiance gathered before the
 		//  path's first wavelength-dependent event (all of it if there is none)
 		gmVector3 tracePath( ray_t& ray, double time, double camLambda = 0.0, const gmVector3* camBeta = nullptr,
-				gmVector3* camSplit = nullptr, gmVector3* camDirect = nullptr );
+				gmVector3* camSplit = nullptr, gmVector3* camDirect = nullptr, double* camDirectPdf = nullptr );
 		// camDirect (mrt-85, the stars): the emission of a sampled emitter (emitterPdfArea
 		//  > 0) the camera ray hits first. starEmitter: a point on the emitters for the
 		//  camera's next-event estimation (camera_optics.h starNee), false if there is
-		//  none to sample or the scene has fog or volumes (then the camera rays do it all)
+		//  none to sample or the scene has fog or volumes (then the camera rays do it all).
+		//  camDirectPdf (mrt-92, the glare's MIS): starEmitter's density for camDirect's
+		//  point, per steradian from the camera ray's origin (0 when camDirect is 0)
 		bool starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector3& ny, double& pdfA, gmVector3& E );
 		bool starsSampled( void ) const { return !emitters.empty() && !mediaOn; }
+		// mrt-92, the veiling glare's next-event estimation (mray.cc glareNee): a point y
+		//  on the lamps the camera sees directly (the emitters starEmitter samples, and the
+		//  traced lights), its radiance toward o at the path's wavelength (0: RGB), and
+		//  pdfW its density per steradian from o. glareSelEmit: the emitters' share.
+		//  tracePath's camDirect / camDirectPdf give the same for a lamp the camera ray hits.
+		bool glareSampled( void ) const {
+			return !mediaOn && ( !emitters.empty() || ( !tracedLights.empty() && settings.lightSampling ) ); }
+		double glareSelEmit( void ) const;
+		bool glareLamp( const gmVector3& o, double lambda, double u0, double u1, double u2,
+				gmVector3& y, double& pdfW, gmVector3& Le );
 		// a surface the stars sample: in the emitter list (a still sphere or polygon) and
 		//  shaded by the path's emission (not Whitted's: NPR or plain materials), so the
 		//  camera ray's camDirect and starNee cover the same lamps (gpu_host.cc too)

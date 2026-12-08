@@ -68,4 +68,18 @@ struct PsfTable {
 // blades < 3: a round aperture
 void buildPsfTable( int blades, double bladeRot, PsfTable& t );
 
+// mrt-92: the veiling glare's scatter PSF as a sampling table (camera_optics.h
+//  GlareView, glareScatter, glarePdf): the wings of the eye's PSF (Vos 1984, as
+//  Spencer et al. 1995 use it), n bins uniform in s = ln(1 + theta / a) out to 90
+//  degrees, edges as h = sin^2(theta / 2)
+struct GlareTable {
+	int   n = 0;
+	float a = 0, ds = 0;		// a: radians; ds: the bins' width in s
+	std::vector<float> cdf, h;	// n + 1 each
+	std::vector<float> dens;	// n: density per steradian (the wings normalised to 1)
+	double wingMass = 0;		// the wings' share of the whole PSF (core + wings)
+	optics::GlareView view( void ) const { return { cdf.data(), h.data(), dens.data(), n, a, ds }; }
+};
+void buildGlareTable( GlareTable& t );
+
 #endif

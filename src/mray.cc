@@ -98,6 +98,7 @@ static bool                stratify = true;
 // --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
+static bool                printMean = false;	// --print-mean
 static int                 cliTexFilter = -1;	// --texture-filter: -1 as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
@@ -127,6 +128,11 @@ struct Camera {
 	// the stars (camera_optics.h starNee): the camera samples the emitters through the
 	//  PSF's tail, beyond STAR_CORE lambda / D
 	bool      stars = false;
+	// mrt-92: veiling glare (camera_optics.h glareScatter): the share of camera samples
+	//  the optics scatter into the PSF's wings (0 = off); glareNee: the emitters seen
+	//  through the wings are also sampled (next-event estimation, balance heuristic)
+	double    glareF = 0;
+	bool      glareNee = false;
 };
 static const double STAR_CORE = optics::STAR_CORE;
 static Camera cam;
@@ -134,6 +140,7 @@ static TracedLens tracedLens;	// cam.traced
 static PsfTable   psfTable;		// cam.diffract
 static int        psfBlades = -1;	// the table's blades and rotation, kept from frame to frame
 static double     psfRot = 0;
+static GlareTable glareTable;	// cam.glareF > 0, built once
 
 // mrt-76 noise-target sampling (see renderNoiseTarget): `noise_target T` in the frame
 //  or --noise-target T; up to `max_samples` / --max-samples (default 1024)
@@ -187,10 +194,14 @@ static void cameraInit( void ){
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
 	}
-	if( ts.diffraction ){
+	// mrt-92: `glare S` is the traced stars, i.e. diffraction (glare_image on: image-space)
+	const BloomSettings& post = scene.settings.post;
+	const bool tracedStars = post.glare > 0.0 && !post.glareImage;
+	if( ts.diffraction || tracedStars ){
 		if( !cam.traced && cam.aperture > 0.0 ) cam.diffD = 2.0 * cam.aperture * ts.mmPerUnit;
 		if( cam.diffD <= 0.0 )
-			cerr << "diffraction: needs `lens` or an `aperture`; ignored" << endl;
+			cerr << ( ts.diffraction ? "diffraction: needs `lens` or an `aperture`; ignored"
+				: "glare: the traced stars need `lens` or an `aperture` (or `glare_image on`); ignored" ) << endl;
 		else{
 			cam.diffract = cam.pickLambda = true;
 			const int b = cam.blades >= 3 ? cam.blades : 0;
@@ -217,8 +228,20 @@ static void cameraInit( void ){
 			else cam.kPsf = 1e-6 / cam.diffD * -cam.wr;
 			cerr << "diffraction: pupil " << cam.diffD << " mm; lambda / D at 550 nm = "
 				<< 550e-6 / cam.diffD << " rad, " << 550.0 * cam.kPsf << ( cam.traced ? " mm" : " units" )
-				<< " on the film" << endl;
+				<< " on the film" << ( ts.diffraction ? "" : " (glare: traced stars)" ) << endl;
 		}
+	}
+	// mrt-92: veiling glare, the optics' scatter PSF on each camera ray (bloom.h)
+	cam.glareF = 0.0;
+	if( post.bloom > 0.0 && !post.image ){
+		if( glareTable.n == 0 ){
+			buildGlareTable( glareTable );
+			cerr << "bloom: the eye's scatter PSF (Vos 1984), wings " << glareTable.wingMass
+				<< " of the light" << endl;
+		}
+		cam.glareF = std::min( post.bloomEye ? glareTable.wingMass : post.bloom, 1.0 );
+		cerr << "bloom: traced veiling glare, " << cam.glareF << " of each pixel's light scattered"
+			" by the eye's PSF wings (bloom_radius and bloom_threshold are image-space only)" << endl;
 	}
 }
 
@@ -229,6 +252,11 @@ static void cameraSpectralInit( void ){
 	cam.hero = cam.pickLambda && !( scene.isSpectralOn() && scene.settings.integrator == INTEGRATOR_PATH );
 	cam.stars = cam.hero && cam.traced && cam.diffract && scene.settings.integrator == INTEGRATOR_PATH
 		&& scene.starsSampled();
+	cam.glareNee = cam.glareF > 0.0 && scene.settings.integrator == INTEGRATOR_PATH && scene.glareSampled()
+		&& !scene.isSpectralOn();
+	if( cam.glareF > 0.0 )
+		cerr << "bloom: " << ( cam.glareNee ? "the lamps are also sampled through the wings (NEE + MIS)"
+			: "camera rays only (not path, a spectral scene, fog or volumes, or no lamps to sample)" ) << endl;
 	if( cam.diffract && cam.traced && !cam.stars && scene.settings.integrator == INTEGRATOR_PATH )
 		cerr << "diffraction: the lamps are not sampled through the PSF (a spectral scene, fog or volumes, or no"
 			" emissive surfaces): only camera rays find the stars" << endl;
@@ -279,6 +307,31 @@ static gmVector3 starNee( double fx0, double fy0, const double* lams, const doub
 
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+
+static inline optics::V3<double> v3d( const gmVector3& a ){ return optics::v3<double>( a[0], a[1], a[2] ); }
+
+// mrt-92: the veiling glare's next-event estimation. The glare is F x the PSF wings'
+//  integral of the radiance about the camera ray's unscattered direction w0. One point
+//  on the emitters, seen from the ray's origin o; the camera's own scattered rays find
+//  the same lamps (path.cc camDirect), and the two share by the balance heuristic over
+//  the per-sample densities: F x glarePdf for the camera, pA dist^2 / cos for this.
+static gmVector3 glareNee( const gmVector3& o, const gmVector3& w0, double lambda, double time ){
+	double e0, e1, e2, unused;
+	if( pixSamp.stratify ){ stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  stratified2D( DIM_GLARE_B, 0, 1, e0, unused ); }
+	else{ e0 = randDouble();  e1 = randDouble();  e2 = randDouble(); }
+	gmVector3 y, Le;
+	double pNee;
+	if( !scene.glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) || !( pNee > 0.0 ) ) return gmVector3();
+	gmVector3 wi = y - o;
+	const double dist = wi.length();
+	wi = wi / dist;
+	const double p = cam.glareF * optics::glarePdf<double>( glareTable.view(), optics::glareHav<double>( v3d( w0 ), v3d( wi ) ) );
+	if( !( p > 0.0 ) ) return gmVector3();
+	ray_t sr;
+	sr.set_origin( o );   sr.set_dir( wi );
+	if( scene.occluded( sr, 0.0, dist * ( 1.0 - 1e-6 ), time ) ) return gmVector3();
+	return Le * ( p / ( p + pNee ) );
 }
 
 // A point on the lens, as (right, up) offsets in units of the aperture radius: uniform
@@ -556,6 +609,21 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			for( int c = 0; c < 3; c++ ) lbs[3 * k + c] = f[c];
 		}
 	}
+	// mrt-92: veiling glare (bloom.h): is this sample scattered by the optics (with
+	//  probability glareF), and if so the wings' angle and azimuth. Drawn only with
+	//  glare, so other scenes draw exactly the numbers they did.
+	bool glScat = false;
+	double glU = 0.0, glV = 0.0;
+	if( cam.glareF > 0.0 ){
+		double uSel;
+		if( stratify ) stratified2D( DIM_GLARE, 0, 1, uSel, glV );
+		else{ uSel = randDouble();  glV = randDouble(); }
+		glScat = uSel < cam.glareF;
+		if( glScat ) glU = uSel / cam.glareF;
+	}
+	// the stars' camera-side sampling is for unscattered samples only (a scattered
+	//  sample's camera ray takes the whole PSF itself)
+	const bool starsHere = cam.stars && !glScat;
 	double su = 0.0, sv = 0.0;		// the diffraction draw
 	if( cam.diffract ){
 		if( stratify ) stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
@@ -575,12 +643,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		double wh[3], wm[3], ws[3];
 		const double fx0 = -ur * cam.filmScale, fy0 = -vr * cam.filmScale;
 		// the stars first: they don't depend on the camera ray getting through
-		if( cam.stars ) stars = starNee( fx0, fy0, lams, lbs, u, v, time );
+		if( starsHere ) stars = starNee( fx0, fy0, lams, lbs, u, v, time );
 		if( !optics::heroLens<double>( tracedLens.L, cam.diffract ? &psfView : nullptr, cam.kPsf,
-				fx0, fy0, rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, cam.stars ? STAR_CORE : 0.0, ws ) )
+				fx0, fy0, rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, starsHere ? STAR_CORE : 0.0, ws ) )
 			return stars;		// the lens blocks it: vignetting
 		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
-		if( cam.stars ) wSkip = gmVector3( ws[0], ws[1], ws[2] );
+		if( starsHere ) wSkip = gmVector3( ws[0], ws[1], ws[2] );
 		const double s = 1.0 / tracedLens.L.mmPerUnit, zp = tracedLens.L.pupilZ;
 		// lens space: x, y as U, V; -z is forward (-W); the entrance pupil is the eye
 		thisRay.set_origin( cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s );
@@ -653,6 +721,35 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		if( inkSample( x, y, thisRay.get_origin(), thisRay.get_dir(), time, c ) ) return c;
 	}
 
+	// mrt-92: veiling glare. The ray leaving the optics into the scene turns by a draw
+	//  from the scatter PSF's wings (camera_optics.h glareScatter), its differentials
+	//  with it; and the lamps seen through the wings are sampled from w0 (glareNee)
+	gmVector3 glNee;
+	double glPdf = 0.0;		// the camera's density for the scattered ray (F x the wings')
+	if( cam.glareF > 0.0 ){
+		gmVector3 w0 = thisRay.get_dir();
+		w0.normalize();
+		if( cam.glareNee ) glNee = glareNee( thisRay.get_origin(), w0, cam.hero ? lambda : 0.0, time );
+		if( glScat ){
+			double pg;
+			const optics::V3<double> w = optics::glareScatter<double>( glareTable.view(), v3d( w0 ), glU, glV, pg );
+			glPdf = cam.glareF * pg;
+			const gmVector3 wg( w.x, w.y, w.z );
+			thisRay.set_dir( wg );
+			if( thisRay.diff.valid ){
+				auto turn = [&]( const gmVector3& a ){
+					const optics::V3<double> r = optics::glareTurn<double>( v3d( w0 ), w, v3d( a ) );
+					return gmVector3( r.x, r.y, r.z );
+				};
+				thisRay.diff.dx = turn( thisRay.diff.dx );
+				thisRay.diff.dy = turn( thisRay.diff.dy );
+			}
+		}
+	}
+	// the glare's MIS: the camera ray's share of a lamp it hits directly
+	const bool glMis = glScat && cam.glareNee;
+	auto glWc = [&]( double pNee ){ return pNee > 0.0 ? glPdf / ( glPdf + pNee ) : 1.0; };
+
 	if( cam.pickLambda ){
 		const bool path = scene.settings.integrator == INTEGRATOR_PATH;
 		if( !cam.hero )			// a spectral scene: the hero alone, its throughput spectral.h's
@@ -662,13 +759,24 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		if( path ){
 			const gmVector3 one( 1, 1, 1 );
 			gmVector3 pre, direct;
-			const gmVector3 c = scene.tracePath( thisRay, time, lambda, &one, &pre, cam.stars ? &direct : nullptr );
-			return mul( wMis, pre ) - mul( wSkip, direct ) + mul( wHero, c - pre ) + stars;
+			double dPdf = 0.0;
+			const gmVector3 c = scene.tracePath( thisRay, time, lambda, &one, &pre,
+					starsHere || glMis ? &direct : nullptr, glMis ? &dPdf : nullptr );
+			if( glMis )		// the lamp's other share is glareNee's
+				return mul( wMis, pre - direct * ( 1.0 - glWc( dPdf ) ) + glNee ) + mul( wHero, c - pre );
+			return mul( wMis, pre + glNee ) - mul( wSkip, direct ) + mul( wHero, c - pre ) + stars;
 		}
 		return mul( wMis, castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 ) );
 	}
-	if( scene.settings.integrator == INTEGRATOR_PATH )
-		return scene.tracePath( thisRay, time );
+	if( scene.settings.integrator == INTEGRATOR_PATH ){
+		if( glMis ){
+			gmVector3 direct;
+			double dPdf = 0.0;
+			const gmVector3 c = scene.tracePath( thisRay, time, 0.0, nullptr, nullptr, &direct, &dPdf );
+			return c - direct * ( 1.0 - glWc( dPdf ) ) + glNee;
+		}
+		return scene.tracePath( thisRay, time ) + glNee;
+	}
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
 
@@ -928,9 +1036,11 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --clamp-indirect X: its `clamp_indirect` (0 = off)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
-//   --bloom S      glow around bright pixels (0 = off, the default);
-//                  --bloom-radius R, --bloom-threshold T. --glare S: aperture
-//                  spikes, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --bloom S|eye  veiling glare traced in the camera (0 = off, the default; eye:
+//                  the eye's scattered share). --glare S: traced aperture stars
+//                  (diffraction). --bloom-image / --glare-image: the image-space
+//                  post-process instead, with --bloom-radius R, --bloom-threshold
+//                  T, --glare-streaks 4|6|8 (bloom.h); override the scene
 //   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
@@ -958,7 +1068,8 @@ int main( int argc, char* argv[] )
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
 	double cliExposure = NAN, cliClamp = NAN;
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
-	int cliGlareStreaks = 0;
+	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
+	bool cliBloomEye = false;
 	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
 	double cliNoiseTarget = -1.0;	// --noise-target (-1: as the frame says)
 	int cliNoiseMax = 0;
@@ -985,6 +1096,7 @@ int main( int argc, char* argv[] )
 #endif
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
+		else if( a == "--print-mean" )						printMean = true;
 		else if( a == "--texture-filter" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliTexFilter = 1;
@@ -1012,7 +1124,13 @@ int main( int argc, char* argv[] )
 			else { cerr << "--tonemap: none, aces or agx" << endl; return 1; }
 		}
 		else if( a == "--exposure" && i+1 < argc )	cliExposure = atof( argv[++i] );
-		else if( a == "--bloom" && i+1 < argc )				cliBloom = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--bloom" && i+1 < argc ){
+			const std::string w = argv[++i];
+			cliBloomEye = w == "eye";
+			cliBloom = cliBloomEye ? 1.0 : std::max( 0.0, atof( w.c_str() ) );
+		}
+		else if( a == "--bloom-image" )						cliBloomImage = 1;
+		else if( a == "--glare-image" )						cliGlareImage = 1;
 		else if( a == "--bloom-radius" && i+1 < argc )		cliBloomRadius = std::max( 0.0, std::min( atof( argv[++i] ), 1.0 ) );
 		else if( a == "--bloom-threshold" && i+1 < argc )	cliBloomThreshold = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--glare" && i+1 < argc )				cliGlare = std::max( 0.0, atof( argv[++i] ) );
@@ -1040,7 +1158,8 @@ int main( int argc, char* argv[] )
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
-				"            [--bloom S] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
+				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
+				"            [--bloom-image] [--glare-image] [--print-mean]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--noise-target T [--max-samples M]]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
@@ -1102,7 +1221,6 @@ int main( int argc, char* argv[] )
 			sceneLineCounter() = nullptr;
 			in->rdbuf( original );
 		}
-		cameraInit();
 		// sized lights become traced geometry, their radiance set from the coi (mrt-86)
 		scene.prepareLights( view.getCoi(), view.getEye() );
 		RenderSettings& rs = scene.settings;
@@ -1111,11 +1229,15 @@ int main( int argc, char* argv[] )
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
-		if( !std::isnan( cliBloom ) )			rs.post.bloom = cliBloom;
+		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
+		if( cliBloomImage >= 0 )				rs.post.image = cliBloomImage == 1;
+		if( cliGlareImage >= 0 )				rs.post.glareImage = cliGlareImage == 1;
 		if( !std::isnan( cliBloomRadius ) )		rs.post.bloomRadius = cliBloomRadius;
 		if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
 		if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
 		if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
+		// mrt-92: after the overrides, which decide the traced glare and bloom
+		cameraInit();
 		if( cliTexFilter >= 0 )					rs.textureFilter = cliTexFilter == 1;
 		texfilter::enabled = rs.textureFilter;
 		if( !rs.textureFilter )
@@ -1268,6 +1390,16 @@ int main( int argc, char* argv[] )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
 		}
+		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
+		//  post-processing (energy checks: glare must only move light)
+		if( printMean ){
+			double m[3] = { 0, 0, 0 };
+			for( const gmVector3& c : finalImage ) for( int k = 0; k < 3; k++ ) m[k] += c[k];
+			for( double& v : m ) v /= std::max<size_t>( 1, finalImage.size() );
+			cerr.precision( 9 );
+			cerr << "mean (linear): " << m[0] << " " << m[1] << " " << m[2] << endl;
+			cerr.precision( 6 );
+		}
 
 		if( wantAov ){
 			auto t0 = std::chrono::steady_clock::now();
@@ -1293,9 +1425,10 @@ int main( int argc, char* argv[] )
 		}
 
 		// bloom and glare (bloom.h): after the denoiser, before the tone map
-		if( rs.post.on() ){
+		//  only when asked for (bloom_image, glare_image): mrt-92 traces them in the camera
+		if( rs.post.imageSpace().on() ){
 			auto t0 = std::chrono::steady_clock::now();
-			applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post, rs.exposure, numThreads );
+			applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post.imageSpace(), rs.exposure, numThreads );
 			cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
