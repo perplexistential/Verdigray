@@ -44,6 +44,7 @@
 #include "accel.h"
 #include "tonemap.h"
 #include "spectrum.h"
+#include "microfacet.h"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -226,7 +227,19 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;
-			const double cosI = std::min( 1.0, -dot( d, nn ) );
+			// blur: a rough GGX dielectric, as path.cc (mrt-95), unless `gloss_cone on`
+			const double blurK = m->getBlur();
+			const bool rough = blurK > 0.0 && !settings.glossCone;
+			const double roughA = rough ? ggx::blurAlpha( blurK, ior ) : 0.0;
+			gmVector3 nm = nn;
+			if( rough ){
+				const double u1 = randDouble();
+				const double u2 = randDouble();
+				nm = ggx::sampleRoughNormal( d, nn, roughA, u1, u2 );
+			}
+			const double cosI = std::min( 1.0, -dot( d, nm ) );
+			if( rough && cosI <= 0.0 )
+				return;
 			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
 			double F = 1.0, cosT = 0.0;
 			if( sin2T < 1.0 ){
@@ -236,7 +249,15 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				F = 0.5 * ( rs * rs + rp * rp );
 			}
 			gmVector3 wi;
-			if( randDouble() < F )
+			if( rough ){
+				const bool refl = randDouble() < F;
+				wi = refl ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
+				const double w = ggx::roughWeight( d, wi, nn, roughA, !refl );
+				if( w <= 0.0 )
+					return;
+				phi = phi * w;
+			}
+			else if( randDouble() < F )
 				wi = d + nn * ( 2.0 * cosI );
 			else{
 				wi = d * eta + nn * ( eta * cosI - cosT );

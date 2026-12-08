@@ -1105,14 +1105,24 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 			float3 wi;
 			bool reflected;
-			if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
+			// blur: a rough GGX dielectric (mrt-95), unless `gloss_cone on`
+			const bool roughGlass = m.glass.blur > 0.0f && !params.glossCone;
+			if( roughGlass ){
+				float gw;
+				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) )
+					break;
+				beta = beta * gw;
+			}
+			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
 				break;
 			{
 				// texture filtering: a clear bounce carries the differentials (path.cc)
 				const bool entering = dot( d, n ) < 0.0f;
 				const float3 nn = entering ? n : -n;
 				const float sg = entering ? 1.0f : -1.0f;
-				if( reflected )
+				if( roughGlass )
+					rd = noDiff();		// none through a rough surface (path.cc)
+				else if( reflected )
 					rd = tfTransfer( rd, th, p, nn, sg, []( float3 dd, float3 nv, float3& out ){
 						out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
 						return true;
@@ -1177,7 +1187,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		Bsdf bs;
 		if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
-		else                     bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr );
+		else                     bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0 );
 
 		// subsurface takes its share of the first hit's direct light
 		const float sssShare = ( rdepth == 0 && m.sss > 0.0f && m.kind != MAT_LAYERED && m.kind != MAT_HAIR ) ? m.sss : 0.0f;
@@ -1892,7 +1902,12 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 			const float c = rng.uniform(), u = rng.uniform(), v = rng.uniform();
 			float3 wi;
 			bool reflected;
-			if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
+			if( m.glass.blur > 0.0f && !params.glossCone ){		// rough GGX dielectric (mrt-95)
+				float gw;
+				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) ) return;
+				phi = phi * gw;
+			}
+			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
 			specularCount++;
 			d = normalize( wi );
 			o = leave( p, sh.gn, d );
