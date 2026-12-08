@@ -393,7 +393,8 @@ static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, fl
 			rp = jitterW( r, m.gloss, st.ps->rng );
 		float3 c = castRayW( leave( p, gn, rp ), rp, recDepth, st, rdiff );
 		if( c.x == params.bgW.x && c.y == params.bgW.y && c.z == params.bgW.z ){
-			misses++;
+			if( !( m.gloss > 0.0f && !params.glossCone ) )
+				misses++;		// 2007: not in the average; a rough mirror keeps it (black)
 			c = f3( 0 );
 		}
 		avg += c * w;
