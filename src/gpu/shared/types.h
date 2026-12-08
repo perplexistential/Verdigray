@@ -199,6 +199,7 @@ struct GpuMaterial {
 	float  sss;
 	float3 sssRadius;
 	int    sssSamples;
+	int    sssWalk;		// `subsurface_method random_walk` (the default; sss_walk.h), 0: the profile
 	// group A: glass (shared/glass.h), textures and relief (shared/texture.h), caustics (shared/photon.h)
 	GpuGlass   glass;
 	GpuSurfTex tex;
