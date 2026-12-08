@@ -18,8 +18,12 @@
 //       highlight is kept as a direct-light term (the scene's look), and
 //       `reflectivity` (+ `gloss`) is a mirror (or blurred mirror) lobe.
 //       `ambient` is ignored: the bounces are the ambient light now.
-//       `subsurface`: at the first hit its share of the direct light goes
-//       through Scene::calcSubsurface (direct light only); bounces see plain diffuse.
+//       `subsurface`: with `subsurface_method random_walk` (the default) its
+//       share of the diffuse is a lobe of the bounce: the light walks through the
+//       inside (Scene::sssWalk, gpu/shared/sss_walk.h) and the path goes on from
+//       where it leaves, so direct and indirect light both cross the medium. With
+//       `profile`, at the first hit its share of the direct light goes through
+//       Scene::calcSubsurface (direct light only); bounces see plain diffuse.
 //   metal   GGX (microfacet.h): light samples and VNDF-sampled bounces, MIS.
 //   plastic, clearcoat, sheen (principled.h)  the principled layers: a soft
 //       plastic base (GGX over diffuse), a clearcoat over any base (metal too),
@@ -750,7 +754,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	for( int depth = 0; ; depth++ ){
 		// the depth without the thin-walled sheets crossed (thin_film.h): what the
 		//  camera sees through a bubble is still seen directly
-		const int rdepth = depth - shellHops;
+		int rdepth = depth - shellHops;
+		bool walkExit = false;		// shading where a subsurface walk left (see the bounce)
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
@@ -921,7 +926,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			break;
 		}
 
-		const gmVector3 p = ray.get_p();
+		gmVector3 p = ray.get_p();
 		gmVector3 ng = hit.getNormal();		// before any bump or normal map
 		ng.normalize();
 		const gmVector3 albedoRGB = toLinear( surfaceAlbedo( s, ray, hit, time ) );	// may bump the normal
@@ -932,16 +937,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			: refl ? gmVector3( 1, 1, 1 ) * refl->at( lambda ) : spectral::reflectance( albedoRGB, lambda );
 		gmVector3 n = hit.getNormal();
 		n.normalize();
-		const gmVector3 wo = -d;
+		gmVector3 wo = -d;
 		// the side the ray arrived on, read from the surface, not the bumped normal
-		const bool ngFront = dot( ng, wo ) >= 0.0;
-		const gmVector3 ns = ngFront ? n : -n;
-		const gmVector3 ngs = ngFront ? ng : -ng;
+		bool ngFront = dot( ng, wo ) >= 0.0;
+		gmVector3 ns = ngFront ? n : -n;
+		gmVector3 ngs = ngFront ? ng : -ng;
 		// relief (bump, normal map): light from below the true surface is dropped, and
 		//  the shadow terminator softened (Chiang, Li & Burley, "Taming the Shadow
 		//  Terminator", SIGGRAPH 2019 talk; Cycles does the same). No relief: 1.
-		const bool relief = n[0] != ng[0] || n[1] != ng[1] || n[2] != ng[2];
-		const double cosNgNs = std::max( 1e-6, dot( ngs, ns ) );
+		bool relief = n[0] != ng[0] || n[1] != ng[1] || n[2] != ng[2];
+		double cosNgNs = std::max( 1e-6, dot( ngs, ns ) );
 		auto terminator = [&]( const gmVector3& wi ) -> double {
 			if( !relief ) return 1.0;
 			const double cg = dot( ngs, wi ), cs = dot( ns, wi );
@@ -1146,17 +1151,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		////////// direct light: evalF(wi) = BSDF x cos, pdfB(wi) = the bounce's pdf //////////
-		const bool isMetal = !onHair && m->isMetal();
-		const bool layered = !onHair && m->isLayered();	// principled layers (principled.h)
-		gmVector3 R = ( !onHair && !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
+		// (a subsurface walk's exit comes back here, walkExit: there the surface is
+		//  a white Lambertian boundary, the walk's throughput already holds the colour)
+	shadeVertex:
+		const bool isMetal = !walkExit && !onHair && m->isMetal();
+		const bool layered = !walkExit && !onHair && m->isLayered();	// principled layers (principled.h)
+		gmVector3 R = ( !walkExit && !onHair && !isMetal && !layered && m->isReflective() ) ? m->getReflect() : gmVector3();
 		for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
 		// a fluorescent dye on a diffuse surface (spectral.h; spectral scenes only): the
 		//  base reflects 1 - a(lambda) of the light (kd), and the dye gives out
 		//  F(lambda) (kfl) of the light at shorter wavelengths, read at lamS (one
 		//  wavelength drawn for the light samples here)
-		const spectral::Fluorescence* fl = ( !onHair && !isMetal && !layered && lambda > 0.0 )
+		const spectral::Fluorescence* fl = ( !walkExit && !onHair && !isMetal && !layered && lambda > 0.0 )
 			? m->getFluorescence() : nullptr;
 		const gmVector3 kd = onHair ? gmVector3()
+			: walkExit ? gmVector3( 1.0, 1.0, 1.0 )
 			: fl ? mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * ( 1.0 - fl->absorb( lambda ) )
 			: mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		gmVector3 kfl;
@@ -1180,8 +1189,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const double aR = mean3( R ), aD = fl ? mean3( kd + kfl ) : mean3( kd );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
 			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
-		// subsurface takes its share of the first hit's direct light
-		const double sss = ( rdepth == 0 && m->hasSubsurface() && !layered && !onHair ) ? m->getSubsurfaceStrength() : 0.0;
+		// subsurface: its share of the diffuse. The random walk (default) takes it at
+		//  every vertex, as a lobe of the bounce; the profile takes its share of the
+		//  first hit's direct light only
+		const double sss = ( !walkExit && m->hasSubsurface() && !layered && !onHair
+				&& ( m->subsurfaceWalk() || rdepth == 0 ) ) ? m->getSubsurfaceStrength() : 0.0;
 
 		// metal frame
 		metal_params* mp = m->getMetal();
@@ -1260,7 +1272,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			return c > 0.0 ? ( 1.0 - pMirror ) * c / M_PI : 0.0;
 		};
 		// the Phong highlight (not for metals), as Whitted draws it
-		const double ks = ( isMetal || layered || onHair ) ? 0.0 : m->getSpecularStrength();
+		const double ks = ( isMetal || layered || onHair || walkExit ) ? 0.0 : m->getSpecularStrength();
 		const int phongN = m->getPhongExponent();
 		auto highlight = [&]( const gmVector3& wi ) -> double {
 			if( ks <= 0.0 ) return 0.0;
@@ -1401,13 +1413,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 			}
 		}
-		if( sss > 0.0 )
+		if( sss > 0.0 && !m->subsurfaceWalk() )
 			direct += calcSubsurface( s, m, ray, hit, albedo, time ) * sss;
 		addRadiance( L, mul( beta, direct ), rdepth, clampMax );
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
-		if( caustics && !causticLooked && !isMetal && !layered && aD > 0.0 ){
+		if( caustics && !causticLooked && !walkExit && !isMetal && !layered && aD > 0.0 ){
 			causticLooked = causticHere = true;
 			const gmVector3 E = caustics->irradiance( p, ns );
 			if( E[0] + E[1] + E[2] > 0.0 )
@@ -1498,6 +1510,33 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				causticCovered = false;		// photons don't come this way
 		}
 		else{
+			// the subsurface random walk (Scene::sssWalk), picked with probability sss
+			//  among the diffuse lobes: the light goes in here and the path goes on
+			//  from where it comes out, a new vertex shaded as a white Lambertian
+			//  boundary (full light sampling and a cosine bounce, as Cycles does).
+			//  The reflected share keeps pdfB's (1 - pMirror) cos / pi: its pdf and its
+			//  f both carry (1 - sss), so the MIS weights still sum to one
+			if( sss > 0.0 && m->subsurfaceWalk() && randDouble() < sss ){
+				gmVector3 pi, ni, T;
+				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), time, pi, ni, T ) )
+					break;		// absorbed inside
+				beta = mul( beta, T ) / ( 1.0 - pMirror );
+				if( max3( beta ) <= 0.0 )
+					break;
+				p = pi;
+				n = ng = ns = ngs = wo = ni;
+				ngFront = true;
+				relief = false;
+				cosNgNs = 1.0;
+				outDiff = RayDiff();
+				causticCovered = false;
+				specular = false;
+				bounces++;
+				depth++;
+				rdepth = depth - shellHops;
+				walkExit = true;
+				goto shadeVertex;
+			}
 			// cosine-weighted diffuse bounce: BSDF x cos / pdf = albedo
 			if( aD <= 0.0 ) break;
 			double x, y;
