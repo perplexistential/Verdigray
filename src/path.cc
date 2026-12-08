@@ -27,8 +27,8 @@
 //       the lights as metal. Such a material has no Phong highlight, mirror lobe,
 //       subsurface or caustic-map lookup here.
 //   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
-//       reflection or refraction, Beer absorption inside, `blur` jitters the
-//       refracted ray. Delta lobes: no light sampling through them.
+//       reflection or refraction, Beer absorption inside, `blur` makes it a
+//       rough GGX dielectric (microfacet.h; `gloss_cone on`: jitters the refracted ray). Delta lobes: no light sampling through them.
 //       `dispersion ABBE`: the first such surface a path meets picks one
 //       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
 //       `thin_film D N` (thin_film.h): the Fresnel becomes the film's RGB
@@ -941,7 +941,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;		// faces the incoming ray
-			const double cosI = std::min( 1.0, -dot( d, nn ) );
+			// blur: a rough GGX dielectric (mrt-95, microfacet.h; Walter et al. 2007),
+			//  unless `gloss_cone on`. The ray meets a sampled visible microfacet normal
+			//  nm in place of nn: Fresnel picks reflection or refraction at nm, and the
+			//  throughput takes G2/G1
+			const double blurK = m->getBlur();
+			const bool rough = blurK > 0.0 && !sheet && !settings.glossCone;
+			const double roughA = rough ? ggx::blurAlpha( blurK, ior ) : 0.0;
+			double u, v, c, c2;
+			gmVector3 nm = nn;
+			if( rough ){
+				sample2D( depth, PSLOT_BSDF, u, v );
+				nm = ggx::sampleRoughNormal( d, nn, roughA, u, v );
+			}
+			const double cosI = std::min( 1.0, -dot( d, nm ) );
+			if( rough && cosI <= 0.0 )
+				break;		// a back-facing microfacet (past a grazing shading normal)
 			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
 			double F = 1.0, cosT = 0.0;
 			if( sin2T < 1.0 ){
@@ -963,14 +978,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			if( coloured )
 				F = std::min( 0.999, std::max( 0.001, mean3( Fc ) ) );
-			double u, v, c, c2;
-			sample2D( depth, PSLOT_BSDF, u, v );
+			if( !rough )
+				sample2D( depth, PSLOT_BSDF, u, v );
 			sample2D( depth, PSLOT_CHOICE, c, c2 );
 			gmVector3 wi;
 			const bool reflected = c < F;
 			if( coloured )
 				beta = reflected ? mul( beta, Fc ) / F : mul( beta, gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
-			if( reflected ){
+			if( rough ){
+				// no ray differentials through a rough surface (as the cone had none)
+				wi = reflected ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
+				const double w = ggx::roughWeight( d, wi, nn, roughA, !reflected );
+				if( w <= 0.0 ) break;		// scattered to the wrong side: lost
+				beta = beta * w;
+			}
+			else if( reflected ){
 				wi = d + nn * ( 2.0 * cosI );
 				outDiff = specDiff( nn, entering ? 1.0 : -1.0,
 					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
@@ -1352,16 +1374,26 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		else if( c < pMirror ){
-			// mirror, blurred by gloss as in Whitted
+			// mirror, roughened by gloss as in Whitted: a rough GGX mirror (mrt-95,
+			//  microfacet.h), or the 2007 cone with `gloss_cone on`
 			wi = d - ns * ( 2.0 * dot( d, ns ) );
 			double g = m->getGloss();
+			double roughW = 1.0;
 			if( g <= 0.0 )
 				outDiff = specDiff( ns, ngFront ? 1.0 : -1.0,
 					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
 						out = dd - nv * ( 2.0 * dot( dd, nv ) );
 						return true;
 					} );
-			if( g > 0.0 ){
+			if( g > 0.0 && !settings.glossCone ){
+				const double a = ggx::glossAlpha( g );
+				const gmVector3 wm = ggx::sampleRoughNormal( d, ns, a, u, v );
+				wi = d - wm * ( 2.0 * dot( d, wm ) );
+				roughW = ggx::roughWeight( d, wi, ns, a, false );
+				if( roughW <= 0.0 ) break;		// scattered below the surface: lost
+				bounces++;
+			}
+			else if( g > 0.0 ){
 				gmVector3 a, b;
 				frameAround( wi, a, b );
 				wi = wi + a * ( g * ( u - 0.5 ) ) + b * ( g * ( v - 0.5 ) );
@@ -1370,6 +1402,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			if( dot( wi, ns ) <= 0.0 ) break;
 			beta = mul( beta, R ) / pMirror;
+			if( roughW != 1.0 )
+				beta = beta * roughW;
 			pdfPrev = 0.0;
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )

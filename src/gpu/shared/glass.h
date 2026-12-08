@@ -11,6 +11,7 @@
 #define MRT_GPU_GLASS_H
 
 #include "hd.h"
+#include "ggx.h"
 
 namespace mrt {
 
@@ -60,8 +61,10 @@ MRT_HD float3 beer( float3 ext, float t ){
 
 // One glass interface (path.cc, photon.cc): d the incoming direction, n the surface
 //  normal (outward), ior already at the path's wavelength. c picks reflection by
-//  Fresnel; u, v jitter the refracted ray by `blur`. Returns false if the new
-//  direction is degenerate. wi is not normalised (blur), as on the CPU.
+//  Fresnel; u, v jitter the refracted ray by `blur` (the 2007 cone, `gloss_cone on`).
+//  Returns false if the new direction is degenerate. wi is not normalised (blur), as
+//  on the CPU. Kept literally as before mrt-95 so smooth glass and the cone compile
+//  to the same float code (byte-identical images); rough glass is glassScatterRough.
 MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, float v, float c,
 		float3& wi, bool& reflected ){
 	const bool entering = dot( d, n ) < 0.0f;
@@ -86,6 +89,36 @@ MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, fl
 			wi = wi + a * ( blur * ( u - 0.5f ) ) + b * ( blur * ( v - 0.5f ) );
 		}
 	}
+	return length( wi ) > 1e-10f;
+}
+
+// The same interface as a rough GGX dielectric (mrt-95; ggx.h), blur > 0 without
+//  `gloss_cone on`: u, v pick a visible normal, Fresnel at that normal picks R or T,
+//  and weight is G2/G1 (path.cc, photon.cc). Returns false if the microfacet faces
+//  away or the new direction is lost or degenerate.
+MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float u, float v, float c,
+		float3& wi, bool& reflected, float& weight ){
+	const bool entering = dot( d, n ) < 0.0f;
+	const float eta = entering ? 1.0f / ior : ior;
+	const float3 nn = entering ? n : -n;		// faces the incoming ray
+	const float ra = ggx::blurAlpha( blur, ior );
+	const float3 nm = ggx::sampleRoughNormal( d, nn, ra, u, v );
+	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
+	weight = 0.0f;
+	if( cosI <= 0.0f ) return false;		// a back-facing microfacet
+	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
+	float F = 1.0f, cosT = 0.0f;
+	if( sin2T < 1.0f ){
+		cosT = sqrtf( 1.0f - sin2T );
+		F = fresnelDielectric( cosI, cosT, eta );
+	}
+	reflected = c < F;
+	if( reflected )
+		wi = d + nm * ( 2.0f * cosI );
+	else
+		wi = d * eta + nm * ( eta * cosI - cosT );
+	weight = ggx::roughWeight( d, wi, nn, ra, !reflected );
+	if( weight <= 0.0f ) return false;		// scattered to the wrong side: lost
 	return length( wi ) > 1e-10f;
 }
 

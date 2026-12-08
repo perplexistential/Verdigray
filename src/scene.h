@@ -230,6 +230,9 @@ struct RenderSettings {
 	// texture filtering over each pixel's footprint (texfilter.h); off = point
 	//  samples, the renderer as it was
 	bool       textureFilter = true;
+	// `gloss_cone on`: `gloss` and `blur` jitter the ray in the 2007 square cone,
+	//  as before mrt-95; off (default): a rough GGX surface (microfacet.h)
+	bool       glossCone = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
 };

@@ -21,80 +21,9 @@
 #include "types.h"
 #include "hair.h"
 #include "thin_film.h"
+#include "ggx.h"
 
 namespace mrt {
-
-//////////// GGX (microfacet.h): local frame, z = normal ////////////
-namespace ggx {
-
-MRT_HD float sqr( float x ){ return x * x; }
-
-MRT_HD float D( float3 wm, float ax, float ay ){
-	if( wm.z <= 0.0f ) return 0.0f;
-	float e = sqr( wm.x / ax ) + sqr( wm.y / ay ) + sqr( wm.z );
-	return 1.0f / ( PI * ax * ay * e * e );
-}
-MRT_HD float Lambda( float3 w, float ax, float ay ){
-	float z2 = sqr( w.z );
-	if( z2 <= 0.0f ) return 1e30f;
-	float a2t2 = ( sqr( ax * w.x ) + sqr( ay * w.y ) ) / z2;
-	return 0.5f * ( sqrtf( 1.0f + a2t2 ) - 1.0f );
-}
-MRT_HD float G1( float3 w, float ax, float ay ){ return 1.0f / ( 1.0f + Lambda( w, ax, ay ) ); }
-MRT_HD float G2( float3 wo, float3 wi, float ax, float ay ){
-	return 1.0f / ( 1.0f + Lambda( wo, ax, ay ) + Lambda( wi, ax, ay ) );
-}
-MRT_HD float3 schlick( float3 f0, float c ){
-	float m = powf( fmaxf_( 0.0f, 1.0f - c ), 5.0f );
-	return f3( f0.x + ( 1.0f - f0.x ) * m, f0.y + ( 1.0f - f0.y ) * m, f0.z + ( 1.0f - f0.z ) * m );
-}
-MRT_HD float schlick1( float f0, float c ){
-	float m = powf( fmaxf_( 0.0f, 1.0f - c ), 5.0f );
-	return f0 + ( 1.0f - f0 ) * m;
-}
-// Heitz 2018, listing 1
-MRT_HD float3 sampleVNDF( float3 wo, float ax, float ay, float u1, float u2 ){
-	float3 vh = normalize( f3( ax * wo.x, ay * wo.y, wo.z ) );
-	float lensq = sqr( vh.x ) + sqr( vh.y );
-	float3 t1 = lensq > 0.0f ? f3( -vh.y, vh.x, 0.0f ) / sqrtf( lensq ) : f3( 1, 0, 0 );
-	float3 t2 = cross( vh, t1 );
-	float r = sqrtf( u1 ), phi = 2.0f * PI * u2;
-	float p1 = r * cosf( phi ), p2 = r * sinf( phi );
-	float s = 0.5f * ( 1.0f + vh.z );
-	p2 = ( 1.0f - s ) * sqrtf( fmaxf_( 0.0f, 1.0f - p1 * p1 ) ) + s * p2;
-	float3 nh = t1 * p1 + t2 * p2 + vh * sqrtf( fmaxf_( 0.0f, 1.0f - p1 * p1 - p2 * p2 ) );
-	return normalize( f3( ax * nh.x, ay * nh.y, fmaxf_( 1e-6f, nh.z ) ) );
-}
-MRT_HD float pdfVNDF( float3 wo, float3 wi, float ax, float ay ){
-	float3 wm = wo + wi;
-	float len = length( wm );
-	if( len <= 1e-12f || wi.z <= 0.0f ) return 0.0f;
-	wm = wm / len;
-	return G1( wo, ax, ay ) * D( wm, ax, ay ) / ( 4.0f * wo.z );
-}
-// GGX without its Fresnel (microfacet.h evalCosNoF): D G2 / (4 cos_o), and cos(wo, wm)
-//  for a Fresnel the caller supplies (a thin film's)
-MRT_HD float evalCosNoF( float3 wo, float3 wi, float ax, float ay, float& cosH ){
-	cosH = 0.0f;
-	if( wi.z <= 0.0f || wo.z <= 0.0f ) return 0.0f;
-	float3 wm = wo + wi;
-	float len = length( wm );
-	if( len <= 1e-12f ) return 0.0f;
-	wm = wm / len;
-	cosH = dot( wo, wm );
-	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0f * wo.z );
-}
-MRT_HD float3 evalCos( float3 f0, float3 wo, float3 wi, float ax, float ay ){
-	if( wi.z <= 0.0f || wo.z <= 0.0f ) return f3( 0 );
-	float3 wm = wo + wi;
-	float len = length( wm );
-	if( len <= 1e-12f ) return f3( 0 );
-	wm = wm / len;
-	float k = D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0f * wo.z );
-	return schlick( f0, dot( wo, wm ) ) * k;
-}
-
-} // namespace ggx
 
 // microfacet.h metalTangent: along the brushing, around brush_center, or any
 MRT_HD float3 metalTangent( const GpuMaterial& m, float3 p, float3 n ){
@@ -266,6 +195,7 @@ struct Bsdf {
 	float3 tX, tY, woL;		// metal / layered frame
 	float3 kd, R, f0;
 	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
+	bool glossCone;			// `gloss_cone on`: gloss jitters the mirror in the 2007 cone
 	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
 	// one material's state at a time (kind says which), so the megakernel keeps one
 	union {
@@ -298,9 +228,11 @@ struct Bsdf {
 
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
 	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
+	// cone: LaunchParams::glossCone
 	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
-			const thinfilm::Film* film_ = nullptr ){
+			const thinfilm::Film* film_ = nullptr, bool cone = false ){
 		kind = m.kind;  ns = ns_;  wo = wo_;
+		glossCone = cone;
 		hasFilm = film_ != nullptr && kind == MAT_METAL;
 		if( hasFilm ) film = *film_;
 		f0 = f0Lin;  ax = m.ax;  ay = m.ay;
@@ -400,10 +332,20 @@ struct Bsdf {
 			return b;
 		}
 		if( c < pMirror ){
-			// mirror, blurred by gloss as in Whitted; a delta lobe for MIS either way
+			// mirror, roughened by gloss as in Whitted: a rough GGX mirror (mrt-95,
+			//  ggx.h), or the 2007 cone with `gloss_cone on`; a delta lobe for MIS either way
 			float3 wi = d - ns * ( 2.0f * dot( d, ns ) );
 			b.countsBounce = false;
-			if( gloss > 0.0f ){
+			float roughW = 1.0f;
+			if( gloss > 0.0f && !glossCone ){
+				const float a = ggx::glossAlpha( gloss );
+				const float3 wm = ggx::sampleRoughNormal( d, ns, a, u, v );
+				wi = d - wm * ( 2.0f * dot( d, wm ) );
+				roughW = ggx::roughWeight( d, wi, ns, a, false );
+				if( roughW <= 0.0f ) return b;		// scattered below the surface: lost
+				b.countsBounce = true;
+			}
+			else if( gloss > 0.0f ){
 				float3 a, bb;
 				frameAround( wi, a, bb );
 				wi = normalize( wi + a * ( gloss * ( u - 0.5f ) ) + bb * ( gloss * ( v - 0.5f ) ) );
@@ -412,6 +354,7 @@ struct Bsdf {
 			if( dot( wi, ns ) <= 0.0f ) return b;
 			b.wi = wi;
 			b.weight = R / pMirror;
+			if( roughW != 1.0f ) b.weight = b.weight * roughW;
 			b.specular = true;
 			b.ok = true;
 			return b;
