@@ -61,21 +61,51 @@ MRT_HD float3 beer( float3 ext, float t ){
 
 // One glass interface (path.cc, photon.cc): d the incoming direction, n the surface
 //  normal (outward), ior already at the path's wavelength. c picks reflection by
-//  Fresnel. blur > 0: a rough GGX dielectric (mrt-95; ggx.h), u, v its visible
-//  normal, Fresnel at that normal, and weight its G2/G1; with cone (`gloss_cone on`)
-//  u, v jitter the refracted ray instead and weight is 1. Returns false if the new
-//  direction is degenerate or lost. wi is not normalised (blur), as on the CPU.
-MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, bool cone, float u, float v, float c,
+//  Fresnel; u, v jitter the refracted ray by `blur` (the 2007 cone, `gloss_cone on`).
+//  Returns false if the new direction is degenerate. wi is not normalised (blur), as
+//  on the CPU. Kept literally as before mrt-95 so smooth glass and the cone compile
+//  to the same float code (byte-identical images); rough glass is glassScatterRough.
+MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, float v, float c,
+		float3& wi, bool& reflected ){
+	const bool entering = dot( d, n ) < 0.0f;
+	const float eta = entering ? 1.0f / ior : ior;
+	const float3 nn = entering ? n : -n;		// faces the incoming ray
+	const float cosI = fminf_( 1.0f, -dot( d, nn ) );
+	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
+	float F = 1.0f, cosT = 0.0f;
+	if( sin2T < 1.0f ){
+		cosT = sqrtf( 1.0f - sin2T );
+		F = fresnelDielectric( cosI, cosT, eta );
+	}
+	reflected = c < F;
+	if( reflected )
+		wi = d + nn * ( 2.0f * cosI );
+	else{
+		wi = d * eta + nn * ( eta * cosI - cosT );
+		if( blur > 0.0f ){
+			float3 a, b;
+			wi = normalize( wi );
+			frameAround( wi, a, b );
+			wi = wi + a * ( blur * ( u - 0.5f ) ) + b * ( blur * ( v - 0.5f ) );
+		}
+	}
+	return length( wi ) > 1e-10f;
+}
+
+// The same interface as a rough GGX dielectric (mrt-95; ggx.h), blur > 0 without
+//  `gloss_cone on`: u, v pick a visible normal, Fresnel at that normal picks R or T,
+//  and weight is G2/G1 (path.cc, photon.cc). Returns false if the microfacet faces
+//  away or the new direction is lost or degenerate.
+MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float u, float v, float c,
 		float3& wi, bool& reflected, float& weight ){
 	const bool entering = dot( d, n ) < 0.0f;
 	const float eta = entering ? 1.0f / ior : ior;
 	const float3 nn = entering ? n : -n;		// faces the incoming ray
-	const bool rough = blur > 0.0f && !cone;
-	const float ra = rough ? ggx::blurAlpha( blur, ior ) : 0.0f;
-	const float3 nm = rough ? ggx::sampleRoughNormal( d, nn, ra, u, v ) : nn;
+	const float ra = ggx::blurAlpha( blur, ior );
+	const float3 nm = ggx::sampleRoughNormal( d, nn, ra, u, v );
 	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
-	weight = 1.0f;
-	if( rough && cosI <= 0.0f ) return false;		// a back-facing microfacet
+	weight = 0.0f;
+	if( cosI <= 0.0f ) return false;		// a back-facing microfacet
 	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
 	float F = 1.0f, cosT = 0.0f;
 	if( sin2T < 1.0f ){
@@ -85,19 +115,10 @@ MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, bool cone, 
 	reflected = c < F;
 	if( reflected )
 		wi = d + nm * ( 2.0f * cosI );
-	else{
+	else
 		wi = d * eta + nm * ( eta * cosI - cosT );
-		if( blur > 0.0f && cone ){
-			float3 a, b;
-			wi = normalize( wi );
-			frameAround( wi, a, b );
-			wi = wi + a * ( blur * ( u - 0.5f ) ) + b * ( blur * ( v - 0.5f ) );
-		}
-	}
-	if( rough ){
-		weight = ggx::roughWeight( d, wi, nn, ra, !reflected );
-		if( weight <= 0.0f ) return false;		// scattered to the wrong side: lost
-	}
+	weight = ggx::roughWeight( d, wi, nn, ra, !reflected );
+	if( weight <= 0.0f ) return false;		// scattered to the wrong side: lost
 	return length( wi ) > 1e-10f;
 }
 

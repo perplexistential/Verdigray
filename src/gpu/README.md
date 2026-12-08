@@ -17,7 +17,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/sampling.h` | sampler.h / path.cc's sample sequences: the same hashed, scrambled Sobol dimensions (`PDIM_*`), xoshiro256** fallback |
 | `shared/bsdf.h` | `Bsdf`: **the one material dispatch point** (init / evalF / pdf / sample); GGX (microfacet.h) and the layered plastic/clearcoat/sheen model (principled.h) |
 | `shared/lights.h` | lights (scene.h, metal.cc), emitter sampling (path.cc), environment lookup and importance sampling (env.cc) |
-| `shared/glass.h` | group A: dielectric Fresnel, `glassScatter` (path.cc's glass branch: reflect or refract, `blur` as a rough dielectric), Beer, Cauchy IOR and the hero-wavelength pick (spectrum.h's table) |
+| `shared/glass.h` | group A: dielectric Fresnel, `glassScatter` (path.cc's glass branch: reflect or refract; `blur` the 2007 cone) and `glassScatterRough` (`blur` as a rough GGX dielectric), Beer, Cauchy IOR and the hero-wavelength pick (spectrum.h's table) |
 | `shared/ggx.h` | GGX helpers shared by metals, `gloss` and `blur` (microfacet.h's float twin): VNDF sampling, G2/G1, the gloss/blur knob to α |
 | `shared/texture.h` | group A: `surfaceAlbedo` (Scene::surfaceAlbedo): legacy `texture` PPMs, UV colour and normal maps (bilinear, wrapped), procedural textures and their bump (procedural_texture.h, the same Perlin table); the relief shadow terminator |
 | `shared/hair.h` | group B: hair_bsdf.h (Chiang 2016 / pbrt-v4) in floats; hair.cc's B-spline centre, tangent and radius; `tubeDistance` for the strand-inside query |
