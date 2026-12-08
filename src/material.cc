@@ -66,6 +66,7 @@ material::material( void ){
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
 	sssSamples = 16;
+	sssWalk = true;
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -156,6 +157,7 @@ void material::read( std::istream& ins ){
 	sssRadius = gmVector3();
 	sssStrength = 0.0;
 	sssSamples = 16;
+	sssWalk = true;
 	// metal (off)
 	metal = metal_params();
 	// principled layers (off)
@@ -467,7 +469,13 @@ void material::read( std::istream& ins ){
 		//             travels further in marble and skin, e.g. 1 .6 .4
 		//   radius    the profile width d in scene units (Christensen-Burley)
 		//   strength  0..1, the share of the diffuse that scatters
-		//  subsurface_samples N   probe rays per shading point (default 16)
+		//  subsurface_samples N   probe rays (profile) or walks (random walk) per
+		//             shading point in Whitted (default 16)
+		//  subsurface_method random_walk | profile
+		//             random_walk (default): light walks through the inside of the
+		//             closed surface and leaves where it meets it again (thin parts
+		//             glow through; Scene::sssWalk). profile: the Christensen-Burley
+		//             diffusion profile, a faster fitted blur (Scene::calcSubsurface)
 		else if( cmd == "subsurface" ){
 			gmVector3 rgb;
 			double radius = 0.0, strength = 0.0;
@@ -494,6 +502,18 @@ void material::read( std::istream& ins ){
 			}
 			if( sssSamples < 1 ) sssSamples = 1;
 			if( sssSamples > 1024 ) sssSamples = 1024;
+		}
+		else if( cmd == "subsurface_method" ){
+			std::string how;
+			ins >> how;
+			if( how == "random_walk" ) sssWalk = true;
+			else if( how == "profile" ) sssWalk = false;
+			else{
+				std::cerr << "material: 'subsurface_method " << how << "' is not random_walk"
+					" or profile; using random_walk" << std::endl;
+				if( ins.fail() && !ins.eof() ) ins.clear();
+				sssWalk = true;
+			}
 		}
 		////
 
