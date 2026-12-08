@@ -130,6 +130,78 @@ inline double evalCosNoF( const gmVector3& wo, const gmVector3& wi, double ax, d
 	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0 * wo[2] );
 }
 
+/////////// mrt-95: `gloss` and `blur` as rough microfacet surfaces ///////////
+//
+// The 2007 knobs `gloss` (a Phong mirror's reflection) and `blur` (a dielectric's
+// refraction) once jittered the mirror / refracted ray in a square cone
+// (`gloss_cone on` still does). By default they are now an isotropic GGX surface:
+// a visible normal wm is sampled about the normal facing the incoming ray (Heitz
+// 2018), the ray reflects or refracts about wm, and its weight is G2/G1 (Walter et
+// al. 2007, "Microfacet Models for Refraction through Rough Surfaces"; pbrt-v4
+// section 9.6.4 and DielectricBxDF's rough branch, section 9.7; Mitsuba 3
+// roughdielectric). Glass picks reflection or refraction by the Fresnel at wm, so
+// that factor is the choice and the weight stays G2/G1. No 1/eta^2 radiance
+// scaling: smooth glass has none here either.
+//
+// The knob -> alpha maps keep a scene's look: alpha is chosen so the median
+// deflection of the ray matches the cone's. The cone offsets the ray by g (x - 1/2,
+// y - 1/2), (x, y) uniform in the quarter disc, whose median length is 0.365 g, a
+// deflection of atan(0.365 g). A GGX mirror deflects by twice the microfacet's
+// tilt, whose median tangent under the visible normals at normal incidence is
+// alpha: so alpha = tan(atan(0.365 g) / 2). Refraction into glass of index n at
+// normal incidence bends the tilt theta_m by (1 - 1/n) theta_m (small angles), so
+// blur's alpha = tan(atan(0.365 b) / (1 - 1/n)).
+
+inline double glossAlpha( double g ){
+	return std::min( 1.0, std::max( 1e-3, std::tan( 0.5 * std::atan( 0.365 * g ) ) ) );
+}
+inline double blurAlpha( double b, double ior ){
+	const double k = 1.0 - 1.0 / std::max( ior, 1.0001 );
+	const double th = std::atan( 0.365 * b ) / k;
+	if( th >= 1.0 ) return 1.0;		// atan(alpha) past ~57 degrees: as rough as it goes
+	return std::min( 1.0, std::max( 1e-3, std::tan( th ) ) );
+}
+
+// the local frame about nf: x, y any orthonormal pair (isotropic), z = nf
+struct RoughFrame {
+	gmVector3 x, y, z;
+	explicit RoughFrame( const gmVector3& nf ) : z( nf ){
+		gmVector3 ref = std::fabs( nf[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+		x = cross( ref, nf );
+		x.normalize();
+		y = cross( nf, x );
+	}
+	gmVector3 toLocal( const gmVector3& v ) const { return gmVector3( dot( v, x ), dot( v, y ), dot( v, z ) ); }
+	gmVector3 toWorld( const gmVector3& v ) const { return x * v[0] + y * v[1] + z * v[2]; }
+};
+
+// a visible microfacet normal (world) for the incoming unit direction d at the unit
+//  normal nf that faces it (dot(d, nf) < 0); u1, u2 in [0,1)
+inline gmVector3 sampleRoughNormal( const gmVector3& d, const gmVector3& nf, double alpha,
+		double u1, double u2 ){
+	const RoughFrame fr( nf );
+	gmVector3 wo = fr.toLocal( -d );
+	wo[2] = std::max( wo[2], 1e-6 );		// grazing past a shading normal: just above
+	wo.normalize();
+	return fr.toWorld( sampleVNDF( wo, alpha, alpha, u1, u2 ) );
+}
+
+// the ray's weight G2(wo, wi) / G1(wo) about nf (wi on either side: reflected or
+//  refracted); 0 if wi is on the wrong side (`transmitted` says which is right)
+inline double roughWeight( const gmVector3& d, const gmVector3& wi, const gmVector3& nf,
+		double alpha, bool transmitted ){
+	const RoughFrame fr( nf );
+	gmVector3 wo = fr.toLocal( -d );
+	wo[2] = std::max( wo[2], 1e-6 );
+	wo.normalize();
+	gmVector3 w = fr.toLocal( wi );
+	const double len = w.length();
+	if( len <= 0.0 ) return 0.0;
+	w = w / len;
+	if( transmitted ? w[2] >= 0.0 : w[2] <= 0.0 ) return 0.0;
+	return G2( wo, w, alpha, alpha ) / G1( wo, alpha, alpha );
+}
+
 } // namespace ggx
 
 // The metal part of a material. read() takes one keyword (already read into

@@ -488,6 +488,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.textureFilter = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": texture_filter: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "gloss_cone" ){
+		ins >> v;
+		if( v == "on" )			rs.glossCone = true;
+		else if( v == "off" )	rs.glossCone = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_cone: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "environment_visible" ){
 		ins >> v;
 		if( v == "on" )			rs.envVisible = true;
@@ -1199,9 +1205,21 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		gmVector3 rPrime;
 
 		double glossIndex = surfaceMat->getGloss();
+		// the ray's weight: G2/G1 for a rough surface (microfacet.h), else 1
+		double weight = 1.0;
 
-		// if this object has a glossy material
-		if( glossIndex > 0 ){
+		// a glossy material is a rough GGX mirror (mrt-95), unless `gloss_cone on`
+		if( glossIndex > 0 && !settings.glossCone ){
+			const gmVector3 nf = dot( dirNorm, normal ) < 0.0 ? normal : -normal;
+			const double a = ggx::glossAlpha( glossIndex );
+			const double u1 = randDouble();
+			const double u2 = randDouble();
+			const gmVector3 wm = ggx::sampleRoughNormal( dirNorm, nf, a, u1, u2 );
+			rPrime = dirNorm - 2 * ( dot( dirNorm, wm ) ) * wm;
+			weight = ggx::roughWeight( dirNorm, rPrime, nf, a, false );
+		}
+		// the 2007 cone
+		else if( glossIndex > 0 ){
 
 			// calculate the 
 			gmVector3 w = r / r.length();
@@ -1274,6 +1292,10 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 				} );
 		}
 
+		// a rough mirror's ray below the surface carries nothing (it still counts)
+		if( weight <= 0.0 )
+			continue;
+
 		// using "tempColor" may be unnecessary, but it keeps things clear
 		gmVector3 tempColor = castRay(nextRay, 
 				gmEPSILON, std::numeric_limits<double>::infinity(),
@@ -1289,7 +1311,7 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			tempColor = gmVector3();
 		}
 
-		avgReflectCol += tempColor;
+		avgReflectCol += tempColor * weight;
 	}
 
 	avgReflectCol = avgReflectCol/max( 1 , (numRaysToCast - rayModifier) );
@@ -1410,9 +1432,30 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		double blurIndex = surfaceMat->getBlur();
 
 		tPrime = t;
+		// the ray's weight: G2/G1 through a rough surface (microfacet.h), else 1;
+		//  microTIR: the sampled microfacet reflects it all (the TIR case below)
+		double weight = 1.0;
+		bool microTIR = false;
 
-		// if this object has a blurry material
-		if( blurIndex > 0 ){
+		// a blurry material is a rough GGX dielectric (mrt-95), unless `gloss_cone on`:
+		//  the incoming ray refracts about a sampled visible microfacet normal
+		if( blurIndex > 0 && !settings.glossCone ){
+			const gmVector3 d = ray.get_dir_norm();
+			const gmVector3 nf = dDOTn < 0 ? hit.getNormal() : -hit.getNormal();
+			const double a = ggx::blurAlpha( blurIndex, surfaceMat->getRefractIndex() );
+			const double u1 = randDouble();
+			const double u2 = randDouble();
+			const gmVector3 wm = ggx::sampleRoughNormal( d, nf, a, u1, u2 );
+			ray_t mRay;
+			if( refractRay( d, wm, n, nt, mRay, dot( d, wm ) ) ){
+				tPrime = mRay.get_dir();
+				weight = ggx::roughWeight( d, tPrime, nf, a, true );
+			}
+			else
+				microTIR = true;
+		}
+		// the 2007 cone
+		else if( blurIndex > 0 ){
 
 			// calculate the 
 			gmVector3 w = t / t.length();
@@ -1481,9 +1524,14 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		}
 
 		// cast a ray and get the transmitted color
-		transmitCol = castRay(tRay, 
-				gmEPSILON, std::numeric_limits<double>::infinity(),
-				time, recDepth);
+		if( microTIR )
+			transmitCol = reflectCol;
+		else if( weight <= 0.0 )
+			transmitCol = gmVector3();
+		else
+			transmitCol = castRay(tRay, 
+					gmEPSILON, std::numeric_limits<double>::infinity(),
+					time, recDepth) * weight;
 
 		// calculate the reflectance
 		double r0 = pow( (nt - 1), 2 ) / pow( (nt + 1), 2 );	
