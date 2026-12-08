@@ -1201,7 +1201,7 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 	// this loop super-samples the reflective rays cast
 	for( int count=0; count < numRaysToCast; count++){
 
-		// the jittered ray direction (if the surface is glossy)
+		// the reflected ray's direction (sampled if the surface is glossy)
 		gmVector3 rPrime;
 
 		double glossIndex = surfaceMat->getGloss();
@@ -1307,8 +1307,10 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			// modify the ray count in the division of the avg color
 			//  so that this ray is not included. Not for a rough GGX mirror
 			//  (mrt-95): its estimate averages every ray it sends, a ray to the
-			//  background adding black, as path mode does; dropping them
-			//  brightened a glossy reflection of an object against the background
+			//  background adding black (what a sharp Whitted mirror shows for the
+			//  background); dropping them brightened a glossy reflection of an
+			//  object against the background. Path mode adds the background
+			//  colour instead, so the two agree only on a black background
 			if( !( glossIndex > 0 && !settings.glossCone ) )
 				rayModifier++;
 			// add 0 color to the average color
@@ -1451,7 +1453,9 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			const double u2 = randDouble();
 			const gmVector3 wm = ggx::sampleRoughNormal( d, nf, a, u1, u2 );
 			ray_t mRay;
-			if( refractRay( d, wm, n, nt, mRay, dot( d, wm ) ) ){
+			if( dot( d, wm ) >= 0.0 )
+				weight = 0.0;		// a back-facing microfacet (rounding at grazing): lost, as in path mode
+			else if( refractRay( d, wm, n, nt, mRay, dot( d, wm ) ) ){
 				tPrime = mRay.get_dir();
 				weight = ggx::roughWeight( d, tPrime, nf, a, true );
 			}
