@@ -96,8 +96,9 @@ static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 
 
 // accel.cc's onlyA query: the nearest hit in [tmin, tmax] on polygon A's own faces (its
 //  triangles, a brute loop: shell owners are small solids). A moving polygon is tested with
-//  the ray moved back to t = 0, where its triangles are stored (t is unchanged by that)
-static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float tmax, float time, float& tHit ){
+//  the ray moved back to t = 0, where its triangles are stored (t is unchanged by that).
+//  ownFaceNearest also returns the hit (the triangle and its barycentrics, as traceMask's)
+static __device__ bool ownFaceNearest( int A, float3 o, float3 d, float tmin, float tmax, float time, Hit& hit ){
 	const GpuMaterial& m = params.materials[A];
 	if( m.motion >= 0 && time > 0.0f ){
 		float M[12];
@@ -106,7 +107,8 @@ static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float
 		d = unmovePoint( M, o + d ) - o2;
 		o = o2;
 	}
-	tHit = INF;
+	hit.kind = HIT_MISS;  hit.time = time;
+	float tHit = INF;
 	for( int i = 0; i < m.w.triCount; i++ ){
 		const GpuTriangle& T = params.triangles[m.w.triFirst + i];
 		const float3 e1 = T.v1 - T.v0, e2 = T.v2 - T.v0;
@@ -121,9 +123,20 @@ static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float
 		const float v = dot( d, qv ) * inv;
 		if( v < 0.0f || u + v > 1.0f ) continue;
 		const float t = dot( e2, qv ) * inv;
-		if( t >= tmin && t <= tmax && t < tHit ) tHit = t;
+		if( t >= tmin && t <= tmax && t < tHit ){
+			tHit = t;
+			hit.kind = HIT_TRIANGLE;  hit.prim = (unsigned)( m.w.triFirst + i );
+			hit.t = t;  hit.b1 = u;  hit.b2 = v;
+		}
 	}
 	return tHit < INF;
+}
+
+static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float tmax, float time, float& tHit ){
+	Hit h;
+	const bool any = ownFaceNearest( A, o, d, tmin, tmax, time, h );
+	tHit = any ? h.t : INF;
+	return any;
 }
 
 // accel.cc's beforeObject query, as far as traceClosest needs it: the nearest hit in
@@ -519,7 +532,8 @@ static __forceinline__ __device__ float sssStep( const Hit& hh, float3 at, float
 //  light enters surface surf at po (entry: that hit; nOut: the outward normal there),
 //  cosine-weighted into it, walks through the medium of colour albedo and profile width
 //  m.sssRadius, and leaves at pi with throughput T (ni: the hit's normal there, gi the
-//  true one, both facing out). Other surfaces inside are stepped past. False: absorbed
+//  true one, both facing out). Only surf bounds the medium (other surfaces inside are
+//  stepped past, and its own faces are found behind coincident ones). False: absorbed
 //  or lost. The walk's randoms come from the pixel's stream (ps.rng), as the CPU's
 //  from randDouble
 static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry, float3 po, float3 nOut,
@@ -551,16 +565,31 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 		const int ch = sssw::pickChannel( Tc, ps.rng.uniform(), w );
 		if( ch < 0 ) return false;
 		const float t = sssw::distance( sigT[ch], ps.rng.uniform() );
-		// the nearest hit on this surface within t; other surfaces are stepped past
+		// the nearest hit on this surface within t, as the CPU's checkIntersectionsOn:
+		//  only this surface bounds the medium. OptiX has no per-surface query here (the
+		//  triangles run no any-hit), so a hit on another surface (inside, or coincident
+		//  with one of this surface's faces: a box standing on a floor) is followed by
+		//  this polygon's own faces up to just past it (ownFaceNearest), then stepped past
 		float3 from = pos;
 		float travelled = 0.0f, left = t;
 		bool out = false;
 		for( int guard = 0; guard < 32 && left > 0.0f; guard++ ){
-			const Hit hh = traceClosest( from, dir, 0.0f, left, -1, ps.time );
+			Hit hh = traceClosest( from, dir, 0.0f, left, -1, ps.time );
 			if( hh.kind == HIT_MISS ) break;
-			const float3 at = from + dir * hh.t;
+			float3 at = from + dir * hh.t;
 			float3 gn2, n2, t2;
-			const int hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
+			int hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
+			float step = 0.0f;
+			if( hs != surf ){
+				step = sssStep( hh, at, dir, n2, dMin );
+				Hit own;
+				if( m.w.triCount > 0
+				 && ownFaceNearest( surf, from, dir, 0.0f, fminf_( left, hh.t + step ), ps.time, own ) ){
+					hh = own;
+					at = from + dir * hh.t;
+					hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
+				}
+			}
 			if( hs == surf ){
 				travelled += hh.t;
 				pi = at;
@@ -569,7 +598,6 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 				out = true;
 				break;
 			}
-			const float step = sssStep( hh, at, dir, n2, dMin );
 			from = at + dir * step;
 			travelled += hh.t + step;
 			left -= hh.t + step;

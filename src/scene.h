@@ -279,6 +279,12 @@ class Scene{
 			return accel->closest(ray, t0, t1, hit, time);
 		}
 
+		// the nearest hit on 'only' alone (Accel::closestOn)
+		surface_t* checkIntersectionsOn(surface_t* only, ray_t& ray, double t0,
+				double t1, hit_t& hit, double time){
+			return accel->closestOn(only, ray, t0, t1, hit, time);
+		}
+
 		// true if anything blocks 'ray' in [t0,t1] (shadow rays)
 		bool occluded(ray_t& ray, double t0, double t1, double time){
 			if( accel->occluded(ray, t0, t1, time) ) return true;
