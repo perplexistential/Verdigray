@@ -363,8 +363,9 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 	return color;
 }
 
-// calcReflectColor: numRays mirror (or gloss-jittered) rays; rays that come back exactly
-//  the background count for nothing, and the average is over the others
+// calcReflectColor: numRays mirror (or glossy) rays. Sharp and cone: rays that come back
+//  exactly the background count for nothing, and the average is over the others. Rough
+//  GGX (mrt-95): every ray counts, the background as black
 static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d,
 		int recDepth, int numRays, WState& st, const TexHit& th, const RayDiffG& diff ){
 	const float3 r = d - normal * ( 2.0f * dot( d, normal ) );
@@ -462,7 +463,9 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 			const float u2 = (float)st.ps->rng.uniformD();
 			const float3 wm = ggx::sampleRoughNormal( d, nf, a, u1, u2 );
 			float3 tp;
-			if( !refractRayW( d, wm, entering ? 1.0f : m.refractIndex, entering ? m.refractIndex : 1.0f,
+			if( dot( d, wm ) >= 0.0f )
+				tc = f3( 0 );		// a back-facing microfacet (rounding at grazing): lost, as in path mode
+			else if( !refractRayW( d, wm, entering ? 1.0f : m.refractIndex, entering ? m.refractIndex : 1.0f,
 					dot( d, wm ), tp ) )
 				tc = reflectCol;
 			else{

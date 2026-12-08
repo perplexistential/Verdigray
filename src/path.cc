@@ -27,8 +27,8 @@
 //       the lights as metal. Such a material has no Phong highlight, mirror lobe,
 //       subsurface or caustic-map lookup here.
 //   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
-//       reflection or refraction, Beer absorption inside, `blur` jitters the
-//       refracted ray. Delta lobes: no light sampling through them.
+//       reflection or refraction, Beer absorption inside, `blur` makes it a
+//       rough GGX dielectric (microfacet.h; `gloss_cone on`: jitters the refracted ray). Delta lobes: no light sampling through them.
 //       `dispersion ABBE`: the first such surface a path meets picks one
 //       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
 //       `thin_film D N` (thin_film.h): the Fresnel becomes the film's RGB
