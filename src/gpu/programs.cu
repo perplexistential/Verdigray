@@ -873,26 +873,74 @@ static __forceinline__ __device__ optics::GlareView glareView( void ){
 	const GpuCamera& cam = params.cam;
 	return { cam.glCdf, cam.glH, cam.glDens, cam.glN, cam.glA, cam.glDs };
 }
-// mrt-92 (mray.cc glareNee): the veiling glare's next-event estimation. One point on
-//  the lamps seen from the camera ray's origin o; it and the camera's scattered rays
-//  share a lamp by the balance heuristic over F x glarePdf and the lamp sampling's
-static __device__ float3 glareNee( float3 o, float3 w0, float lambda, PixelSampler& ps ){
+// mrt-92 (path.cc Scene::glareLampSeen): the first thing a ray from o along the unit w
+//  meets, if it is one of glareLamp's lamps seen from its front: its radiance toward o
+//  and glareLamp's density for that point
+static __device__ bool glareLampSeen( float3 o, float3 w, float lambda, float time, float3& Le, float& pdfW ){
+	const Hit h = traceClosest( o, w, 0.0f, INF, -1, time );
+	const float tHit = h.kind == HIT_MISS ? INF : h.t;
+	// a traced light in front of the surface (tracePath's camDirect: only with light
+	//  sampling; without it the light still stops the ray)
+	if( params.numTraced > 0 ){
+		float t;
+		bool front;
+		const int li = nearestTracedLight( params, o, w, 0.0f, tHit, t, front );
+		if( li >= 0 ){
+			if( !front || !params.lightSampling ) return false;
+			const GpuLight& Lt = params.lights[li];
+			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+			pdfW = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, o, w, t );
+			return pdfW > 0.0f;
+		}
+	}
+	if( h.kind == HIT_MISS || params.numEmitters <= 0 ) return false;
+	const Shade sh = decodeHit( h, o, w );
+	const GpuMaterial& m = params.materials[sh.surf];
+	if( !m.emits || !m.starSampled ) return false;
+	const float cosY = -dot( sh.n, w );		// the emitter's front, as glareLamp tests it
+	if( !( cosY > 0.0f ) ) return false;
+	Le = m.emission;
+	pdfW = glareSelEmit() * m.emitPdfA * tHit * tHit / cosY;
+	return pdfW > 0.0f;
+}
+// mrt-92 (mray.cc glareDirect): the veiling glare's direct light, on every sample. Two
+//  techniques under the balance heuristic: GLARE_RAYS directions from the wings
+//  (density g each) that find a lamp (glareLampSeen), and one point on the lamps
+//  (glareLamp, pNee). Each lamp found adds F g Le / ( GLARE_RAYS g + pNee ). A scattered
+//  camera ray leaves the lamps it hits directly to this
+static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSampler& ps ){
+	const optics::GlareView G = glareView();
+	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
+	const optics::V3<float> w0v = V( w0 );
+	const float F = params.cam.glareF, M = (float)optics::GLARE_RAYS;
+	float3 sum = f3( 0 );
+	// one point on the lamps
 	float e0, e1, e2, unused;
 	if( ps.stratify ){ ps.stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_GLARE_B, 0, 1, e0, unused ); }
 	else{ e0 = (float)ps.rng.uniformD();  e1 = (float)ps.rng.uniformD();  e2 = (float)ps.rng.uniformD(); }
 	float3 y, Le;
 	float pNee;
-	if( !glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) || !( pNee > 0.0f ) ) return f3( 0 );
-	float3 wi = y - o;
-	const float dist = length( wi );
-	wi = wi / dist;
-	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
-	const float p = params.cam.glareF * optics::glarePdf<float>( glareView(), optics::glareHav<float>( V( w0 ), V( wi ) ) );
-	if( !( p > 0.0f ) ) return f3( 0 );
-	// nothing in between (Scene::occluded), as starNee tests it
-	if( traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind != HIT_MISS ) return f3( 0 );
-	if( params.numTraced > 0 && tracedLightBlocks( o, wi, dist * ( 1.0f - 1e-4f ) ) ) return f3( 0 );
-	return Le * ( p / ( p + pNee ) );
+	if( glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) && pNee > 0.0f ){
+		float3 wi = y - o;
+		const float dist = length( wi );
+		wi = wi / dist;
+		const float g = optics::glarePdf<float>( G, optics::glareHav<float>( w0v, V( wi ) ) );
+		// nothing in between (Scene::occluded), as starNee tests it
+		if( g > 0.0f && traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind == HIT_MISS
+				&& !( params.numTraced > 0 && tracedLightBlocks( o, wi, dist * ( 1.0f - 1e-4f ) ) ) )
+			sum = sum + Le * ( F * g / ( M * g + pNee ) );
+	}
+	// the lamp rays
+	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
+		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+		float g;
+		const optics::V3<float> w = optics::glareScatter<float>( G, w0v, u, v, g );
+		if( !( g > 0.0f ) ) continue;
+		float pW;
+		if( glareLampSeen( o, f3( w.x, w.y, w.z ), lambda, ps.time, Le, pW ) )
+			sum = sum + Le * ( F * g / ( M * g + pW ) );
+	}
+	return sum;
 }
 
 // Scene::tracePath, the GPU's part of it (see the top)
@@ -1900,17 +1948,14 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 // mrt-92 (mray.cc samplePixel): veiling glare on the camera ray, after the ink lines.
 //  The ray leaving the optics into the scene turns by a draw from the wings
 //  (camera_optics.h glareScatter), its differentials with it; nee: the lamps seen
-//  through the wings are sampled from w0 (glareNee). glPdf: the camera's density for
-//  the scattered ray (F x the wings')
-static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, float lambda, float3& glNee, float& glPdf ){
-	const GpuCamera& cam = params.cam;
+//  through the wings are taken from w0 (glareDirect)
+static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, float lambda, float3& glNee ){
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
 	const float3 w0 = normalize( r.dRaw );
-	if( nee ) glNee = glareNee( r.o, w0, lambda, ps );
+	if( nee ) glNee = glareDirect( r.o, w0, lambda, ps );
 	if( r.glScat ){
 		float pg;
 		const optics::V3<float> w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
-		glPdf = cam.glareF * pg;
 		r.dRaw = f3( w.x, w.y, w.z );
 		if( r.diff.valid ){
 			auto turn = [&]( float3 a ){
@@ -1936,8 +1981,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	if constexpr( GLARE ){
 		if( params.cam.glareF > 0.0f ){
 			float3 glNee = f3( 0 );
-			float glPdf = 0.0f;
-			glareCamera( r, ps, false, 0.0f, glNee, glPdf );
+			glareCamera( r, ps, false, 0.0f, glNee );
 		}
 	}
 	WState st;
@@ -2011,13 +2055,12 @@ static __device__ __forceinline__ void renderSample(){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
-	// mrt-92: veiling glare (mray.cc samplePixel): the scatter and the glare NEE; glMis:
-	//  the camera ray's share of a lamp it hits directly goes by the balance heuristic
+	// mrt-92: veiling glare (mray.cc samplePixel): the scatter and the glare's direct
+	//  light; glMis: a scattered camera ray leaves the lamps it hits directly to it
 	float3 glNee = f3( 0 );
-	float glPdf = 0.0f;
 	bool glScat = false, glMis = false;
 	if constexpr( GLARE ){
-		if( cam.glareF > 0.0f ) glareCamera( r, ps, cam.glareNee != 0, cam.hero ? r.lambda : 0.0f, glNee, glPdf );
+		if( cam.glareF > 0.0f ) glareCamera( r, ps, cam.glareNee != 0, cam.hero ? r.lambda : 0.0f, glNee );
 		glScat = r.glScat != 0;
 		glMis = glScat && cam.glareNee;
 	}
@@ -2033,16 +2076,15 @@ static __device__ __forceinline__ void renderSample(){
 	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
 		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr );
 	if constexpr( GLARE ){
-		// the lamp's other share is glareNee's
-		const float wc = direct.pdf > 0.0f ? glPdf / ( glPdf + direct.pdf ) : 1.0f;
+		// (pdfOn has tracePath report the traced lights too; direct.pdf is unused now)
 		if( hero ){
 			if( glMis )
-				accumulate( pixel, mul( r.wMis, pre - direct.c * ( 1.0f - wc ) + glNee ) + mul( r.wHero, c - pre ), aov );
+				accumulate( pixel, mul( r.wMis, pre - direct.c + glNee ) + mul( r.wHero, c - pre ), aov );
 			else
 				accumulate( pixel, mul( r.wMis, pre + glNee ) - mul( r.wSkip, direct.c ) + mul( r.wHero, c - pre ) + r.stars, aov );
 		}
 		else
-			accumulate( pixel, ( glMis ? c - direct.c * ( 1.0f - wc ) + glNee : c + glNee ) * r.weight, aov );
+			accumulate( pixel, ( glMis ? c - direct.c + glNee : c + glNee ) * r.weight, aov );
 	}
 	else if( hero )
 		accumulate( pixel, mul( r.wMis, pre ) - mul( r.wSkip, direct ) + mul( r.wHero, c - pre ) + r.stars, aov );

@@ -328,7 +328,7 @@ class Scene{
 		//  point, per steradian from the camera ray's origin (0 when camDirect is 0)
 		bool starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector3& ny, double& pdfA, gmVector3& E );
 		bool starsSampled( void ) const { return !emitters.empty() && !mediaOn; }
-		// mrt-92, the veiling glare's next-event estimation (mray.cc glareNee): a point y
+		// mrt-92, the veiling glare's next-event estimation (mray.cc glareDirect): a point y
 		//  on the lamps the camera sees directly (the emitters starEmitter samples, and the
 		//  traced lights), its radiance toward o at the path's wavelength (0: RGB), and
 		//  pdfW its density per steradian from o. glareSelEmit: the emitters' share.

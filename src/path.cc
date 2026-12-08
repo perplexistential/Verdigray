@@ -623,7 +623,7 @@ bool Scene::starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector
 	return true;
 }
 
-// mrt-92: the veiling glare's lamps (mray.cc glareNee): the emitters starEmitter samples
+// mrt-92: the veiling glare's lamps (mray.cc glareDirect): the emitters starEmitter samples
 //  and the traced lights (mrt-86), half each when there are both; a traced light
 //  uniformly, then a point on it as the direct lighting takes one (pointAt, pdfToward)
 double Scene::glareSelEmit( void ) const {
