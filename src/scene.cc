@@ -1079,7 +1079,9 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 // enters at po, cosine-weighted into the surface, and walks through a
 // homogeneous, isotropic medium (sigma_t and alpha per channel from the
 // material's colour and profile width) until it meets the same surface again.
-// Other surfaces inside are stepped past, as the profile's probes do. Unlike the
+// Only that surface bounds it (Scene::checkIntersectionsOn, as Cycles' local
+// intersection): other surfaces inside, or coincident with its faces (a box
+// standing on a floor), are not its boundary. Unlike the
 // profile, the light really crosses the inside: a thin part glows through, and a
 // thick one hides what is behind it.
 bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
@@ -1089,7 +1091,7 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 	for( int c = 0; c < 3; c++ )
 		sssw::coefficients( albedo[c], d[c], sigT[c], alpha[c], Tc[c] );
 	const double dMin = std::min( d[0], std::min( d[1], d[2] ) );
-	// past a hit on another surface (and off the entry point): as the profile's probe
+	// off the entry point, into the medium (as the profile probe's restart)
 	const double step = std::max( 1e-6, 1e-4 * dMin );
 
 	// in: cosine-weighted about -nOut, from just below po
@@ -1115,27 +1117,17 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 		if( ch < 0 )
 			return false;
 		const double t = sssw::distance( sigT[ch], randDouble() );
-		// the nearest hit on this surface within t; other surfaces are stepped past
+		// the nearest hit on this surface within t (on it alone: other surfaces
+		//  inside, or coincident with its faces, are not the medium's boundary)
 		r.set_dir( dir );
-		gmVector3 from = pos;
-		double travelled = 0.0, left = t;
+		r.set_origin( pos );
+		double travelled = 0.0;
 		bool out = false;
-		for( int guard = 0; guard < 32 && left > 0.0; guard++ ){
-			r.set_origin( from );
-			surface_t* s = checkIntersections( r, 0.0, left, h, time );
-			if( s == NULL )
-				break;
-			const double th = h.getT();
-			if( s == surface ){
-				travelled += th;
-				pi = r.get_p();
-				ni = h.getNormal();
-				out = true;
-				break;
-			}
-			from = r.get_p() + dir * step;
-			travelled += th + step;
-			left -= th + step;
+		if( checkIntersectionsOn( surface, r, 0.0, t, h, time ) ){
+			travelled = h.getT();
+			pi = r.get_p();
+			ni = h.getNormal();
+			out = true;
 		}
 		if( out ){
 			sssw::leave( Tc, w, sigT, travelled );

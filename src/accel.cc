@@ -47,6 +47,14 @@ class BruteAccel : public Accel{
 			return false;
 		}
 
+		surface_t* closestOn( surface_t* only, ray_t& ray, double t0, double t1,
+				hit_t& hit, double time ){
+			surface_t* s = only->intersect( ray, t0, t1, hit, time );
+			if( s )
+				ray.set_p( hit.getT() );
+			return s;
+		}
+
 	private:
 		std::list<surface_t*>& surfaces;
 };
@@ -310,6 +318,18 @@ surface_t* PrimAccel::closest( ray_t& ray, double t0, double t1, hit_t& hit, dou
 	}
 
 	if( !best.prim )
+		return NULL;
+	hit = best.hit;
+	ray.set_p( hit.getT() );
+	return best.surf;
+}
+
+surface_t* PrimAccel::closestOn( surface_t* only, ray_t& ray, double t0, double t1,
+		hit_t& hit, double time ){
+	PrimFilter f;
+	f.only = only;
+	PrimHit best;
+	if( !query( MAIN, ray, t0, t1, time, f, best ) )
 		return NULL;
 	hit = best.hit;
 	ray.set_p( hit.getT() );
