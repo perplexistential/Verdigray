@@ -5,7 +5,7 @@
 #   tools/sss_sheet.sh OUTDIR [scene.ray ...]
 #
 # With no scenes it uses the SSS board: subsurface, subsurface_copper, gpu_sss_box, marble_bust_hero,
-# still_life (the wax candle). The random walk is the default (`subsurface_method random_walk`); the
+# still_life (its cheese wedge). The random walk is the default (`subsurface_method random_walk`); the
 # profile column is the same file with `subsurface_method profile` added after every
 # `subsurface_samples` line. Writes OUTDIR/NAME_{profile,walk}.{png,log} (kept between runs unless
 # FORCE=1) and OUTDIR/sheet.png.
