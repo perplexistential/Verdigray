@@ -1294,8 +1294,20 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float3 f = evalF( wi );
 				if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
 				float3 tr = f3( 1 );
-				if( cosY > 1e-6f && sum3( f ) > 0.0f
-						&& shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
+				// the shadow ray runs from the offset origin to y itself (mrt-94). Along wi
+				//  from leave()'s point (offsetRay moves it ~2.4e-4 at |x| = 8) with tmax from
+				//  p, it ended past y whenever the offset toward the emitter exceeded the 1e-4
+				//  margin, and hit the emitter's own surface: a lamp within a few units of a
+				//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
+				float3 o, ws;
+				float ds = 0.0f;
+				if( cosY > 1e-6f && sum3( f ) > 0.0f ){
+					o = leave( p, gn, wi );
+					ws = y - o;
+					ds = length( ws );
+					ws = ws / ds;
+				}
+				if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
 					direct += mul( mul( f, E ) * ( w / pe * shadowMedia( p, wi, dist, ps ) ), tr );
