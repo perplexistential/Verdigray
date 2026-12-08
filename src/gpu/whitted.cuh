@@ -15,8 +15,9 @@
 //
 // Kept as the CPU has them (2007), so the images match: the highlight's "eye" is the
 // eye's position normalized; the exit refraction uses +dDOTn with the flipped normal;
-// the gloss/blur jitter is drawn from the quarter disc [0,1)^2; directions keep the
-// CPU's lengths where the edge test reads them (ray.get_dir() is not unit).
+// directions keep the CPU's lengths where the edge test reads them (ray.get_dir() is
+// not unit). gloss and blur are rough GGX surfaces (mrt-95, ggx.h); with `gloss_cone
+// on` they jitter the ray in the 2007 cone, drawn from the quarter disc [0,1)^2.
 // Included by programs.cu (it uses its tracing helpers and params).
 // *****************************************************************************
 
@@ -374,13 +375,28 @@ static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, fl
 	float3 avg = f3( 0 );
 	int misses = 0;
 	for( int k = 0; k < numRays; k++ ){
-		const float3 rp = m.gloss > 0.0f ? jitterW( r, m.gloss, st.ps->rng ) : r;
+		// gloss: a rough GGX mirror (mrt-95, ggx.h), weight G2/G1; a ray below the
+		//  surface carries nothing but still counts. `gloss_cone on`: the 2007 cone
+		float3 rp = r;
+		float w = 1.0f;
+		if( m.gloss > 0.0f && !params.glossCone ){
+			const float3 nf = dot( d, normal ) < 0.0f ? normal : -normal;
+			const float a = ggx::glossAlpha( m.gloss );
+			const float u1 = (float)st.ps->rng.uniformD();
+			const float u2 = (float)st.ps->rng.uniformD();
+			const float3 wm = ggx::sampleRoughNormal( d, nf, a, u1, u2 );
+			rp = d - wm * ( 2.0f * dot( d, wm ) );
+			w = ggx::roughWeight( d, rp, nf, a, false );
+			if( w <= 0.0f ) continue;
+		}
+		else if( m.gloss > 0.0f )
+			rp = jitterW( r, m.gloss, st.ps->rng );
 		float3 c = castRayW( leave( p, gn, rp ), rp, recDepth, st, rdiff );
 		if( c.x == params.bgW.x && c.y == params.bgW.y && c.z == params.bgW.z ){
 			misses++;
 			c = f3( 0 );
 		}
-		avg += c;
+		avg += c * w;
 	}
 	return avg / (float)max( 1, numRays - misses );
 }
@@ -431,9 +447,32 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 	float3 avg = f3( 0 );
 	const float tl = length( tdir );
 	const float3 t = tl > 0.0f ? tdir / tl : tdir;
+	const bool entering = dDOTn < 0.0f;
+	const bool rough = m.w.blur > 0.0f && !params.glossCone;
 	for( int k = 0; k < numRays; k++ ){
-		const float3 tp = m.w.blur > 0.0f ? jitterW( t, m.w.blur, st.ps->rng ) : t;
-		const float3 tc = castRayW( leave( p, gn, tp ), tp, recDepth, st, tdiff );
+		float3 tc;
+		if( rough ){
+			// blur: a rough GGX dielectric (mrt-95, ggx.h): the incoming d refracts about
+			//  a sampled visible normal (Snell at that normal, not the 2007 exit quirk),
+			//  weight G2/G1; a microfacet that reflects it all gives the reflection
+			const float3 nf = entering ? normal : -normal;
+			const float a = ggx::blurAlpha( m.w.blur, m.refractIndex );
+			const float u1 = (float)st.ps->rng.uniformD();
+			const float u2 = (float)st.ps->rng.uniformD();
+			const float3 wm = ggx::sampleRoughNormal( d, nf, a, u1, u2 );
+			float3 tp;
+			if( !refractRayW( d, wm, entering ? 1.0f : m.refractIndex, entering ? m.refractIndex : 1.0f,
+					dot( d, wm ), tp ) )
+				tc = reflectCol;
+			else{
+				const float w = ggx::roughWeight( d, tp, nf, a, true );
+				tc = w > 0.0f ? castRayW( leave( p, gn, tp ), tp, recDepth, st, tdiff ) * w : f3( 0 );
+			}
+		}
+		else{
+			const float3 tp = m.w.blur > 0.0f ? jitterW( t, m.w.blur, st.ps->rng ) : t;
+			tc = castRayW( leave( p, gn, tp ), tp, recDepth, st, tdiff );
+		}
 		avg += f3( kr * ( R * reflectCol.x + ( 1.0f - R ) * tc.x ),
 		           kg * ( R * reflectCol.y + ( 1.0f - R ) * tc.y ),
 		           kb * ( R * reflectCol.z + ( 1.0f - R ) * tc.z ) );
