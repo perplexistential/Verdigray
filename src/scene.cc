@@ -1305,8 +1305,12 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		//  by the reflected surfaces in the scene.
 		if( tempColor == scene.getBGColor() ){
 			// modify the ray count in the division of the avg color
-			//  so that this ray is not included
-			rayModifier++;
+			//  so that this ray is not included. Not for a rough GGX mirror
+			//  (mrt-95): its estimate averages every ray it sends, a ray to the
+			//  background adding black, as path mode does; dropping them
+			//  brightened a glossy reflection of an object against the background
+			if( !( glossIndex > 0 && !settings.glossCone ) )
+				rayModifier++;
 			// add 0 color to the average color
 			tempColor = gmVector3();
 		}
