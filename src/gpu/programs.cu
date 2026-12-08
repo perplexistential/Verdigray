@@ -1527,6 +1527,8 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 		// nothing at all in between (Scene::occluded: a thin sheet blocks it too, as it
 		//  would keep the camera ray from seeing the emitter at depth 0)
 		if( traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind != HIT_MISS ) continue;
+		// traced lights are not in the acceleration structure (Scene::lightBlocks)
+		if( params.numTraced > 0 && tracedLightBlocks( o, wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
 		const float w = pd * optics::filmWeight<float>( L, fx, fy, pr.x, pr.y ) * area0 / ( pA * jac ) / optics::HERO_N;
 		out = out + f3( E.x * lbs[3 * k] * w, E.y * lbs[3 * k + 1] * w, E.z * lbs[3 * k + 2] * w );
 	}
