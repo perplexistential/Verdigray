@@ -394,6 +394,15 @@ class Scene{
 		gmVector3 calcSubsurface(surface_t* surface, material* surfaceMat,
 				ray_t& ray, hit_t& hit, gmVector3 albedo, double time);
 
+		// subsurface random walk (gpu/shared/sss_walk.h): light enters 'surface' at
+		//  po (nOut: its outward normal there), walks inside the medium of colour
+		//  albedo and profile width d, and leaves at pi (ni: the normal facing out
+		//  of the surface there). T: the throughput (it tends to the albedo on a
+		//  thick, flat part). False: the walk was absorbed or lost.
+		bool sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
+				const gmVector3& albedo, const gmVector3& d, double time,
+				gmVector3& pi, gmVector3& ni, gmVector3& T);
+
 		// direct light reaching point p with normal n: sum over the lights
 		//  of color * max(0, n.l) * visibility, ONE shadow ray per light
 		//  (a random point on an area light; with stratum >= 0, a jittered
