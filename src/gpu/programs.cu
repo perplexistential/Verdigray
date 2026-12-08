@@ -530,8 +530,10 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 		sssw::coefficients( comp( albedo, c ), comp( d, c ), sigT[c], alpha[c], Tc[c] );
 	const float dMin = fminf_( d.x, fminf_( d.y, d.z ) );
 
-	// in: cosine-weighted about -nOut, from just below po (deep enough to be inside a
-	//  sphere's band, as a probe's restart)
+	// in: cosine-weighted about -nOut, from just below po: the CPU's 1e-4 d past
+	//  offsetRay's few ULPs on a triangle; on a sphere deep enough to be inside its
+	//  band, as a probe's restart (sssStep's |x| term on a triangle would start the walk
+	//  up to 3e-4 |x| deep: half a profile width far from the origin)
 	const float3 in = -normalize( nOut );
 	float3 a, b;
 	frameAround( in, a, b );
@@ -541,7 +543,8 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 		sssw::cosineHemisphere( u, v, x, y, z );
 	}
 	float3 dir = normalize( a * x + b * y + in * z );
-	float3 pos = po + in * sssStep( entry, po, in, -in, dMin );
+	float3 pos = entry.kind == HIT_SPHERE ? po + in * sssStep( entry, po, in, -in, dMin )
+		: offsetRay( po + in * fmaxf_( 1e-6f, 1e-4f * dMin ), in );
 
 	for( int i = 0; i < sssw::MAX_STEPS; i++ ){
 		float w[3];
@@ -1648,7 +1651,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			float3 pi, ni, gi, T;
 			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
 				break;		// absorbed inside
-			beta = mul( beta, T ) / ( 1.0f - bs.pMirror );
+			// T stands in for albedo in bs.kd: the walk gets the (1 - R) the mirror
+			//  leaves, and a fluorescent dye's 1 - a(lambda), as kd (path.cc)
+			float3 kR = f3( 1 ) - bs.R;
+			if( fl ) kR = kR * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
+			beta = mul( mul( beta, T ), kR ) / ( 1.0f - bs.pMirror );
 			if( max3( beta ) <= 0.0f ) break;
 			p = pi;
 			gn = gi;
