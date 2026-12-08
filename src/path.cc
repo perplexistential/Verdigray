@@ -663,6 +663,39 @@ bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, 
 	return true;
 }
 
+bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda, double time,
+		gmVector3& Le, double& pdfW ){
+	if( !glareSampled() ) return false;
+	const double inf = std::numeric_limits<double>::infinity();
+	ray_t r;
+	r.set_origin( o );   r.set_dir( w );
+	hit_t hit;
+	surface_t* s = checkIntersections( r, 0.0, inf, hit, time );
+	const double tHit = s ? hit.getT() : inf;
+	// a traced light in front of the surface (tracePath's camDirect: only with light
+	//  sampling; without it the light still stops the ray)
+	if( !tracedLights.empty() ){
+		double t;
+		bool front;
+		Light* l = nearestLight( o, w, 0.0, tHit, t, front );
+		if( l ){
+			if( !front || !settings.lightSampling ) return false;
+			Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
+			if( l->getIsSpot() ) Le = Le * l->spot( o );
+			pdfW = ( 1.0 - glareSelEmit() ) / tracedLights.size() * l->pdfToward( o, w, t );
+			return pdfW > 0.0;
+		}
+	}
+	if( !s || !starSampled( s ) ) return false;
+	gmVector3 ng = hit.getNormal();
+	ng.normalize();
+	const double cosY = -dot( ng, w );
+	if( !( cosY > 0.0 ) ) return false;		// the emitter's front by its geometric normal, as glareLamp
+	Le = s->getMaterial()->getEmission();
+	pdfW = glareSelEmit() * emitterPdfArea( s ) * tHit * tHit / cosY;
+	return pdfW > 0.0;
+}
+
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
 		gmVector3* camDirect, double* camDirectPdf ){
 	const double inf = std::numeric_limits<double>::infinity();
