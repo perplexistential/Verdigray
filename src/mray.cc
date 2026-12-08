@@ -311,27 +311,47 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 
 static inline optics::V3<double> v3d( const gmVector3& a ){ return optics::v3<double>( a[0], a[1], a[2] ); }
 
-// mrt-92: the veiling glare's next-event estimation. The glare is F x the PSF wings'
-//  integral of the radiance about the camera ray's unscattered direction w0. One point
-//  on the emitters, seen from the ray's origin o; the camera's own scattered rays find
-//  the same lamps (path.cc camDirect), and the two share by the balance heuristic over
-//  the per-sample densities: F x glarePdf for the camera, pA dist^2 / cos for this.
-static gmVector3 glareNee( const gmVector3& o, const gmVector3& w0, double lambda, double time ){
+// mrt-92: the veiling glare's direct light. The glare is F x the PSF wings' integral of
+//  the radiance about the camera ray's unscattered direction w0; its lamps are taken here,
+//  on every sample, by two techniques under the balance heuristic (Veach's multi-sample
+//  form): GLARE_RAYS directions from the wings (density g each) that find a lamp
+//  (Scene::glareLampSeen), and one point on the lamps seen from o (Scene::glareLamp,
+//  pNee per steradian). Each lamp found adds F g Le / ( GLARE_RAYS g + pNee ). A
+//  scattered camera ray leaves the lamps it hits directly (tracePath's camDirect) to this.
+static gmVector3 glareDirect( const gmVector3& o, const gmVector3& w0, double lambda, double time ){
+	const optics::GlareView G = glareTable.view();
+	const optics::V3<double> w0d = v3d( w0 );
+	const double M = optics::GLARE_RAYS;
+	gmVector3 sum;
+	// one point on the lamps
 	double e0, e1, e2, unused;
 	if( pixSamp.stratify ){ stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  stratified2D( DIM_GLARE_B, 0, 1, e0, unused ); }
 	else{ e0 = randDouble();  e1 = randDouble();  e2 = randDouble(); }
 	gmVector3 y, Le;
 	double pNee;
-	if( !scene.glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) || !( pNee > 0.0 ) ) return gmVector3();
-	gmVector3 wi = y - o;
-	const double dist = wi.length();
-	wi = wi / dist;
-	const double p = cam.glareF * optics::glarePdf<double>( glareTable.view(), optics::glareHav<double>( v3d( w0 ), v3d( wi ) ) );
-	if( !( p > 0.0 ) ) return gmVector3();
-	ray_t sr;
-	sr.set_origin( o );   sr.set_dir( wi );
-	if( scene.occluded( sr, 0.0, dist * ( 1.0 - 1e-6 ), time ) ) return gmVector3();
-	return Le * ( p / ( p + pNee ) );
+	if( scene.glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) && pNee > 0.0 ){
+		gmVector3 wi = y - o;
+		const double dist = wi.length();
+		wi = wi / dist;
+		const double g = optics::glarePdf<double>( G, optics::glareHav<double>( w0d, v3d( wi ) ) );
+		if( g > 0.0 ){
+			ray_t sr;
+			sr.set_origin( o );   sr.set_dir( wi );
+			if( !scene.occluded( sr, 0.0, dist * ( 1.0 - 1e-6 ), time ) )
+				sum += Le * ( cam.glareF * g / ( M * g + pNee ) );
+		}
+	}
+	// the lamp rays
+	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
+		const double u = randDouble(), v = randDouble();
+		double g;
+		const optics::V3<double> w = optics::glareScatter<double>( G, w0d, u, v, g );
+		if( !( g > 0.0 ) ) continue;
+		double pW;
+		if( scene.glareLampSeen( o, gmVector3( w.x, w.y, w.z ), lambda, time, Le, pW ) )
+			sum += Le * ( cam.glareF * g / ( M * g + pW ) );
+	}
+	return sum;
 }
 
 // A point on the lens, as (right, up) offsets in units of the aperture radius: uniform
@@ -723,17 +743,15 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 
 	// mrt-92: veiling glare. The ray leaving the optics into the scene turns by a draw
 	//  from the scatter PSF's wings (camera_optics.h glareScatter), its differentials
-	//  with it; and the lamps seen through the wings are sampled from w0 (glareNee)
+	//  with it; and the lamps seen through the wings are taken from w0 (glareDirect)
 	gmVector3 glNee;
-	double glPdf = 0.0;		// the camera's density for the scattered ray (F x the wings')
 	if( cam.glareF > 0.0 ){
 		gmVector3 w0 = thisRay.get_dir();
 		w0.normalize();
-		if( cam.glareNee ) glNee = glareNee( thisRay.get_origin(), w0, cam.hero ? lambda : 0.0, time );
+		if( cam.glareNee ) glNee = glareDirect( thisRay.get_origin(), w0, cam.hero ? lambda : 0.0, time );
 		if( glScat ){
 			double pg;
 			const optics::V3<double> w = optics::glareScatter<double>( glareTable.view(), v3d( w0 ), glU, glV, pg );
-			glPdf = cam.glareF * pg;
 			const gmVector3 wg( w.x, w.y, w.z );
 			thisRay.set_dir( wg );
 			if( thisRay.diff.valid ){
@@ -746,9 +764,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			}
 		}
 	}
-	// the glare's MIS: the camera ray's share of a lamp it hits directly
+	// a scattered camera ray leaves the lamps it hits directly to glareDirect
 	const bool glMis = glScat && cam.glareNee;
-	auto glWc = [&]( double pNee ){ return pNee > 0.0 ? glPdf / ( glPdf + pNee ) : 1.0; };
 
 	if( cam.pickLambda ){
 		const bool path = scene.settings.integrator == INTEGRATOR_PATH;
@@ -762,8 +779,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			double dPdf = 0.0;
 			const gmVector3 c = scene.tracePath( thisRay, time, lambda, &one, &pre,
 					starsHere || glMis ? &direct : nullptr, glMis ? &dPdf : nullptr );
-			if( glMis )		// the lamp's other share is glareNee's
-				return mul( wMis, pre - direct * ( 1.0 - glWc( dPdf ) ) + glNee ) + mul( wHero, c - pre );
+			if( glMis )		// (a non-null dPdf has tracePath report the traced lights too)
+				return mul( wMis, pre - direct + glNee ) + mul( wHero, c - pre );
 			return mul( wMis, pre + glNee ) - mul( wSkip, direct ) + mul( wHero, c - pre ) + stars;
 		}
 		return mul( wMis, castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 ) );
@@ -773,7 +790,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			gmVector3 direct;
 			double dPdf = 0.0;
 			const gmVector3 c = scene.tracePath( thisRay, time, 0.0, nullptr, nullptr, &direct, &dPdf );
-			return c - direct * ( 1.0 - glWc( dPdf ) ) + glNee;
+			return c - direct + glNee;
 		}
 		return scene.tracePath( thisRay, time ) + glNee;
 	}

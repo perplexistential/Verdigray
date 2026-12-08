@@ -384,6 +384,11 @@ enum { HERO_N = 4 };
 // the stars' core radius, lambda / D: beyond it, camera next-event estimation (starNee)
 //  takes the PSF's tail for directly seen emitters
 enum { STAR_CORE = 3 };
+// mrt-92: the veiling glare's lamp rays per camera sample: directions drawn from the
+//  scatter PSF's wings about the unscattered ray, each looking for a lamp (mray.cc
+//  glareDirect, programs.cu). The wings fall as 1/theta^2..3, so a pixel's glare comes
+//  mostly from the lamp's nearest edge, which the lamps' own sampling rarely picks.
+enum { GLARE_RAYS = 16 };
 
 // The hero's wavelength u and the others: u + k / 4, wrapped (pbrt-v4 SampleVisible)
 template<class T> OPT_HD T heroU( T u, int k ){
