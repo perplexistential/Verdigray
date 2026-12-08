@@ -338,6 +338,11 @@ class Scene{
 		double glareSelEmit( void ) const;
 		bool glareLamp( const gmVector3& o, double lambda, double u0, double u1, double u2,
 				gmVector3& y, double& pdfW, gmVector3& Le );
+		// glareLampSeen: the first thing a ray from o along the unit w meets, if it is
+		//  one of those lamps seen from its front: its radiance toward o and glareLamp's
+		//  density for that point (the glare's lamp rays, mray.cc glareDirect)
+		bool glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda, double time,
+				gmVector3& Le, double& pdfW );
 		// a surface the stars sample: in the emitter list (a still sphere or polygon) and
 		//  shaded by the path's emission (not Whitted's: NPR or plain materials), so the
 		//  camera ray's camDirect and starNee cover the same lamps (gpu_host.cc too)
