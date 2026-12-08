@@ -19,7 +19,8 @@
 //     "A Hitchhiker's Guide to Multiple Scattering" v0.3.2, eq. 53.7; Cycles'
 //     remap at g = 0): s = 4.09712 + 4.20863 A - sqrt(9.59217 + 41.6808 A +
 //     17.7126 A^2), alpha = 1 - s^2. A half-space walk then reflects A in total
-//     (measured: within 0.5% for A = 0.1 .. 0.99).
+//     (measured with no step cap: within 0.5% for A = 0.1 .. 0.99; MAX_STEPS
+//     below trims the deepest walks, see there).
 //   extinction sigma_t = 1 / (d sCB), d the profile width (sssRadius) and
 //     sCB = 1.9 - A + 3.5 (A - 0.8)^2 (Christensen & Burley 2015, eq. 6, where
 //     d = l / s): the walk's mean free path l is the profile's own, so the two
@@ -41,8 +42,12 @@ namespace mrt {
 namespace sssw {
 
 // a walk gives up after this many scattering events, or when its throughput is
-//  below MIN_T in every channel (Cycles: 256 bounces, no roulette)
-constexpr int MAX_STEPS = 256;
+//  below MIN_T in every channel. Cycles stops at 256, but a lost walk drops its
+//  light, and at high albedo the long walks still carry most of it: a half-space
+//  (cosine entry, 200k walks) returned 0.884 / 0.910 / 0.919 of A = 0.9 / 0.95 /
+//  0.99 at 256, and 0.901 / 0.950 / 0.979 at 4096 (mean 39 -> 161 steps there; a
+//  finite object lets most walks out much sooner)
+constexpr int MAX_STEPS = 4096;
 constexpr double MIN_T = 1e-6;
 // Cycles' min_alpha: below it alpha is raised and the throughput lowered to match,
 //  so a very dark colour doesn't walk forever between nearly absorbing events

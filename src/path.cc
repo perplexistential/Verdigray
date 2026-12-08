@@ -1520,7 +1520,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 pi, ni, T;
 				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), time, pi, ni, T ) )
 					break;		// absorbed inside
-				beta = mul( beta, T ) / ( 1.0 - pMirror );
+				// T stands in for albedo in the diffuse lobe's kd: the walk gets the
+				//  (1 - R) the mirror leaves, and a fluorescent dye's 1 - a(lambda), as kd
+				gmVector3 kR( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] );
+				if( fl ) kR = kR * ( 1.0 - fl->absorb( lambda ) );
+				beta = mul( mul( beta, T ), kR ) / ( 1.0 - pMirror );
 				if( max3( beta ) <= 0.0 )
 					break;
 				p = pi;
