@@ -397,6 +397,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		g.sss = (float)m->getSubsurfaceStrength();
 		g.sssRadius = F3( m->getSubsurfaceRadius() );
 		g.sssSamples = m->getSubsurfaceSamples();
+		g.sssWalk = m->subsurfaceWalk() ? 1 : 0;
 	}
 
 	// group A: glass and dispersion (path.cc takes the glass branch for shaded materials only)
