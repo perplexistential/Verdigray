@@ -2,7 +2,7 @@
 //    file: gpu/shared/ggx.h
 // purpose: microfacet.h's GGX in floats (local frame, z = normal), and the rough
 //          mirror / rough dielectric of `gloss` and `blur` (mrt-95). bsdf.h (metal,
-//          layered, the Phong mirror lobe) and glass.h (glassScatter) share it.
+//          layered, the Phong mirror lobe) and glass.h (glassScatterRough) share it.
 // *****************************************************************************
 
 #ifndef MRT_GPU_GGX_H

@@ -1105,11 +1105,16 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 			float3 wi;
 			bool reflected;
-			float gw;
-			if( !glassScatter( d, n, ior, m.glass.blur, params.glossCone != 0, u, v, c, wi, reflected, gw ) )
-				break;
-			beta = beta * gw;
+			// blur: a rough GGX dielectric (mrt-95), unless `gloss_cone on`
 			const bool roughGlass = m.glass.blur > 0.0f && !params.glossCone;
+			if( roughGlass ){
+				float gw;
+				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) )
+					break;
+				beta = beta * gw;
+			}
+			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
+				break;
 			{
 				// texture filtering: a clear bounce carries the differentials (path.cc)
 				const bool entering = dot( d, n ) < 0.0f;
@@ -1897,9 +1902,12 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 			const float c = rng.uniform(), u = rng.uniform(), v = rng.uniform();
 			float3 wi;
 			bool reflected;
-			float gw;
-			if( !glassScatter( d, n, ior, m.glass.blur, params.glossCone != 0, u, v, c, wi, reflected, gw ) ) return;
-			phi = phi * gw;
+			if( m.glass.blur > 0.0f && !params.glossCone ){		// rough GGX dielectric (mrt-95)
+				float gw;
+				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) ) return;
+				phi = phi * gw;
+			}
+			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
 			specularCount++;
 			d = normalize( wi );
 			o = leave( p, sh.gn, d );
