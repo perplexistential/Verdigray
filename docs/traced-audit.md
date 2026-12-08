@@ -48,7 +48,7 @@ The comparison board for the five camera effects is `tools/physical_camera_sheet
 | 28 | Caustics | approximation | Photon map (Jensen 1996) with a density estimate: biased, blurred. | Keep as the fast option; traced alternative: bidirectional / manifold next-event estimation (Veach 1997; Hanika et al. 2015 "Manifold NEE"). L |
 | 29 | Studio and sky lighting | traced | HDR environment importance-sampled. | — |
 | 30 | Clearcoat, sheen, soft plastics | approximation | Layered stack summed by weights (Burley 2012 / principled), not light bouncing between layers. | Stochastic layered BSDF evaluation (Guo et al. 2018 "Position-free Monte Carlo"; pbrt-v4 CoatedDiffuse). M |
-| 31 | Bloom and glare | image-space | A convolution of the finished image (bloom.h). | Bloom from scattering in the lens/eye is a PSF on the camera ray; glare stars: `diffraction on` (mrt-76, Fraunhofer PSF of the aperture per wavelength). Stars done on CPU; veiling glare from the PSF wings is the remaining piece. S-M |
+| 31 | Bloom and glare | traced (mrt-92) | Veiling glare (`bloom S`, `bloom eye`): with probability S each camera sample is scattered by the eye's PSF wings, the default scatter model being Vos 1984's eye PSF as used in Spencer et al. 1995 "Physically-Based Glare Effects for Digital Images" (camera_optics.h glareScatter), with next-event estimation to the lamps the camera sees and balance MIS against the scattered rays (path integrator without fog/volumes or spectral mode; Whitted, spectral and fog/volume scenes use the scattered camera rays alone); `bloom eye` = the wings' own mass (0.616). Glare stars (`glare S`) turn on `diffraction on` (mrt-76, the aperture's Fraunhofer PSF per wavelength). CPU and GPU; scenes without bloom/glare unchanged byte for byte. The old convolutions of the finished image (bloom.h) are opt-in fast options: `bloom_image on`, `glare_image on`. | Done. Light the wings carry past the frame edge is lost, as in an eye (a centred lamp: ~2.35% with `bloom eye`). |
 | 32 | Dispersion | traced | Spectral rays, wavelength-dependent IOR. | — |
 | 33 | Surface relief | approximation | Bump/normal perturbation: the silhouette and self-shadowing stay flat. | Displacement (tessellate or direct ray-displacement intersection; Smits et al. 2000; pbrt-v4 displacement). M |
 | 34 | Smoke, steam, light shafts | traced | Heterogeneous volumes with delta/ratio tracking (volume.h 89-94; Novak et al. 2014). | — |
@@ -66,7 +66,7 @@ The comparison board for the five camera effects is `tools/physical_camera_sheet
 | 42 | Lamps with real spectra | traced | Measured SPDs sampled per wavelength. | — |
 | 43 | Metamerism | traced | Spectral reflectance × SPD. | — |
 | 44 | Absorption and mixing paints | traced | Beer-Lambert per wavelength; Kubelka-Munk mixing in the material. | — |
-| 45 | Dave's eye in the mirrors | n/a | Showcase scene; inherits the marks of what it uses (#23 SSS, #28 caustics, #31 bloom). | — |
+| 45 | Dave's eye in the mirrors | n/a | Showcase scene; inherits the marks of what it uses (#23 SSS, #28 caustics, #31 glare). | — |
 | 46 | Texture filtering | traced | Ray differentials + EWA (Igehy 1999): footprint carried by the ray. | — |
 | 47 | Cel shading and ink lines | approximation | NPR bands and ink, by design; ink lines are a per-sample ray stencil (Choudhury & Parker 2009). | None needed: an art style. |
 | 48 | Animated characters | n/a | Deforming meshes per frame. | — |
@@ -82,4 +82,4 @@ The comparison board for the five camera effects is `tools/physical_camera_sheet
 
 ## Count
 
-Rows (#37 split into five): traced 22 (incl. #25, whose tone map is a display step, and #27) · approximation 17 (5 of them art styles by design: #12, #14, #17, #24, #47) · image-space 4 (#31, #37a, #37b, #37e) plus denoise · n/a 9.
+Rows (#37 split into five): traced 23 (incl. #25, whose tone map is a display step, #27 and #31) · approximation 17 (5 of them art styles by design: #12, #14, #17, #24, #47) · image-space 3 (#37a, #37b, #37e) plus denoise · n/a 9.
