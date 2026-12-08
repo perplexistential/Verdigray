@@ -11,7 +11,7 @@ this is compiled, and the CPU build and its images are unchanged.
 |---|---|
 | `gpu_render.h` | the one entry point mray.cc calls: `gpuRender( scene, camera, options, image, AOVs )` |
 | `gpu_host.cc` | host side: `GpuSceneBuilder` copies the Scene (materials, triangles, spheres, lights, emitters, environment) into flat GPU structs and names every feature it cannot render yet; then the OptiX context, acceleration structures (triangle GAS + custom-primitive sphere GAS under one IAS), pipeline, SBT and the launch loop |
-| `programs.cu` | device side, compiled to OptiX-IR and embedded in the binary: `__raygen__render` runs path.cc's whole path loop (a megakernel); the closest-hit programs only return the hit |
+| `programs.cu` | device side, compiled to OptiX-IR and embedded in the binary: `__raygen__render` runs path.cc's whole path loop (a megakernel); the closest-hit programs only return the hit. The same with the traced camera's extras compiled in: `__raygen__renderStars` (the stars' NEE, mrt-85), `__raygen__renderGlare` and `__raygen__renderStarsGlare` (the veiling glare's scatter and NEE, mrt-92); gpu_host.cc picks one per frame, so scenes without them run the plain raygen's code unchanged |
 | `shared/hd.h` | `MRT_HD` (`__host__ __device__` under nvcc) and the float3 maths |
 | `shared/types.h` | the flat structs shared by host and device: `GpuMaterial`, `GpuTriangle`, `GpuSphere`, `GpuLight`, `GpuEmitter`, `GpuEnv`, `GpuCamera`, `LaunchParams` |
 | `shared/sampling.h` | sampler.h / path.cc's sample sequences: the same hashed, scrambled Sobol dimensions (`PDIM_*`), xoshiro256** fallback |

@@ -948,6 +948,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 struct PipeSet {
 	bool motion = false, curves = false;
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
+	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[12] = {};
@@ -1031,7 +1032,8 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	OptixProgramGroupDesc desc[12] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
-	desc[0].raygen.entryFunctionName = P.stars ? "__raygen__renderStars" : "__raygen__render";
+	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
+		: P.stars ? "__raygen__renderStars" : "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
 	desc[1].miss.module = P.module;  desc[1].miss.entryFunctionName = "__miss__radiance";
 	desc[2].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -1441,10 +1443,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned traceDepth = needWhitted ? 13 : 1;
 	PipeSet ownPipe;
 	PipeSet* ps = nullptr;
+	// mrt-92: the glare raygens only with glare (a GpuCamera::glare table to read)
+	const bool glare = camIn.glareF > 0.0 && camIn.glare && camIn.glare->n > 0;
 	for( PipeSet& w : warm.pipes )
-		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars ) ps = &w;
+		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
+				&& w.glare == glare ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
+		ownPipe.glare = glare;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1589,6 +1595,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		C.psfRow = dPsfRow.as<float>();  C.psfCol = dPsfCol.as<float>();
 		C.psfN = camIn.psf->n;  C.psfPerUnit = camIn.psf->perUnit;
+	}
+	// mrt-92: veiling glare and its table (traced_camera.h GlareTable)
+	DevBuf dGlCdf, dGlH, dGlDens;
+	if( glare ){
+		if( !dGlCdf.upload( camIn.glare->cdf ) || !dGlH.upload( camIn.glare->h ) || !dGlDens.upload( camIn.glare->dens ) ){
+			cerr << "gpu: out of device memory (glare table)" << endl;
+			return false;
+		}
+		C.glareF = (float)camIn.glareF;  C.glareNee = camIn.glareNee;
+		C.glCdf = dGlCdf.as<float>();  C.glH = dGlH.as<float>();  C.glDens = dGlDens.as<float>();
+		C.glN = camIn.glare->n;  C.glA = camIn.glare->a;  C.glDs = camIn.glare->ds;
 	}
 	P.handle = hTop;
 	P.materials = dMat.as<GpuMaterial>();
