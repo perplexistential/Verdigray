@@ -405,13 +405,32 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( !ins.fail() ) rs.exposure = ev;
 	}
 	// bloom and glare (bloom.h)
-	else if( cmd == "bloom" || cmd == "bloom_radius" || cmd == "bloom_threshold" || cmd == "glare" ){
+	// mrt-92: `bloom eye`: the eye's scattered share; bloom_image / glare_image on: the
+	//  image-space versions (otherwise both are traced in the camera)
+	else if( cmd == "bloom_image" || cmd == "glare_image" ){
+		std::string w;
+		ins >> w;
+		const bool on = w == "on" || w == "1" || w == "true";
+		if( !on && w != "off" && w != "0" && w != "false" )
+			cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << ": on or off, not " << w << endl;
+		else if( cmd == "bloom_image" ) rs.post.image = on;
+		else rs.post.glareImage = on;
+	}
+	else if( cmd == "bloom" ){
+		std::string w;
+		ins >> w;
+		char* end = nullptr;
+		const double d = strtod( w.c_str(), &end );
+		if( w == "eye" ){ rs.post.bloomEye = true;  rs.post.bloom = 1.0; }
+		else if( !w.empty() && end && *end == '\0' ){ rs.post.bloom = std::max( 0.0, d );  rs.post.bloomEye = false; }
+		else cerr << "warning: scene line " << sceneInputLine() << ": bloom: a strength or `eye`, not " << w << endl;
+	}
+	else if( cmd == "bloom_radius" || cmd == "bloom_threshold" || cmd == "glare" ){
 		double d = 0.0;
 		ins >> d;
 		if( !ins.fail() ){
 			d = std::max( 0.0, d );
-			if( cmd == "bloom" )				rs.post.bloom = d;
-			else if( cmd == "bloom_radius" )	rs.post.bloomRadius = std::min( d, 1.0 );
+			if( cmd == "bloom_radius" )	rs.post.bloomRadius = std::min( d, 1.0 );
 			else if( cmd == "bloom_threshold" )	rs.post.bloomThreshold = d;
 			else								rs.post.glare = d;
 		}

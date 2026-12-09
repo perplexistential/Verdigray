@@ -42,6 +42,12 @@ OPT_HD float  oatan2( float y, float x ){ return atan2f( y, x ); }
 OPT_HD double oatan2( double y, double x ){ return atan2( y, x ); }
 OPT_HD float  ocos( float x ){ return cosf( x ); }
 OPT_HD double ocos( double x ){ return cos( x ); }
+OPT_HD float  osin( float x ){ return sinf( x ); }
+OPT_HD double osin( double x ){ return sin( x ); }
+OPT_HD float  oasin( float x ){ return asinf( x ); }
+OPT_HD double oasin( double x ){ return asin( x ); }
+OPT_HD float  olog1p( float x ){ return log1pf( x ); }
+OPT_HD double olog1p( double x ){ return log1p( x ); }
 OPT_HD float  ofloor( float x ){ return floorf( x ); }
 OPT_HD double ofloor( double x ){ return floor( x ); }
 
@@ -378,6 +384,11 @@ enum { HERO_N = 4 };
 // the stars' core radius, lambda / D: beyond it, camera next-event estimation (starNee)
 //  takes the PSF's tail for directly seen emitters
 enum { STAR_CORE = 3 };
+// mrt-92: the veiling glare's lamp rays per camera sample: directions drawn from the
+//  scatter PSF's wings about the unscattered ray, each looking for a lamp (mray.cc
+//  glareDirect, programs.cu). The wings fall as 1/theta^2..3, so a pixel's glare comes
+//  mostly from the lamp's nearest edge, which the lamps' own sampling rarely picks.
+enum { GLARE_RAYS = 16 };
 
 // The hero's wavelength u and the others: u + k / 4, wrapped (pbrt-v4 SampleVisible)
 template<class T> OPT_HD T heroU( T u, int k ){
@@ -565,6 +576,82 @@ template<class T> OPT_HD T psfTail( const PsfView& P, T kPsf, T lambda, T rhoCor
 	const T s = lambda * kPsf, ax = ( fx - fx0 ) / s, ay = ( fy - fy0 ) / s;
 	if( ax * ax + ay * ay <= rhoCore * rhoCore ) return T( 0 );
 	return psfDensity<T>( P, ax, ay ) / ( s * s );
+}
+
+///////////// mrt-92: veiling glare, the scatter PSF on the camera ray /////////////////
+//
+// Bloom and veiling glare are light scattered in the optics (the eye's cornea, lens and
+// retina; a camera lens's glass, coatings and dust): the image of a point is a sharp
+// core plus wide wings. The default model is the eye's PSF of Vos (1984) as Spencer,
+// Shirley, Zimmerman and Greenberg use it ("Physically-Based Glare Effects for Digital
+// Images", SIGGRAPH 1995), photopic, theta in degrees, per steradian:
+//
+//     PSF = 0.384 f0 + 0.478 f1 + 0.138 f2
+//     f0 = 2.61e6 exp( -(theta / 0.02)^2 ),  f1 = 20.91 / (theta + 0.02)^3,
+//     f2 = 72.37 / (theta + 0.02)^2
+//
+// (constants as quoted in Yoshida et al., "Brightness of the glare illusion", APGV 2008,
+// eq. 3-5). f0 is 0.02 degrees wide, under a pixel: the unscattered core. The wings
+// f1 + f2 are the scattered share. With probability F (`bloom`) a camera sample is
+// scattered: the camera ray, as it leaves the optics into the scene, turns by an angle
+// drawn from the wings (a table, traced_camera.cc buildGlareTable) about a uniform
+// azimuth. The PSF integrates to 1, so the glare only moves light. It is grey (the
+// same at every wavelength), so the camera's wavelengths ride the ray as before.
+//
+// The table: bins uniform in s = ln(1 + theta / a), a = 0.02 degrees in radians, out to
+// 90 degrees; uniform in solid angle inside a bin, so a bin's density per steradian is
+// its mass over its solid angle (constant, finite at theta = 0). Edges are kept as
+// h = sin^2(theta / 2): cos theta = 1 - 2h stays exact in floats for tiny angles.
+
+struct GlareView { const float* cdf; const float* h; const float* dens; int n; float a, ds; };
+
+// sin^2(theta / 2) of the angle between unit vectors w0 and w (|w - w0| / 2)^2
+template<class T> OPT_HD T glareHav( V3<T> w0, V3<T> w ){
+	const V3<T> e = w - w0;
+	return T( 0.25 ) * dot( e, e );
+}
+
+// the wings' density per steradian at the angle whose sin^2(theta / 2) is hv; 0 beyond
+template<class T> OPT_HD T glarePdf( const GlareView& G, T hv ){
+	if( !( hv < (T)G.h[G.n] ) ) return T( 0 );
+	// theta from hv, then its bin in s (the bin edges' h decides at the boundaries)
+	const T th = T( 2 ) * oasin( osqrt( hv > T( 0 ) ? hv : T( 0 ) ) );
+	int i = (int)( olog1p( th / (T)G.a ) / (T)G.ds );
+	if( i < 0 ) i = 0;
+	if( i > G.n - 1 ) i = G.n - 1;
+	if( i > 0 && hv < (T)G.h[i] ) i--;
+	else if( i < G.n - 1 && hv >= (T)G.h[i + 1] ) i++;
+	return (T)G.dens[i];
+}
+
+// a unit vector w at an angle drawn from the wings about the unit w0 by (u, v);
+//  pdf: its density per steradian
+template<class T> OPT_HD V3<T> glareScatter( const GlareView& G, V3<T> w0, T u, T v, T& pdf ){
+	const int i = upperBin<T>( G.cdf, G.n, u );
+	const T cw = (T)G.cdf[i + 1] - (T)G.cdf[i];
+	T t = cw > T( 0 ) ? ( u - (T)G.cdf[i] ) / cw : T( 0.5 );
+	t = t < T( 0 ) ? T( 0 ) : t > T( 1 ) ? T( 1 ) : t;
+	const T hv = (T)G.h[i] + t * ( (T)G.h[i + 1] - (T)G.h[i] );
+	pdf = (T)G.dens[i];
+	const T c = T( 1 ) - T( 2 ) * hv, s = T( 2 ) * osqrt( hv * ( T( 1 ) - hv ) );
+	// a basis about w0 (Duff et al., "Building an Orthonormal Basis, Revisited", JCGT 2017)
+	const T sg = w0.z >= T( 0 ) ? T( 1 ) : T( -1 );
+	const T a = T( -1 ) / ( sg + w0.z ), b = w0.x * w0.y * a;
+	const V3<T> t1 = v3<T>( T( 1 ) + sg * w0.x * w0.x * a, sg * b, -sg * w0.x );
+	const V3<T> t2 = v3<T>( b, sg + w0.y * w0.y * a, -w0.y );
+	const T ph = T( 6.283185307179586 ) * v;
+	return normalized( w0 * c + ( t1 * ocos( ph ) + t2 * osin( ph ) ) * s );
+}
+
+// The same turn (w0 to w, Rodrigues) applied to another vector x: the camera ray's
+//  differentials follow the scattered ray
+template<class T> OPT_HD V3<T> glareTurn( V3<T> w0, V3<T> w, V3<T> x ){
+	const V3<T> k = v3<T>( w0.y * w.z - w0.z * w.y, w0.z * w.x - w0.x * w.z, w0.x * w.y - w0.y * w.x );
+	const T c = dot( w0, w ), s2 = dot( k, k );
+	if( !( s2 > T( 0 ) ) ) return x;
+	const V3<T> kx = v3<T>( k.y * x.z - k.z * x.y, k.z * x.x - k.x * x.z, k.x * x.y - k.y * x.x );
+	// x c + (k x x) + k (k . x)(1 - c) / |k|^2, with |k| = sin
+	return x * c + kx + k * ( dot( k, x ) * ( T( 1 ) - c ) / s2 );
 }
 
 }	// namespace optics
