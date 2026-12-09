@@ -590,6 +590,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		y = (double)py + vi * sampling_size + randDouble() * sampling_size;
 	}
 
+	pixSamp.filmX = x;   pixSamp.filmY = y;
 	double ur = cam.llu + x * cam.ru,
 		   vr = cam.llv + y * cam.rv;
 
@@ -803,6 +804,16 @@ static void initBaseCount( void ){
 	baseCount = adaptive ? BASE_SAMPLES : nSqrd;
 }
 
+// film_grains (mrt-96, film_grains.h): every camera sample is also kept by where it
+//  hit the film, for the grains it lands on
+static FilmSamples filmSamples;
+static gmVector3 filmSample( unsigned px, unsigned py, int cell, int slice, int k ){
+	const gmVector3 c = samplePixel( px, py, cell, slice, k );
+	if( filmSamples.on() )
+		filmSamples.add( cam.numX, px, py, pixSamp.filmX, pixSamp.filmY, c );
+	return c;
+}
+
 static inline double maxDiff( const gmVector3& a, const gmVector3& b ){
 	return std::max( { fabs( a[0]-b[0] ), fabs( a[1]-b[1] ), fabs( a[2]-b[2] ) } );
 }
@@ -823,7 +834,7 @@ static void renderTile( int tile ){
 			gmVector3 sum, lo, hi, alb, nor;
 			float ink = 0.0f;
 			for( int k = 0; k < baseCount; k++ ){
-				gmVector3 c = samplePixel( px, py, order[k], perm[k], k );
+				gmVector3 c = filmSample( px, py, order[k], perm[k], k );
 				sum += c;
 				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 				if( k == 0 ){ lo = c; hi = c; }
@@ -886,7 +897,7 @@ static void refineTile( int tile ){
 				ink = aovInk[i] * baseCount;
 			}
 			for( int k = baseCount; k < nSqrd; k++ ){
-				sum += samplePixel( px, py, order[k], perm[k], k );
+				sum += filmSample( px, py, order[k], perm[k], k );
 				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 			}
 			finalImage[i] = sum / (double)nSqrd;
@@ -930,7 +941,7 @@ static void noiseTile( int tile ){
 			const size_t i = px + (size_t)py*cam.numX;
 			if( !nzActive[i] ) continue;
 			for( int k = nzK0; k < nzK1; k++ ){
-				const gmVector3 c = samplePixel( px, py, 0, 0, k );
+				const gmVector3 c = filmSample( px, py, 0, 0, k );
 				nzSum[i] += c;
 				if( !( k & 1 ) ) nzSumA[i] += c;
 				if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
@@ -1365,6 +1376,15 @@ int main( int argc, char* argv[] )
 			cerr << "lens/diffraction: " << ( cam.hero ? "four wavelengths per camera ray (hero-wavelength sampling)"
 				: "one wavelength per camera ray (the spectral scene's path follows one)" ) << endl;
 
+		// film_grains (mrt-96): keep the camera samples by film position, K x K cells a
+		//  pixel (the sample grid's n; noise-target sampling has no grid); display: the
+		//  samples are display values, as the image is (see the tone map below)
+		if( view.getFilmGrains().on() && !view.getFilmGrains().fromImage )
+			filmSamples.reset( finalImage.size(), noiseMode ? FILM_CELLS : std::min( n, FILM_CELLS ),
+				!( rs.integrator == INTEGRATOR_PATH && rs.tonemap != TONEMAP_NONE ) );
+		else
+			filmSamples = FilmSamples();
+
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
 			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
@@ -1384,6 +1404,7 @@ int main( int argc, char* argv[] )
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
 			go.adaptive = adaptive;  go.threshold = thrSample;  go.warm = seqList.is_open();
 			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
+			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
 			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
 				cerr << "gpu: no image (see above)" << endl;
 				return 2;
@@ -1454,14 +1475,16 @@ int main( int argc, char* argv[] )
 		if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
 			applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
 
-		// the film's grains (mrt-76, mrt-85; film_grains.h): the film-plane exposure (linear,
-		//  before any tone map) develops the grains; the film is the tone map
+		// the film's grains (mrt-76, mrt-85, mrt-96; film_grains.h): the film-plane exposure
+		//  (linear, before any tone map; the camera samples by where they hit the film,
+		//  scaled to the finished pixels) develops the grains; the film is the tone map
 		if( view.getFilmGrains().on() ){
 			auto t0 = std::chrono::steady_clock::now();
 			// without a tone map the image holds display values (both integrators): to linear and back
 			const bool enc = rs.tonemap == TONEMAP_NONE;
 			if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
-			developFilm( finalImage, cam.numX, cam.numY, view.getFilmGrains(), rs.exposure, seed, grainFrame, numThreads );
+			developFilm( finalImage, cam.numX, cam.numY, view.getFilmGrains(), rs.exposure, seed, grainFrame, numThreads,
+				filmSamples.on() ? &filmSamples : nullptr );
 			if( enc ) for( gmVector3& c : finalImage )
 				for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
 			cerr << "film grains: " << std::chrono::duration<double, std::milli>(

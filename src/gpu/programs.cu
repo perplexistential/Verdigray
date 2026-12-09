@@ -777,7 +777,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	return sum / (float)N;
 }
 
-struct Aov { float3 albedo, normal; float ink; };
+struct Aov { float3 albedo, normal; float ink; double filmX, filmY; };	// film: where the sample hit, pixels (mrt-96)
 
 // a hit, decoded: its point, the true (geometric) normal gn, the hit's normal n
 //  (smooth on a smooth mesh, on the face's side) and its surface
@@ -2179,6 +2179,7 @@ static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, floa
 template<bool GLARE>
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
 	typename CamOf<GLARE>::T r = cameraSample<false, GLARE>( px, py, ps );
+	aov.filmX = r.x;  aov.filmY = r.y;
 	if( r.weight <= 0.0f ){ aov.albedo = params.bgW;  aov.normal = f3( 0 );  aov.ink = 0.0f;  return f3( 0 ); }
 	if( params.inkOn ){
 		float3 c;
@@ -2212,6 +2213,15 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
+	if( params.filmCells ){		// film_grains (mrt-96): film_grains.h FilmSamples::add
+		const int K = params.filmK;
+		const unsigned long long w = params.cam.numX;
+		const int px = (int)( pixel % w ), py = (int)( pixel / w );
+		const int cx = min( K - 1, max( 0, (int)( ( aov.filmX - px ) * K ) ) );
+		const int cy = min( K - 1, max( 0, (int)( ( aov.filmY - py ) * K ) ) );
+		float4& f = params.filmCells[pixel * K * K + cy * K + cx];
+		f = make_float4( f.x + c.x, f.y + c.y, f.z + c.z, f.w + 1.0f );
+	}
 	if( params.noiseMode && !( params.sampleIndex & 1 ) ){		// the even half (mray.cc noiseTile)
 		float4& h = params.accumA[pixel];
 		h = make_float4( h.x + c.x, h.y + c.y, h.z + c.z, h.w + 1.0f );
@@ -2256,6 +2266,7 @@ static __device__ __forceinline__ void renderSample(){
 	typename CamOf<GLARE>::T r = cameraSample<STARS, GLARE>( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
+	aov.filmX = r.x;  aov.filmY = r.y;
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
 	if( params.inkOn ){
 		float3 c;
@@ -2397,6 +2408,17 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 	}
 }
 
+// photon.cc sampleLightCone (mrt-96): a spot's photons only inside its cone, the
+//  narrower of the target's cone and the spot's sampled; the flux takes the falloff
+static __forceinline__ __device__ float3 sampleLightCone( const GpuLight& Lt, float3 axis, float cosMax, float u, float v, float& pdf ){
+	if( Lt.spot && Lt.spotCosOuter > cosMax ){
+		axis = Lt.spotDir;
+		cosMax = Lt.spotCosOuter;
+	}
+	pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+	return sampleCone( axis, cosMax, u, v );
+}
+
 // Scene::buildCausticMap's emit: photon first + x of source params.emit.source, its own
 //  random stream; photons aimed at the casters' bounding sphere (a cone per light)
 extern "C" __global__ void __raygen__photons(){
@@ -2437,11 +2459,16 @@ extern "C" __global__ void __raygen__photons(){
 			}
 			else
 				axis = nl;
-			const float3 d = sampleCone( axis, cosMax, u, v );
+			float pdf;
+			const float3 d = sampleLightCone( Lt, axis, cosMax, u, v, pdf );
 			const float c = dot( nl, d );
 			if( c <= 0.0f ) return;		// leaves through the back (or into the sphere)
-			const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
-			const float3 Le = C * ( PI / lightSolidAngle( Lt, o ) );
+			float3 Le = C * ( PI / lightSolidAngle( Lt, o ) );
+			if( Lt.spot ){
+				const float sp = lightSpot( Lt, Lt.position + d );
+				if( sp <= 0.0f ) return;
+				Le = Le * sp;
+			}
 			tracePhoton( offsetRay( o, nl ), d, Le * ( c * area / ( pdf * perSource ) ), false, rng );
 			return;
 		}
@@ -2460,9 +2487,15 @@ extern "C" __global__ void __raygen__photons(){
 		}
 		else
 			axis = f3( 0, 1, 0 );
-		const float3 d = sampleCone( axis, cosMax, u, v );
+		float pdf;
+		const float3 d = sampleLightCone( Lt, axis, cosMax, u, v, pdf );
 		if( !lightEmitsToward( Lt, o + d ) ) return;		// a rectangle light's back
-		const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+		if( Lt.spot ){
+			const float sp = lightSpot( Lt, Lt.position + d );
+			if( sp <= 0.0f ) return;
+			tracePhoton( o, d, C * ( PI * sp / ( pdf * perSource ) ), true, rng );
+			return;
+		}
 		tracePhoton( o, d, C * ( PI / ( pdf * perSource ) ), true, rng );
 		return;
 	}

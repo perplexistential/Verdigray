@@ -88,7 +88,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Copper colours](https://github.com/perplexistential/Verdigray/wiki/Feature-Copper-colours): ink and paper in any colour, from verdigris to sepia (`ink_color`, `paper_color`, `paper_mix`).
 - [Stippling](https://github.com/perplexistential/Verdigray/wiki/Feature-Stippling): tone drawn as ink dots that stay put on the object (`begin_stipple`).
 - [Tone shading](https://github.com/perplexistential/Verdigray/wiki/Feature-Tone-shading): a cool-to-warm illustration look.
-- [Silhouette edges](https://github.com/perplexistential/Verdigray/wiki/Feature-Silhouette-edges): an ink outline around each shape (`edge_width`, `edge_color`).
+- [Silhouette edges](https://github.com/perplexistential/Verdigray/wiki/Feature-Silhouette-edges): an ink outline around each shape (`edge_width`, `edge_color`), found by rays per camera sample; `edge_style 2007` keeps the original sphere test and polygon shell.
 - [Cel shading and ink lines](https://github.com/perplexistential/Verdigray/wiki/Feature-Cel-shading-and-ink-lines): the 2007 tone shading in a few flat bands, and ink lines of a set width in pixels on any shape, meshes too: silhouettes, creases and where objects meet; both integrators, CPU and GPU (`tone_bands`, `edge_pixels`; [words below](#cel-shading-and-ink-lines)).
 
 ### Shapes and surfaces
