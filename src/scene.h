@@ -142,6 +142,11 @@ class Light{
 			return x * x * ( 3.0 - 2.0 * x );
 		}
 		bool getIsSpot( void ){ return isSpot; }
+		// the spot's share along direction d (any length) from the light, and its cone
+		//  (photon.cc samples it, mrt-96)
+		double spotToward( const gmVector3& d ){ return spot( position + d ); }
+		gmVector3 getSpotDir( void ){ return spotDir; }
+		double getSpotCosOuter( void ){ return spotCosOuter; }
 
 		// `spectrum NAME [K]` (spectral.h): a lamp with a real spectrum. getColor()
 		//  is then `color` x the spectrum's RGB (what Whitted, photons and metal.cc
