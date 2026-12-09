@@ -222,7 +222,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		n.normalize();
 
 		// as tracePath: Whitted-shaded (NPR, unshaded) surfaces end the path, glass too
-		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+		const bool npr = m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn();
 		if( npr || !( m->isMetal() || m->hasShadingOn() ) )
 			return;
 

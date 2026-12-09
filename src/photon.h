@@ -27,7 +27,7 @@
 // both sides: photons stop at any other specular surface, and tracePath adds the
 // light it reaches through any other one as before.
 inline bool isCausticCaster( material* m ){
-	if( m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn() )
+	if( m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn() )
 		return false;
 	if( !( m->isMetal() || m->hasShadingOn() ) )
 		return false;

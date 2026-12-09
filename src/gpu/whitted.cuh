@@ -496,7 +496,7 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 	const bool firstHit = st.primary && !st.hit;
 	if( firstHit ){
 		st.hit = 1;
-		st.ink = w.edges || w.hatch >= 0 || w.stipple >= 0;
+		st.ink = w.nprEdges || w.hatch >= 0 || w.stipple >= 0;
 		st.normal = normalize( n );
 	}
 	// silhouette edges (spheres): the eye ray grazes the surface

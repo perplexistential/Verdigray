@@ -271,7 +271,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	::material* m = s->getMaterial();
 	GpuMaterial g;
 	memset( &g, 0, sizeof( g ) );
-	const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+	const bool npr = m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn();
 	const bool onHair = !strcmp( s->name(), "hair" ) && m->isHair();	// path.cc's onHair
 	// group D: what calcPointColor reads (Whitted, and path.cc's Whitted branch)
 	{
@@ -285,6 +285,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		w.toneB = (float)m->getToneParam_b();  w.toneY = (float)m->getToneParam_y();
 		w.toneAlpha = (float)m->getToneParam_alpha();  w.toneBeta = (float)m->getToneParam_beta();
 		w.edges = m->hasEdges();
+		w.nprEdges = m->hasNprEdges();
 		w.edgeWidth = (float)m->getEdgeThickness();
 		w.edgeColor = F3( m->getEdgeColor() );
 		w.toneBands = m->hasToneShadingOn() ? m->getToneBands() : 0;
