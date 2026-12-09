@@ -809,6 +809,28 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 	gmVector3 p = ray.get_p();
 	gmVector3 normal = hit.getNormal();
 
+	// mrt-97 (traced audit #3): the highlight is the path tracer's GGX lobe, ks GGX(F0
+	//  0.04) of alpha 1 / sqrt(2n + 1), toward the true viewer, the diffuse coupled to
+	//  it (Kelemen & Szirmay-Kalos 2001; microfacet.h); evaluation only. `shading
+	//  phong`, and the NPR tone shading, keep the 2007 highlight
+	const double ksW = surfaceMat->getSpecularStrength();
+	const bool ggxW = ksW > 0.0 && !settings.shadingPhong && !surfaceMat->hasToneShadingOn()
+		&& normal.length() > 0.0;
+	const double ksG = std::min( 1.0, ksW ), aW = surfaceMat->getSpecAlpha();
+	ggx::RoughFrame frW( gmVector3( 0, 0, 1 ) );
+	gmVector3 woW;
+	double EoW = 0.0, cplW = 1.0;
+	if( ggxW ){
+		gmVector3 nW = normal / normal.length();
+		const gmVector3 wo = -ray.get_dir_norm();
+		if( dot( nW, wo ) < 0.0 ) nW = -nW;
+		frW = ggx::RoughFrame( nW );
+		woW = frW.toLocal( wo );
+		if( woW[2] < 1e-4 ){ woW[2] = 1e-4;  woW.normalize(); }
+		EoW = ksG * surfaceMat->specAlbedo( woW[2] );
+		cplW = 1.0 / ( 1.0 - ksG * surfaceMat->getSpecEavg() );
+	}
+
 	// ... used here.
 	int lightIndex = -1;
 	for(lightIter = lightsInScene.begin();
@@ -973,7 +995,15 @@ gmVector3 Scene::calcPhongColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 				specTemp = specTemp * visible >= 0.5 ? 1.0 : 0.0;
 
 			// calculate the specular light
-			specular = lightCol * ( specTemp * surfaceMat->getSpecularStrength() );
+			if( ggxW ){
+				gmVector3 lW = frW.toLocal( l );
+				lW.normalize();
+				const double f = ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), woW, lW, aW, aW )[0];
+				specular = lightCol * ( M_PI * ksG * f );
+				diffuse = diffuse * ( ( 1.0 - EoW ) * ( 1.0 - ksG * surfaceMat->specAlbedo( lW[2] ) ) * cplW );
+			}
+			else
+				specular = lightCol * ( specTemp * surfaceMat->getSpecularStrength() );
 						
 			// a subsurface material scatters part of its diffuse instead
 			if( diffuseScale != 1.0 )

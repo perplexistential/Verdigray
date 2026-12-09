@@ -30,7 +30,7 @@ enum MatKind : int {
 						//  lets light straight through, no inside (soap bubbles, panes)
 };
 
-enum { SHEEN_E_N = 32 };
+enum { SHEEN_E_N = 32, SPEC_E_N = 32 };
 
 //////////// group A: surfaces and light paths ////////////
 
@@ -167,6 +167,9 @@ struct GpuMaterial {
 	float  gloss;
 	float  ks;				// `specular` strength
 	float  phongExp;
+	// mrt-97: the highlight's GGX lobe (microfacet.h): alpha, E(mu) of GGX(F0 0.04), Eavg
+	float  specAlpha, specEavg;
+	float  specE[SPEC_E_N];
 	// emission (any kind)
 	int    emits;
 	float3 emission;

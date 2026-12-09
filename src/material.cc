@@ -699,6 +699,10 @@ void material::read( std::istream& ins ){
 		bIsDielectric = true;
 
 	layers.finish();
+	// the Phong highlight's GGX lobe (mrt-97, microfacet.h)
+	specAlpha = ggx::phongAlpha( phongExp );
+	if( specStrength > 0.0 )
+		ggx::tabulateAlbedo( 0.04, specAlpha, specE, specEavg );
 }
 
 gmVector3 material::getColor(double x, double y){
