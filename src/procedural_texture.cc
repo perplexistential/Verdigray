@@ -184,6 +184,22 @@ gmVector3 procedural_texture::colorFiltered( const gmVector3& objPt, const gmVec
 	return rampColor( valueFiltered( objPt, ox, oy ) );
 }
 
+// relief (displace.h): the longest triangle edge, in world units: displace_edge, else
+//  a quarter of the pattern's finest period (the finest octave's lattice step;
+//  wood's rings; a checker cell, whose walls are steps, over 2)
+double procedural_texture::reliefEdge( void ) const {
+	if( _dispEdge > 0 ) return _dispEdge;
+	const double octave = 1.0 / ( _scale * double( 1 << ( _octaves - 1 ) ) );
+	double period = octave;
+	switch( _kind ){
+		case NOISE: case TURBULENCE:	break;
+		case MARBLE:	period = std::min( 1.0 / _scale, octave );  break;
+		case WOOD:		period = std::min( 1.0 / ( _scale * std::max( _rings, 1e-6 ) ), octave );  break;
+		case CHECKER:	period = 0.5 / _scale;  break;
+	}
+	return std::fabs( period ) / 4.0;
+}
+
 double procedural_texture::value( const gmVector3& objPt ) const {
 	gmVector3 q = objPt * _scale + _offset;
 	switch( _kind ){
@@ -303,6 +319,8 @@ bool procedural_texture::read( std::istream& ins ){
 			if( ins ) stops.push_back( s );
 		}
 		else if( cmd == "bump" ) num( _bump );
+		else if( cmd == "displace_scale" ) num( _dispScale );
+		else if( cmd == "displace_edge" ){ num( _dispEdge );  if( !( _dispEdge > 0 ) ) _dispEdge = 0; }
 		else if( cmd == "end_material" ){
 			// missing end_texture: don't swallow the rest of the scene
 			std::cerr << "warning: scene line " << sceneInputLine()

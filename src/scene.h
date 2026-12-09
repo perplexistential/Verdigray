@@ -249,6 +249,10 @@ struct RenderSettings {
 	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
+	// `relief bump`: a procedural texture's `bump` only tilts the shading normal, as
+	//  before mrt-98; displace (default): the surface is tessellated and moved by the
+	//  bump's height field at load, so silhouettes and shadows show it (displace.h)
+	bool       reliefBump = false;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
