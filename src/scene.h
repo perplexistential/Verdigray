@@ -195,6 +195,9 @@ typedef list<surface_t*> surfaceList;
 //   integrator whitted|path   max_bounces N   clamp_indirect X
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
+//   caustics traced|photons   (path only) traced (the default): caustics through
+//     glass, liquid and mirrors found by manifold next-event estimation (path.cc,
+//     gpu/shared/mnee.h); photons: the caustic photon map instead, with
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 //   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
 //   environment_visible on|off   (path only; env.h)
@@ -207,9 +210,10 @@ typedef list<surface_t*> surfaceList;
 //     materials without a Phong highlight (`specular 0`) or subsurface: those
 //     terms exist only as light samples, so brute force has none of them
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
-// --tonemap / --exposure / --bloom... / --glare...
+// --tonemap / --exposure / --bloom... / --glare... / --caustics
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
+enum CausticsMode { CAUSTICS_TRACED = 0, CAUSTICS_PHOTONS = 1 };
 struct RenderSettings {
 	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
 	int        maxBounces = 4;					// path: diffuse/glossy bounces
@@ -225,6 +229,9 @@ struct RenderSettings {
 	long       causticPhotons = 0;
 	double     causticRadius = 0.0;
 	int        causticK = 64;
+	// path: CAUSTICS_TRACED (MNEE, the default) or CAUSTICS_PHOTONS (the map above,
+	//  as before mrt-100; no MNEE)
+	int        causticsMode = 0;
 	// path: an HDR environment map lighting the scene (env.h); "" = none (the
 	//  background colours, as before)
 	std::string envPath;
