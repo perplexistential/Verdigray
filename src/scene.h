@@ -20,6 +20,7 @@
 #include "spectral.h"
 #include "acoustics.h"
 #include <memory>
+#include <functional>
 #include <cstdint>
 
 using namespace std;
@@ -393,6 +394,10 @@ class Scene{
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
 		void buildCausticMap( int numThreads, uint64_t seed );
+		// `caustics traced` (path.cc, MNEE): note the mirrors a chain may reflect
+		//  off and decide mneeOn; after the accelerator is set
+		void buildMnee( void );
+		bool mneeActive( void ) const { return mneeOn; }
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 
@@ -509,6 +514,13 @@ class Scene{
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );
 			return tr;
 		}
+		// traced caustics (path.cc, gpu/shared/mnee.h): on when the scene has a
+		//  caster and a light MNEE handles; the caustic mirrors' prims (one is picked
+		//  per light sample for a reflection chain)
+		bool mneeOn = false;
+		std::vector<AccelPrim> mneeMirrors;
+		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
+				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		// the HDR environment (env.h); NULL = off
