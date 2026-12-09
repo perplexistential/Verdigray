@@ -9,9 +9,9 @@
 // estimation at every vertex (each light, with its shadow_samples grid at the
 // first hit; one emitter point; one environment direction), MIS by the balance
 // heuristic with the bounce, Russian roulette after bounce 3, clamp_indirect, and
-// the same sample dimensions. What is not on the GPU yet (gpu/README.md: glass,
-// fog and volumes, thin sheets, spectra, caustics, hair, textures and relief,
-// subsurface, motion, the lens) is not here; gpu_host.cc warns about it.
+// the same sample dimensions. The feature groups (glass, media, spectra, hair,
+// SSS, motion, the traced lens with its stars and glare...) are in gpu/README.md;
+// what is not on the GPU yet is not here, and gpu_host.cc warns about it.
 //
 // Compiled by nvcc to OptiX-IR, embedded in mray (Makefile, GPU=1).
 // *****************************************************************************
