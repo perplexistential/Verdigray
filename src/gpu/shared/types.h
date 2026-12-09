@@ -300,6 +300,16 @@ struct GpuCamera {
 	const float* psfCol;
 	int      psfN;
 	float    psfPerUnit;
+	// mrt-92 (mray.cc Camera): veiling glare, the share of camera samples scattered by
+	//  the PSF's wings (0: off; the glare raygens only), the lamps sampled through the
+	//  wings (glareNee), and the wings' table (camera_optics.h GlareView)
+	float    glareF;
+	int      glareNee;
+	const float* glCdf;
+	const float* glH;
+	const float* glDens;
+	int      glN;
+	float    glA, glDs;
 };
 
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel

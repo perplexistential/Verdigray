@@ -33,6 +33,11 @@ struct GpuCameraIn {
 	double    kPsf = 0;
 	const optics::LensSystem* lens = nullptr;
 	const PsfTable* psf = nullptr;
+	// mrt-92: veiling glare (mray.cc cameraInit, cameraSpectralInit): the share of camera
+	//  samples scattered by the PSF's wings (0: off), the lamps sampled through them
+	double    glareF = 0;
+	bool      glareNee = false;
+	const GlareTable* glare = nullptr;
 };
 
 struct GpuRenderOptions {

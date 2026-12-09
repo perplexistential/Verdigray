@@ -623,8 +623,81 @@ bool Scene::starEmitter( double u0, double u1, double u2, gmVector3& y, gmVector
 	return true;
 }
 
+// mrt-92: the veiling glare's lamps (mray.cc glareDirect): the emitters starEmitter samples
+//  and the traced lights (mrt-86), half each when there are both; a traced light
+//  uniformly, then a point on it as the direct lighting takes one (pointAt, pdfToward)
+double Scene::glareSelEmit( void ) const {
+	const bool e = !emitters.empty(), t = !tracedLights.empty() && settings.lightSampling;
+	return e && t ? 0.5 : e ? 1.0 : 0.0;
+}
+bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, double u2,
+		gmVector3& y, double& pdfW, gmVector3& Le ){
+	if( !glareSampled() ) return false;
+	const double pe = glareSelEmit();
+	if( u0 < pe ){
+		gmVector3 ny;
+		double pA;
+		if( !starEmitter( u0 / pe, u1, u2, y, ny, pA, Le ) || !( pA > 0.0 ) ) return false;
+		gmVector3 wi = y - o;
+		const double dist = wi.length();
+		if( !( dist > 0.0 ) ) return false;
+		const double cosY = -dot( ny, wi ) / dist;
+		if( !( cosY > 0.0 ) ) return false;		// the emitter's front, as camDirect sees it
+		pdfW = pe * pA * dist * dist / cosY;
+		return true;
+	}
+	const size_t nT = tracedLights.size();
+	const double ut = ( u0 - pe ) / ( 1.0 - pe ) * nT;
+	Light* l = tracedLights[std::min( (size_t)ut, nT - 1 )];
+	if( !l->emitsToward( o ) ) return false;
+	y = l->pointAt( o, u1, u2 );
+	gmVector3 wi = y - o;
+	const double dist = wi.length();
+	if( !( dist > gmEPSILON ) ) return false;
+	wi = wi / dist;
+	const double pl = l->pdfToward( o, wi, dist );
+	if( !( pl > 0.0 ) ) return false;
+	Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
+	if( l->getIsSpot() ) Le = Le * l->spot( o );
+	pdfW = ( 1.0 - pe ) / nT * pl;
+	return true;
+}
+
+bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda, double time,
+		gmVector3& Le, double& pdfW ){
+	if( !glareSampled() ) return false;
+	const double inf = std::numeric_limits<double>::infinity();
+	ray_t r;
+	r.set_origin( o );   r.set_dir( w );
+	hit_t hit;
+	surface_t* s = checkIntersections( r, 0.0, inf, hit, time );
+	const double tHit = s ? hit.getT() : inf;
+	// a traced light in front of the surface (tracePath's camDirect: only with light
+	//  sampling; without it the light still stops the ray)
+	if( !tracedLights.empty() ){
+		double t;
+		bool front;
+		Light* l = nearestLight( o, w, 0.0, tHit, t, front );
+		if( l ){
+			if( !front || !settings.lightSampling ) return false;
+			Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
+			if( l->getIsSpot() ) Le = Le * l->spot( o );
+			pdfW = ( 1.0 - glareSelEmit() ) / tracedLights.size() * l->pdfToward( o, w, t );
+			return pdfW > 0.0;
+		}
+	}
+	if( !s || !starSampled( s ) ) return false;
+	gmVector3 ng = hit.getNormal();
+	ng.normalize();
+	const double cosY = -dot( ng, w );
+	if( !( cosY > 0.0 ) ) return false;		// the emitter's front by its geometric normal, as glareLamp
+	Le = s->getMaterial()->getEmission();
+	pdfW = glareSelEmit() * emitterPdfArea( s ) * tHit * tHit / cosY;
+	return pdfW > 0.0;
+}
+
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
-		gmVector3* camDirect ){
+		gmVector3* camDirect, double* camDirectPdf ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
 	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
@@ -659,6 +732,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  four wavelengths share the path, after it only the hero holds
 	bool splitDone = false;
 	if( camDirect ) *camDirect = gmVector3();
+	if( camDirectPdf ) *camDirectPdf = 0.0;
 	if( camLambda > 0.0 ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = *camBeta;
@@ -795,6 +869,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 Le = lightAt( hl, lambda, lambda ) * ( M_PI / hl->solidAngle( pPrev ) );
 				if( hl->getIsSpot() )
 					Le = Le * hl->spot( pPrev );
+				// mrt-92, the glare's MIS: a traced light the camera ray sees directly
+				if( camDirectPdf && depth == 0 && hl->isTraced() && settings.lightSampling && !tracedLights.empty() ){
+					*camDirect = mul( beta, Le );
+					*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * hl->pdfToward( pPrev, d, tShell + tl );
+				}
 				double w = 1.0;
 				if( !specular && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
@@ -907,7 +986,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			addRadiance( L, mul( beta, m->getEmission() ) * w, rdepth, clampMax );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
-			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ) *camDirect = mul( beta, m->getEmission() ) * w;
+			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){
+				*camDirect = mul( beta, m->getEmission() ) * w;
+				// mrt-92, the glare's MIS: the emitter sampling's density for this point, per
+				//  steradian from the ray's origin (geometric normal, as the NEE uses)
+				if( camDirectPdf ){
+					const gmVector3 e = p - camRay.get_origin();
+					const double cosY = fabs( dot( ng, d ) );
+					*camDirectPdf = cosY > 0.0 ? glareSelEmit() * emitterPdfArea( s ) * dot( e, e ) / cosY : 0.0;
+				}
+			}
 		}
 
 		////////// glass: Fresnel picks reflection or refraction //////////

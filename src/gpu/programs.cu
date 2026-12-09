@@ -812,11 +812,146 @@ static __forceinline__ __device__ float shadowMedia( float3 p, float3 wi, float 
 	return params.media.on ? mediaTr( params.media, p, wi, dist, ps.rng ) : 1.0f;
 }
 
+// mrt-92 (path.cc camDirect, camDirectPdf): the glare raygens' camDirect. c: the lamp
+//  the camera ray sees directly; pdf: the glare NEE's density for it, per steradian
+//  from the ray's origin; pdfOn: camDirectPdf asked for (a traced light's c only then)
+struct GlareDirect { float3 c; float pdf; int pdfOn; };
+template<bool GLARE> struct DirectOf { typedef float3 T; };
+template<> struct DirectOf<true> { typedef GlareDirect T; };
+template<class D> struct IsGlareDirect { static constexpr bool v = false; };
+template<> struct IsGlareDirect<GlareDirect> { static constexpr bool v = true; };
+static __forceinline__ __device__ void setDirect( float3* p, float3 v ){ *p = v; }
+static __forceinline__ __device__ void setDirect( GlareDirect* p, float3 v ){ p->c = v; }
+
+// mrt-92 (path.cc Scene::glareSelEmit): the glare NEE's share for the emitters, the
+//  traced lights the rest (the host sends glareNee only without fog or volumes)
+static __forceinline__ __device__ float glareSelEmit( void ){
+	const bool e = params.numEmitters > 0, t = params.numTraced > 0 && params.lightSampling;
+	return e && t ? 0.5f : e ? 1.0f : 0.0f;
+}
+// mrt-92 (path.cc Scene::glareLamp): a point y on the lamps the camera sees directly,
+//  its radiance toward o, and pdfW its density per steradian from o
+static __device__ bool glareLamp( float3 o, float lambda, float u0, float u1, float u2, float3& y, float& pdfW, float3& Le ){
+	const float pe = glareSelEmit();
+	if( u0 < pe ){
+		float3 ny;
+		float pA;
+		int picked;
+		Le = sampleEmitter( params, u0 / pe, u1, u2, y, ny, pA, &picked );
+		if( !params.emitters[picked].star || !( pA > 0.0f ) ) return false;	// Scene::starEmitter's
+		const float3 wi = y - o;
+		const float dist = length( wi );
+		if( !( dist > 0.0f ) ) return false;
+		const float cosY = -dot( ny, wi ) / dist;
+		if( !( cosY > 0.0f ) ) return false;		// the emitter's front, as camDirect sees it
+		pdfW = pe * pA * dist * dist / cosY;
+		return true;
+	}
+	// the traced lights uniformly, in the scene's order (Scene::tracedLights)
+	const int nT = params.numTraced;
+	if( nT <= 0 ) return false;
+	int k = (int)( ( u0 - pe ) / ( 1.0f - pe ) * nT );
+	if( k > nT - 1 ) k = nT - 1;
+	int li = -1;
+	for( int i = 0; i < params.numLights; i++ )
+		if( params.lights[i].traced && k-- == 0 ){ li = i;  break; }
+	if( li < 0 ) return false;
+	const GpuLight& Lt = params.lights[li];
+	if( !lightEmitsToward( Lt, o ) ) return false;
+	y = lightPointAt( Lt, o, u1, u2 );
+	float3 wi = y - o;
+	const float dist = length( wi );
+	if( !( dist > 1e-10f ) ) return false;
+	wi = wi / dist;
+	const float pl = lightPdfToward( Lt, o, wi, dist );
+	if( !( pl > 0.0f ) ) return false;
+	Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+	pdfW = ( 1.0f - pe ) / nT * pl;
+	return true;
+}
+static __forceinline__ __device__ optics::GlareView glareView( void ){
+	const GpuCamera& cam = params.cam;
+	return { cam.glCdf, cam.glH, cam.glDens, cam.glN, cam.glA, cam.glDs };
+}
+// mrt-92 (path.cc Scene::glareLampSeen): the first thing a ray from o along the unit w
+//  meets, if it is one of glareLamp's lamps seen from its front: its radiance toward o
+//  and glareLamp's density for that point
+static __device__ bool glareLampSeen( float3 o, float3 w, float lambda, float time, float3& Le, float& pdfW ){
+	const Hit h = traceClosest( o, w, 0.0f, INF, -1, time );
+	const float tHit = h.kind == HIT_MISS ? INF : h.t;
+	// a traced light in front of the surface (tracePath's camDirect: only with light
+	//  sampling; without it the light still stops the ray)
+	if( params.numTraced > 0 ){
+		float t;
+		bool front;
+		const int li = nearestTracedLight( params, o, w, 0.0f, tHit, t, front );
+		if( li >= 0 ){
+			if( !front || !params.lightSampling ) return false;
+			const GpuLight& Lt = params.lights[li];
+			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+			pdfW = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, o, w, t );
+			return pdfW > 0.0f;
+		}
+	}
+	if( h.kind == HIT_MISS || params.numEmitters <= 0 ) return false;
+	const Shade sh = decodeHit( h, o, w );
+	const GpuMaterial& m = params.materials[sh.surf];
+	if( !m.emits || !m.starSampled ) return false;
+	const float cosY = -dot( sh.n, w );		// the emitter's front, as glareLamp tests it
+	if( !( cosY > 0.0f ) ) return false;
+	Le = m.emission;
+	pdfW = glareSelEmit() * m.emitPdfA * tHit * tHit / cosY;
+	return pdfW > 0.0f;
+}
+// mrt-92 (mray.cc glareDirect): the veiling glare's direct light, on every sample. Two
+//  techniques under the balance heuristic: GLARE_RAYS directions from the wings
+//  (density g each) that find a lamp (glareLampSeen), and one point on the lamps
+//  (glareLamp, pNee). Each lamp found adds F g Le / ( GLARE_RAYS g + pNee ). A scattered
+//  camera ray leaves the lamps it hits directly to this
+static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSampler& ps ){
+	const optics::GlareView G = glareView();
+	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
+	const optics::V3<float> w0v = V( w0 );
+	const float F = params.cam.glareF, M = (float)optics::GLARE_RAYS;
+	float3 sum = f3( 0 );
+	// one point on the lamps
+	float e0, e1, e2, unused;
+	if( ps.stratify ){ ps.stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_GLARE_B, 0, 1, e0, unused ); }
+	else{ e0 = (float)ps.rng.uniformD();  e1 = (float)ps.rng.uniformD();  e2 = (float)ps.rng.uniformD(); }
+	float3 y, Le;
+	float pNee;
+	if( glareLamp( o, lambda, e0, e1, e2, y, pNee, Le ) && pNee > 0.0f ){
+		float3 wi = y - o;
+		const float dist = length( wi );
+		wi = wi / dist;
+		const float g = optics::glarePdf<float>( G, optics::glareHav<float>( w0v, V( wi ) ) );
+		// nothing in between (Scene::occluded), as starNee tests it
+		if( g > 0.0f && traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind == HIT_MISS
+				&& !( params.numTraced > 0 && tracedLightBlocks( o, wi, dist * ( 1.0f - 1e-4f ) ) ) )
+			sum = sum + Le * ( F * g / ( M * g + pNee ) );
+	}
+	// the lamp rays
+	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
+		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+		float g;
+		const optics::V3<float> w = optics::glareScatter<float>( G, w0v, u, v, g );
+		if( !( g > 0.0f ) ) continue;
+		float pW;
+		if( glareLampSeen( o, f3( w.x, w.y, w.z ), lambda, ps.time, Le, pW ) )
+			sum = sum + Le * ( F * g / ( M * g + pW ) );
+	}
+	return sum;
+}
+
 // Scene::tracePath, the GPU's part of it (see the top)
 //  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
-//  dispersive refraction, camDirect an emitter's the camera ray sees directly
+//  dispersive refraction, camDirect an emitter's the camera ray sees directly.
+//  mrt-92: D = GlareDirect in the glare raygens only (camDirectPdf); the others keep
+//  float3, and the code they had (a new parameter moved old scenes' images before)
+template<class D = float3>
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
-		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, float3* camDirect = nullptr ){
+		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, D* camDirect = nullptr ){
+	constexpr bool GLARE = IsGlareDirect<D>::v;
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
@@ -838,7 +973,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	float lambda = 0.0f;
 	const GpuSpectral& S = params.spectral;
 	bool splitDone = false;
-	if( camDirect ) *camDirect = f3( 0 );
+	if( camDirect ) setDirect( camDirect, f3( 0 ) );
+	if constexpr( GLARE ) if( camDirect ) camDirect->pdf = 0.0f;
 	if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = camBeta;
@@ -947,6 +1083,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( causticCovered && specular )
 				break;		// in the caustic map already
 			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
+			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
+			if constexpr( GLARE ){
+				if( camDirect && camDirect->pdfOn && depth == 0 && Lt.traced && params.lightSampling && params.numTraced > 0 ){
+					camDirect->c = mul( beta, Le );
+					camDirect->pdf = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, pPrev, d, tShell + tl );
+				}
+			}
 			float w = 1.0f;
 			if( !specular && !( Lt.traced && !params.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a medium vertex: 1)
@@ -1026,7 +1169,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			addRadiance( L, mul( beta, m.emission ) * w, rdepth );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
-			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ) *camDirect = mul( beta, m.emission ) * w;
+			if constexpr( !GLARE ){
+				if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ) *camDirect = mul( beta, m.emission ) * w;
+			}
+			else if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ){
+				camDirect->c = mul( beta, m.emission ) * w;
+				// mrt-92, the glare's MIS: the emitter sampling's density for this point, per
+				//  steradian from the ray's origin (geometric normal, as the NEE uses)
+				if( camDirect->pdfOn ){
+					const float3 e = p - o;
+					const float cosY = fabsf( dot( ng, d ) );
+					camDirect->pdf = cosY > 0.0f ? glareSelEmit() * m.emitPdfA * dot( e, e ) / cosY : 0.0f;
+				}
+			}
 		}
 
 		////////// a thin-walled sheet (path.cc's glass branch, `sheet`): its RGB
@@ -1506,11 +1661,19 @@ struct CamRay {
 	//  emitter (wSkip) and the stars themselves
 	float3 wHero, wMis, wSkip, stars;
 };
+// mrt-92: the glare raygens' camera sample: is it scattered by the optics (glScat), and
+//  the wings' draw (glU: the angle, glV: the azimuth); the others keep CamRay as it was
+struct CamRayG : CamRay { int glScat; float glU, glV; };
+template<bool GLARE> struct CamOf { typedef CamRay T; };
+template<> struct CamOf<true> { typedef CamRayG T; };
 
 // mrt-85 (mray.cc starNee, camera_optics.h): the stars. One point on the emitters, the
 //  rear-plane point uniform in the pixel point's exit pupil bounds, and for each
 //  wavelength the film point whose ray reaches it; its PSF density in the tail over the
 //  draw's density
+//  (a template on the raygen's GLARE only so that each raygen has its own copy: a
+//  second call site could change how it is inlined into the stars' raygen, mrt-92)
+template<bool GLARE>
 static __device__ float3 starNee( float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	float e0, e1, e2, unused;
@@ -1559,8 +1722,10 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 //  STARS: the stars' next-event estimation (starNee) is compiled in. Only the stars'
 //  raygen (__raygen__renderStars) has it: inlined into the plain one it changed the
 //  compiler's choices elsewhere, and old scenes moved by a level (mrt-85)
-template<bool STARS>
-static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
+//  GLARE (mrt-92): the veiling glare's draw is compiled in, for the same reason (the
+//  glare raygens); its scatter is the caller's, after the ink lines (glareCamera)
+template<bool STARS, bool GLARE>
+static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
 	if( !params.noiseMode ) pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
@@ -1584,7 +1749,7 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 		const double s = 1.0 + cam.distortion * ( fx * fx + fy * fy );
 		ur *= s;  vr *= s;
 	}
-	CamRay r;
+	typename CamOf<GLARE>::T r;
 	r.x = x;  r.y = y;
 	r.o = cam.eye;
 	r.dRaw = cam.U * (float)ur + cam.V * (float)vr + cam.W * cam.wr;
@@ -1615,6 +1780,22 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 			lbs[3 * k] = f.x;  lbs[3 * k + 1] = f.y;  lbs[3 * k + 2] = f.z;
 		}
 	}
+	// mrt-92 (mray.cc samplePixel): veiling glare, is this sample scattered by the optics
+	//  (with probability glareF), and if so the wings' angle and azimuth
+	//  The stars' camera-side sampling is for unscattered samples only (cam.stars &&
+	//  !glScat below; without GLARE that is cam.stars, read where it always was)
+	bool glScat = false;
+	if constexpr( GLARE ){
+		r.glU = r.glV = 0.0f;
+		if( cam.glareF > 0.0f ){
+			float uSel;
+			if( ps.stratify ) ps.stratified2D( DIM_GLARE, 0, 1, uSel, r.glV );
+			else{ uSel = (float)ps.rng.uniformD();  r.glV = (float)ps.rng.uniformD(); }
+			glScat = uSel < cam.glareF;
+			if( glScat ) r.glU = uSel / cam.glareF;
+		}
+		r.glScat = glScat;
+	}
 	float su = 0.0f, sv = 0.0f;		// the diffraction draw
 	if( cam.diffract ){
 		if( ps.stratify ) ps.stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
@@ -1631,18 +1812,18 @@ static __device__ CamRay cameraSample( unsigned px, unsigned py, PixelSampler& p
 			(float)( -ur0 * cam.filmScale ), (float)( -vr0 * cam.filmScale ) };
 		const float fx0 = (float)( -ur * cam.filmScale ), fy0 = (float)( -vr * cam.filmScale );
 		// the stars first: they don't depend on the camera ray getting through
-		if( STARS && cam.stars ) r.stars = starNee( fx0, fy0, lams, lbs, u, v, ps );
+		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( fx0, fy0, lams, lbs, u, v, ps );
 		optics::V3<float> lo, ld;
 		float w, wh[3], wm[3], ws[3];
 		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
-				u, v, su, sv, lo, ld, w, wh, wm, cam.stars ? (float)optics::STAR_CORE : 0.0f, ws ) ){
+				u, v, su, sv, lo, ld, w, wh, wm, cam.stars && !glScat ? (float)optics::STAR_CORE : 0.0f, ws ) ){
 			r.weight = 0.0f;		// the lens blocks it: vignetting (the stars stay)
 			r.diff = noDiff();
 			return r;
 		}
 		r.weight = w;
 		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
-		if( cam.stars ) r.wSkip = f3( ws[0], ws[1], ws[2] );
+		if( cam.stars && !glScat ) r.wSkip = f3( ws[0], ws[1], ws[2] );
 		const float s = 1.0f / cam.lens.mmPerUnit, zp = cam.lens.pupilZ;
 		r.o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - zp ) ) * s;
 		r.dRaw = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
@@ -1764,13 +1945,44 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 	return true;
 }
 
-// a Whitted camera sample: castRay from the camera
+// mrt-92 (mray.cc samplePixel): veiling glare on the camera ray, after the ink lines.
+//  The ray leaving the optics into the scene turns by a draw from the wings
+//  (camera_optics.h glareScatter), its differentials with it; nee: the lamps seen
+//  through the wings are taken from w0 (glareDirect)
+static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, float lambda, float3& glNee ){
+	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
+	const float3 w0 = normalize( r.dRaw );
+	if( nee ) glNee = glareDirect( r.o, w0, lambda, ps );
+	if( r.glScat ){
+		float pg;
+		const optics::V3<float> w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
+		r.dRaw = f3( w.x, w.y, w.z );
+		if( r.diff.valid ){
+			auto turn = [&]( float3 a ){
+				const optics::V3<float> t = optics::glareTurn<float>( V( w0 ), w, V( a ) );
+				return f3( t.x, t.y, t.z );
+			};
+			r.diff.dx = turn( r.diff.dx );
+			r.diff.dy = turn( r.diff.dy );
+		}
+	}
+}
+
+// a Whitted camera sample: castRay from the camera (GLARE: the glare's scatter, camera
+//  rays only, as mray.cc's Whitted)
+template<bool GLARE>
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
-	const CamRay r = cameraSample<false>( px, py, ps );
+	typename CamOf<GLARE>::T r = cameraSample<false, GLARE>( px, py, ps );
 	if( r.weight <= 0.0f ){ aov.albedo = params.bgW;  aov.normal = f3( 0 );  aov.ink = 0.0f;  return f3( 0 ); }
 	if( params.inkOn ){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ) return c;
+	}
+	if constexpr( GLARE ){
+		if( params.cam.glareF > 0.0f ){
+			float3 glNee = f3( 0 );
+			glareCamera( r, ps, false, 0.0f, glNee );
+		}
 	}
 	WState st;
 	st.ps = &ps;  st.time = ps.time;
@@ -1807,8 +2019,9 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 }
 
-// the camera's samples (mray.cc samplePixel); STARS: with the stars (cameraSample)
-template<bool STARS>
+// the camera's samples (mray.cc samplePixel); STARS: with the stars (cameraSample);
+//  GLARE (mrt-92): with the veiling glare
+template<bool STARS, bool GLARE>
 static __device__ __forceinline__ void renderSample(){
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
@@ -1829,12 +2042,12 @@ static __device__ __forceinline__ void renderSample(){
 
 	if( params.whitted ){
 		Aov aov;
-		const float3 c = whittedSample( px, py, ps, aov );
+		const float3 c = whittedSample<GLARE>( px, py, ps, aov );
 		accumulate( pixel, c, aov );
 		return;
 	}
 
-	const CamRay r = cameraSample<STARS>( px, py, ps );
+	typename CamOf<GLARE>::T r = cameraSample<STARS, GLARE>( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
@@ -1842,22 +2055,48 @@ static __device__ __forceinline__ void renderSample(){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
+	// mrt-92: veiling glare (mray.cc samplePixel): the scatter and the glare's direct
+	//  light; glMis: a scattered camera ray leaves the lamps it hits directly to it
+	float3 glNee = f3( 0 );
+	bool glScat = false, glMis = false;
+	if constexpr( GLARE ){
+		if( cam.glareF > 0.0f ) glareCamera( r, ps, cam.glareNee != 0, cam.hero ? r.lambda : 0.0f, glNee );
+		glScat = r.glScat != 0;
+		glMis = glScat && cam.glareNee;
+	}
 	const float dl = length( r.dRaw );
 	// mrt-85 (mray.cc samplePixel): radiance the four wavelengths share takes wMis, what
 	//  only the hero's path could carry (after a dispersive glass) wHero. One call site:
 	//  a second one changed the compiler's inlining, and old scenes moved by a level
 	const bool hero = cam.pickLambda && cam.hero;
-	float3 pre = f3( 0 ), direct = f3( 0 );
+	float3 pre = f3( 0 );
+	typename DirectOf<GLARE>::T direct;
+	if constexpr( GLARE ){ direct.c = f3( 0 );  direct.pdf = 0.0f;  direct.pdfOn = glMis; }
+	else direct = f3( 0 );
 	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
-		hero ? &pre : nullptr, hero && cam.stars ? &direct : nullptr );
-	if( hero )
+		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr );
+	if constexpr( GLARE ){
+		// (pdfOn has tracePath report the traced lights too; direct.pdf is unused now)
+		if( hero ){
+			if( glMis )
+				accumulate( pixel, mul( r.wMis, pre - direct.c + glNee ) + mul( r.wHero, c - pre ), aov );
+			else
+				accumulate( pixel, mul( r.wMis, pre + glNee ) - mul( r.wSkip, direct.c ) + mul( r.wHero, c - pre ) + r.stars, aov );
+		}
+		else
+			accumulate( pixel, ( glMis ? c - direct.c + glNee : c + glNee ) * r.weight, aov );
+	}
+	else if( hero )
 		accumulate( pixel, mul( r.wMis, pre ) - mul( r.wSkip, direct ) + mul( r.wHero, c - pre ) + r.stars, aov );
 	else
 		accumulate( pixel, c * r.weight, aov );
 }
-extern "C" __global__ void __raygen__render(){ renderSample<false>(); }
+extern "C" __global__ void __raygen__render(){ renderSample<false, false>(); }
 // mrt-85: the traced camera with diffraction sampling the lamps (GpuCamera::stars)
-extern "C" __global__ void __raygen__renderStars(){ renderSample<true>(); }
+extern "C" __global__ void __raygen__renderStars(){ renderSample<true, false>(); }
+// mrt-92: the veiling glare (GpuCamera::glareF > 0), without and with the stars
+extern "C" __global__ void __raygen__renderGlare(){ renderSample<false, true>(); }
+extern "C" __global__ void __raygen__renderStarsGlare(){ renderSample<true, true>(); }
 
 //////////// caustic photons (photon.cc, on the GPU) ////////////
 

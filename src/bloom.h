@@ -1,8 +1,28 @@
 // *****************************************************************************
 //    file: bloom.h
-// purpose: Bloom and glare, a post-process on the linear image, after the
-//          denoiser and before the tone map (tonemap.h): `bloom S`,
-//          `bloom_radius R`, `bloom_threshold T`, `glare S`, `glare_streaks N`.
+// purpose: Bloom and glare. mrt-92: by default both are TRACED in the camera
+//          (mray.cc samplePixel, camera_optics.h glareScatter; the GPU the same):
+//
+//   bloom S          veiling glare: with probability S each camera sample is
+//                    scattered by the eye's PSF wings (Vos 1984, as in Spencer et
+//                    al., "Physically-Based Glare Effects for Digital Images",
+//                    SIGGRAPH 1995; the default and only scatter model), so bright
+//                    lamps glow and veil what is near them, and the light the glow
+//                    takes comes out of the rest of the image (energy is kept).
+//                    The wings reach 90 degrees, so what they carry past the
+//                    frame's edge is lost, as in a real eye: a lamp at the centre
+//                    of a ~45 degree frame loses ~2.35% with `bloom eye`, lamps
+//                    near the edge more; a uniform scene keeps its mean exactly.
+//   bloom eye        S = the eye's own scattered share (the wings' mass, ~0.6)
+//   glare S          traced stars: turns on `diffraction on` (traced_camera.h), the
+//                    aperture's Fraunhofer PSF on every camera ray (needs `lens` or
+//                    an `aperture`); S and glare_streaks only matter image-space
+//
+//          The image-space fast options, a post-process on the linear image, after
+//          the denoiser and before the tone map (tonemap.h), only when asked for:
+//
+//   bloom_image on   `bloom S` as below (with `bloom_radius R`, `bloom_threshold T`)
+//   glare_image on   `glare S` as below (with `glare_streaks N`)
 //
 //   bright  what glows: each pixel's excess over the luminance T (as seen, i.e.
 //           after `exposure`), with a quadratic soft knee from T/2 to 3T/2 so
@@ -37,7 +57,19 @@ struct BloomSettings {
 	double bloomThreshold = 1.0;	// luminance above which pixels glow (bloom and glare)
 	double glare = 0.0;				// strength (0 = off)
 	int    glareStreaks = 6;		// 4, 6 or 8
+	// mrt-92: bloom and glare are traced in the camera unless these ask for the
+	//  image-space versions; bloomEye: `bloom eye` (bloom = the eye's wing mass)
+	bool   image = false, glareImage = false, bloomEye = false;
 
+	// the image-space post-process's share: what applyBloomGlare does
+	BloomSettings imageSpace( void ) const {
+		BloomSettings s = *this;
+		if( !image ) s.bloom = 0.0;
+		else if( bloomEye ) s.bloom = 0.616;	// `bloom eye` image-space: the Vos wings' mass to 90 degrees
+												//  (buildGlareTable logs it as 0.616195), not 1.0
+		if( !glareImage ) s.glare = 0.0;
+		return s;
+	}
 	bool on( void ) const { return bloom > 0.0 || glare > 0.0; }
 };
 
