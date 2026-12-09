@@ -820,7 +820,9 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			hit_t hit;
 			gmVector3 q;
 			surface_t* s;
-			if( !hitOn( i, og, d, hit, q, s ) ) return false;
+			// from a hair along: a ray starting exactly ON a sphere (the previous
+			//  vertex) counts as outside it and misses the far side (probed, mrt-100)
+			if( !hitOn( i, og + d * ( 1e-9 * l ), d, hit, q, s ) ) return false;
 			gmVector3 n = hit.getNormal();
 			n.normalize();
 			if( !prim[i] && ( dot( d, n ) < 0.0 ) != vx.entering ) return false;
@@ -867,16 +869,17 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 				bool ok = true;
 				for( ;; ){
 					ray_t r;
-					r.set_origin( o );
+					const double off = k ? 1e-9 * scale : 0.0;	// off the sphere it starts on (Tracer::project)
+					r.set_origin( o + d * off );
 					r.set_dir( d );
 					hit_t hit;
-					surface_t* s = checkIntersections( r, gmEPSILON, rest, hit, time );
+					surface_t* s = checkIntersections( r, gmEPSILON, rest - off, hit, time );
 					if( !s ) break;
 					material* m = s->getMaterial();
 					if( k == mn::MAXV || !mneeGlass( m ) ){ ok = false;  break; }
 					gmVector3 n = hit.getNormal();
 					n.normalize();
-					const gmVector3 q = o + d * hit.getT();
+					const gmVector3 q = o + d * ( off + hit.getT() );
 					vx[k].p = toD( q );
 					vx[k].n = toD( n );
 					vx[k].ior = m->getRefractIndex();
@@ -885,7 +888,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 					tr.mat[k] = m;
 					tr.prim[k] = NULL;
 					k++;
-					rest -= hit.getT();
+					rest -= off + hit.getT();
 					o = q;
 				}
 				if( !ok || k == 0 ) continue;
