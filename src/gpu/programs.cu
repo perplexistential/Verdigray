@@ -532,8 +532,10 @@ static __forceinline__ __device__ float sssStep( const Hit& hh, float3 at, float
 //  light enters surface surf at po (entry: that hit; nOut: the outward normal there),
 //  cosine-weighted into it, walks through the medium of colour albedo and profile width
 //  m.sssRadius, and leaves at pi with throughput T (ni: the hit's normal there, gi the
-//  true one, both facing out). Only surf bounds the medium (other surfaces inside are
-//  stepped past, and its own faces are found behind coincident ones). False: absorbed
+//  true one, both facing out). Only surf bounds the medium: a still polygon (m.sssInst)
+//  traces its own triangles alone (mask 8); a moving polygon or a sphere traces the scene,
+//  stepping past other surfaces and finding its own faces behind coincident ones (a brute
+//  loop over its triangles, slow on a big mesh). False: absorbed
 //  or lost. The walk's randoms come from the pixel's stream (ps.rng), as the CPU's
 //  from randDouble
 static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry, float3 po, float3 nOut,
@@ -573,6 +575,27 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 		float3 from = pos;
 		float travelled = 0.0f, left = t;
 		bool out = false;
+		if( m.sssInst ){
+			// a still polygon: its triangles alone, under their mask-8 instance (gpu_host.cc),
+			//  so other surfaces are never seen; another walk surface's faces (two SSS solids
+			//  that overlap) are stepped past. Hit::prim is the scene's triangle index
+			float tmin = 0.0f;
+			for( int guard = 0; guard < 64 && tmin < t; guard++ ){
+				const Hit hh = traceMask( pos, dir, tmin, t, -1, 8, ps.time );
+				if( hh.kind == HIT_MISS ) break;
+				if( hitSurface( hh ) != surf ){ tmin = pastHit( hh.t );  continue; }
+				const float3 at = pos + dir * hh.t;
+				float3 gn2, n2, t2;
+				hitGeometry( hh, at, dir, gn2, n2, t2 );
+				travelled = hh.t;
+				pi = at;
+				ni = normalize( n2 );
+				gi = normalize( gn2 );
+				out = true;
+				break;
+			}
+			left = 0.0f;		// skips the scene-trace loop below
+		}
 		for( int guard = 0; guard < 32 && left > 0.0f; guard++ ){
 			Hit hh = traceClosest( from, dir, 0.0f, left, -1, ps.time );
 			if( hh.kind == HIT_MISS ) break;
