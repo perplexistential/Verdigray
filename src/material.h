@@ -90,6 +90,9 @@ class material{
 		gmVector3 getSubsurfaceRadius( void ){ return sssRadius; }
 		double getSubsurfaceStrength( void ){ return sssStrength; }
 		int getSubsurfaceSamples( void ){ return sssSamples; }
+		// `subsurface_method random_walk` (the default: light walks inside the closed
+		//  surface, gpu/shared/sss_walk.h) or `profile` (Christensen-Burley probes)
+		bool subsurfaceWalk( void ){ return sssWalk; }
 
 		// Silhouette and Contour edges
 		gmVector3 getEdgeColor( void ){ return edgeColor; }
@@ -209,6 +212,7 @@ class material{
 		gmVector3 sssRadius;
 		double sssStrength;
 		int sssSamples;
+		bool sssWalk;		// random walk (default) or the profile
 
 		// hatching pattern params
 		hatch_set hatches;

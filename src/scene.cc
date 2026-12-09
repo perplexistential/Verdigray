@@ -16,12 +16,14 @@
 #include "spectrum.h"
 #include "sampler.h"
 #include "texfilter.h"
+#include "gpu/shared/sss_walk.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 //#include <math.h>
 
 using namespace std;
+namespace sssw = mrt::sssw;
 
 ///////////// Light /////////////////
 Light::Light(){}
@@ -1071,6 +1073,81 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 	return E;
 }
 
+//////////////////////////////////////////////////////////////////////////
+// Subsurface scattering as a random walk (`subsurface_method random_walk`, the
+// default; gpu/shared/sss_walk.h has the maths and its sources). The light
+// enters at po, cosine-weighted into the surface, and walks through a
+// homogeneous, isotropic medium (sigma_t and alpha per channel from the
+// material's colour and profile width) until it meets the same surface again.
+// Only that surface bounds it (Scene::checkIntersectionsOn, as Cycles' local
+// intersection): other surfaces inside, or coincident with its faces (a box
+// standing on a floor), are not its boundary. Unlike the
+// profile, the light really crosses the inside: a thin part glows through, and a
+// thick one hides what is behind it.
+bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
+		const gmVector3& albedo, const gmVector3& d, double time,
+		gmVector3& pi, gmVector3& ni, gmVector3& T){
+	double sigT[3], alpha[3], Tc[3];
+	for( int c = 0; c < 3; c++ )
+		sssw::coefficients( albedo[c], d[c], sigT[c], alpha[c], Tc[c] );
+	const double dMin = std::min( d[0], std::min( d[1], d[2] ) );
+	// off the entry point, into the medium (as the profile probe's restart)
+	const double step = std::max( 1e-6, 1e-4 * dMin );
+
+	// in: cosine-weighted about -nOut, from just below po
+	const gmVector3 in = -nOut;
+	gmVector3 ref = fabs( in[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+	gmVector3 a = cross( ref, in );
+	a.normalize();
+	gmVector3 b = cross( in, a );
+	double x, y, z;
+	{
+		const double u = randDouble(), v = randDouble();
+		sssw::cosineHemisphere( u, v, x, y, z );
+	}
+	gmVector3 dir = a * x + b * y + in * z;
+	dir.normalize();
+	gmVector3 pos = po + in * step;
+
+	ray_t r;
+	hit_t h;
+	for( int i = 0; i < sssw::MAX_STEPS; i++ ){
+		double w[3];
+		const int ch = sssw::pickChannel( Tc, randDouble(), w );
+		if( ch < 0 )
+			return false;
+		const double t = sssw::distance( sigT[ch], randDouble() );
+		// the nearest hit on this surface within t (on it alone: other surfaces
+		//  inside, or coincident with its faces, are not the medium's boundary)
+		r.set_dir( dir );
+		r.set_origin( pos );
+		double travelled = 0.0;
+		bool out = false;
+		if( checkIntersectionsOn( surface, r, 0.0, t, h, time ) ){
+			travelled = h.getT();
+			pi = r.get_p();
+			ni = h.getNormal();
+			out = true;
+		}
+		if( out ){
+			sssw::leave( Tc, w, sigT, travelled );
+			ni.normalize();
+			if( dot( ni, dir ) < 0.0 )
+				ni = -ni;
+			T = gmVector3( Tc[0], Tc[1], Tc[2] );
+			return Tc[0] + Tc[1] + Tc[2] > 0.0;
+		}
+		pos = pos + dir * t;
+		sssw::scatter( Tc, w, sigT, alpha, t );
+		if( std::max( Tc[0], std::max( Tc[1], Tc[2] ) ) < sssw::MIN_T )
+			return false;
+		const double u = randDouble(), v = randDouble();
+		sssw::uniformSphere( u, v, x, y, z );
+		dir = gmVector3( x, y, z );
+	}
+	return false;
+}
+
 gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		ray_t& ray, hit_t& hit, gmVector3 albedo, double time){
 
@@ -1110,9 +1187,32 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		phiOff = ( ( h >> 32 ) & 0xffffff ) / 16777216.0;
 		lightOff = (int)( ( h >> 56 ) & 0xff );
 	}
+	else if( surfaceMat->subsurfaceWalk() ){
+		axisOff = chOff = 0;
+		rOff = phiOff = 0.0;
+	}
 	else{
 		axisOff = randInt( 0, 4 );  chOff = randInt( 0, 3 );
 		rOff = randDouble();  phiOff = randDouble();
+	}
+
+	// the random walk (the default): N walks from the shading point, each lit
+	//  by the direct light where it leaves; the same units as the profile's
+	//  (both tend to A * E on a thick, flat, evenly lit part)
+	if( surfaceMat->subsurfaceWalk() ){
+		gmVector3 nOut = ns;
+		if( dot( nOut, ray.get_dir_norm() ) > 0.0 )
+			nOut = -nOut;		// the side the light comes in from
+		for( int k = 0; k < N; k++ ){
+			gmVector3 pi, ni, T;
+			if( !sssWalk( surface, po, nOut, albedo, d, time, pi, ni, T ) )
+				continue;
+			gmVector3 E = directIrradiance( pi, ni, time,
+					lightOff >= 0 ? lightOff + s * N + k : -1 );
+			for( int c = 0; c < 3; c++ )
+				sum[c] += T[c] * E[c];
+		}
+		return sum / (double)N;
 	}
 	for( int k = 0; k < N; k++ ){
 		// the projection axis vz (the probe direction) and its disc vx, vy

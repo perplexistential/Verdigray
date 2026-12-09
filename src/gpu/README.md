@@ -23,6 +23,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/hair.h` | group B: hair_bsdf.h (Chiang 2016 / pbrt-v4) in floats; hair.cc's B-spline centre, tangent and radius; `tubeDistance` for the strand-inside query |
 | `shared/thin_film.h` | group B: thin_film.h (Belcour-Barla 2017 in RGB, the swirled-noise thickness with procedural_texture.cc's Perlin table), conductor Fresnel, a metal's n, k from F0 |
 | `shared/sss.h` | group B: the Christensen-Burley profile and calcSubsurface's strata (the probe rays are `calcSubsurface` in programs.cu) |
+| `shared/sss_walk.h` | the random-walk SSS coefficients and steps (Chiang & Burley 2016, as Cycles' subsurface_random_walk.h), CUDA-free and templated: scene.cc / path.cc use it in doubles, programs.cu (`sssWalk`) in floats |
 | `shared/groupc_types.h` | group C: the flat structs for spectra (`GpuSpectral`: one float pool holding every curve) and media (`GpuVolume`, `GpuMedia`), kept out of types.h so that file changes by one include and two `LaunchParams` fields |
 | `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
 | `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
@@ -84,8 +85,13 @@ subsurface scattering.
   pass-through is not an MIS vertex (`rdepth`, `tShell`, as path.cc). Shadow rays pass sheets
   x (1 - R) in `__anyhit__triangle` / `__anyhit__sphere` (built with any-hit only when the
   scene has sheets, once per primitive).
-- **Subsurface:** Scene::calcSubsurface, not a random walk: Christensen-Burley probe rays,
-  the first hit's direct light only (path.cc), same strata as the CPU.
+- **Subsurface:** two methods, as the CPU. `subsurface_method random_walk` (the default,
+  mrt-93): `sssWalk` walks inside the closed surface (only a hit on the same surface is the
+  boundary). Whitted: N walks, direct light at each exit. Path: a walk lobe of probability
+  `sss` in the diffuse choice; the exit point is re-shaded (`goto shadeVertex`) as a white
+  Lambertian vertex that continues the path (`Bsdf::initWalkExit`), as path.cc.
+  `subsurface_method profile`: Scene::calcSubsurface's Christensen-Burley probe rays,
+  the first hit's direct light only (path.cc), same strata as the CPU (unchanged, byte-identical).
   As scene.cc, that direct light is blocked by thin-walled sheets (CPU `occluded()`); the
   caustic term takes ( 1 - sss ); photons refract through sheets as through solid glass
   (photon.cc has no sheet case). Check scene: `scenes/gpu_sss_sheets.ray`.

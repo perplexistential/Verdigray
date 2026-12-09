@@ -525,7 +525,7 @@ static __device__ float3 whittedPoint( const Hit& h, float3 o, float3 d, float d
 	if( m.sss > 0.0f ){
 		const float k = m.sss;
 		fc = phongW( m, p, gn, n, matColor, 1.0f - k, st, d );
-		fc += calcSubsurface( m, sh.surf, p, n, matColor, *st.ps, st.ps->stratify && st.primary ) * k;
+		fc += calcSubsurface( m, sh.surf, p, n, matColor, *st.ps, st.ps->stratify && st.primary, h, d ) * k;
 	}
 	else
 		fc = phongW( m, p, gn, n, matColor, 1.0f, st, d );

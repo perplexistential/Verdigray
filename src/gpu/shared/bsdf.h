@@ -226,6 +226,17 @@ struct Bsdf {
 		hwo = toHair( wo );
 	}
 
+	// where a subsurface random walk leaves (path.cc's walkExit): a white Lambertian
+	//  boundary, no mirror and no highlight (the walk's throughput holds the colour)
+	MRT_HD void initWalkExit( float3 ns_, float3 wo_ ){
+		kind = MAT_PHONG;  ns = ns_;  wo = wo_;
+		glossCone = false;  hasFilm = false;
+		f0 = f3( 0 );  ax = ay = 0.0f;
+		R = f3( 0 );  kd = f3( 1 );
+		aD = 1.0f;  pMirror = 0.0f;
+		ks = 0.0f;  phongExp = 0.0f;  gloss = 0.0f;
+	}
+
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
 	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
 	// cone: LaunchParams::glossCone
