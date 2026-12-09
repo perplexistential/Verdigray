@@ -139,6 +139,7 @@
 #include <limits>
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <optional>
 
 namespace {
@@ -756,16 +757,37 @@ static void mneeShape( hit_t& hit, mn::Shape& sh ){
 void Scene::buildMnee( void ){
 	mneeOn = false;
 	mneeMirrors.clear();
+	mneeGlassCentres.clear();
 	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
 		return;
 	std::vector<AccelPrim> prims, shells;
 	gatherAccelPrims( surfacesInScene, prims, shells );
 	long glass = 0;
+	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;	// glass object -> lo, hi
 	for( const AccelPrim& p : prims ){
 		material* m = p.owner->getMaterial();
-		if( mneeGlass( m ) ) glass++;
+		if( mneeGlass( m ) ){
+			glass++;
+			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
+			auto it = box.find( p.owner );
+			if( it == box.end() ) box[p.owner] = std::make_pair( lo, hi );
+			else for( int a = 0; a < 3; a++ ){
+				it->second.first[a] = std::min( it->second.first[a], lo[a] );
+				it->second.second[a] = std::max( it->second.second[a], hi[a] );
+			}
+		}
 		else if( mneeMirror( m ) ) mneeMirrors.push_back( p );
 	}
+	// in scene-file order, so the pick is the same run to run
+	std::vector<std::pair<int, gmVector3> > cs;
+	for( const AccelPrim& p : prims ){
+		auto it = box.find( p.owner );
+		if( it == box.end() ) continue;
+		cs.push_back( std::make_pair( p.object, ( it->second.first + it->second.second ) * 0.5 ) );
+		box.erase( it );
+	}
+	std::sort( cs.begin(), cs.end(), []( const std::pair<int, gmVector3>& a, const std::pair<int, gmVector3>& b ){ return a.first < b.first; } );
+	for( auto& c : cs ) mneeGlassCentres.push_back( c.second );
 	if( !glass && mneeMirrors.empty() )
 		return;
 	int lights = 0;
@@ -774,14 +796,16 @@ void Scene::buildMnee( void ){
 	if( mediaOn ){
 		cerr << "caustics: traced caustics off in fog or volumes (the bounces find them, noisily)" << endl;
 		mneeMirrors.clear();
+		mneeGlassCentres.clear();
 		return;
 	}
 	if( !lights ){
 		mneeMirrors.clear();
+		mneeGlassCentres.clear();
 		return;
 	}
 	mneeOn = true;
-	cerr << "caustics: traced (MNEE), " << glass << " glass/liquid prims, " << mneeMirrors.size()
+	cerr << "caustics: traced (MNEE), " << glass << " glass/liquid prims (" << mneeGlassCentres.size() << " objects), " << mneeMirrors.size()
 		<< " mirror prims, " << lights << " lights" << endl;
 }
 
@@ -789,9 +813,9 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 		const std::function<gmVector3( const gmVector3& )>& evalF ){
 	const double inf = std::numeric_limits<double>::infinity();
 	gmVector3 sum;
-	double u, v, um, unused;
+	double u, v, um, ug;
 	sample2D( depth, PSLOT_MNEE, u, v );
-	sample2D( depth, PSLOT_MNEE_B, um, unused );
+	sample2D( depth, PSLOT_MNEE_B, um, ug );		// mirror pick, glass-object pick
 	const mn::D3 x0 = toD( p );
 
 	// the solver's ray casts: vertex i stays on its glass (same material, same side)
@@ -857,11 +881,60 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 		const double scale = len( y - x0 );
 		if( !( scale > gmEPSILON ) ) continue;
 
-		for( int seed = 0; seed < 2; seed++ ){
+		// the straight seed's solution, so the centre seed does not count it twice
+		bool have0 = false;
+		int k0 = 0;
+		mn::D3 first0, last0;
+		for( int seed = 0; seed < 3; seed++ ){
 			mn::Vtx vx[mn::MAXV];
 			int k = 0;
 			double pick = 1.0;		// 1 / the seed's probability
-			if( seed == 0 ){
+			if( seed == 2 ){
+				// (c) aimed at one glass object's centre (picked uniformly), refracted
+				//  through up to 2 covered crossings: finds the chains whose straight
+				//  segment misses the glass (a ball's outer zone; Zeltner et al. 2020
+				//  4.3: several seeds, the union of distinct solutions)
+				if( mneeGlassCentres.empty() ) continue;
+				const int K = (int)mneeGlassCentres.size();
+				pick = K;
+				gmVector3 o = p, d = mneeGlassCentres[std::min( K - 1, (int)( ug * K ) )] - p;
+				if( !( d.length() > gmEPSILON ) ) continue;
+				d.normalize();
+				bool ok = true;
+				while( k < mn::MAXV ){
+					ray_t r;
+					const double off = k ? 1e-9 * scale : 0.0;
+					r.set_origin( o + d * off );
+					r.set_dir( d );
+					hit_t hit;
+					surface_t* s = checkIntersections( r, gmEPSILON, inf, hit, time );
+					if( !s ) break;
+					material* m = s->getMaterial();
+					if( !mneeGlass( m ) ){ if( !k ) ok = false;  break; }
+					gmVector3 n = hit.getNormal();
+					n.normalize();
+					const gmVector3 q = o + d * ( off + hit.getT() );
+					const bool ent = dot( d, n ) < 0.0;
+					vx[k].p = toD( q );
+					vx[k].n = toD( n );
+					vx[k].ior = m->getRefractIndex();
+					vx[k].entering = ent;
+					mneeShape( hit, vx[k].sh );
+					tr.mat[k] = m;
+					tr.prim[k] = NULL;
+					k++;
+					// Snell on to the next crossing
+					const gmVector3 nn = ent ? n : -n;
+					const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
+					const double ci = -dot( d, nn ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+					if( s2 >= 1.0 ){ ok = false;  break; }
+					d = d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) );
+					d.normalize();
+					o = q;
+				}
+				if( !ok || k == 0 ) continue;
+			}
+			else if( seed == 0 ){
 				// (a) glass on the straight segment x0 -> y: 1 or 2 crossings, all covered
 				gmVector3 o = p, d = yG - p;
 				double rest = d.length();
@@ -937,6 +1010,10 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			}
 
 			if( !mn::solve( vx, k, x0, y, scale, tr ) ) continue;
+			if( seed == 0 ){ have0 = true;  k0 = k;  first0 = vx[0].p;  last0 = vx[k - 1].p; }
+			else if( seed == 2 && have0 && k == k0 && len( vx[0].p - first0 ) < 1e-5 * scale
+					&& len( vx[k - 1].p - last0 ) < 1e-5 * scale )
+				continue;		// the straight seed's solution again
 
 			// the light's side of the last vertex, and the light's front
 			const gmVector3 xk = toG( vx[k - 1].p );
