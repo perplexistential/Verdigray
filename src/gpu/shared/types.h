@@ -374,6 +374,8 @@ struct LaunchParams {
 	const GpuImage*   images;
 	int               texFilter;	// texture_filter on (texfilter.h): ray differentials, filtered lookups
 	int               glossCone;	// `gloss_cone on`: gloss / blur jitter in the 2007 cone (else rough GGX, ggx.h)
+	int               layersWeighted;	// `layers weighted`: principled.h's sum (else traced, layered_walk.h)
+	int               shadingPhong;	// `shading phong`: the Phong highlight (else a GGX lobe, ggx.h)
 	const GpuProcTex* procTex;
 	const GpuTriTex*  triTex;		// NULL: no triangle needs one
 	GpuPhotonMap      caustics;		// n == 0: none

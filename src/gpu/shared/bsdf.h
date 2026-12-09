@@ -22,6 +22,7 @@
 #include "hair.h"
 #include "thin_film.h"
 #include "ggx.h"
+#include "layered_walk.h"
 
 namespace mrt {
 
@@ -178,6 +179,41 @@ struct Layered {
 
 } // namespace principled
 
+// a thin film (thin_film.h) as layered_walk.h reads it
+struct LwFilm {
+	const thinfilm::Film* f;
+	MRT_HD lw::V3<float> rgb( float c ) const { const float3 r = f->R( c ); return lw::v3( r.x, r.y, r.z ); }
+};
+MRT_HD lw::V3<float> toLw( float3 v ){ return lw::v3( v.x, v.y, v.z ); }
+MRT_HD float3 fromLw( lw::V3<float> v ){ return f3( v.x, v.y, v.z ); }
+
+// traced layers (mrt-97, path.cc's tlay): the coat and the plastic's skin are dielectric
+//  interfaces the light refracts through (layered_walk.h); film: NULL or the film here
+MRT_HD void initTracedLayers( lw::Coated<float, LwFilm>& t, const GpuMaterial& L, bool isMetal,
+		float3 f0, float3 albedo, float3 woL, const LwFilm* film ){
+	const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0f;
+	t.wo = toLw( woL );
+	t.W = L.coat;
+	t.coat.top.eta = 1.5f;  t.coat.top.ax = t.coat.top.ay = L.coatAlpha;  t.coat.top.film = coat ? film : nullptr;
+	t.coat.bottom.conductor = isMetal;  t.coat.bottom.kd = toLw( albedo );  t.coat.bottom.f0 = toLw( f0 );
+	t.coat.bottom.ax = L.ax;  t.coat.bottom.ay = L.ay;
+	t.base = isMetal ? lw::BASE_METAL : plastic ? lw::BASE_PLASTIC : lw::BASE_LAMBERT;
+	t.plastic.top.eta = L.ior;  t.plastic.top.ax = L.ax;  t.plastic.top.ay = L.ay;  t.plastic.top.film = coat ? nullptr : film;
+	t.plastic.bottom.conductor = false;  t.plastic.bottom.kd = toLw( albedo );  t.plastic.bottom.f0 = toLw( f0 );
+	t.plastic.bottom.ax = L.ax;  t.plastic.bottom.ay = L.ay;
+	t.kd = toLw( albedo );  t.f0 = toLw( f0 );
+	t.ax = L.ax;  t.ay = L.ay;
+	t.metalFilm = coat ? nullptr : film;
+	// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
+	const float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
+	const float3 tint = lum > 0.0f ? albedo / lum : f3( 1 );
+	float3 cs = f3( 1 ) * ( 1.0f - L.sheenTint ) + tint * L.sheenTint;
+	cs = f3( fmaxf_( 0, cs.x ), fmaxf_( 0, cs.y ), fmaxf_( 0, cs.z ) );
+	t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
+	t.Es = L.sheen > 0.0f ? L.sheen * fminf_( 1.0f, max3( cs ) ) * principled::sheenAlbedo( L, woL.z ) : 0.0f;
+	t.finish();
+}
+
 // what the bounce did (path.cc's branch at "the bounce")
 struct BounceSample {
 	float3 wi;
@@ -197,9 +233,12 @@ struct Bsdf {
 	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
 	bool glossCone;			// `gloss_cone on`: gloss jitters the mirror in the 2007 cone
 	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
+	bool traced;			// MAT_LAYERED: the traced layers (tl), not `layers weighted` (lay)
+	LwFilm lwFilm;			// tl's view of the film (bs is built in place and not copied)
 	// one material's state at a time (kind says which), so the megakernel keeps one
 	union {
-		principled::Layered lay;	// MAT_LAYERED
+		principled::Layered lay;	// MAT_LAYERED, `layers weighted`
+		lw::Coated<float, LwFilm> tl;	// MAT_LAYERED, traced
 		hair::Bsdf hb;				// MAT_HAIR
 		thinfilm::Film film;		// MAT_METAL with hasFilm
 	};
@@ -239,11 +278,12 @@ struct Bsdf {
 
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
 	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
-	// cone: LaunchParams::glossCone
+	// cone: LaunchParams::glossCone; weighted: LaunchParams::layersWeighted
 	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
-			const thinfilm::Film* film_ = nullptr, bool cone = false ){
+			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false ){
 		kind = m.kind;  ns = ns_;  wo = wo_;
 		glossCone = cone;
+		traced = false;
 		hasFilm = film_ != nullptr && kind == MAT_METAL;
 		if( hasFilm ) film = *film_;
 		f0 = f0Lin;  ax = m.ax;  ay = m.ay;
@@ -261,15 +301,20 @@ struct Bsdf {
 			woL = toLocal( wo );
 			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
 		}
-		if( kind == MAT_LAYERED )
+		if( kind == MAT_LAYERED && weighted )
 			lay.init( m, m.metal != 0, f0, albedo, woL, film_ );
+		else if( kind == MAT_LAYERED ){
+			traced = true;
+			lwFilm.f = film_;
+			initTracedLayers( tl, m, m.metal != 0, f0, albedo, woL, film_ ? &lwFilm : nullptr );
+		}
 	}
 
 	// BSDF x cos toward wi; diffuseShare: 1 - the subsurface share (always 1 on the GPU so far)
 	MRT_HD float3 evalF( float3 wi, float diffuseShare = 1.0f ) const {
 		switch( kind ){
 		case MAT_HAIR:    return hb.evalCos( hwo, toHair( wi ) );
-		case MAT_LAYERED: return lay.evalCos( toLocal( wi ) );
+		case MAT_LAYERED: return traced ? fromLw( tl.evalCos( toLw( toLocal( wi ) ) ) ) : lay.evalCos( toLocal( wi ) );
 		case MAT_METAL:{
 			if( hasFilm ){
 				float cosH;
@@ -287,7 +332,7 @@ struct Bsdf {
 	MRT_HD float pdf( float3 wi ) const {
 		switch( kind ){
 		case MAT_HAIR:    return hb.pdf( hwo, toHair( wi ) );
-		case MAT_LAYERED: return lay.pdf( toLocal( wi ) );
+		case MAT_LAYERED: return traced ? tl.pdf( toLw( toLocal( wi ) ) ) : lay.pdf( toLocal( wi ) );
 		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
 		default:{
 			float c = dot( ns, wi );
@@ -318,6 +363,19 @@ struct Bsdf {
 			if( !( pdf > 0.0f ) ) return b;
 			b.weight = hb.evalCos( hwo, wiL ) / pdf;
 			b.wi = hX * wiL.x + hY * wiL.y + hZ * wiL.z;
+			b.pdf = pdf;  b.ok = true;
+			return b;
+		}
+		if( kind == MAT_LAYERED && traced ){
+			// a part (sheen, coated, uncoated), then its direction by the walk (pbrt-v4
+			//  LayeredBxDF::Sample_f): the weight is f cos / pdf of that walk; MIS takes
+			//  the stochastic PDF
+			lw::V3<float> wiL, w;
+			if( !tl.sample( u, v, c, wiL, w ) ) return b;
+			const float pdf = tl.pdf( wiL );
+			if( !( pdf > 0.0f ) ) return b;
+			b.weight = fromLw( w );
+			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
 			b.pdf = pdf;  b.ok = true;
 			return b;
 		}

@@ -515,6 +515,18 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glossCone = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_cone: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "layers" ){
+		ins >> v;
+		if( v == "weighted" )		rs.layersWeighted = true;
+		else if( v == "traced" )	rs.layersWeighted = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": layers: weighted or traced, not '" << v << "'" << endl;
+	}
+	else if( cmd == "shading" ){
+		ins >> v;
+		if( v == "phong" )		rs.shadingPhong = true;
+		else if( v == "ggx" )	rs.shadingPhong = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": shading: phong or ggx, not '" << v << "'" << endl;
+	}
 	else if( cmd == "environment_visible" ){
 		ins >> v;
 		if( v == "on" )			rs.envVisible = true;
