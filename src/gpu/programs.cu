@@ -1516,7 +1516,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		Bsdf bs;
 		if( walkExit )                bs.initWalkExit( ns, wo );
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
-		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0 );
+		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
+		                                       params.layersWeighted != 0 );
 
 		// subsurface: its share of the diffuse. The random walk (default) takes it at every
 		//  vertex, as a lobe of the bounce; the profile its share of the first hit's direct light

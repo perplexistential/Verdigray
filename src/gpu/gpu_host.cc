@@ -1673,6 +1673,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.images = dImages.as<GpuImage>();
 	P.texFilter = texfilter::enabled ? 1 : 0;
 	P.glossCone = scene.settings.glossCone ? 1 : 0;
+	P.layersWeighted = scene.settings.layersWeighted ? 1 : 0;
+	P.shadingPhong = scene.settings.shadingPhong ? 1 : 0;
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
 	// group C: the spectral pool and tables, the media

@@ -124,6 +124,7 @@
 #include "sampler.h"
 #include "microfacet.h"
 #include "principled.h"
+#include "gpu/shared/layered_walk.h"
 #include "tonemap.h"
 #include "accel.h"
 #include "photon.h"
@@ -136,6 +137,19 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+
+namespace {
+// a thin film (thin_film.h) as layered_walk.h reads it
+struct LwFilm {
+	const thinfilm::Film* f;
+	mrt::lw::V3<double> rgb( double c ) const {
+		const gmVector3 r = f->R( c );
+		return mrt::lw::v3( r[0], r[1], r[2] );
+	}
+};
+inline mrt::lw::V3<double> toLw( const gmVector3& v ){ return mrt::lw::v3( v[0], v[1], v[2] ); }
+inline gmVector3 fromLw( const mrt::lw::V3<double>& v ){ return gmVector3( v.x, v.y, v.z ); }
+}
 
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
@@ -1219,8 +1233,38 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			film = filmAt( s, m, p, time, 1.0, n3, k3 );
 		}
 		std::optional<principled::Layered> lay;
-		if( layered )
+		if( layered && settings.layersWeighted )
 			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL, film ? &*film : nullptr );
+		// traced layers (default, mrt-97): the coat and the plastic's skin are
+		//  dielectric interfaces the light refracts through (layered_walk.h)
+		std::optional<mrt::lw::Coated<double, LwFilm>> tlay;
+		LwFilm lwFilm{ film ? &*film : nullptr };
+		if( layered && !settings.layersWeighted ){
+			const layer_params& L = *m->getLayers();
+			const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0;
+			const LwFilm* fl0 = film ? &lwFilm : nullptr;
+			tlay.emplace();
+			mrt::lw::Coated<double, LwFilm>& t = *tlay;
+			t.wo = toLw( woL );
+			t.W = L.coat;
+			t.coat.top = { 1.5, L.coatAlpha, L.coatAlpha, coat ? fl0 : nullptr };
+			t.coat.bottom = { isMetal, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
+			t.base = isMetal ? mrt::lw::BASE_METAL : plastic ? mrt::lw::BASE_PLASTIC : mrt::lw::BASE_LAMBERT;
+			t.plastic.top = { L.ior, mp->ax, mp->ay, coat ? nullptr : fl0 };
+			t.plastic.bottom = { false, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
+			t.kd = toLw( albedo );
+			t.f0 = toLw( f0 );
+			t.ax = mp->ax;  t.ay = mp->ay;
+			t.metalFilm = coat ? nullptr : fl0;
+			// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
+			const double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
+			const gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
+			gmVector3 cs = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
+			for( int ch = 0; ch < 3; ch++ ) cs[ch] = std::max( 0.0, cs[ch] );
+			t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
+			t.Es = L.sheen > 0.0 ? L.sheen * std::min( 1.0, max3( cs ) ) * L.sheenAlbedo( woL[2] ) : 0.0;
+			t.finish();
+		}
 
 		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
 		//  across the fibre's width the ray struck (the tube's normal on y)
@@ -1245,6 +1289,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		auto evalF0 = [&]( const gmVector3& wi, double diffuseShare ) -> gmVector3 {
 			if( hb )
 				return hb->evalCos( hwo, toHair( wi ) );
+			if( tlay )
+				return fromLw( tlay->evalCos( toLw( toLocal( wi ) ) ) );
 			if( lay )
 				return lay->evalCos( toLocal( wi ) );
 			if( isMetal && film ){
@@ -1264,6 +1310,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
 			if( hb )
 				return hb->pdf( hwo, toHair( wi ) );
+			if( tlay )
+				return tlay->pdf( toLw( toLocal( wi ) ) );
 			if( lay )
 				return lay->pdf( toLocal( wi ) );
 			if( isMetal )
@@ -1443,6 +1491,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( !( pdf > 0.0 ) ) break;
 			beta = mul( beta, hb->evalCos( hwo, wiL ) ) / pdf;
 			wi = hX * wiL[0] + hY * wiL[1] + hZ * wiL[2];
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
+		else if( tlay ){
+			// a part (sheen, coated, uncoated) picked by c, then its direction, for
+			//  the stacks by the walk (pbrt-v4 LayeredBxDF::Sample_f): the weight is
+			//  f cos / pdf of that walk; MIS takes the stochastic PDF
+			mrt::lw::V3<double> wiL, w;
+			if( !tlay->sample( u, v, c, wiL, w ) ) break;
+			const double pdf = tlay->pdf( wiL );
+			if( !( pdf > 0.0 ) ) break;
+			beta = mul( beta, fromLw( w ) );
+			wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
 			pdfPrev = pdf;
 			specular = false;
 			causticCovered = false;
