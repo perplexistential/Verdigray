@@ -45,6 +45,13 @@ class Accel{
 
 		// true if anything (edge shells included) is hit in [t0,t1]
 		virtual bool occluded( ray_t& ray, double t0, double t1, double time ) = 0;
+
+		// nearest hit in [t0,t1] on surface 'only' alone (no edge shells); fills
+		//  hit and ray's p. NULL on a miss. The subsurface random walk's boundary
+		//  query, as Cycles' local intersection: other surfaces inside the medium,
+		//  and faces coincident with the walk's own, never hide its own faces
+		virtual surface_t* closestOn( surface_t* only, ray_t& ray, double t0, double t1,
+				hit_t& hit, double time ) = 0;
 };
 
 // Builds the named backend ("brute", "bvh", "embree") over the surfaces.
@@ -138,6 +145,8 @@ class PrimAccel : public Accel{
 
 		surface_t* closest( ray_t& ray, double t0, double t1, hit_t& hit, double time );
 		bool occluded( ray_t& ray, double t0, double t1, double time );
+		surface_t* closestOn( surface_t* only, ray_t& ray, double t0, double t1,
+				hit_t& hit, double time );
 
 	protected:
 		// nearest prim of 'set' passing f in [t0,t1] (tie rule applied)

@@ -279,6 +279,12 @@ class Scene{
 			return accel->closest(ray, t0, t1, hit, time);
 		}
 
+		// the nearest hit on 'only' alone (Accel::closestOn)
+		surface_t* checkIntersectionsOn(surface_t* only, ray_t& ray, double t0,
+				double t1, hit_t& hit, double time){
+			return accel->closestOn(only, ray, t0, t1, hit, time);
+		}
+
 		// true if anything blocks 'ray' in [t0,t1] (shadow rays)
 		bool occluded(ray_t& ray, double t0, double t1, double time){
 			if( accel->occluded(ray, t0, t1, time) ) return true;
@@ -393,6 +399,15 @@ class Scene{
 		//  rays as in pbrt). Same units as the Phong diffuse term.
 		gmVector3 calcSubsurface(surface_t* surface, material* surfaceMat,
 				ray_t& ray, hit_t& hit, gmVector3 albedo, double time);
+
+		// subsurface random walk (gpu/shared/sss_walk.h): light enters 'surface' at
+		//  po (nOut: its outward normal there), walks inside the medium of colour
+		//  albedo and profile width d, and leaves at pi (ni: the normal facing out
+		//  of the surface there). T: the throughput (it tends to the albedo on a
+		//  thick, flat part). False: the walk was absorbed or lost.
+		bool sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
+				const gmVector3& albedo, const gmVector3& d, double time,
+				gmVector3& pi, gmVector3& ni, gmVector3& T);
 
 		// direct light reaching point p with normal n: sum over the lights
 		//  of color * max(0, n.l) * visibility, ONE shadow ray per light

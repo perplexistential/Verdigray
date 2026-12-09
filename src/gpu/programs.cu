@@ -24,6 +24,7 @@
 #include "shared/lights.h"
 #include "shared/hair.h"
 #include "shared/sss.h"
+#include "shared/sss_walk.h"
 #include "shared/glass.h"
 #include "shared/texture.h"
 #include "shared/photon.h"
@@ -95,8 +96,9 @@ static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 
 
 // accel.cc's onlyA query: the nearest hit in [tmin, tmax] on polygon A's own faces (its
 //  triangles, a brute loop: shell owners are small solids). A moving polygon is tested with
-//  the ray moved back to t = 0, where its triangles are stored (t is unchanged by that)
-static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float tmax, float time, float& tHit ){
+//  the ray moved back to t = 0, where its triangles are stored (t is unchanged by that).
+//  ownFaceNearest also returns the hit (the triangle and its barycentrics, as traceMask's)
+static __device__ bool ownFaceNearest( int A, float3 o, float3 d, float tmin, float tmax, float time, Hit& hit ){
 	const GpuMaterial& m = params.materials[A];
 	if( m.motion >= 0 && time > 0.0f ){
 		float M[12];
@@ -105,7 +107,8 @@ static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float
 		d = unmovePoint( M, o + d ) - o2;
 		o = o2;
 	}
-	tHit = INF;
+	hit.kind = HIT_MISS;  hit.time = time;
+	float tHit = INF;
 	for( int i = 0; i < m.w.triCount; i++ ){
 		const GpuTriangle& T = params.triangles[m.w.triFirst + i];
 		const float3 e1 = T.v1 - T.v0, e2 = T.v2 - T.v0;
@@ -120,9 +123,20 @@ static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float
 		const float v = dot( d, qv ) * inv;
 		if( v < 0.0f || u + v > 1.0f ) continue;
 		const float t = dot( e2, qv ) * inv;
-		if( t >= tmin && t <= tmax && t < tHit ) tHit = t;
+		if( t >= tmin && t <= tmax && t < tHit ){
+			tHit = t;
+			hit.kind = HIT_TRIANGLE;  hit.prim = (unsigned)( m.w.triFirst + i );
+			hit.t = t;  hit.b1 = u;  hit.b2 = v;
+		}
 	}
 	return tHit < INF;
+}
+
+static __device__ bool ownFacesHit( int A, float3 o, float3 d, float tmin, float tmax, float time, float& tHit ){
+	Hit h;
+	const bool any = ownFaceNearest( A, o, d, tmin, tmax, time, h );
+	tHit = any ? h.t : INF;
+	return any;
 }
 
 // accel.cc's beforeObject query, as far as traceClosest needs it: the nearest hit in
@@ -494,11 +508,147 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 	return E;
 }
 
+// how far past a hit (or off the entry point) a probe or a walk restarts: the CPU's
+//  1e-4 d, and at least the sphere test's on-the-surface band (__intersection__sphere:
+//  1e-4 of the radius + |x|), so a restart inside a sphere sees its far wall. Entering a
+//  sphere at a slant (cosI = -dir.n), that step goes only step x cos deep, still in the
+//  band, so step until 3 bands deep, at most to the chord's middle (the deepest point)
+static __forceinline__ __device__ float sssStep( const Hit& hh, float3 at, float3 dir, float3 n2, float dMin ){
+	float step = fmaxf_( fmaxf_( 1e-6f, 1e-4f * dMin ),
+		3e-4f * fmaxf_( fmaxf_( fabsf( at.x ), fabsf( at.y ) ), fabsf( at.z ) ) + 3e-4f * dMin );
+	if( hh.kind == HIT_SPHERE ){
+		const float cosI = -dot( dir, n2 );
+		if( cosI > 0.0f ){
+			const float rad = params.spheres[hh.prim].radius;
+			const float del = 1e-4f * ( rad + fmaxf_( fmaxf_( fabsf( at.x ), fabsf( at.y ) ), fabsf( at.z ) ) );
+			step = fmaxf_( step, fminf_( 3.0f * del / cosI, rad * cosI ) );
+		}
+	}
+	return step;
+}
+
+// Scene::sssWalk: subsurface scattering as a random walk (`subsurface_method
+//  random_walk`, the default; shared/sss_walk.h has the maths and its sources). The
+//  light enters surface surf at po (entry: that hit; nOut: the outward normal there),
+//  cosine-weighted into it, walks through the medium of colour albedo and profile width
+//  m.sssRadius, and leaves at pi with throughput T (ni: the hit's normal there, gi the
+//  true one, both facing out). Only surf bounds the medium: a still polygon (m.sssInst)
+//  traces its own triangles alone (mask 8); a moving polygon or a sphere traces the scene,
+//  stepping past other surfaces and finding its own faces behind coincident ones (a brute
+//  loop over its triangles, slow on a big mesh). False: absorbed
+//  or lost. The walk's randoms come from the pixel's stream (ps.rng), as the CPU's
+//  from randDouble
+static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry, float3 po, float3 nOut,
+		float3 albedo, PixelSampler& ps, float3& pi, float3& ni, float3& gi, float3& T ){
+	const float3 d = m.sssRadius;
+	float sigT[3], alpha[3], Tc[3];
+	for( int c = 0; c < 3; c++ )
+		sssw::coefficients( comp( albedo, c ), comp( d, c ), sigT[c], alpha[c], Tc[c] );
+	const float dMin = fminf_( d.x, fminf_( d.y, d.z ) );
+
+	// in: cosine-weighted about -nOut, from just below po: the CPU's 1e-4 d past
+	//  offsetRay's few ULPs on a triangle; on a sphere deep enough to be inside its
+	//  band, as a probe's restart (sssStep's |x| term on a triangle would start the walk
+	//  up to 3e-4 |x| deep: half a profile width far from the origin)
+	const float3 in = -normalize( nOut );
+	float3 a, b;
+	frameAround( in, a, b );
+	float x, y, z;
+	{
+		const float u = ps.rng.uniform(), v = ps.rng.uniform();
+		sssw::cosineHemisphere( u, v, x, y, z );
+	}
+	float3 dir = normalize( a * x + b * y + in * z );
+	float3 pos = entry.kind == HIT_SPHERE ? po + in * sssStep( entry, po, in, -in, dMin )
+		: offsetRay( po + in * fmaxf_( 1e-6f, 1e-4f * dMin ), in );
+
+	for( int i = 0; i < sssw::MAX_STEPS; i++ ){
+		float w[3];
+		const int ch = sssw::pickChannel( Tc, ps.rng.uniform(), w );
+		if( ch < 0 ) return false;
+		const float t = sssw::distance( sigT[ch], ps.rng.uniform() );
+		// the nearest hit on this surface within t, as the CPU's checkIntersectionsOn:
+		//  only this surface bounds the medium. OptiX has no per-surface query here (the
+		//  triangles run no any-hit), so a hit on another surface (inside, or coincident
+		//  with one of this surface's faces: a box standing on a floor) is followed by
+		//  this polygon's own faces up to just past it (ownFaceNearest), then stepped past
+		float3 from = pos;
+		float travelled = 0.0f, left = t;
+		bool out = false;
+		if( m.sssInst ){
+			// a still polygon: its triangles alone, under their mask-8 instance (gpu_host.cc),
+			//  so other surfaces are never seen; another walk surface's faces (two SSS solids
+			//  that overlap) are stepped past. Hit::prim is the scene's triangle index
+			float tmin = 0.0f;
+			for( int guard = 0; guard < 64 && tmin < t; guard++ ){
+				const Hit hh = traceMask( pos, dir, tmin, t, -1, 8, ps.time );
+				if( hh.kind == HIT_MISS ) break;
+				if( hitSurface( hh ) != surf ){ tmin = pastHit( hh.t );  continue; }
+				const float3 at = pos + dir * hh.t;
+				float3 gn2, n2, t2;
+				hitGeometry( hh, at, dir, gn2, n2, t2 );
+				travelled = hh.t;
+				pi = at;
+				ni = normalize( n2 );
+				gi = normalize( gn2 );
+				out = true;
+				break;
+			}
+			left = 0.0f;		// skips the scene-trace loop below
+		}
+		for( int guard = 0; guard < 32 && left > 0.0f; guard++ ){
+			Hit hh = traceClosest( from, dir, 0.0f, left, -1, ps.time );
+			if( hh.kind == HIT_MISS ) break;
+			float3 at = from + dir * hh.t;
+			float3 gn2, n2, t2;
+			int hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
+			float step = 0.0f;
+			if( hs != surf ){
+				step = sssStep( hh, at, dir, n2, dMin );
+				Hit own;
+				if( m.w.triCount > 0
+				 && ownFaceNearest( surf, from, dir, 0.0f, fminf_( left, hh.t + step ), ps.time, own ) ){
+					hh = own;
+					at = from + dir * hh.t;
+					hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
+				}
+			}
+			if( hs == surf ){
+				travelled += hh.t;
+				pi = at;
+				ni = normalize( n2 );
+				gi = normalize( gn2 );
+				out = true;
+				break;
+			}
+			from = at + dir * step;
+			travelled += hh.t + step;
+			left -= hh.t + step;
+		}
+		if( out ){
+			sssw::leave( Tc, w, sigT, travelled );
+			if( dot( gi, dir ) < 0.0f ) gi = -gi;
+			if( dot( ni, gi ) < 0.0f ) ni = -ni;
+			T = f3( Tc[0], Tc[1], Tc[2] );
+			return Tc[0] + Tc[1] + Tc[2] > 0.0f;
+		}
+		pos = pos + dir * t;
+		sssw::scatter( Tc, w, sigT, alpha, t );
+		if( fmaxf_( Tc[0], fmaxf_( Tc[1], Tc[2] ) ) < (float)sssw::MIN_T ) return false;
+		const float u = ps.rng.uniform(), v = ps.rng.uniform();
+		sssw::uniformSphere( u, v, x, y, z );
+		dir = f3( x, y, z );
+	}
+	return false;
+}
+
 // the diffuse light that enters surface surf near po and leaves at po
 //  (Christensen-Burley profile; probe rays as pbrt: an axis, a channel, a radius,
 //  a segment through the disc point; any hit on the same surface is an entry point)
+//  With `subsurface_method random_walk` (the default): N walks from po instead (entry:
+//  the hit, dir: the ray's direction), each lit by the direct light where it leaves
 static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 po, float3 nIn, float3 albedo,
-		PixelSampler& ps, bool strata ){
+		PixelSampler& ps, bool strata, const Hit& entry, float3 dir ){
 	const float3 ns = normalize( nIn );
 	const float3 ref = fabsf( ns.x ) < 0.9f ? f3( 1, 0, 0 ) : f3( 0, 1, 0 );
 	const float3 ss = normalize( cross( ref, ns ) );
@@ -515,6 +665,11 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 		const int s = (int)( (uint32_t)ps.k ^ ( (uint32_t)( h >> 40 ) & (uint32_t)( S - 1 ) ) );	// shuffledK
 		st.fromHash( h, s, S );
 	}
+	else if( m.sssWalk ){
+		st.s = 0;  st.S = 1;  st.lightOff = -1;
+		st.axisOff = st.chOff = 0;
+		st.rOff = st.phiOff = 0.0f;
+	}
 	else{
 		st.s = 0;  st.S = 1;  st.lightOff = -1;
 		st.axisOff = min( (int)( ps.rng.uniform() * 4 ), 3 );
@@ -522,6 +677,19 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 		st.rOff = ps.rng.uniform();  st.phiOff = ps.rng.uniform();
 	}
 	float3 sum = f3( 0 );
+
+	// the random walk (scene.cc calcSubsurface): the same units as the profile's (both
+	//  tend to A x E on a thick, flat, evenly lit part)
+	if( m.sssWalk ){
+		const float3 nOut = dot( ns, dir ) > 0.0f ? -ns : ns;		// the side the light comes in from
+		for( int k = 0; k < N; k++ ){
+			float3 pi, ni, gi, T;
+			if( !sssWalk( m, surf, entry, po, nOut, albedo, ps, pi, ni, gi, T ) ) continue;
+			const float3 E = directIrradiance( pi, ni, st.lightOff >= 0 ? st.lightOff + st.s * N + k : -1, ps );
+			sum += mul( T, E );
+		}
+		return sum / (float)N;
+	}
 	for( int k = 0; k < N; k++ ){
 		const int ax = ( k + st.axisOff ) % 4;
 		float3 vx, vy, vz;
@@ -990,7 +1158,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	for( int depth = 0; ; depth++ ){
 		// the depth without the sheets crossed: what the camera sees through a bubble
 		//  is still seen directly
-		const int rdepth = depth - shellHops;
+		int rdepth = depth - shellHops;
+		bool walkExit = false;		// shading where a subsurface walk left (see the bounce)
 		const Hit h = traceClosest( o, d, 0.0f, INF, skip, ps.time );
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
@@ -1121,13 +1290,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		// the hit: its point, the true (geometric) normal and the shading normal
 		const Shade sh = decodeHit( h, o, d );
-		const float3 p = sh.p, gn = sh.gn, hairT = sh.hairT;
+		float3 p = sh.p, gn = sh.gn;
+		const float3 hairT = sh.hairT;
 		const int surf = sh.surf;
 		const GpuMaterial& m = params.materials[surf];
-		const float3 wo = -d;
+		float3 wo = -d;
 		// the colour and the normal, with textures and relief (Scene::surfaceAlbedo);
 		//  ng: path.cc's normal before any bump or normal map
-		const float3 ng = sh.n;
+		float3 ng = sh.n;
 		float3 n = sh.n;
 		// texture filtering (texfilter.h): this ray's footprint here
 		TexHit th = sh.th;
@@ -1313,6 +1483,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			continue;
 		}
 
+		// (a subsurface walk's exit comes back here, walkExit: there the surface is a white
+		//  Lambertian boundary, the walk's throughput already holds the colour)
+	shadeVertex:
 		// the side the ray arrived on, read from the surface, not the relief's normal
 		const bool ngFront = dot( ng, wo ) >= 0.0f;
 		const float3 ns = ngFront ? n : -n;
@@ -1331,7 +1504,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		// thin film (thin_film.h): over the bare metal, or the layers' top interface
 		thinfilm::Film film;
-		const bool hasFilm = m.film && ( m.kind == MAT_METAL || m.kind == MAT_LAYERED );
+		const bool hasFilm = !walkExit && m.film && ( m.kind == MAT_METAL || m.kind == MAT_LAYERED );
 		if( hasFilm ){
 			float3 n3 = f3( 1.5f ), k3 = f3( 0 );		// the clearcoat's index
 			if( !( m.kind == MAT_LAYERED && m.coat > 0.0f ) ){
@@ -1341,16 +1514,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			film = filmAt( m, p, 1.0f, n3, k3 );
 		}
 		Bsdf bs;
-		if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
-		else                     bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0 );
+		if( walkExit )                bs.initWalkExit( ns, wo );
+		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
+		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0 );
 
-		// subsurface takes its share of the first hit's direct light
-		const float sssShare = ( rdepth == 0 && m.sss > 0.0f && m.kind != MAT_LAYERED && m.kind != MAT_HAIR ) ? m.sss : 0.0f;
+		// subsurface: its share of the diffuse. The random walk (default) takes it at every
+		//  vertex, as a lobe of the bounce; the profile its share of the first hit's direct light
+		const float sssShare = ( !walkExit && m.sss > 0.0f && m.kind != MAT_LAYERED && m.kind != MAT_HAIR
+				&& ( m.sssWalk || rdepth == 0 ) ) ? m.sss : 0.0f;
 		const float dShare = 1.0f - sssShare;
 		// a fluorescent dye on a diffuse surface (spectral.h): the base reflects 1 - a(lambda)
 		//  of the light (kd), and the dye gives out F(lambda) (kfl) of the light at shorter
 		//  wavelengths, read at lamS (one wavelength drawn for the light samples here)
-		const GpuFluor* fl = ( spec && m.kind == MAT_PHONG && S.mat[surf].fluor >= 0 ) ? &S.fluors[S.mat[surf].fluor] : nullptr;
+		const GpuFluor* fl = ( !walkExit && spec && m.kind == MAT_PHONG && S.mat[surf].fluor >= 0 ) ? &S.fluors[S.mat[surf].fluor] : nullptr;
 		float3 kfl = f3( 0 );
 		float lamS = 0.0f, flRatio = 0.0f;		// flRatio: an RGB source at lamS, W(lamS) / W(lambda)
 		if( fl ){
@@ -1496,13 +1672,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 			}
 		}
-		if( sssShare > 0.0f )
-			direct += calcSubsurface( m, surf, p, n, toLinear( color ), ps, ps.stratify && depth == 0 ) * sssShare;
+		if( sssShare > 0.0f && !m.sssWalk )
+			direct += calcSubsurface( m, surf, p, n, toLinear( color ), ps, ps.stratify && depth == 0, h, d ) * sssShare;
 		addRadiance( L, mul( beta, direct ), rdepth );
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
-		if( params.caustics.n > 0 && !causticLooked && m.kind == MAT_PHONG && bs.aD > 0.0f ){
+		if( params.caustics.n > 0 && !causticLooked && !walkExit && m.kind == MAT_PHONG && bs.aD > 0.0f ){
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
 			if( sum3( E ) > 0.0f )
@@ -1515,6 +1691,36 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float u, v, c, c2;
 		ps.sample2D( depth, PSLOT_BSDF, u, v );
 		ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+		// the subsurface random walk (sssWalk), picked with probability sss among the
+		//  diffuse lobes (path.cc): the light goes in here and the path goes on from where
+		//  it comes out, a new vertex shaded as a white Lambertian boundary (full light
+		//  sampling and a cosine bounce, as Cycles does). The reflected share keeps
+		//  bs.pdf's (1 - pMirror) cos / pi: its pdf and its f both carry (1 - sss), so
+		//  the MIS weights still sum to one
+		if( sssShare > 0.0f && m.sssWalk && bs.kind != MAT_METAL && c >= bs.pMirror
+				&& ps.rng.uniform() < sssShare ){
+			float3 pi, ni, gi, T;
+			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
+				break;		// absorbed inside
+			// T stands in for albedo in bs.kd: the walk gets the (1 - R) the mirror
+			//  leaves, and a fluorescent dye's 1 - a(lambda), as kd (path.cc)
+			float3 kR = f3( 1 ) - bs.R;
+			if( fl ) kR = kR * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
+			beta = mul( mul( beta, T ), kR ) / ( 1.0f - bs.pMirror );
+			if( max3( beta ) <= 0.0f ) break;
+			p = pi;
+			gn = gi;
+			n = ng = wo = ni;
+			rd = noDiff();
+			prevFog = false;
+			causticCovered = false;
+			specular = false;
+			bounces++;
+			depth++;
+			rdepth = depth - shellHops;
+			walkExit = true;
+			goto shadeVertex;
+		}
 		const BounceSample b = bs.sample( d, u, v, c );
 		if( !b.ok ) break;
 		if( fl && !b.specular ){

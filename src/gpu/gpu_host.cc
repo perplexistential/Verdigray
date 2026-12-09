@@ -397,6 +397,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		g.sss = (float)m->getSubsurfaceStrength();
 		g.sssRadius = F3( m->getSubsurfaceRadius() );
 		g.sssSamples = m->getSubsurfaceSamples();
+		g.sssWalk = m->subsurfaceWalk() ? 1 : 0;
 	}
 
 	// group A: glass and dispersion (path.cc takes the glass branch for shaded materials only)
@@ -1408,10 +1409,45 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		bin.customPrimitiveArray.numSbtRecords = 1;
 		if( !buildGas( ctx, bin, gasCurveIn, hCurveIn ) ) return false;
 	}
+	// the subsurface random walk's boundary (Scene::checkIntersectionsOn: its own surface
+	//  alone). A still polygon with walk SSS gets its triangles in a GAS of their own,
+	//  under an instance on mask 8 that no other trace includes, so scenes without it keep
+	//  the same instances; programs.cu sssWalk traces mask 8 alone (moving polygons and
+	//  spheres keep the scene trace there). Rebuilt each frame: walk SSS on a deforming
+	//  mesh changes shape with it
+	std::deque<DevBuf> walkBufs;
+	std::vector<std::pair<OptixTraversableHandle, int>> walkInst;	// (GAS, first triangle)
+	for( GpuMaterial& m : B.materials ){
+		m.sssInst = 0;
+		if( !( m.sss > 0.0f && m.sssWalk && m.motion < 0 && m.w.shellOwner < 0 && m.w.triCount > 0 ) ) continue;
+		std::vector<float3> v;
+		v.reserve( (size_t)m.w.triCount * 3 );
+		for( int i = m.w.triFirst; i < m.w.triFirst + m.w.triCount; i++ ){
+			const GpuTriangle& t = B.triangles[i];
+			v.push_back( t.v0 );  v.push_back( t.v1 );  v.push_back( t.v2 );
+		}
+		DevBuf& vin = walkBufs.emplace_back();
+		if( !vin.upload( v ) ){ cerr << "gpu: out of device memory (subsurface walk)" << endl;  return false; }
+		CUdeviceptr vb = vin.dptr();
+		const unsigned walkFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+		OptixBuildInput in = {};
+		in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+		in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+		in.triangleArray.vertexStrideInBytes = sizeof( float3 );
+		in.triangleArray.numVertices = (unsigned)v.size();
+		in.triangleArray.vertexBuffers = &vb;
+		in.triangleArray.flags = &walkFlags;
+		in.triangleArray.numSbtRecords = 1;
+		OptixTraversableHandle h = 0;
+		if( !buildGas( ctx, in, walkBufs.emplace_back(), h ) ) return false;
+		walkInst.push_back( std::make_pair( h, m.w.triFirst ) );
+		m.sssInst = 1;
+	}
 	// instances: SBT offset by geometry type (two records each: ray type 0 and Whitted's
 	//  ray type 1): 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query. The
 	//  instance id indexes instBase (its first primitive). Masks: 1 the scene, 2 the hair's
-	//  inside query alone (its own trace), 4 the edge shells (shadow rays and traceClosest)
+	//  inside query alone (its own trace), 4 the edge shells (shadow rays and traceClosest),
+	//  8 the subsurface walk's own surfaces (above)
 	stage( "triangle and sphere runs built" );
 	std::vector<int> instBase;
 	{
@@ -1429,6 +1465,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		for( const Run& R : runs ) add( R.h, R.sphere ? 2 : 0, R.shell ? 4 : 1, (int)R.first );
 		if( hCurve ) add( hCurve, 4, 1, 0 );
 		if( hCurveIn ) add( hCurveIn, 6, 2, 0 );
+		for( const auto& w : walkInst ) add( w.first, 0, 8, w.second );
 		if( !dInstances.upload( inst ) ) return false;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;

@@ -141,7 +141,7 @@ struct GpuWhitted {
 	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none
 	int    pathWhitted;			// path.cc: Whitted shades it and the path ends (NPR, unshaded)
 	int    shellOwner;			// an edge shell (polygon::getEdgePoly): its polygon's surface; else -1
-	int    triFirst, triCount;	// a polygon with an edge shell: its own triangles (accel.cc's onlyA query)
+	int    triFirst, triCount;	// a polygon's own triangles, one run (accel.cc's onlyA query; the walk's own faces)
 	float  blur;				// a dielectric's (also with refract_index 0)
 	float3 ext;
 	// mrt-72: banded tone (material.h getToneBands...; 0 = the smooth 2007 tone)
@@ -199,6 +199,9 @@ struct GpuMaterial {
 	float  sss;
 	float3 sssRadius;
 	int    sssSamples;
+	int    sssWalk;		// `subsurface_method random_walk` (the default; sss_walk.h), 0: the profile
+	int    sssInst;		// 1: its triangles are also under a walk-only instance (visibility mask 8,
+						//  gpu_host.cc), which programs.cu sssWalk traces alone
 	// group A: glass (shared/glass.h), textures and relief (shared/texture.h), caustics (shared/photon.h)
 	GpuGlass   glass;
 	GpuSurfTex tex;
