@@ -189,6 +189,13 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 	else
 		tempT = tca + sqrt(thcSqrd);
 
+	// An origin ON the surface (within the fuzz above) counts as outside, so the
+	// near root is ~0 < t0. Heading inward (tca > 0) the far side is the hit:
+	// without this, a refracted ray leaving a glass sphere's entry point never
+	// found its exit (every CPU glass sphere was one interface, no Beer).
+	if( bRayOriginOutsideSphere && tempT < t0 && tca > 0 )
+		tempT = tca + sqrt(thcSqrd);
+
 	if( (tempT > t1) || (tempT < t0) ){
 		return NULL;
 	}
