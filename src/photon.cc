@@ -179,6 +179,22 @@ static inline gmVector3 sampleCone( const gmVector3& axis, double cosMax, double
 	return a * ( s * cos( phi ) ) + b * ( s * sin( phi ) ) + axis * c;
 }
 
+// A spotlight (`spot_angle`, mrt-96): photons leave only inside its cone, with its
+//  falloff (pbrt-v4 SpotLight::SampleLe). The cone sampled is the narrower of the
+//  one to the target (axis, cosMax) and the spot's own: directions outside the
+//  target cannot reach a caustic caster, directions outside the spot carry nothing,
+//  so either is unbiased. Returns the direction and its pdf; the flux takes
+//  spotToward(d). Before mrt-96 a spot sent photons in every direction (a bug: its
+//  caustics landed outside the cone it lights).
+static inline gmVector3 sampleLightCone( Light* L, gmVector3 axis, double cosMax, double u, double v, double& pdf ){
+	if( L->getIsSpot() && L->getSpotCosOuter() > cosMax ){
+		axis = L->getSpotDir();
+		cosMax = L->getSpotCosOuter();
+	}
+	pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
+	return sampleCone( axis, cosMax, u, v );
+}
+
 // One photon from o along d with flux phi. unfold: multiply by the squared path
 //  length when stored (lights without falloff). Stores at the first diffuse
 //  surface after a specular one (path.cc's dielectric and mirror rules).
@@ -409,12 +425,17 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 				}
 				else
 					axis = nl;
-				gmVector3 d = sampleCone( axis, cosMax, u, v );
+				double pdf;
+				gmVector3 d = sampleLightCone( L, axis, cosMax, u, v, pdf );
 				const double c = dot( nl, d );
 				if( c <= 0.0 )
 					return;		// leaves through the back (or into the sphere)
-				const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
-				const gmVector3 Le = C * ( M_PI / L->solidAngle( o ) );
+				gmVector3 Le = C * ( M_PI / L->solidAngle( o ) );
+				if( L->getIsSpot() ){
+					const double sp = L->spotToward( d );
+					if( sp <= 0.0 ) return;
+					Le = Le * sp;
+				}
 				tracePhoton( o + nl * ( 1e-6 * ( 1.0 + dist ) ), d, Le * ( c * area / ( pdf * (double)perSource ) ), false, out );
 				return;
 			}
@@ -429,11 +450,14 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 			}
 			else
 				axis = gmVector3( 0, 1, 0 );
-			gmVector3 d = sampleCone( axis, cosMax, u, v );
+			double pdf;
+			gmVector3 d = sampleLightCone( L, axis, cosMax, u, v, pdf );
 			if( !L->emitsToward( o + d ) )
 				return;		// a rectangle light's back
-			const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
-			tracePhoton( o, d, C * ( M_PI / ( pdf * (double)perSource ) ), true, out );
+			const double sp = L->spotToward( d );		// 1: not a spot
+			if( sp <= 0.0 )
+				return;
+			tracePhoton( o, d, C * ( M_PI * sp / ( pdf * (double)perSource ) ), true, out );
 			return;
 		}
 		// the emissive surfaces: a point by power, then a direction in the cone

@@ -2397,6 +2397,17 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 	}
 }
 
+// photon.cc sampleLightCone (mrt-96): a spot's photons only inside its cone, the
+//  narrower of the target's cone and the spot's sampled; the flux takes the falloff
+static __forceinline__ __device__ float3 sampleLightCone( const GpuLight& Lt, float3 axis, float cosMax, float u, float v, float& pdf ){
+	if( Lt.spot && Lt.spotCosOuter > cosMax ){
+		axis = Lt.spotDir;
+		cosMax = Lt.spotCosOuter;
+	}
+	pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+	return sampleCone( axis, cosMax, u, v );
+}
+
 // Scene::buildCausticMap's emit: photon first + x of source params.emit.source, its own
 //  random stream; photons aimed at the casters' bounding sphere (a cone per light)
 extern "C" __global__ void __raygen__photons(){
@@ -2437,11 +2448,16 @@ extern "C" __global__ void __raygen__photons(){
 			}
 			else
 				axis = nl;
-			const float3 d = sampleCone( axis, cosMax, u, v );
+			float pdf;
+			const float3 d = sampleLightCone( Lt, axis, cosMax, u, v, pdf );
 			const float c = dot( nl, d );
 			if( c <= 0.0f ) return;		// leaves through the back (or into the sphere)
-			const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
-			const float3 Le = C * ( PI / lightSolidAngle( Lt, o ) );
+			float3 Le = C * ( PI / lightSolidAngle( Lt, o ) );
+			if( Lt.spot ){
+				const float sp = lightSpot( Lt, Lt.position + d );
+				if( sp <= 0.0f ) return;
+				Le = Le * sp;
+			}
 			tracePhoton( offsetRay( o, nl ), d, Le * ( c * area / ( pdf * perSource ) ), false, rng );
 			return;
 		}
@@ -2460,9 +2476,15 @@ extern "C" __global__ void __raygen__photons(){
 		}
 		else
 			axis = f3( 0, 1, 0 );
-		const float3 d = sampleCone( axis, cosMax, u, v );
+		float pdf;
+		const float3 d = sampleLightCone( Lt, axis, cosMax, u, v, pdf );
 		if( !lightEmitsToward( Lt, o + d ) ) return;		// a rectangle light's back
-		const float pdf = 1.0f / ( 2.0f * PI * ( 1.0f - cosMax ) );
+		if( Lt.spot ){
+			const float sp = lightSpot( Lt, Lt.position + d );
+			if( sp <= 0.0f ) return;
+			tracePhoton( o, d, C * ( PI * sp / ( pdf * perSource ) ), true, rng );
+			return;
+		}
 		tracePhoton( o, d, C * ( PI / ( pdf * perSource ) ), true, rng );
 		return;
 	}
