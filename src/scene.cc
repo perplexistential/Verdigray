@@ -521,6 +521,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "traced" )	rs.layersWeighted = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": layers: weighted or traced, not '" << v << "'" << endl;
 	}
+	else if( cmd == "relief" ){
+		ins >> v;
+		if( v == "bump" )			rs.reliefBump = true;
+		else if( v == "displace" )	rs.reliefBump = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": relief: bump or displace, not '" << v << "'" << endl;
+	}
 	else if( cmd == "shading" ){
 		ins >> v;
 		if( v == "phong" )		rs.shadingPhong = true;

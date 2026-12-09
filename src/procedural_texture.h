@@ -18,6 +18,13 @@
 //     ramp 0.4 .7 .5 .3      # or stops: 'ramp t r g b', any number, t 0..1;
 //                            #   given stops replace color_a/color_b
 //     bump 0.3               # perturb the normal by the pattern (default 0)
+//     displace_scale 1       # relief (displace.h): the surface is moved by
+//                            #   displace_scale x bump / scale x (value - 0.5),
+//                            #   the height field whose slope is the bump's tilt
+//                            #   (default 1); `relief bump` keeps the 2007 bump
+//     displace_edge 0        # relief: the longest triangle edge in world units
+//                            #   (default 0: a quarter of the finest feature,
+//                            #   widened to fit a million triangles a surface)
 //   end_texture
 //
 // Each pattern makes a value 0..1 at the point, and the ramp turns it into
@@ -35,6 +42,7 @@
 #define PROCEDURAL_TEXTURE_H
 
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -55,6 +63,17 @@ class procedural_texture{
 		gmVector3 color( const gmVector3& objPt ) const;
 
 		double getBump( void ) const { return _bump; }
+		// relief (displace.h): the bump made geometry. reliefHeight is the world-unit
+		//  height the bump's tilt is the slope of, (bump / scale) (value - 0.5),
+		//  times displace_scale; reliefEdge the finest feature / 4 (or displace_edge);
+		//  clearBump() then turns the shading bump off (CPU and GPU)
+		double reliefHeight( const gmVector3& objPt ) const {
+			return _dispScale * _bump / _scale * ( value( objPt ) - 0.5 );
+		}
+		double reliefAmplitude( void ) const { return std::fabs( _dispScale * _bump / _scale ); }
+		double reliefEdge( void ) const;
+		bool reliefEdgeGiven( void ) const { return _dispEdge > 0; }
+		void clearBump( void ){ _bump = 0.0; }
 		// true if read() hit end_material (no end_texture): the material ends there
 		bool endedMaterial( void ) const { return _endedMaterial; }
 
@@ -134,6 +153,8 @@ class procedural_texture{
 		int _axis = -1;					// < 0: the kind's default
 		gmVector3 _offset = gmVector3( 0, 0, 0 );
 		double _bump = 0.0;
+		double _dispScale = 1.0;		// relief: displace_scale
+		double _dispEdge = 0.0;			// relief: displace_edge (0 = from the features)
 		std::vector<Stop> _ramp;
 		bool _endedMaterial = false;
 
