@@ -52,6 +52,12 @@ class material{
 		gmVector3 getAmbient( void ){ return ambient; }
 		int getPhongExponent( void ){ return phongExp; }
 		double getSpecularStrength( void ){ return specStrength; }
+		// mrt-97: the GGX lobe a Phong highlight is by default (microfacet.h):
+		//  its alpha, its directional albedo E(mu) (F0 0.04, no ks) and Eavg
+		double getSpecAlpha( void ) const { return specAlpha; }
+		double specAlbedo( double mu ) const { return ggx::albedoAt( specE, mu ); }
+		double getSpecEavg( void ) const { return specEavg; }
+		const double* getSpecE( void ) const { return specE; }
 		
 		// Reflection / Glossy Reflections
 		gmVector3 getReflect( void ){ return reflectivity; }	
@@ -193,6 +199,7 @@ class material{
 		gmVector3 ambient;  	// ambient light component
 		int phongExp;			// k_spec
 		double specStrength;	// scales the specular term (default 1; 0 = matte)
+		double specAlpha = 1.0, specE[ggx::SPEC_E_N] = {}, specEavg = 0.0;	// finish()
 		gmVector3 reflectivity;	// self-explanatory
 		double gloss;			// this is to generate perturbed samples
 		gmVector3 refrExtinction; // the extinction rate of refr color

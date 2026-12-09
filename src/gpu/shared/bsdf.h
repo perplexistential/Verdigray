@@ -222,6 +222,8 @@ struct BounceSample {
 	bool   specular;		// a mirror: the next light hit is not MIS-weighted
 	bool   countsBounce;	// counts toward max_bounces (diffuse, glossy, blurred mirror)
 	bool   ok;				// false: the path ends here
+	bool   diffuse;			// the (Phong) diffuse lobe: a fluorescent dye's bounce overrides it
+	float  dScale;			// the diffuse's coupling to the GGX lobe over its pick (1 without)
 };
 
 // The material at one path vertex: the one dispatch point
@@ -234,6 +236,12 @@ struct Bsdf {
 	bool glossCone;			// `gloss_cone on`: gloss jitters the mirror in the 2007 cone
 	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
 	bool traced;			// MAT_LAYERED: the traced layers (tl), not `layers weighted` (lay)
+	// mrt-97: a Phong highlight as a GGX lobe kS GGX(F0 0.04), the diffuse coupled to it
+	//  (Kelemen & Szirmay-Kalos 2001; path.cc, microfacet.h); ks is then 0 (no 2007 highlight)
+	bool ggxSpec;
+	float ksG, sA, Eo, cplN, pS;	// ks, alpha, ks E(wo), 1 / (1 - ks Eavg), the lobe's pick
+	float3 kS;
+	const float* specE;		// GpuMaterial::specE
 	LwFilm lwFilm;			// tl's view of the film (bs is built in place and not copied)
 	// one material's state at a time (kind says which), so the megakernel keeps one
 	union {
@@ -245,12 +253,32 @@ struct Bsdf {
 	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
 
 	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
+	MRT_HD float specAlbedo( float mu ) const {
+		float x = clampf( mu, 0, 1 ) * SPEC_E_N - 0.5f;
+		int i = (int)floorf( x );
+		i = i < 0 ? 0 : i > SPEC_E_N - 2 ? SPEC_E_N - 2 : i;
+		const float t = clampf( x - i, 0, 1 );
+		return specE[i] * ( 1.0f - t ) + specE[i + 1] * t;
+	}
+	// the diffuse's share toward wi: (1 - ks E(wo)) (1 - ks E(wi)) / (1 - ks Eavg)
+	MRT_HD float coupling( float3 wi ) const {
+		return ( 1.0f - Eo ) * ( 1.0f - ksG * specAlbedo( dot( ns, wi ) ) ) * cplN;
+	}
+	// the GGX lobe's pick by albedo (again after a dye changes aD)
+	MRT_HD void setSpecPick(){
+		const float wS = mean3( kS ) * specAlbedo( woL.z ), wD = aD * ( 1.0f - Eo );
+		pS = wD <= 0.0f ? 1.0f : clampf( wS / ( wS + wD ), 0.15f, 0.85f );
+	}
+	// c (the lobe choice) picks the GGX lobe
+	MRT_HD bool specPicked( float c ) const {
+		return ggxSpec && c >= pMirror && ( c - pMirror ) / ( 1.0f - pMirror ) < pS;
+	}
 	MRT_HD float3 toHair( float3 v ) const { return f3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); }
 
 	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
 	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_ ){
 		kind = MAT_HAIR;  wo = wo_;  ns = n;
-		hasFilm = false;
+		hasFilm = false;  ggxSpec = false;
 		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
 		hX = length( T ) > 0.0f ? T : cross( n, wo );
 		hX = normalize( hX );
@@ -269,7 +297,7 @@ struct Bsdf {
 	//  boundary, no mirror and no highlight (the walk's throughput holds the colour)
 	MRT_HD void initWalkExit( float3 ns_, float3 wo_ ){
 		kind = MAT_PHONG;  ns = ns_;  wo = wo_;
-		glossCone = false;  hasFilm = false;
+		glossCone = false;  hasFilm = false;  ggxSpec = false;
 		f0 = f3( 0 );  ax = ay = 0.0f;
 		R = f3( 0 );  kd = f3( 1 );
 		aD = 1.0f;  pMirror = 0.0f;
@@ -278,9 +306,10 @@ struct Bsdf {
 
 	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
 	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
-	// cone: LaunchParams::glossCone; weighted: LaunchParams::layersWeighted
+	// cone: LaunchParams::glossCone; weighted: LaunchParams::layersWeighted; phongHl:
+	//  LaunchParams::shadingPhong
 	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
-			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false ){
+			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false, bool phongHl = false ){
 		kind = m.kind;  ns = ns_;  wo = wo_;
 		glossCone = cone;
 		traced = false;
@@ -293,6 +322,20 @@ struct Bsdf {
 		aD = mean3( kd );
 		pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
 		ks = kind == MAT_PHONG ? m.ks : 0.0f;
+		ggxSpec = ks > 0.0f && !phongHl;
+		if( ggxSpec ){
+			ksG = fminf_( 1.0f, ks );
+			ks = 0.0f;
+			sA = m.specAlpha;
+			specE = m.specE;
+			kS = ( f3( 1 ) - R ) * ksG;
+			frameAround( ns, tX, tY );
+			woL = toLocal( wo );
+			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
+			Eo = ksG * specAlbedo( woL.z );
+			cplN = 1.0f / ( 1.0f - ksG * m.specEavg );
+			setSpecPick();
+		}
 		phongExp = m.phongExp;
 		gloss = m.gloss;
 		if( kind == MAT_METAL || kind == MAT_LAYERED ){
@@ -325,6 +368,9 @@ struct Bsdf {
 		}
 		default:{
 			float c = dot( ns, wi );
+			if( ggxSpec )
+				return c > 0.0f ? kd * ( diffuseShare * c * INV_PI * coupling( wi ) )
+					+ mul( kS, ggx::evalCos( f3( 0.04f ), woL, toLocal( wi ), sA, sA ) ) : f3( 0 );
 			return c > 0.0f ? kd * ( diffuseShare * c * INV_PI ) : f3( 0 );
 		}
 		}
@@ -336,6 +382,9 @@ struct Bsdf {
 		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
 		default:{
 			float c = dot( ns, wi );
+			if( ggxSpec )
+				return c > 0.0f ? ( 1.0f - pMirror ) * ( ( 1.0f - pS ) * c * INV_PI
+					+ pS * ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 0.0f;
 			return c > 0.0f ? ( 1.0f - pMirror ) * c * INV_PI : 0.0f;
 		}
 		}
@@ -354,6 +403,7 @@ struct Bsdf {
 	MRT_HD BounceSample sample( float3 d, float u, float v, float c ) const {
 		BounceSample b;
 		b.ok = false;  b.specular = false;  b.countsBounce = true;  b.pdf = 0.0f;
+		b.diffuse = false;  b.dScale = 1.0f;
 		b.weight = f3( 0 );  b.wi = f3( 0 );
 		if( kind == MAT_HAIR ){
 			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
@@ -428,6 +478,18 @@ struct Bsdf {
 			b.ok = true;
 			return b;
 		}
+		if( specPicked( c ) ){
+			// the GGX lobe (mrt-97): weight kS F G2/G1 over its pick; MIS takes the whole pdf
+			const float3 wm = ggx::sampleVNDF( woL, sA, sA, u, v );
+			const float3 wiL = wm * ( 2.0f * dot( woL, wm ) ) - woL;
+			if( wiL.z <= 0.0f ) return b;		// scattered below the surface: lost
+			b.weight = mul( kS, ggx::schlick( f3( 0.04f ), dot( woL, wm ) ) )
+				* ( ggx::G2( woL, wiL, sA, sA ) / ggx::G1( woL, sA, sA ) / ( pS * ( 1.0f - pMirror ) ) );
+			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
+			b.pdf = pdf( b.wi );
+			b.ok = true;
+			return b;
+		}
 		// cosine-weighted diffuse: f cos / pdf = albedo
 		if( aD <= 0.0f ) return b;
 		float x, y;
@@ -438,6 +500,12 @@ struct Bsdf {
 		b.wi = a * x + bb * y + ns * z;
 		b.weight = kd / ( 1.0f - pMirror );
 		b.pdf = ( 1.0f - pMirror ) * z * INV_PI;
+		if( ggxSpec ){		// the coupled diffuse over its pick
+			b.dScale = coupling( b.wi ) / ( 1.0f - pS );
+			b.weight = b.weight * b.dScale;
+			b.pdf = pdf( b.wi );
+		}
+		b.diffuse = true;
 		b.ok = true;
 		return b;
 	}
