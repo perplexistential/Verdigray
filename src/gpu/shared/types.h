@@ -331,6 +331,10 @@ struct LaunchParams {
 	//  still sampling; accumA sums the even-numbered samples
 	int      noiseMode;
 	float4*  accumA;
+	// film_grains (mrt-96, film_grains.h FilmSamples): every sample, by where it hit the
+	//  film, K x K cells a pixel (rgb sum, w = samples); NULL: not kept
+	float4*  filmCells;
+	int      filmK;
 	unsigned long long seed;
 	int      stratify;
 	int      wantAov;

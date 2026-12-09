@@ -40,6 +40,7 @@ struct PixelSampler {
 	bool      hit = false;
 	bool      ink = false;			// the first hit is NPR ink (hatching, stippling, edges)
 	gmVector3 albedo, normal;
+	double    filmX = 0.0, filmY = 0.0;	// where the camera sample hit the film, pixel units (mrt-96)
 
 	bool strata( void ) const { return stratify && primary; }
 };

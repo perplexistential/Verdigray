@@ -5,6 +5,7 @@
 // *****************************************************************************
 #include "film_grains.h"
 #include "rng.h"
+#include "tonemap.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,15 +42,47 @@ inline uint64_t cellSeed( int64_t cx, int64_t cy, int layer, uint64_t base ){
 }
 
 void developFilm( std::vector<gmVector3>& img, int w, int h, const FilmGrainSettings& s, double exposureEV,
-		uint64_t seed, uint64_t frame, int numThreads ){
+		uint64_t seed, uint64_t frame, int numThreads, const FilmSamples* samples ){
 	// the exposure each layer received, in units of the speed h0 (see film_grains.h)
 	std::vector<float> H( (size_t)w * h * 3 );
 	const double gain = pow( 2.0, exposureEV ) / FILM_SPEED;
 	for( size_t i = 0; i < (size_t)w * h; i++ )
 		for( int layer = 0; layer < 3; layer++ )
 			H[3 * i + layer] = (float)std::max( 0.0, img[i][layer] * gain );
-	// the exposure at a point of the film (pixel units): bilinear between pixel centres
+	// mrt-96: the camera samples' exposure, cell by cell (film_grains.h): each pixel's
+	//  cells scaled to the finished pixel by their mean (equal areas); an empty cell
+	//  reads the pixel
+	const int K = samples && samples->on() ? samples->K : 0, KK = K * K;
+	std::vector<float> Hc( (size_t)w * h * KK * 3 );
+	for( size_t i = 0; K > 0 && i < (size_t)w * h; i++ ){
+		const float* c = &samples->cells[i * KK * 4];
+		for( int layer = 0; layer < 3; layer++ ){
+			double v[FILM_CELLS * FILM_CELLS], mean = 0.0;
+			int filled = 0;
+			for( int j = 0; j < KK; j++ ){
+				v[j] = -1.0;
+				if( !( c[4 * j + 3] > 0.0f ) ) continue;
+				double x = c[4 * j + layer] / (double)c[4 * j + 3];
+				if( samples->display ) x = tonemap::srgbDecode( gmVector3( x, x, x ) )[0];
+				v[j] = std::max( 0.0, x );
+				mean += v[j];
+				filled++;
+			}
+			mean = filled ? mean / filled : 0.0;
+			const double Hp = H[3 * i + layer];
+			for( int j = 0; j < KK; j++ )
+				Hc[( i * KK + j ) * 3 + layer] = (float)( v[j] < 0.0 || !( mean > 0.0 ) ? Hp : Hp * v[j] / mean );
+		}
+	}
+	// the exposure at a point of the film (pixel units): the samples' cell it is in;
+	//  without them (`image`), bilinear between pixel centres
 	auto exposureAt = [&]( double x, double y, int layer ){
+		if( K > 0 ){
+			const int px = std::min( w - 1, std::max( 0, (int)floor( x ) ) ), py = std::min( h - 1, std::max( 0, (int)floor( y ) ) );
+			const int cx = std::min( K - 1, std::max( 0, (int)floor( ( x - px ) * K ) ) );
+			const int cy = std::min( K - 1, std::max( 0, (int)floor( ( y - py ) * K ) ) );
+			return (double)Hc[( ( (size_t)py * w + px ) * KK + (size_t)cy * K + cx ) * 3 + layer];
+		}
 		const double fx = std::min( std::max( x - 0.5, 0.0 ), w - 1.0 ), fy = std::min( std::max( y - 0.5, 0.0 ), h - 1.0 );
 		const int x0 = std::min( (int)fx, w - 2 < 0 ? 0 : w - 2 ), y0 = std::min( (int)fy, h - 2 < 0 ? 0 : h - 2 );
 		const int x1 = std::min( x0 + 1, w - 1 ), y1 = std::min( y0 + 1, h - 1 );
