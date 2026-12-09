@@ -68,6 +68,7 @@ public:
   // true if the object has a time_xform (motion blur)
 
   gmVector3 objectPoint( gmVector3 p, double time );
+  const gmMatrix4& getObjectFrame( void ) const { return objectFrame; }
 
   // Motion over the shutter [0,1]: a list of "time matrices" at equally spaced
   //  keys, applied to the object's t = 0 geometry; between two keys the matrix
