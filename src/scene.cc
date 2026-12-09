@@ -10,6 +10,7 @@
 #include "surfaces.h"
 #include "mesh.h"
 #include "hair.h"
+#include "displace.h"
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
@@ -521,6 +522,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "traced" )	rs.layersWeighted = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": layers: weighted or traced, not '" << v << "'" << endl;
 	}
+	else if( cmd == "relief" ){
+		ins >> v;
+		if( v == "bump" )			rs.reliefBump = true;
+		else if( v == "displace" )	rs.reliefBump = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": relief: bump or displace, not '" << v << "'" << endl;
+	}
 	else if( cmd == "shading" ){
 		ins >> v;
 		if( v == "phong" )		rs.shadingPhong = true;
@@ -562,6 +569,8 @@ Scene::~Scene(){}
 void Scene::freeContents( void ){
 	for( surface_t* s : surfacesInScene ) delete s;
 	surfacesInScene.clear();
+	for( surface_t* s : replacedSurfaces ) delete s;
+	replacedSurfaces.clear();
 	for( Light* l : lightsInScene ) delete l;
 	lightsInScene.clear();
 	tracedLights.clear();
@@ -570,6 +579,26 @@ void Scene::freeContents( void ){
 	caustics = NULL;
 	delete env;
 	env = NULL;
+}
+
+// relief (displace.h): unless `relief bump`, every surface whose procedural texture
+//  has a bump is replaced by its displaced copy, before the accelerators and the
+//  GPU see the scene. The source is kept (replacedSurfaces): a hair block read
+//  after it may point at it (on_previous)
+void Scene::applyRelief( void ){
+	if( settings.reliefBump ) return;
+	for( auto it = surfacesInScene.begin(); it != surfacesInScene.end(); ++it ){
+		surface_t* s = *it;
+		if( s->getMaterial()->getProcTexture()->getBump() == 0.0 ) continue;
+		string why;
+		displacedSurface* d = displacedSurface::make( s, why );
+		if( !d ){
+			cerr << "relief: a bumped " << s->name() << " keeps its shading-only bump: " << why << endl;
+			continue;
+		}
+		replacedSurfaces.push_back( s );
+		*it = d;
+	}
 }
 
 void Scene::read( istream& ins ){
