@@ -357,6 +357,10 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.gloss = (float)m->getGloss();
 	g.ks = (float)m->getSpecularStrength();
 	g.phongExp = (float)m->getPhongExponent();
+	g.specAlpha = (float)m->getSpecAlpha();
+	g.specEavg = (float)m->getSpecEavg();
+	for( int i = 0; i < SPEC_E_N; i++ )
+		g.specE[i] = (float)m->getSpecE()[i];
 	if( m->hasEmission() ){
 		g.emits = 1;
 		g.emission = F3( m->getEmission() );
@@ -1673,6 +1677,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.images = dImages.as<GpuImage>();
 	P.texFilter = texfilter::enabled ? 1 : 0;
 	P.glossCone = scene.settings.glossCone ? 1 : 0;
+	P.layersWeighted = scene.settings.layersWeighted ? 1 : 0;
+	P.shadingPhong = scene.settings.shadingPhong ? 1 : 0;
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();
 	// group C: the spectral pool and tables, the media

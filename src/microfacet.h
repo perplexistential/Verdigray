@@ -130,6 +130,58 @@ inline double evalCosNoF( const gmVector3& wo, const gmVector3& wi, double ax, d
 	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0 * wo[2] );
 }
 
+/////////// mrt-97: the Phong highlight as a GGX lobe (traced audit #3) ///////////
+//
+// A Phong material's `specular ks` / `phong n` highlight is, by default, an
+// isotropic GGX lobe of a dielectric interface (F0 0.04, IOR 1.5: a varnish or
+// plastic skin) on top of the diffuse, sampled and lit like any other lobe
+// (`shading phong` keeps the 2007 direct-light highlight). Its width: the
+// Blinn-Phong exponent n_b and a microfacet alpha agree when alpha = sqrt(2 /
+// (n_b + 2)) (Walter et al. 2007, section 5.2, the Phong <-> Beckmann
+// equivalence, which holds as well for GGX near the peak), and a reflection-
+// vector Phong exponent n is a half-vector one of about 4n (the angle to the
+// mirror direction is twice the half-vector's: cos(2t)^n ~ cos(t)^4n; Fisher &
+// Woo, Graphics Gems IV, 1994): alpha = sqrt(2 / (4n + 2)) = 1 / sqrt(2n + 1).
+// The diffuse underneath is coupled to it as Kelemen & Szirmay-Kalos 2001
+// ("A Microfacet Based Coupled Specular-Matte BRDF Model with Importance
+// Sampling", Eurographics short papers), eq. 9: fd = kd/pi (1 - ks E(wo))
+// (1 - ks E(wi)) / (1 - ks Eavg), E the lobe's directional albedo and Eavg =
+// 2 int E(mu) mu dmu, so a white diffuse plus the lobe reflects all the light.
+enum { SPEC_E_N = 32 };
+inline double phongAlpha( int n ){
+	return std::min( 1.0, std::max( 1e-3, 1.0 / std::sqrt( 2.0 * std::max( 0, n ) + 1.0 ) ) );
+}
+// E(mu) at mu = (k + 1/2) / SPEC_E_N of GGX with Schlick F0 f0 (no ks), by the
+//  visible normals on a stratified 64 x 64 grid (the weight F G2/G1 averages to
+//  E), and Eavg; deterministic
+inline void tabulateAlbedo( double f0, double alpha, double* E, double& Eavg ){
+	const int NS = 64;
+	Eavg = 0.0;
+	for( int k = 0; k < SPEC_E_N; k++ ){
+		const double mu = ( k + 0.5 ) / SPEC_E_N;
+		const gmVector3 wo( std::sqrt( 1.0 - mu * mu ), 0.0, mu );
+		double sum = 0.0;
+		for( int i = 0; i < NS; i++ )
+			for( int j = 0; j < NS; j++ ){
+				const gmVector3 wm = sampleVNDF( wo, alpha, alpha, ( i + 0.5 ) / NS, ( j + 0.5 ) / NS );
+				const double c = dot( wo, wm );
+				const gmVector3 wi = wm * ( 2.0 * c ) - wo;
+				if( wi[2] <= 0.0 ) continue;
+				const double m = std::pow( std::max( 0.0, 1.0 - c ), 5.0 );
+				sum += ( f0 + ( 1.0 - f0 ) * m ) * G2( wo, wi, alpha, alpha ) / G1( wo, alpha, alpha );
+			}
+		E[k] = std::min( 1.0, sum / ( NS * NS ) );
+		Eavg += 2.0 * E[k] * mu / SPEC_E_N;
+	}
+}
+// E at cos mu, linear between the table's points
+inline double albedoAt( const double* E, double mu ){
+	double x = std::min( 1.0, std::max( 0.0, mu ) ) * SPEC_E_N - 0.5;
+	int i = std::max( 0, std::min( SPEC_E_N - 2, (int)std::floor( x ) ) );
+	double t = std::min( 1.0, std::max( 0.0, x - i ) );
+	return E[i] * ( 1.0 - t ) + E[i + 1] * t;
+}
+
 /////////// mrt-95: `gloss` and `blur` as rough microfacet surfaces ///////////
 //
 // The 2007 knobs `gloss` (a Phong mirror's reflection) and `blur` (a dielectric's

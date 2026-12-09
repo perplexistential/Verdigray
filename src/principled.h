@@ -46,10 +46,16 @@
 // tint), else on the metal or plastic base's specular. Lobe picking uses the
 // film's mean reflectance.
 //
+// Traced layers (mrt-97, the default; `layers weighted` keeps the sum above):
+// the coat and the plastic interface are rough dielectrics the light refracts
+// through and bounces under (Guo et al. 2018; pbrt-v4 LayeredBxDF), evaluated by
+// the stochastic walk in gpu/shared/layered_walk.h, CPU and GPU. The weighted sum
+// is what `layers weighted` renders.
+//
 // Not done: multiple-scattering energy compensation of rough GGX (Kulla-Conty;
-// a very rough plastic or coat reads slightly dark), coat absorption/tint,
-// refraction of the light through the coat (the base sees wo unbent), metallic
-// flakes. Whitted (Scene::calcPointColor) ignores these lobes.
+// a very rough plastic or coat reads slightly dark), coat absorption/tint
+// (a medium in the layer), metallic flakes. Whitted (Scene::calcPointColor)
+// ignores these lobes.
 //
 // Scene keywords inside begin_material (layer_params::read):
 //   plastic                 dielectric base: `color`/texture is the diffuse, under a
