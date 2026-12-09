@@ -1101,7 +1101,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
+	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1;
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
@@ -1160,6 +1160,12 @@ int main( int argc, char* argv[] )
 			else if( m == "whitted" )	cliIntegrator = INTEGRATOR_WHITTED;
 			else { cerr << "--integrator: whitted or path" << endl; return 1; }
 		}
+		else if( a == "--caustics" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "traced" )			cliCaustics = CAUSTICS_TRACED;
+			else if( m == "photons" )	cliCaustics = CAUSTICS_PHOTONS;
+			else { cerr << "--caustics: traced or photons" << endl; return 1; }
+		}
 		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
 		else if( a == "--tonemap" && i+1 < argc ){
 			string m = argv[++i];
@@ -1201,7 +1207,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--bloom-image] [--glare-image] [--print-mean]\n"
@@ -1276,6 +1282,7 @@ int main( int argc, char* argv[] )
 		if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
 		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
+		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
 		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
