@@ -422,6 +422,8 @@ struct LaunchParams {
 	int                  mneeOn;
 	const GpuMneeMirror* mneeMirrors;
 	int                  numMneeMirrors;
+	const float3*        mneeGlassCentres;	// per glass object its bbox centre (the centre seed)
+	int                  numMneeGlass;
 };
 
 } // namespace mrt
