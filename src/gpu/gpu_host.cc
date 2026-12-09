@@ -836,7 +836,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
 	const long N = rs.causticPhotons;
-	if( N <= 0 ) return true;
+	if( N <= 0 || rs.causticsMode != CAUSTICS_PHOTONS ) return true;	// traced: MNEE instead
 	if( B.spectral ){
 		cerr << "caustics: off in a scene with lamp spectra or spectral materials (as on the CPU)" << endl;
 		return true;

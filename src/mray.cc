@@ -1409,8 +1409,14 @@ int main( int argc, char* argv[] )
 			return rc;
 		}
 		// the caustic photon map traces photons through the accelerator
-		if( rs.integrator == INTEGRATOR_PATH && !gpuImage )
+		//  (`caustics photons`); `caustics traced` (the default) finds them by MNEE instead
+		if( rs.integrator == INTEGRATOR_PATH && rs.causticsMode == CAUSTICS_PHOTONS && !gpuImage )
 			scene.buildCausticMap( std::max( 1, numThreads ), seed );
+		else if( rs.integrator == INTEGRATOR_PATH && rs.causticsMode == CAUSTICS_TRACED ){
+			if( rs.causticPhotons > 0 )
+				cerr << "caustics: caustic_photons ignored (caustics traced; `caustics photons` for the map)" << endl;
+			scene.buildMnee();
+		}
 		else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
 			cerr << "caustics: ignored (they need `integrator path`)" << endl;
 
