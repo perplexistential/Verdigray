@@ -24,7 +24,7 @@
 //                            #   (default 1); `relief bump` keeps the 2007 bump
 //     displace_edge 0        # relief: the longest triangle edge in world units
 //                            #   (default 0: a quarter of the finest feature,
-//                            #   widened to fit a million triangles a surface)
+//                            #   widened to keep a surface near a million triangles)
 //   end_texture
 //
 // Each pattern makes a value 0..1 at the point, and the ramp turns it into

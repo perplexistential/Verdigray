@@ -276,6 +276,9 @@ class Scene{
 		// frees the surfaces, lights, caustic map and environment (mray --sequence,
 		//  between frames)
 		void freeContents( void );
+		// relief (displace.h): bumped surfaces become displaced triangles, unless
+		//  `relief bump`; called once the frame is read, before the lights and accel
+		void applyRelief( void );
 
 		// ray parser function
 		void read( std::istream& ins );
@@ -507,6 +510,7 @@ class Scene{
 				std::vector<Photon>& out );
 
 		list<surface_t*> surfacesInScene;
+		std::vector<surface_t*> replacedSurfaces;	// applyRelief's sources (freed with the rest)
 		list<Light*> lightsInScene;
 		std::vector<Light*> tracedLights;
 		Accel* accel = NULL;

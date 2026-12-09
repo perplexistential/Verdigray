@@ -20,7 +20,8 @@
 //  split edges becomes 2, 3 or 4. Edges are split, not triangles, so the
 //  refinement never leaves a T-junction (no cracks). L is the pattern's finest
 //  feature / 4 (procedural_texture::reliefEdge, or `displace_edge`), widened so a
-//  surface stays under a million triangles. Not done: per-frame or screen-space
+//  surface stays near a million triangles (a sphere diced 8 times: 1.3M, ~0.9 GB
+//  with the accelerator). Not done: per-frame or screen-space
 //  (adaptive) dicing, and direct ray-displacement intersection (Smits, Shirley &
 //  Stark 2000, "Direct ray tracing of displacement mapped triangles").
 //
@@ -67,14 +68,16 @@ class displacedSurface : public polygon{
 		const std::vector<gmVector3>& baseTriangles( void ) const { return baseTris; }
 		gmVector3 baseNormal( void ) const { return baseN; }
 		// H at a base (undisplaced) world point
-		double heightAt( const gmVector3& p ){ return mat.getProcTexture()->reliefHeight( objectPoint( p, 0.0 ) ); }
-		double amplitude( void ){ return mat.getProcTexture()->reliefAmplitude(); }
+		//  (the source's pattern: the copy's own bump is cleared)
+		double heightAt( const gmVector3& p ){ return relief.reliefHeight( objectPoint( p, 0.0 ) ); }
+		double amplitude( void ) const { return relief.reliefAmplitude(); }
 		double edgeLength( void ) const { return edge; }
 
 	private:
 		std::vector<gmVector3> cornerNormals;	// 3 per face; the planes point into it
 		std::vector<gmVector3> baseTris;		// flat sources only (above)
 		gmVector3 baseN;
+		procedural_texture relief;				// the source's pattern, bump and all
 		bool flatSource = false;
 		double edge = 0;
 };

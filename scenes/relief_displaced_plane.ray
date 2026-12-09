@@ -1,0 +1,64 @@
+# scenes/relief_displaced_plane.ray: relief made geometry (mrt-98, src/displace.h).
+# A flat square with a noise bump, seen at a grazing angle: with `relief displace`
+# (the default) the square is diced and moved by the bump's height field, so its far
+# edge is a ragged silhouette and the bumps cast shadows; `relief bump` (or
+# mray --relief bump) keeps the old shading-only tilt, a straight edge.
+# The geometric check:  ./mray --relief-check < scenes/relief_displaced_plane.ray
+begin_frame
+
+  begin_scene
+    background .55 .6 .7
+
+    # raking key from the left, low over the square
+    begin_light
+      position -6 1.6 -1
+      radius 0.3
+      shadow_samples 8
+      color 1 .97 .92
+    end_light
+
+    # a dim fill from the camera side
+    begin_light
+      position 2 3 6
+      color .15 .15 .17
+    end_light
+
+    # the square: height (bump / scale) x (value - 0.5) = +-0.1
+    begin_poly
+      vertex -1 0 -1
+      vertex  1 0 -1
+      vertex  1 0  1
+      vertex -1 0  1
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        ambient .12 .12 .12
+        phong 10
+        specular 0.15
+        begin_texture noise
+          scale 2
+          octaves 3
+          color_a .42 .4 .37
+          color_b .78 .75 .7
+          bump 0.4
+        end_texture
+      end_material
+    end_poly
+
+  end_scene
+
+  begin_view
+    coi 0 0 -0.2
+    eye 0 0.35 3.2
+    vwidth 1
+    aspect 1
+    xres 400
+    focal 2.0
+    up 0 1 0
+    n 3
+  end_view
+
+end_frame
