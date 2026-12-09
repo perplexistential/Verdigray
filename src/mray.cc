@@ -47,6 +47,8 @@ using namespace std;
 #include "traced_camera.h"
 #include "film_grains.h"
 #include "acoustics.h"
+#include "displace.h"
+#include <random>
 #include <memory>
 #ifdef MRAY_HAVE_GPU
 #include "gpu/gpu_render.h"
@@ -1087,6 +1089,12 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --noise-target T  sample each pixel until its noise estimate is under T (e.g.
 //                  0.01; 0 = off), up to --max-samples M (default 1024); overrides
 //                  the frame's `noise_target` / `max_samples` (renderNoiseTarget)
+//   --relief bump|displace  a procedural texture's `bump`: displace (default) makes
+//                  it geometry at load, bump keeps the shading-only tilt (displace.h);
+//                  overrides the scene's `relief`
+//   --relief-check  for each displaced surface that was one flat plane: cast 10000
+//                  rays straight down onto it and compare the hit's height with the
+//                  height field (max and RMS error), then exit (no image)
 //         (a bare number as the first argument is the thread count, as before)
 int main( int argc, char* argv[] )
 {
@@ -1094,6 +1102,8 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1;
+	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
+	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
@@ -1125,6 +1135,13 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
 		else if( a == "--print-mean" )						printMean = true;
+		else if( a == "--relief" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "bump" )			cliRelief = 1;
+			else if( m == "displace" )	cliRelief = 0;
+			else { cerr << "--relief: bump or displace" << endl; return 1; }
+		}
+		else if( a == "--relief-check" )	reliefCheck = true;
 		else if( a == "--texture-filter" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliTexFilter = 1;
@@ -1189,6 +1206,7 @@ int main( int argc, char* argv[] )
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--bloom-image] [--glare-image] [--print-mean]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
+				"            [--relief bump|displace] [--relief-check]\n"
 				"            [--noise-target T [--max-samples M]]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
@@ -1249,6 +1267,9 @@ int main( int argc, char* argv[] )
 			sceneLineCounter() = nullptr;
 			in->rdbuf( original );
 		}
+		// relief: bumped surfaces become displaced triangles (displace.h)
+		if( cliRelief >= 0 ) scene.settings.reliefBump = cliRelief == 1;
+		scene.applyRelief();
 		// sized lights become traced geometry, their radiance set from the coi (mrt-86)
 		scene.prepareLights( view.getCoi(), view.getEye() );
 		RenderSettings& rs = scene.settings;
@@ -1316,6 +1337,60 @@ int main( int argc, char* argv[] )
 				<< std::chrono::duration<double, std::milli>(
 						std::chrono::steady_clock::now() - buildStart ).count()
 				<< " ms" << endl;
+		}
+
+		// --relief-check: the displaced planes' heights against the height field
+		if( reliefCheck ){
+			if( !accel ){ cerr << "--relief-check: runs on the CPU (drop --gpu)" << endl;  return 1; }
+			int checked = 0;
+			std::mt19937_64 rng( seed );
+			std::uniform_real_distribution<double> U( 0.0, 1.0 );
+			for( surface_t* s : *scene.getSurfaceList() ){
+				displacedSurface* d = dynamic_cast<displacedSurface*>( s );
+				if( !d || !d->isFlatSource() ) continue;
+				checked++;
+				const std::vector<gmVector3>& T = d->baseTriangles();
+				const gmVector3 n = d->baseNormal();
+				const double amp = d->amplitude();
+				std::vector<double> cdf;
+				double total = 0;
+				for( size_t k = 0; k + 2 < T.size(); k += 3 ){
+					total += 0.5 * cross( T[k+1] - T[k], T[k+2] - T[k] ).length();
+					cdf.push_back( total );
+				}
+				const int N = 10000;
+				int misses = 0;
+				double maxErr = 0, sumErr2 = 0, sumH2 = 0, lo = 1e300, hi = -1e300;
+				for( int i = 0; i < N; i++ ){
+					size_t k = std::lower_bound( cdf.begin(), cdf.end(), U( rng ) * total ) - cdf.begin();
+					if( k >= cdf.size() ) k = cdf.size() - 1;
+					double u = U( rng ), v = U( rng );
+					if( u + v > 1 ){ u = 1 - u;  v = 1 - v; }
+					const gmVector3 q = T[3*k] + ( T[3*k+1] - T[3*k] ) * u + ( T[3*k+2] - T[3*k] ) * v;
+					const double above = 2.0 * amp + 1e-3;
+					ray_t r;
+					r.set_origin( q + n * above );
+					r.set_dir( -n );
+					hit_t h;
+					if( !scene.checkIntersectionsOn( s, r, 1e-9, 4.0 * above, h, 0.0 ) ){ misses++;  continue; }
+					const double got = above - h.getT(), want = d->heightAt( q );
+					const double e = got - want;
+					maxErr = std::max( maxErr, fabs( e ) );
+					sumErr2 += e * e;  sumH2 += want * want;
+					lo = std::min( lo, got );  hi = std::max( hi, got );
+				}
+				const int hits = N - misses;
+				const double rms = hits ? sqrt( sumErr2 / hits ) : 0, rmsH = hits ? sqrt( sumH2 / hits ) : 0;
+				cerr << "relief-check: plane " << checked << ": " << hits << "/" << N << " rays hit; edge "
+					 << d->edgeLength() << ", amplitude (bump/scale x displace_scale) " << amp
+					 << "; hit heights " << lo << " .. " << hi << "\n"
+					 << "relief-check:   error max " << maxErr << " (" << ( amp > 0 ? maxErr / amp : 0 )
+					 << " of the amplitude), RMS " << rms << " (" << ( amp > 0 ? rms / amp : 0 )
+					 << "); an undisplaced plane would give RMS " << rmsH << endl;
+			}
+			if( !checked ) cerr << "relief-check: no displaced flat surface in the scene" << endl;
+			delete accel;
+			return checked ? 0 : 1;
 		}
 
 		// --impulse-response: trace the scene's sound and write a WAV, no image
