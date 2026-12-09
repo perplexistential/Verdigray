@@ -109,6 +109,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Frosted refraction](https://github.com/perplexistential/Verdigray/wiki/Feature-Frosted-refraction): frosted glass that smears what is behind it (`blur`).
 - [Subsurface scattering](https://github.com/perplexistential/Verdigray/wiki/Feature-Subsurface-scattering): light soaking into marble, wax or skin (`subsurface`).
 - [Clearcoat, sheen and soft plastics](https://github.com/perplexistential/Verdigray/wiki/Feature-Clearcoat-sheen-and-soft-plastics): toy plastic, car paint, varnish and velvet, layered over a base that can be a physically based metal (`plastic`, `clearcoat`, `sheen`, `metal`; path). Light refracts into the coat and bounces between it and the base; `layers weighted` in the scene keeps the original weighted sum of the layers.
+- Surface relief (`bump` in `begin_texture`): a bump pattern on a sphere, polygon or mesh is displaced into real geometry at load (dice-then-displace, Cook, Carpenter & Catmull 1987), so silhouettes and self-shadowing show it, on the CPU and the GPU. `displace_scale K` and `displace_edge L` tune it; `relief bump` in the scene (or `mray --relief bump`) keeps the original shading-only bump, byte for byte. `mray --relief-check` compares a displaced plane with its height field.
 - [Iridescence](https://github.com/perplexistential/Verdigray/wiki/Feature-Iridescence): thin films for soap bubbles, oil slicks and tempered steel (`thin_film`; path).
 
 ### Light and shadow
