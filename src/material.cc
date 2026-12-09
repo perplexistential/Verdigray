@@ -42,6 +42,8 @@ material::material( void ){
 	inkPixels = 0.0;
 	inkCreaseCos = -2.0;
 	inkDepth = 0.02;
+	inkFrom2007 = false;
+	edgeStyle2007 = false;
 	// reflection/gloss
 	reflectivity = gmVector3();
 	gloss = 0.0;
@@ -133,6 +135,8 @@ void material::read( std::istream& ins ){
 	inkPixels = 0.0;
 	inkCreaseCos = -2.0;
 	inkDepth = 0.02;
+	inkFrom2007 = false;
+	edgeStyle2007 = false;
 	// reflection/gloss
 	reflectivity = gmVector3();
 	gloss = 0.0;
@@ -232,6 +236,15 @@ void material::read( std::istream& ins ){
 		else if( cmd == "edge_depth" ){
 			ins >> inkDepth;
 			if( !( inkDepth > 0.0 ) ) inkDepth = 0.02;
+		}
+		// mrt-96: `edge_style 2007` keeps the 2007 edges; `traced` (the default) draws
+		//  `edge_color`/`edge_width` as ink lines
+		else if( cmd == "edge_style" ){
+			std::string v;
+			ins >> v;
+			if( v == "2007" ) edgeStyle2007 = true;
+			else if( v == "traced" ) edgeStyle2007 = false;
+			else std::cerr << "edge_style: 2007 or traced, not '" << v << "'" << std::endl;
 		}
 		else if( cmd == "edge_color" ){
 			// edge color
@@ -669,6 +682,17 @@ void material::read( std::istream& ins ){
 	// ink lines replace the 2007 edges (no sphere test, no polygon shell)
 	if( inkPixels > 0.0 )
 		bHasEdges = false;
+	// mrt-96 (traced audit #13): the 2007 edges are ink lines too, the ray stencil per
+	//  camera sample (Choudhury & Parker 2009) instead of the sphere's |E.N| < width
+	//  test and the polygon's pushed-out shell. edge_width has no pixel meaning (a
+	//  cosine on spheres, a distance on polygons), so the lines take INK_PIXELS_2007;
+	//  silhouettes only, as the 2007 edges were. The material stays NPR-shaded
+	//  (hasNprEdges), as `edge_pixels` alone is not; meshes get the lines too.
+	else if( bHasEdges && !edgeStyle2007 ){
+		inkPixels = INK_PIXELS_2007;
+		inkFrom2007 = true;
+		bHasEdges = false;
+	}
 
 	// Is this material Refractive?
 	if( seen_extinct && seen_refr_index )

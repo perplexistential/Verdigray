@@ -13,6 +13,7 @@
 #include <vector>
 #include <gm.h>
 #include "../traced_camera.h"
+#include "../film_grains.h"
 
 class Scene;
 
@@ -49,6 +50,7 @@ struct GpuRenderOptions {
 	double   threshold = 0.06;	// thrSample = thrNeighbour
 	double   noiseTarget = 0.0;	// > 0: noise-target sampling (mray.cc renderNoiseTarget)
 	int      noiseMax = 1024;		//  up to this many samples (a power of 2)
+	FilmSamples* filmSamples = nullptr;	// film_grains (mrt-96): filled with the samples by film position
 	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
 							//  (mray --sequence: one process renders a movie's frames)
 };

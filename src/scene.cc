@@ -2032,7 +2032,7 @@ gmVector3 Scene::calcPointColor(surface_t* surface, ray_t& ray, hit_t& hit,
 	const bool firstHit = pixSamp.primary && !pixSamp.hit;
 	if( firstHit ){
 		pixSamp.hit = true;
-		pixSamp.ink = surfaceMat->hasEdges() || surfaceMat->hasHatches() || surfaceMat->hasStipple();
+		pixSamp.ink = surfaceMat->hasNprEdges() || surfaceMat->hasHatches() || surfaceMat->hasStipple();
 		gmVector3 nn = hit.getNormal();
 		double len = nn.length();
 		pixSamp.normal = len > 0.0 ? nn / len : nn;

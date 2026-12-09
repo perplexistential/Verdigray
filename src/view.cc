@@ -89,6 +89,14 @@ void view_t::read( istream& ins )
 		// the spread is optional: only a number on the same line
 		while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
 		if( isdigit( ins.peek() ) || ins.peek() == '.' ) ins >> grains.spread;
+		// mrt-96: `image` (optional, last) develops from the pixel image, as before
+		//  mrt-96; without it the camera samples develop the grains they land on
+		while( ins.peek() == ' ' || ins.peek() == '\t' ) ins.get();
+		if( ins.peek() == 'i' ){
+			string w;  ins >> w;
+			if( w == "image" ) grains.fromImage = true;
+			else cerr << "film_grains: the last word may be 'image', not '" << w << "'" << endl;
+		}
 	}
 	recoverBadNumber( ins, "begin_view", cmd );
     }
