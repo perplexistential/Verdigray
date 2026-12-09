@@ -211,6 +211,10 @@ struct GpuMaterial {
 	GpuSurfTex tex;
 	int        causticCaster;	// photon.h isCausticCaster
 	int        photonStops;		// Whitted-shaded (NPR, unshaded): a photon ends here, unstored
+	// mrt-100 traced caustics (photon.h mneeGlass / mneeMirror; programs.cu mneeDirect):
+	//  a chain may refract / reflect here; mneeId: the CPU material's number (a glass
+	//  vertex stays on its material, as path.cc's Tracer matches it)
+	int        mneeGlass, mneeMirror, mneeId;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -264,6 +268,13 @@ struct GpuLight {
 	// traced geometry (scene.h Light::isTraced, mrt-86) and its Dref^2
 	int    traced;
 	float  refD2;
+};
+
+// mrt-100: one caustic mirror primitive a manifold chain may reflect off (path.cc's
+//  mneeMirrors): a triangle or a sphere, as a Hit names it, and its bounds
+struct GpuMneeMirror {
+	unsigned kind, prim;	// HIT_TRIANGLE / HIT_SPHERE, its index in triangles / spheres
+	float3   lo, hi;
 };
 
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
@@ -407,6 +418,10 @@ struct LaunchParams {
 	const int*        instBase;		// per instance id: its first primitive in triangles / spheres
 	int               hasShells;
 	int               inkOn;		// mrt-72: some material draws ink lines (programs.cu inkSample)
+	// mrt-100: traced caustics (Scene::buildMnee; programs.cu mneeDirect); 0: off
+	int                  mneeOn;
+	const GpuMneeMirror* mneeMirrors;
+	int                  numMneeMirrors;
 };
 
 } // namespace mrt
