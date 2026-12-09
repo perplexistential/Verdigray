@@ -25,6 +25,10 @@
 #include "acoustics.h"
 #include <memory>
 
+// mrt-96: the ink line width (pixels) of `edge_color`/`edge_width` edges drawn by the
+//  ray stencil (the width every mrt-72 scene's `edge_pixels` uses)
+constexpr double INK_PIXELS_2007 = 2.0;
+
 class material{
 	public:
 		material();
@@ -99,7 +103,9 @@ class material{
 		double getEdgeThickness( void ){ return edgeWidth; }
 		// ink lines, mrt-72 (`edge_pixels W`): drawn by the camera sample's stencil
 		//  of rays W pixels out (mray.cc inkSample, after Choudhury & Parker 2009) on
-		//  any surface, meshes too; they replace the 2007 edges for this material
+		//  any surface, meshes too; they replace the 2007 edges for this material.
+		//  mrt-96: `edge_color`/`edge_width` without `edge_pixels` draws them too, at
+		//  INK_PIXELS_2007, unless `edge_style 2007`
 		bool hasInkLines( void ){ return inkPixels > 0.0; }
 		double getInkPixels( void ){ return inkPixels; }
 		double getInkCreaseCos( void ){ return inkCreaseCos; }	// < -1: no crease lines
@@ -120,7 +126,10 @@ class material{
 		bool isTextureMapped( void ){ return bIsTextureMapped; }// is texture mapped
 		bool isReflective( void ){ return bIsReflective; }		// is reflective
 		bool isDielectric( void ){ return bIsDielectric; }		// is refractive
-		bool hasEdges( void ){ return bHasEdges; }			// has colored edges
+		bool hasEdges( void ){ return bHasEdges; }			// has the 2007 edges (sphere test, polygon shell)
+		// NPR edges of either kind: the 2007 ones, or `edge_color`/`edge_width` drawn
+		//  as ink lines (mrt-96); such a material stays NPR-shaded (Whitted in path mode)
+		bool hasNprEdges( void ){ return bHasEdges || inkFrom2007; }
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
 		bool hasStipple( void ){ return bHasStipple; }		// drawn in stipple dots
 		bool hasProcTexture( void ){ return bHasProcTex; }	// solid procedural colour
@@ -240,6 +249,8 @@ class material{
 		double inkPixels;		// `edge_pixels`: ink line width in pixels (0: off)
 		double inkCreaseCos;	// `edge_crease DEG`: cos of the crease angle (-2: off)
 		double inkDepth;		// `edge_depth F`: a gap of F x distance is a silhouette
+		bool inkFrom2007;		// mrt-96: the `edge_color`/`edge_width` edges, drawn as ink lines
+		bool edgeStyle2007;		// `edge_style 2007`: keep the 2007 edges (sphere test, polygon shell)
 
 		bool bShadingOn;		// this mat has shadows
 		bool bToneShadingOn;	// this mat is tone shaded

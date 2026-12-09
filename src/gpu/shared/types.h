@@ -136,6 +136,7 @@ struct GpuWhitted {
 	int    tone;
 	float  toneB, toneY, toneAlpha, toneBeta;
 	int    edges;
+	int    nprEdges;			// mrt-96 material::hasNprEdges: the 2007 edges, or those drawn as ink
 	float  edgeWidth;
 	float3 edgeColor;
 	int    hatch, stipple;		// LaunchParams::hatches / stipples, -1 none

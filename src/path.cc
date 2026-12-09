@@ -613,7 +613,7 @@ bool Scene::starSampled( surface_t* s ){
 	if( emitterPdfArea( s ) <= 0.0 ) return false;
 	if( strcmp( s->name(), "sphere" ) && strcmp( s->name(), "polygon" ) ) return false;	// buildEmitters'
 	material* m = s->getMaterial();
-	const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+	const bool npr = m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn();
 	return !npr && ( m->isMetal() || m->hasShadingOn() || m->isLayered() );	// tracePath's emission branch
 }
 
@@ -916,7 +916,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		material* m = s->getMaterial();
-		const bool npr = m->hasHatches() || m->hasStipple() || m->hasEdges() || m->hasToneShadingOn();
+		const bool npr = m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn();
 		if( !onHair && ( npr || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) ){
 			// Whitted shades it, and the path ends (calcPointColor notes the AOVs)
 			gmVector3 c = calcPointColor( s, ray, hit, view.getEye(), rdepth, time );
