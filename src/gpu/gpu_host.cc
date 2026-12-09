@@ -1727,6 +1727,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemset( dAccumA.p, 0, dAccumA.bytes ) );
 		P.accumA = dAccumA.as<float4>();
 	}
+	// film_grains (mrt-96): the samples by film position (mray.cc filmSample)
+	DevBuf dFilm;
+	if( opt.filmSamples && opt.filmSamples->on() ){
+		if( !dFilm.alloc( opt.filmSamples->cells.size() * sizeof( float ) ) ){ cerr << "gpu: out of device memory (film samples)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dFilm.p, 0, dFilm.bytes ) );
+		P.filmCells = dFilm.as<float4>();
+		P.filmK = opt.filmSamples->K;
+	}
 	DevBuf dLo, dHi, dRefine;
 	if( P.adaptive ){
 		if( !dLo.alloc( numPix * sizeof( float4 ) ) || !dHi.alloc( numPix * sizeof( float4 ) )
@@ -1826,6 +1834,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	std::vector<float4> acc( numPix ), alb, nor;
 	std::vector<float> ink;
 	CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, dAccum.bytes, cudaMemcpyDeviceToHost ) );
+	if( P.filmCells )
+		CUDA_CHECK( cudaMemcpy( opt.filmSamples->cells.data(), dFilm.p, dFilm.bytes, cudaMemcpyDeviceToHost ) );
 	if( opt.wantAov ){
 		alb.resize( numPix );  nor.resize( numPix );
 		CUDA_CHECK( cudaMemcpy( alb.data(), dAlb.p, dAlb.bytes, cudaMemcpyDeviceToHost ) );

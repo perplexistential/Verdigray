@@ -777,7 +777,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	return sum / (float)N;
 }
 
-struct Aov { float3 albedo, normal; float ink; };
+struct Aov { float3 albedo, normal; float ink; double filmX, filmY; };	// film: where the sample hit, pixels (mrt-96)
 
 // a hit, decoded: its point, the true (geometric) normal gn, the hit's normal n
 //  (smooth on a smooth mesh, on the face's side) and its surface
@@ -2179,6 +2179,7 @@ static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, floa
 template<bool GLARE>
 static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& ps, Aov& aov ){
 	typename CamOf<GLARE>::T r = cameraSample<false, GLARE>( px, py, ps );
+	aov.filmX = r.x;  aov.filmY = r.y;
 	if( r.weight <= 0.0f ){ aov.albedo = params.bgW;  aov.normal = f3( 0 );  aov.ink = 0.0f;  return f3( 0 ); }
 	if( params.inkOn ){
 		float3 c;
@@ -2212,6 +2213,15 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
+	if( params.filmCells ){		// film_grains (mrt-96): film_grains.h FilmSamples::add
+		const int K = params.filmK;
+		const unsigned long long w = params.cam.numX;
+		const int px = (int)( pixel % w ), py = (int)( pixel / w );
+		const int cx = min( K - 1, max( 0, (int)( ( aov.filmX - px ) * K ) ) );
+		const int cy = min( K - 1, max( 0, (int)( ( aov.filmY - py ) * K ) ) );
+		float4& f = params.filmCells[pixel * K * K + cy * K + cx];
+		f = make_float4( f.x + c.x, f.y + c.y, f.z + c.z, f.w + 1.0f );
+	}
 	if( params.noiseMode && !( params.sampleIndex & 1 ) ){		// the even half (mray.cc noiseTile)
 		float4& h = params.accumA[pixel];
 		h = make_float4( h.x + c.x, h.y + c.y, h.z + c.z, h.w + 1.0f );
@@ -2256,6 +2266,7 @@ static __device__ __forceinline__ void renderSample(){
 	typename CamOf<GLARE>::T r = cameraSample<STARS, GLARE>( px, py, ps );
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
+	aov.filmX = r.x;  aov.filmY = r.y;
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
 	if( params.inkOn ){
 		float3 c;
