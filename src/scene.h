@@ -240,6 +240,13 @@ struct RenderSettings {
 	// `gloss_cone on`: `gloss` and `blur` jitter the ray in the 2007 square cone,
 	//  as before mrt-95; off (default): a rough GGX surface (microfacet.h)
 	bool       glossCone = false;
+	// `layers weighted`: clearcoat, plastic and sheen are the albedo-weighted sum of
+	//  principled.h, as before mrt-97; traced (default): the coat is a layer the
+	//  light refracts into and bounces under (gpu/shared/layered_walk.h)
+	bool       layersWeighted = false;
+	// `shading phong`: a Phong material's `specular` is the Phong highlight, as
+	//  before mrt-97; ggx (default): a GGX lobe of alpha sqrt(2 / (n + 2))
+	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
 };

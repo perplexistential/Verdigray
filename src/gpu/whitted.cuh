@@ -227,6 +227,30 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 	float3 col = mul( w.ambient, matColor );
 	const bool bands = w.tone && w.toneBands > 0;
 	PixelSampler& ps = *st.ps;
+	// mrt-97 (traced audit #3): the highlight is the path tracer's GGX lobe toward the
+	//  true viewer, the diffuse coupled to it (scene.cc calcPhongColor); `shading phong`
+	//  and the tone shading keep the 2007 highlight
+	const bool ggxW = m.ks > 0.0f && !params.shadingPhong && !w.tone && length( normal ) > 0.0f;
+	const float ksG = fminf_( 1.0f, m.ks ), aW = m.specAlpha;
+	ggx::RoughFrame frW( f3( 0, 0, 1 ) );
+	float3 woW = f3( 0, 0, 1 );
+	float EoW = 0.0f, cplW = 1.0f;
+	auto specAlbedoW = [&]( float mu ) -> float {
+		float x = clampf( mu, 0, 1 ) * SPEC_E_N - 0.5f;
+		int i = (int)floorf( x );
+		i = i < 0 ? 0 : i > SPEC_E_N - 2 ? SPEC_E_N - 2 : i;
+		const float t = clampf( x - i, 0, 1 );
+		return m.specE[i] * ( 1.0f - t ) + m.specE[i + 1] * t;
+	};
+	if( ggxW ){
+		float3 nW = normalize( normal );
+		if( dot( nW, dn ) > 0.0f ) nW = -nW;
+		frW = ggx::RoughFrame( nW );
+		woW = frW.toLocal( -dn );
+		if( woW.z < 1e-4f ){ woW.z = 1e-4f;  woW = normalize( woW ); }
+		EoW = ksG * specAlbedoW( woW.z );
+		cplW = 1.0f / ( 1.0f - ksG * m.specEavg );
+	}
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		const float3 lightCol = Lt.color;
@@ -269,7 +293,14 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 		float specT = rl > 0.0f ? fmaxf_( 0.0f, dot( params.eyeN, r / rl ) ) : 0.0f;
 		specT = powW( specT, m.phongExp );
 		if( bands ) specT = specT * vis >= 0.5f ? 1.0f : 0.0f;
-		const float3 specular = lightCol * ( specT * m.ks );
+		float3 specular;
+		if( ggxW ){
+			const float3 lW = normalize( frW.toLocal( l ) );
+			specular = lightCol * ( PI * ksG * ggx::evalCos( f3( 0.04f ), woW, lW, aW, aW ).x );
+			diffuse = diffuse * ( ( 1.0f - EoW ) * ( 1.0f - ksG * specAlbedoW( lW.z ) ) * cplW );
+		}
+		else
+			specular = lightCol * ( specT * m.ks );
 		if( diffuseScale != 1.0f ) diffuse = diffuse * diffuseScale;
 		col += bands ? diffuse + specular : ( diffuse + specular ) * vis;
 	}

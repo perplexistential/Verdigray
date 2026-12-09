@@ -1516,7 +1516,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		Bsdf bs;
 		if( walkExit )                bs.initWalkExit( ns, wo );
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
-		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0 );
+		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
+		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
 
 		// subsurface: its share of the diffuse. The random walk (default) takes it at every
 		//  vertex, as a lobe of the bounce; the profile its share of the first hit's direct light
@@ -1541,11 +1542,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const float aR = mean3( bs.R );
 			bs.aD = mean3( bs.kd + kfl );
 			bs.pMirror = aR <= 0.0f ? 0.0f : bs.aD <= 0.0f ? 1.0f : clampf( aR / ( aR + bs.aD ), 0.05f, 0.95f );
+			if( bs.ggxSpec ) bs.setSpecPick();
 		}
 		auto evalFl = [&]( float3 wi ) -> float3 {
 			const float c = dot( ns, wi );
 			if( c <= 0.0f ) return f3( 0 );
-			const float3 f = kfl * ( c * INV_PI );
+			float3 f = kfl * ( c * INV_PI );
+			if( bs.ggxSpec ) f = f * bs.coupling( wi );
 			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
 		};
 		auto evalF = [&]( float3 wi ) -> float3 {
@@ -1682,7 +1685,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
 			if( sum3( E ) > 0.0f )
-				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI ), 0 );		// path.cc: ( 1 - sss ) / pi
+				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
 		}
 
 		////////// the bounce //////////
@@ -1697,7 +1700,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  sampling and a cosine bounce, as Cycles does). The reflected share keeps
 		//  bs.pdf's (1 - pMirror) cos / pi: its pdf and its f both carry (1 - sss), so
 		//  the MIS weights still sum to one
-		if( sssShare > 0.0f && m.sssWalk && bs.kind != MAT_METAL && c >= bs.pMirror
+		if( sssShare > 0.0f && m.sssWalk && bs.kind != MAT_METAL && c >= bs.pMirror && !bs.specPicked( c )
 				&& ps.rng.uniform() < sssShare ){
 			float3 pi, ni, gi, T;
 			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
@@ -1707,6 +1710,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			float3 kR = f3( 1 ) - bs.R;
 			if( fl ) kR = kR * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
 			beta = mul( mul( beta, T ), kR ) / ( 1.0f - bs.pMirror );
+			if( bs.ggxSpec )		// the diffuse's albedo under the GGX lobe, over its pick
+				beta = beta * ( ( 1.0f - bs.Eo ) / ( 1.0f - bs.pS ) );
 			if( max3( beta ) <= 0.0f ) break;
 			p = pi;
 			gn = gi;
@@ -1723,12 +1728,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		const BounceSample b = bs.sample( d, u, v, c );
 		if( !b.ok ) break;
-		if( fl && !b.specular ){
+		if( fl && b.diffuse ){
 			// the diffuse bounce: the base's reflection or the dye's light, picked by their
 			//  albedos; the dye's comes from a shorter wavelength, where the path goes on
 			float ul, uw;
 			ps.sample2D( depth, PSLOT_FLUOR_B, ul, uw );
 			const float pE = mean3( bs.kd ) / ( mean3( bs.kd ) + mean3( kfl ) );
+			if( bs.ggxSpec ) beta = beta * b.dScale;		// the coupled diffuse over its pick
 			if( ul < pE )
 				beta = mul( beta, bs.kd ) / ( pE * ( 1.0f - bs.pMirror ) );
 			else{
@@ -1750,6 +1756,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( b.specular ){
 			if( causticCovered && !m.causticCaster ) causticCovered = false;	// photons don't come this way
 		}
+		else if( !b.diffuse )
+			causticCovered = false;		// the GGX lobe: photons don't come this way
 		else
 			causticCovered = causticHere;
 		if( relief ){
