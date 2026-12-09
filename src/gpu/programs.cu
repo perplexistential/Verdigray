@@ -275,8 +275,12 @@ extern "C" __global__ void __intersection__sphere(){
 	//  the inner wall toward a light inside), where the CPU's ray starts exactly on it
 	const float tmin = optixGetRayTmin(), tmax = optixGetRayTmax();
 	const float del = 1e-4f * ( S.radius + fmaxf_( fmaxf_( fabsf( o.x ), fabsf( o.y ) ), fabsf( o.z ) ) );
+	//  An origin on the surface heading inward (b < 0) sees the far wall (as sphere::intersect
+	//  since mrt-100): a refracted ray leaving the entry point, a reflection inside the ball
 	if( c >= -2.0f * S.radius * del ){
-		if( t0 > fmaxf_( tmin, 2.0f * del / sqrtf( a ) ) && t0 < tmax ) optixReportIntersection( t0, 0 );
+		const float tn = fmaxf_( tmin, 2.0f * del / sqrtf( a ) );
+		if( t0 > tn && t0 < tmax ) optixReportIntersection( t0, 0 );
+		else if( b < 0.0f && t0 <= tn && t1 > tn && t1 < tmax ) optixReportIntersection( t1, 0 );
 	}
 	else if( t1 > tmin && t1 < tmax ) optixReportIntersection( t1, 0 );
 }
