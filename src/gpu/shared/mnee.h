@@ -1,0 +1,269 @@
+// *****************************************************************************
+//    file: gpu/shared/mnee.h
+// purpose: Manifold next-event estimation (Hanika, Droske & Fascione 2015,
+//          "Manifold Next Event Estimation", EGSR), the solver shared by the CPU
+//          path tracer (path.cc) and the OptiX programs (programs.cu): traced
+//          caustics, `caustics traced` (the default; `caustics photons` is the
+//          photon map instead).
+//
+// A diffuse point x0 sees a light point y through a chain of k <= 2 smooth
+// specular vertices (glass refractions, or one mirror reflection). The chain is
+// a root of the constraint "the generalized half vector at each vertex is along
+// its normal" (Jakob & Marschner 2012, "Manifold Exploration"):
+//   reflection  h = wi + wo,  refraction  h = eta_b wi + eta_a wo,
+// wi / wo the unit directions to the previous / next vertex and eta_b / eta_a the
+// index on their sides. C = h's tangential part (2 numbers per vertex). Newton
+// steps move the vertices in their tangent planes, and each step is projected
+// back onto the surfaces by casting rays along the chain from x0 (Hanika et al.
+// sec. 4), halving the step until |C| drops. The Jacobians, A = dC/d(chain) and
+// B = dC/dy, are central differences in double: the normal moves with the
+// vertex by its curvature (a sphere dp / r, a mesh's interpolated corner
+// normals), so no per-shape second derivatives are written out.
+//
+// The chain's measure: dw0/dA_y = |cos theta1| / |x1 - x0|^2 |det (A^-1 B)_11|,
+// the solid angle at x0 per unit area at y (y moves in its own tangent plane, so
+// the light's cosine is inside it). The caller weighs it with Fresnel, Beer, the
+// light and the pdf it drew y with.
+//
+// Doubles on both sides: the solve is a few 4x4 systems per light sample, small
+// next to the rays it casts, and floats cannot difference C to 1e-6.
+// *****************************************************************************
+
+#ifndef MRT_GPU_MNEE_H
+#define MRT_GPU_MNEE_H
+
+#include <math.h>
+
+#if defined( __CUDACC__ )
+#  define MRT_MN __host__ __device__ __forceinline__
+#  define MRT_MN_CALL __host__ __device__ __noinline__
+#else
+#  define MRT_MN inline
+#  define MRT_MN_CALL inline
+#endif
+
+namespace mrt {
+namespace mnee {
+
+enum { MAXV = 2 };		// specular vertices in a chain
+
+struct D3 { double x, y, z; };
+MRT_MN D3 d3( double x, double y, double z ){ D3 r; r.x = x; r.y = y; r.z = z; return r; }
+MRT_MN D3 operator+( const D3& a, const D3& b ){ return d3( a.x + b.x, a.y + b.y, a.z + b.z ); }
+MRT_MN D3 operator-( const D3& a, const D3& b ){ return d3( a.x - b.x, a.y - b.y, a.z - b.z ); }
+MRT_MN D3 operator*( const D3& a, double s ){ return d3( a.x * s, a.y * s, a.z * s ); }
+MRT_MN double dot( const D3& a, const D3& b ){ return a.x * b.x + a.y * b.y + a.z * b.z; }
+MRT_MN D3 cross( const D3& a, const D3& b ){
+	return d3( a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x );
+}
+MRT_MN double len( const D3& a ){ return sqrt( dot( a, a ) ); }
+MRT_MN D3 unit( const D3& a ){ double l = len( a ); return l > 0.0 ? a * ( 1.0 / l ) : a; }
+
+// the surface around a vertex, enough to move along it to first order
+struct Shape {
+	int kind = 0;		// 0: flat (n fixed), 1: sphere, 2: triangle with corner normals
+	D3 c{ 0, 0, 0 };	// sphere: n = (p - c) / r
+	double r = 0.0;
+	D3 q0{ 0, 0, 0 }, e1{ 0, 0, 0 }, e2{ 0, 0, 0 };	// triangle: corner 0 and the edges to 1, 2
+	D3 n0{ 0, 0, 0 }, n1{ 0, 0, 0 }, n2{ 0, 0, 0 };	// its corner normals
+	double sgn = 1.0;	// the side the interpolated normal is turned to (as the hit turns it)
+};
+
+struct Vtx {
+	D3 p, n;			// position, unit shading normal as the hit gives it
+	Shape sh;
+	double ior = 0.0;	// > 0: refracts (glass, liquid); 0: a mirror
+	bool entering = true;	// refraction: the chain, followed from x0, goes into the medium here
+	D3 s, t;			// tangent frame (the solver's)
+};
+
+// dn for a move dp in the tangent plane at p
+MRT_MN D3 normalMove( const Shape& sh, const D3& p, const D3& dp ){
+	if( sh.kind == 1 )
+		return dp * ( 1.0 / sh.r );
+	if( sh.kind == 2 ){
+		const double d11 = dot( sh.e1, sh.e1 ), d12 = dot( sh.e1, sh.e2 ), d22 = dot( sh.e2, sh.e2 );
+		const double den = d11 * d22 - d12 * d12;
+		if( !( fabs( den ) > 1e-300 ) ) return d3( 0, 0, 0 );
+		// barycentric gradients: g1.e1 = 1, g1.e2 = 0; g2.e1 = 0, g2.e2 = 1
+		const D3 g1 = ( sh.e1 * d22 - sh.e2 * d12 ) * ( 1.0 / den );
+		const D3 g2 = ( sh.e2 * d11 - sh.e1 * d12 ) * ( 1.0 / den );
+		const D3 w = p - sh.q0;
+		const double w1 = dot( w, g1 ), w2 = dot( w, g2 ), w0 = 1.0 - w1 - w2;
+		const D3 sn = sh.n0 * w0 + sh.n1 * w1 + sh.n2 * w2;
+		const double l = len( sn );
+		if( !( l > 1e-12 ) ) return d3( 0, 0, 0 );
+		const D3 nn = sn * ( 1.0 / l );
+		const D3 dsn = ( sh.n1 - sh.n0 ) * dot( g1, dp ) + ( sh.n2 - sh.n0 ) * dot( g2, dp );
+		return ( dsn - nn * dot( nn, dsn ) ) * ( sh.sgn / l );
+	}
+	return d3( 0, 0, 0 );
+}
+
+MRT_MN void frameOf( const D3& n, D3& s, D3& t ){
+	const D3 a = fabs( n.x ) > 0.9 ? d3( 0, 1, 0 ) : d3( 1, 0, 0 );
+	s = unit( cross( a, n ) );
+	t = cross( n, s );
+}
+
+// the constraint at one vertex (position p, normal n, frame s t) between a and b
+MRT_MN bool halfC( const Vtx& v, const D3& p, const D3& n, const D3& s, const D3& t,
+		const D3& a, const D3& b, double* c ){
+	const D3 wi = unit( a - p ), wo = unit( b - p );
+	D3 h;
+	if( v.ior <= 0.0 )
+		h = wi + wo;
+	else{
+		const double eb = v.entering ? 1.0 : v.ior, ea = v.entering ? v.ior : 1.0;
+		h = wi * eb + wo * ea;
+	}
+	const double l = len( h );
+	if( !( l > 1e-12 ) ) return false;
+	h = h * ( 1.0 / l );
+	(void)n;
+	c[0] = dot( h, s );
+	c[1] = dot( h, t );
+	return true;
+}
+
+// C for the whole chain; parameter j (< k: vertex j, == k: the light point y,
+//  < 0: none) moved by (du, dv) in its tangent plane (y's: ys, yt)
+MRT_MN bool evalC( const Vtx* v, int k, const D3& x0, const D3& y, int j, double du, double dv,
+		const D3& ys, const D3& yt, double* C ){
+	D3 P[MAXV + 2], N[MAXV], S[MAXV], T[MAXV];
+	P[0] = x0;
+	P[k + 1] = y;
+	for( int i = 0; i < k; i++ ){ P[i + 1] = v[i].p;  N[i] = v[i].n;  S[i] = v[i].s;  T[i] = v[i].t; }
+	if( j >= 0 && j < k ){
+		const D3 dp = v[j].s * du + v[j].t * dv;
+		P[j + 1] = P[j + 1] + dp;
+		const D3 n2 = unit( v[j].n + normalMove( v[j].sh, v[j].p, dp ) );
+		const D3 s2 = unit( v[j].s - n2 * dot( n2, v[j].s ) );
+		N[j] = n2;  S[j] = s2;  T[j] = cross( n2, s2 );
+	}
+	else if( j == k )
+		P[k + 1] = y + ys * du + yt * dv;
+	for( int i = 0; i < k; i++ )
+		if( !halfC( v[i], P[i + 1], N[i], S[i], T[i], P[i], P[i + 2], C + 2 * i ) )
+			return false;
+	return true;
+}
+
+// A x = b for an n x n A (n <= 4), nrhs right-hand sides in b (row-major n x nrhs).
+//  Partial pivoting; false when singular
+MRT_MN bool linSolve( double* A, int n, double* b, int nrhs ){
+	for( int c = 0; c < n; c++ ){
+		int pr = c;
+		for( int r = c + 1; r < n; r++ )
+			if( fabs( A[r * n + c] ) > fabs( A[pr * n + c] ) ) pr = r;
+		if( !( fabs( A[pr * n + c] ) > 1e-300 ) ) return false;
+		if( pr != c ){
+			for( int q = 0; q < n; q++ ){ double tmp = A[c * n + q];  A[c * n + q] = A[pr * n + q];  A[pr * n + q] = tmp; }
+			for( int q = 0; q < nrhs; q++ ){ double tmp = b[c * nrhs + q];  b[c * nrhs + q] = b[pr * nrhs + q];  b[pr * nrhs + q] = tmp; }
+		}
+		for( int r = c + 1; r < n; r++ ){
+			const double f = A[r * n + c] / A[c * n + c];
+			for( int q = c; q < n; q++ ) A[r * n + q] -= f * A[c * n + q];
+			for( int q = 0; q < nrhs; q++ ) b[r * nrhs + q] -= f * b[c * nrhs + q];
+		}
+	}
+	for( int c = n - 1; c >= 0; c-- )
+		for( int q = 0; q < nrhs; q++ ){
+			double s = b[c * nrhs + q];
+			for( int r = c + 1; r < n; r++ ) s -= A[c * n + r] * b[r * nrhs + q];
+			b[c * nrhs + q] = s / A[c * n + c];
+		}
+	return true;
+}
+
+// dC/d(parameter j) by central differences, into column col of M (m columns)
+MRT_MN bool diffColumn( const Vtx* v, int k, const D3& x0, const D3& y, int j, int axis, double eps,
+		const D3& ys, const D3& yt, double* M, int m, int col ){
+	double Cp[2 * MAXV], Cm[2 * MAXV];
+	const double du = axis == 0 ? eps : 0.0, dv = axis == 1 ? eps : 0.0;
+	if( !evalC( v, k, x0, y, j, du, dv, ys, yt, Cp ) ) return false;
+	if( !evalC( v, k, x0, y, j, -du, -dv, ys, yt, Cm ) ) return false;
+	for( int r = 0; r < 2 * k; r++ )
+		M[r * m + col] = ( Cp[r] - Cm[r] ) / ( 2.0 * eps );
+	return true;
+}
+
+MRT_MN bool jacobian( const Vtx* v, int k, const D3& x0, const D3& y, double eps, double* A ){
+	const D3 z = d3( 0, 0, 0 );
+	for( int c = 0; c < 2 * k; c++ )
+		if( !diffColumn( v, k, x0, y, c / 2, c % 2, eps, z, z, A, 2 * k, c ) ) return false;
+	return true;
+}
+
+MRT_MN double maxAbs( const double* C, int n ){
+	double e = 0.0;
+	for( int i = 0; i < n; i++ ) e = fabs( C[i] ) > e ? fabs( C[i] ) : e;
+	return e;
+}
+
+// Newton from the seed chain v[0..k-1] (positions, normals and shapes from rays).
+//  tr.project( i, o, target, v ) casts a ray from o toward target and, if the first
+//  thing it meets is the surface vertex i must stay on, fills v.p, v.n, v.sh.
+//  scale: the chain's size (the finite-difference step is 1e-6 of it)
+template<class Tracer>
+MRT_MN_CALL bool solve( Vtx* v, int k, const D3& x0, const D3& y, double scale, Tracer& tr,
+		double tol = 1e-7, int maxIter = 24 ){
+	const double eps = 1e-6 * scale;
+	for( int i = 0; i < k; i++ ) frameOf( v[i].n, v[i].s, v[i].t );
+	const D3 z = d3( 0, 0, 0 );
+	double C[2 * MAXV];
+	if( !evalC( v, k, x0, y, -1, 0, 0, z, z, C ) ) return false;
+	double err = maxAbs( C, 2 * k );
+	for( int it = 0; it < maxIter; it++ ){
+		if( err < tol ) return true;
+		double A[4 * MAXV * MAXV], dx[2 * MAXV];
+		if( !jacobian( v, k, x0, y, eps, A ) ) return false;
+		for( int r = 0; r < 2 * k; r++ ) dx[r] = -C[r];
+		if( !linSolve( A, 2 * k, dx, 1 ) ) return false;
+		double beta = 1.0;
+		for( ;; ){
+			Vtx nv[MAXV];
+			bool ok = true;
+			D3 o = x0;
+			for( int i = 0; i < k && ok; i++ ){
+				nv[i] = v[i];
+				const D3 target = v[i].p + v[i].s * ( beta * dx[2 * i] ) + v[i].t * ( beta * dx[2 * i + 1] );
+				ok = tr.project( i, o, target, nv[i] );
+				if( ok ){ frameOf( nv[i].n, nv[i].s, nv[i].t );  o = nv[i].p; }
+			}
+			double C2[2 * MAXV];
+			if( ok && evalC( nv, k, x0, y, -1, 0, 0, z, z, C2 ) && maxAbs( C2, 2 * k ) < err ){
+				for( int i = 0; i < k; i++ ) v[i] = nv[i];
+				for( int r = 0; r < 2 * k; r++ ) C[r] = C2[r];
+				err = maxAbs( C, 2 * k );
+				break;
+			}
+			beta *= 0.5;
+			if( beta < 1.0 / 1024.0 ) return false;
+		}
+	}
+	return err < tol;
+}
+
+// dw0/dA_y of a solved chain: y moves in the plane (ys, yt)
+MRT_MN_CALL bool measure( const Vtx* v, int k, const D3& x0, const D3& y, const D3& ys, const D3& yt,
+		double scale, double& dwdA ){
+	const double eps = 1e-6 * scale;
+	double A[4 * MAXV * MAXV], B[2 * MAXV * 2];
+	if( !jacobian( v, k, x0, y, eps, A ) ) return false;
+	if( !diffColumn( v, k, x0, y, k, 0, eps, ys, yt, B, 2, 0 ) ) return false;
+	if( !diffColumn( v, k, x0, y, k, 1, eps, ys, yt, B, 2, 1 ) ) return false;
+	if( !linSolve( A, 2 * k, B, 2 ) ) return false;		// B <- A^-1 B: dx_i / dy = -B
+	const double det = B[0] * B[3] - B[1] * B[2];
+	const D3 w = v[0].p - x0;
+	const double d2 = dot( w, w );
+	if( !( d2 > 0.0 ) ) return false;
+	const double cos1 = fabs( dot( v[0].n, w ) ) / sqrt( d2 );
+	dwdA = cos1 / d2 * fabs( det );
+	return dwdA > 0.0 && dwdA < 1e300;
+}
+
+}	// namespace mnee
+}	// namespace mrt
+
+#endif
