@@ -230,7 +230,7 @@ struct Bsdf {
 	//  boundary, no mirror and no highlight (the walk's throughput holds the colour)
 	MRT_HD void initWalkExit( float3 ns_, float3 wo_ ){
 		kind = MAT_PHONG;  ns = ns_;  wo = wo_;
-		hasFilm = false;
+		glossCone = false;  hasFilm = false;
 		f0 = f3( 0 );  ax = ay = 0.0f;
 		R = f3( 0 );  kd = f3( 1 );
 		aD = 1.0f;  pMirror = 0.0f;
