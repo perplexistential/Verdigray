@@ -419,6 +419,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.causticCaster = isCausticCaster( m );
 	g.mneeGlass = ::mneeGlass( m ) ? 1 : 0;
 	g.mneeMirror = !g.mneeGlass && ::mneeMirror( m ) ? 1 : 0;
+	g.photonFallback = photonFallbackCaster( m ) ? 1 : 0;
 	{
 		auto it = mneeIds.find( m );
 		g.mneeId = it != mneeIds.end() ? it->second : ( mneeIds[m] = (int)mneeIds.size() );
@@ -889,8 +890,12 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams& P, OptixPipeline pipeline,
 		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
-	const long N = rs.causticPhotons;
-	if( N <= 0 || rs.causticsMode != CAUSTICS_PHOTONS ) return true;	// traced: MNEE instead
+	// traced: SMS instead, but for the casters it cannot solve (mrt-108,
+	//  Scene::causticFallbackOn: caustic_photons of them, or CAUSTIC_FALLBACK_PHOTONS)
+	const bool fallback = rs.causticsMode == CAUSTICS_TRACED && scene.causticFallbackOn();
+	P.causticFallback = fallback ? 1 : 0;
+	const long N = fallback && rs.causticPhotons <= 0 ? (long)Scene::CAUSTIC_FALLBACK_PHOTONS : rs.causticPhotons;
+	if( N <= 0 || !( rs.causticsMode == CAUSTICS_PHOTONS || fallback ) ) return true;
 	if( B.spectral ){
 		cerr << "caustics: off in a scene with lamp spectra or spectral materials (as on the CPU)" << endl;
 		return true;
