@@ -1782,9 +1782,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.stipples = dStipples.as<GpuStipple>();
 	P.aovInk = dInk.as<float>();
 	P.nGrid = std::max( 1, (int)std::lround( std::sqrt( (double)P.sampleCount ) ) );
-	// mray.cc's adaptive sampling: pass 1 takes ADAPT_BASE samples per pixel (one per
-	//  quadrant of the grid), pass 2 the rest where the pixel's samples or its
-	//  neighbours disagree by more than the threshold
+	// mray.cc's adaptive sampling (unbiased since mrt-104, mray.cc renderTile's header):
+	//  a pilot of ADAPT_BASE samples per pixel (one per quadrant of the grid) from its own
+	//  seed decides, and is then cleared; every pixel then takes its own samples, all of
+	//  them where the pilot's samples or its neighbours' pilots disagree by more than the
+	//  threshold, else the first ADAPT_BASE
 	P.adaptive = opt.adaptive && P.sampleCount > ADAPT_BASE;
 	// mrt-76 noise-target sampling: rounds of 16, 32, 64 ... samples up to noiseMax,
 	//  refine = the pixels still going (mray.cc renderNoiseTarget)
@@ -1875,17 +1877,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	size_t refined = 0;
 	size_t active = numPix;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
-	for( int k = 0; k < P.sampleCount; k++ ){
+	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
+	const int pilotN = P.adaptive ? ADAPT_BASE : 0;
+	const unsigned long long seed = P.seed;
+	for( int j = 0; j < pilotN + P.sampleCount; j++ ){
+		const int k = j < pilotN ? j : j - pilotN;
 		P.sampleIndex = k;
+		P.pilot = j < pilotN;
+		P.seed = P.pilot ? opt.pilotSeed : seed;
 		// noise mode: at 16, 32, 64 ... the error test (mray.cc noiseRound) decides who goes on
 		if( P.noiseMode && k >= 16 && ( k & ( k - 1 ) ) == 0 ){
 			if( !noiseRoundGpu( dAccum, dAccumA, dRefine, camIn.numX, camIn.numY, opt.noiseTarget, active ) ) return false;
 			if( active == 0 ) break;
 		}
 		if( P.noiseMode ) sampled += (double)active;
-		if( P.adaptive && k == ADAPT_BASE
-				&& !refineFlags( dAccum, dLo, dHi, dRefine, camIn.numX, camIn.numY, opt.threshold, refined ) )
-			return false;
+		if( P.adaptive && j == pilotN ){
+			if( !refineFlags( dAccum, dLo, dHi, dRefine, camIn.numX, camIn.numY, opt.threshold, refined ) )
+				return false;
+			// the pilot only decides: none of it stays in the image
+			CUDA_CHECK( cudaMemset( dAccum.p, 0, dAccum.bytes ) );
+			CUDA_CHECK( cudaMemset( dAlb.p, 0, dAlb.bytes ) );
+			CUDA_CHECK( cudaMemset( dNor.p, 0, dNor.bytes ) );
+			CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
+			if( P.filmCells ) CUDA_CHECK( cudaMemset( dFilm.p, 0, dFilm.bytes ) );
+		}
 		for( unsigned row = 0; row < camIn.numY; ){
 			P.rowStart = row;
 			P.rowCount = std::min( band, camIn.numY - row );
@@ -1902,7 +1917,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			else if( launchMs < 250.0 * BAND_SECONDS && P.rowCount == band && band < camIn.numY )
 				band = std::min( camIn.numY, band * 2 );
 		}
-		int pct = 100 * ( k + 1 ) / P.sampleCount;
+		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }
 	}
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
