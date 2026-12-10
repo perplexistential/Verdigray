@@ -140,8 +140,17 @@ MRT_MN void vtxFrame( Vtx& v ){
 MRT_MN void sampleRoughM( double alpha, double u, double v, double& ms, double& mt ){
 	const double t2 = alpha * alpha * u / ( 1.0 - u );
 	const double ct = 1.0 / sqrt( 1.0 + t2 ), st = sqrt( t2 ) * ct, ph = 6.283185307179586 * v;
+#if defined( __CUDA_ARCH__ )
+	// float sincosf on the device: libdevice's double sin/cos segfaults the driver's
+	//  OptiX compiler (libnvidia-gpucomp, optixModuleCreate; mrt-100 166ef83, mrt-108)
+	float sf, cf;
+	sincosf( (float)ph, &sf, &cf );
+	ms = st * (double)cf;
+	mt = st * (double)sf;
+#else
 	ms = st * cos( ph );
 	mt = st * sin( ph );
+#endif
 }
 
 // a rough vertex's microfacet normal (world): on the incoming side
