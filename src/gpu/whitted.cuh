@@ -461,18 +461,16 @@ static __forceinline__ __device__ bool refractRayW( float3 d, float3 n, float ni
 //  distance), or total internal reflection; Schlick mixes the reflection in
 static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, float3 normal, float3 d, float tHit,
 		float3 reflectCol, int recDepth, int numRays, WState& st, const TexHit& th, const RayDiffG& diff ){
-	float kr = 1.0f, kg = 1.0f, kb = 1.0f, nt, c;
+	float kr = 1.0f, kg = 1.0f, kb = 1.0f, c;
 	const float dDOTn = dot( d, normal );
 	float3 tdir = f3( 0 );
 	if( dDOTn < 0.0f ){
-		nt = m.refractIndex;
-		refractRayW( d, normal, 1.0f, nt, dDOTn, tdir );
+		refractRayW( d, normal, 1.0f, m.refractIndex, dDOTn, tdir );
 		c = dot( -d, normal );
 	}
 	else{
 		const float3 e = m.w.ext;
 		kr = expf( -e.x * tHit );  kg = expf( -e.y * tHit );  kb = expf( -e.z * tHit );
-		nt = 1.0f;
 		if( refractRayW( d, -normal, m.refractIndex, 1.0f, dDOTn, tdir ) )
 			c = dot( normalize( tdir ), normal );
 		else
@@ -489,7 +487,11 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 			return refractRayW( dd, entering ? nv : -nv, ni, nto, dot( dd, nv ), out );
 		} );
 	}
-	const float r0 = ( nt - 1.0f ) * ( nt - 1.0f ) / ( ( nt + 1.0f ) * ( nt + 1.0f ) );
+	// r0 from the glass's own index on both sides (Scene::calcRefractColor; c is the
+	//  air-side cosine). It used the exit side's index (1), so r0 was 0 on exit and
+	//  leaving glass had no Fresnel reflection (audit #9b)
+	const float ng = m.refractIndex;
+	const float r0 = ( ng - 1.0f ) * ( ng - 1.0f ) / ( ( ng + 1.0f ) * ( ng + 1.0f ) );
 	const float R = r0 + ( 1.0f - r0 ) * powW( 1.0f - c, 5.0f );
 	float3 avg = f3( 0 );
 	const float tl = length( tdir );
