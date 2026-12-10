@@ -1115,6 +1115,9 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 	return sum;
 }
 
+#include "shared/mnee.h"
+#include "mnee.cuh"		// mrt-100: traced caustics (mneeDirect)
+
 // Scene::tracePath, the GPU's part of it (see the top)
 //  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
 //  dispersive refraction, camDirect an emitter's the camera ray sees directly.
@@ -1139,6 +1142,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// traced caustics (path.cc): from a vertex where mneeDirect ran (mneeHere), the light
+	//  reached through exactly such a chain is its: tracked while the path follows one
+	//  (mneeLen vertices so far, mneeR a mirror)
+	bool mneeTrack = false, mneeR = false;
+	int mneeLen = 0;
 	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda)
@@ -1232,6 +1240,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				specular = false;
 				prevFog = true;
 				causticCovered = false;
+				mneeTrack = false;
 				bounces++;
 				pPrev = pm;
 				tShell = 0.0f;
@@ -1255,6 +1264,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// a traced light's back: opaque and black
 			if( causticCovered && specular )
 				break;		// in the caustic map already
+			if( mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling ) )
+				break;		// mneeDirect's already
 			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
 			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 			if constexpr( GLARE ){
@@ -1361,6 +1372,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		////////// a thin-walled sheet (path.cc's glass branch, `sheet`): its RGB
 		//  reflectance picks reflection (by its mean) or straight through //////////
 		if( m.kind == MAT_SHEET ){
+			mneeTrack = false;		// not a manifold chain's
 			if( depth + 1 >= maxVertices ) break;
 			const bool entering = dot( d, n ) < 0.0f;
 			const float3 nn = entering ? n : -n;		// faces the incoming ray
@@ -1471,6 +1483,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			if( causticCovered && !m.causticCaster )
 				causticCovered = false;		// photons don't come this way
+			if( mneeTrack ){
+				if( !reflected && !roughGlass && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				else mneeTrack = false;
+			}
 			specular = true;
 			pdfPrev = 0.0f;
 			pPrev = p;
@@ -1692,6 +1708,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
 		}
 
+		// traced caustics: the chains through glass or a mirror to the lights
+		const bool mneeHere = params.mneeOn && !walkExit && m.kind == MAT_PHONG && !fl && bs.aD > 0.0f;
+		if( mneeHere ){
+			const float3 E = mneeDirect( p, ngs, depth, lambda, ps, evalF );
+			if( sum3( E ) > 0.0f )
+				addRadiance( L, mul( beta, E ), rdepth );
+		}
+
 		////////// the bounce //////////
 		if( bounces >= maxBounces || depth + 1 >= maxVertices )
 			break;
@@ -1723,6 +1747,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			rd = noDiff();
 			prevFog = false;
 			causticCovered = false;
+			mneeTrack = false;
 			specular = false;
 			bounces++;
 			depth++;
@@ -1755,6 +1780,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
+		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
+			if( mneeTrack ){
+				if( mneeLen == 0 && !b.countsBounce && m.kind == MAT_PHONG && m.mneeMirror && !relief && !walkExit ){ mneeLen = 1;  mneeR = true; }
+				else mneeTrack = false;
+			}
+		}
+		else{		// a new start for a manifold chain (or none)
+			mneeTrack = mneeHere;
+			mneeLen = 0;
+			mneeR = false;
+		}
 		if( m.kind != MAT_PHONG )
 			causticCovered = false;
 		else if( b.specular ){
