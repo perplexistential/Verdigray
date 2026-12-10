@@ -56,6 +56,18 @@ inline bool mneeGlass( material* m ){
 inline bool mneeMirror( material* m ){
 	return isCausticCaster( m ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && reliefFree( m );
 }
+// mrt-108: a caster `caustics traced` has no manifold chain for yet. Its caustics
+//  come from the photon map instead (Scene::causticFallback): photons are stored only
+//  if their chain met such a caster, and the BSDF path drops only the light it reaches
+//  through such a chain, so the map and the manifold chains share nothing. A
+//  thin-walled sheet is not one: its transmission is straight on (the shadow rays let
+//  it through, shadowThrough), and photons would refract through it as solid glass.
+inline bool smsCaster( material* m ){
+	return mneeGlass( m ) || mneeMirror( m );
+}
+inline bool photonFallbackCaster( material* m ){
+	return isCausticCaster( m ) && !smsCaster( m ) && !m->isThinWalled();
+}
 
 struct Photon {
 	float pos[3];		// where it landed

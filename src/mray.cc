@@ -1476,9 +1476,14 @@ int main( int argc, char* argv[] )
 		if( rs.integrator == INTEGRATOR_PATH && rs.causticsMode == CAUSTICS_PHOTONS && !gpuImage )
 			scene.buildCausticMap( std::max( 1, numThreads ), seed );
 		else if( rs.integrator == INTEGRATOR_PATH && rs.causticsMode == CAUSTICS_TRACED ){
-			if( rs.causticPhotons > 0 )
-				cerr << "caustics: caustic_photons ignored (caustics traced; `caustics photons` for the map)" << endl;
 			scene.buildMnee();
+			// mrt-108: casters the manifold chains can't solve fall back to the photon
+			//  map, for their light only (the GPU traces its own, gpu_host.cc)
+			if( scene.causticFallbackOn() ){
+				if( !gpuImage ) scene.buildCausticMap( std::max( 1, numThreads ), seed );
+			}
+			else if( rs.causticPhotons > 0 )
+				cerr << "caustics: caustic_photons ignored (caustics traced; `caustics photons` for the map)" << endl;
 		}
 		else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
 			cerr << "caustics: ignored (they need `integrator path`)" << endl;
