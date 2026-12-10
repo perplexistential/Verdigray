@@ -2245,9 +2245,9 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	return params.cam.pickLambda ? mul( c, r.wMis ) : c;
 }
 
-static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, const Aov& aov ){
-	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's own samples
-	if( params.adaptive && params.sampleIndex < ADAPT_BASE ){
+static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
+	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's pilot samples
+	if( params.pilot ){
 		float4& lo = params.sampleLo[pixel];
 		float4& hi = params.sampleHi[pixel];
 		if( params.sampleIndex == 0 ){ lo = hi = make_float4( c.x, c.y, c.z, 0.0f ); }
@@ -2255,6 +2255,13 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 			lo = make_float4( fminf( lo.x, c.x ), fminf( lo.y, c.y ), fminf( lo.z, c.z ), 0.0f );
 			hi = make_float4( fmaxf( hi.x, c.x ), fmaxf( hi.y, c.y ), fmaxf( hi.z, c.z ), 0.0f );
 		}
+	}
+	// adaptive, an unrefined pixel's 4 samples (one per quadrant of the cell grid) weighted
+	//  by the quadrant's share of the pixel (mray.cc quadrantWeight; 1 for an even n)
+	else if( params.adaptive && ( params.nGrid & 1 ) && params.sampleIndex < ADAPT_BASE && !params.refine[pixel] ){
+		const int n = params.nGrid, qx = params.sampleIndex & 1, qy = params.sampleIndex >> 1;
+		const float w = 4.0f * ( ( qx + 1 ) * n / 2 - qx * n / 2 ) * ( ( qy + 1 ) * n / 2 - qy * n / 2 ) / (float)( n * n );
+		c = c * w;  aov.albedo = aov.albedo * w;  aov.normal = aov.normal * w;  aov.ink *= w;
 	}
 	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
