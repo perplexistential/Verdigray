@@ -362,10 +362,20 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					kk++;
 					const mn::D3 nn = ent ? n : n * -1.0;
 					const double eta = ent ? 1.0 / wx[kk - 1].ior : wx[kk - 1].ior;
+					o = q;  og = g;
+					// rough: on about the vertex's m (path.cc seedGlass), else about nn
+					if( wx[kk - 1].alpha > 0.0 ){
+						mn::vtxFrame( wx[kk - 1] );
+						const mn::D3 mm = mn::roughM( wx[kk - 1] );
+						const double cm = -mn::dot( d, mm ), s2m = eta * eta * fmax( 0.0, 1.0 - cm * cm );
+						if( cm > 0.0 && s2m < 1.0 ){
+							const mn::D3 dm = mn::unit( d * eta + mm * ( eta * cm - sqrt( 1.0 - s2m ) ) );
+							if( mn::dot( dm, nn ) < 0.0 ){ d = dm;  continue; }
+						}
+					}
 					const double ci = -mn::dot( d, nn ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
 					if( s2 >= 1.0 ){ ok = false;  break; }
 					d = mn::unit( d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) ) );
-					o = q;  og = g;
 				}
 				ok = ok && kk > 0;
 			}
