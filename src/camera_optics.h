@@ -396,6 +396,21 @@ template<class T> OPT_HD T heroU( T u, int k ){
 	return x >= T( 1 ) ? x - T( 1 ) : x;
 }
 
+// The hero's u from a stratified point (u, v) when the path carries HERO_N lanes
+//  (mrt-106). The lanes sit at u + k / HERO_N, so which wavelengths a sample sees
+//  depends only on u mod 1 / HERO_N. The sampler's digital shift (sampler.h) gives a
+//  pixel's 4 samples u's one per quarter with the same offset inside it, so all 4
+//  saw the same 4 wavelengths: in rare light (sodium) a pixel's samples all hit or
+//  all missed together, and the adaptive pilot read no variance. Here u stratifies
+//  the offset (u / HERO_N) and v picks the hero's quarter. One point (u, v) is uniform
+//  on the square, so the result is uniform on [0, 1): unbiased.
+template<class T> OPT_HD T heroStratU( T u, T v ){
+	int q = (int)( v * (T)HERO_N );
+	if( q > HERO_N - 1 ) q = HERO_N - 1;
+	const T x = ( u + (T)q ) / (T)HERO_N;
+	return x < T( 1 ) ? x : T( 1 ) - T( 1 ) / T( 16777216 );		// float rounding
+}
+
 // One camera sample through the traced lens with four wavelengths (see above).
 //  In: the pixel's film point (fx0, fy0) mm; rect: the pixel on the film (x0, y0,
 //  x1, y1) mm, used without diffraction; psf: the diffraction table or null, kPsf
