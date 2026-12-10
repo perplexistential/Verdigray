@@ -36,11 +36,10 @@
 
 #if defined( __CUDACC__ )
 #  define MRT_MN __host__ __device__ __forceinline__
-#  ifdef MRT_MN_INLINE
-#    define MRT_MN_CALL __host__ __device__ __forceinline__
-#  else
-#    define MRT_MN_CALL __host__ __device__ __noinline__
-#  endif
+//  inlined too: the OptiX programs call them once each, from one continuation callable
+//  (mnee.cuh __continuation_callable__mnee), where a noinline solver with its rays
+//  made the JIT run for more than 15 minutes
+#  define MRT_MN_CALL __host__ __device__ __forceinline__
 #else
 #  define MRT_MN inline
 #  define MRT_MN_CALL inline
