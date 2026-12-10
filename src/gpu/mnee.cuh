@@ -3,6 +3,14 @@
 //  Georgiev & Jakob 2020, on the manifold Newton solver of shared/mnee.h).
 //  Included by programs.cu before tracePath (it uses traceClosest, visible, leave).
 //
+//  One continuation callable (optixContinuationCall, SBT callable 0), one light per
+//  call: it finds the chains and returns each one's direction at x0 and its weight
+//  without the BSDF, which tracePath evaluates. Compiled once, outside the four
+//  raygens' inlined tracePath copies, and with every ray and solve at one call site
+//  (one loop: the first chain, then the SMS trials): inlined into tracePath, or a
+//  noinline function with the solver's rays at several sites, the OptiX JIT ran for
+//  more than 15 minutes at 7-9 GB (topics/optix-jit-double-trig-and-bloat).
+//
 //  The float rays only find which primitive a chain vertex lands on; the vertex
 //  itself is re-intersected in double (mneeHitD), as Newton's |C| < 1e-7 needs.
 //  Differences from the CPU, none of which moves the mean:
@@ -14,24 +22,14 @@
 
 namespace mn = mrt::mnee;
 
-// mrt-100 JIT bisect switches (temporary)
-#ifdef MNB_NOSOLVE
-#  define MN_SOLVE( ... ) true
-#else
-#  define MN_SOLVE( ... ) mn::solve( __VA_ARGS__ )
-#endif
-
 static __forceinline__ __device__ mn::D3 mnD( float3 v ){ return mn::d3( v.x, v.y, v.z ); }
 static __forceinline__ __device__ float3 mnF( const mn::D3& v ){ return f3( (float)v.x, (float)v.y, (float)v.z ); }
 
 #define MN_PI_D 3.14159265358979323846
-// The chain's rays go through these two, not inlined: traceClosest and visible are
-//  inlined everywhere else, and a copy at each of mneeDirect's call sites made the
-//  OptiX JIT run for more than 15 minutes
-static __device__ __noinline__ Hit mneeTrace( float3 o, float3 d, float time ){
+static __forceinline__ __device__ Hit mneeTrace( float3 o, float3 d, float time ){
 	return traceClosest( o, d, 0.0f, INF, -1, time );
 }
-static __device__ __noinline__ bool mneeVisible( float3 o, float3 d, float tmax, float time ){
+static __forceinline__ __device__ bool mneeVisible( float3 o, float3 d, float tmax, float time ){
 	float3 trs = f3( 1 );
 	return visible( o, d, tmax, -1, trs, time ) && trs.x == 1.0f && trs.y == 1.0f && trs.z == 1.0f;
 }
@@ -158,15 +156,11 @@ static __device__ mn::D3 mneeConeDir( const mn::D3& p, const mn::D3& c, double r
 	const double ct = 1.0 - a * ( 1.0 - cosMax ), st = sqrt( fmax( 0.0, 1.0 - ct * ct ) ), ph = 2.0 * MN_PI_D * b;
 	mn::D3 e1, e2;
 	mn::frameOf( w, e1, e2 );
-#ifdef MNB_DOUBLETRIG
-	return e1 * ( st * cos( ph ) ) + e2 * ( st * sin( ph ) ) + w * ct;
-#else
 	// float sin/cos: the OptiX JIT segfaulted on libdevice's double __nv_sin/__nv_cos here.
 	//  It is only the seed's direction (the trials draw from the same law): no bias
 	float sf, cf;
 	sincosf( (float)ph, &sf, &cf );
 	return e1 * ( st * (double)cf ) + e2 * ( st * (double)sf ) + w * ct;
-#endif
 }
 
 static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int kb, double tol ){
@@ -176,264 +170,255 @@ static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int
 	return true;
 }
 
-// the light at p (a diffuse vertex, geometric normal gn) through glass and caustic
-//  mirrors, f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed), summed over the lights.
-//  Not inlined: the megakernel's code for scenes without casters stays as it was
-#ifdef MRT_MNEE_INLINE
-#  define MRT_MNEE_DIRECT __forceinline__
-#else
-#  define MRT_MNEE_DIRECT __noinline__
-#endif
-template<class F>
-static __device__ MRT_MNEE_DIRECT float3 mneeDirect( float3 pf, float3 gnf, int depth, float lambda, PixelSampler& ps, F evalF ){
-#ifdef MNB_EMPTY
-	return f3( 0 );
-#endif
+
+// a solved chain's weight, without the BSDF and the seed's 1/p (path.cc contrib):
+//  Pi(1 - F or R) Beer Le dw0/dA_y / p(y); wi its direction at x0. 0: no light
+static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li, float lambda, const GpuSpectral& S,
+		const mn::D3& x0, const mn::D3& y, const mn::D3& ny, bool area, double lightArea, double scale,
+		const mn::Vtx* vx, int k, const MneeTracer& t, float3& wi ){
+	const float3 zero = f3( 0 );
+	const mn::D3 xk = vx[k - 1].p;
+	mn::D3 toY = y - xk;
+	const double dY = mn::len( toY );
+	if( !( dY > 1e-9 ) ) return zero;
+	toY = toY * ( 1.0 / dY );
+	mn::D3 ys, yt;
+	if( area ){
+		if( !( mn::dot( ny, xk - y ) > 0.0 ) || !lightEmitsToward( Lt, mnF( xk ) ) ) return zero;
+		mn::frameOf( ny, ys, yt );
+	}
+	else
+		mn::frameOf( toY * -1.0, ys, yt );
+	const float sp = Lt.spot ? lightSpot( Lt, mnF( xk ) ) : 1.0f;
+	if( sp <= 0.0f ) return zero;
+
+	// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
+	float3 T = f3( 1 );
+	double unfolded = 0.0;
+	for( int i = 0; i < k; i++ ){
+		const mn::D3 a = i == 0 ? x0 : vx[i - 1].p, q = vx[i].p;
+		const mn::D3 b = i + 1 < k ? vx[i + 1].p : y;
+		mn::D3 din = q - a, dout = b - q;
+		const double lin = mn::len( din ), lout = mn::len( dout );
+		if( !( lin > 0.0 && lout > 0.0 ) ) return zero;
+		din = din * ( 1.0 / lin );  dout = dout * ( 1.0 / lout );
+		unfolded += lin;
+		const double ci = mn::dot( din, vx[i].n ), co = mn::dot( dout, vx[i].n );
+		const GpuMaterial& m = params.materials[t.surf[i]];
+		if( vx[i].ior <= 0.0 ){
+			if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
+			T = mul( T, m.reflect );
+			continue;
+		}
+		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
+		const double cosI = fmin( 1.0, fabs( ci ) );
+		const double sin2T = eta * eta * fmax( 0.0, 1.0 - cosI * cosI );
+		if( sin2T >= 1.0 ) return zero;		// total internal reflection
+		T = T * ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) );
+		if( !vx[i].entering ){		// Beer over the segment inside
+			T = mul( T, beer( m.glass.ext, (float)lin ) );
+			if( S.on && lambda > 0.0f && S.mat[t.surf[i]].absorb >= 0 )
+				T = T * expf( -curveAt( S.pool + S.mat[t.surf[i]].absorb, lambda ) * (float)lin );
+		}
+	}
+	unfolded += dY;
+	// the last segment, to the light (a traced light holding y lets it through);
+	//  a thin sheet in the way blocks it, as the CPU's occluded() does
+	const float3 dyf = mnF( toY );
+	if( !mneeVisible( leave( mnF( xk ), mnF( t.gn[k - 1] ), dyf ), dyf, (float)dY * ( 1.0f - 1e-4f ), t.time ) )
+		return zero;
+	double dwdA;
+	if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
+	wi = mnF( mn::unit( vx[0].p - x0 ) );
+	const float3 C = lightAt( S, Lt, li, lambda, lambda ) * sp;
+	// area: Le / p_A(y) = Le A; a point light: pi C unfolded^2 (path.cc)
+	const double g = area ? MN_PI_D / (double)lightSolidAngle( Lt, mnF( xk ) ) * lightArea : MN_PI_D * unfolded * unfolded;
+	const float3 c = mul( T, C ) * (float)( g * dwdA );
+	return isfinite( c.x + c.y + c.z ) ? c : zero;
+}
+
+// the callable's arguments: the diffuse vertex x0 (geometric normal gn), one light,
+//  the path's decisions for it (tracePath draws them, PSLOT_MNEE*)
+struct MneeIn {
+	float3 p, gn;
+	int li;
+	float lambda, time;
+	float u, v;		// the light point
+	float um, ug;	// mirror pick, glass-object pick
+	float ua, ub;	// the first seed's direction
+};
+// what it found: up to one chain per kind (glass, mirror), each as its direction at x0
+//  and f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed) without the f
+struct MneeOut {
+	int n;
+	float3 wi[2], w[2];
+};
+
+// the light li at x0 through glass and caustic mirrors (path.cc Scene::mneeDirect, one
+//  light). rng: the sample's stream, for the SMS trials
+extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng* rng, MneeOut* out ){
+	out->n = 0;
 	const GpuSpectral& S = params.spectral;
-	float3 sum = f3( 0 );
-	float u, v, um, ug, ua, ub;
-	ps.sample2D( depth, PSLOT_MNEE, u, v );		// the light point
-	ps.sample2D( depth, PSLOT_MNEE_B, um, ug );	// mirror pick, glass-object pick
-	ps.sample2D( depth, PSLOT_MNEE_C, ua, ub );	// the glass seed's direction
-	const mn::D3 x0 = mnD( pf );
+	const GpuLight& Lt = params.lights[in->li];
+	const float lambda = in->lambda;
+	const mn::D3 x0 = mnD( in->p );
 
 	MneeTracer tr0;
-	tr0.time = ps.time;
-	tr0.gn0 = mnD( gnf );
+	tr0.time = in->time;
+	tr0.gn0 = mnD( in->gn );
 	for( int i = 0; i < mn::MAXV; i++ ){ tr0.id[i] = -1;  tr0.kind[i] = tr0.prim[i] = 0;  tr0.surf[i] = -1;  tr0.gn[i] = tr0.gn0; }
 
-	// a glass seed: object j, direction (a, b) into its bounding sphere, Snell on
-	//  through up to MAXV covered crossings (the first on object j)
-	auto seedGlass = [&]( int j, double a, double b, mn::Vtx* vx, int& k, MneeTracer& t ) -> bool {
-		k = 0;
-		const GpuMneeGlass& G = params.mneeGlass[j];
-		mn::D3 o = x0, d = mneeConeDir( x0, mnD( G.c ), G.r, a, b ), og = t.gn0;
-		while( k < mn::MAXV ){
-			const float3 df = mnF( d );
-			const Hit h = mneeTrace( leave( mnF( o ), mnF( og ), df ), df, t.time );
-			if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) break;
-			const int s = hitSurface( h );
-			const GpuMaterial& m = params.materials[s];
-			if( !m.mneeGlass ) break;
-			if( !k && s != G.surf ) return false;
-			mn::D3 q, n, g;
-			mn::Shape sh;
-			if( !mneeHitD( h, o, d, q, n, g, sh ) ) return false;
-			const bool ent = mn::dot( d, n ) < 0.0;
-			vx[k].p = q;  vx[k].n = n;  vx[k].sh = sh;
-			vx[k].ior = m.glass.ior;
-			vx[k].entering = ent;
-			t.id[k] = m.mneeId;  t.surf[k] = s;  t.gn[k] = g;
-			k++;
-			const mn::D3 nn = ent ? n : n * -1.0;
-			const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
-			const double ci = -mn::dot( d, nn ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
-			if( s2 >= 1.0 ) return false;
-			d = mn::unit( d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) ) );
-			o = q;  og = g;
+	// the light point and its pdf (area) or, a point light, its position
+	const bool area = lightIsArea( Lt );
+	mn::D3 y, ny = mn::d3( 0, 0, 1 );
+	double lightArea = 0.0;
+	if( area ){
+		float3 nf;
+		float af;
+		y = mnD( lightSurfacePoint( Lt, in->u, in->v, nf, af ) );
+		ny = mnD( nf );
+		lightArea = af;
+		if( Lt.shape != LIGHT_RECT ){		// a sphere: the half facing x0 (its back never shows)
+			const mn::D3 c = mnD( Lt.position );
+			if( mn::dot( y - c, x0 - c ) < 0.0 ){ y = c * 2.0 - y;  ny = ny * -1.0; }
+			lightArea *= 0.5;
 		}
-		return k > 0;
-	};
-	// a mirror seed on prim P: a direction (a, b) into its bounds' sphere
-	auto seedMirror = [&]( const GpuMneeMirror& P, double a, double b, mn::Vtx* vx, MneeTracer& t ) -> bool {
-		const mn::D3 lo = mnD( P.lo ), hi = mnD( P.hi );
-		const mn::D3 d = mneeConeDir( x0, ( lo + hi ) * 0.5, mn::len( hi - lo ) * 0.5, a, b );
-		double tt;
-		if( !mneePrimT( P, x0, d, tt ) ) return false;
-		t.id[0] = -1;  t.kind[0] = P.kind;  t.prim[0] = P.prim;
-		vx[0].ior = 0.0;
-		vx[0].entering = true;
-		return t.project( 0, x0, x0 + d * tt, vx[0] );
-	};
+	}
+	else
+		y = mnD( Lt.position );
+	const double scale = mn::len( y - x0 );
+	if( !( scale > 1e-9 ) ) return;
+	const double same = 1e-5 * scale;
 
-	for( int li = 0; li < params.numLights; li++ ){
-		const GpuLight& Lt = params.lights[li];
-		if( Lt.directional || ( Lt.traced && !params.lightSampling ) ) continue;
-		// the light point and its pdf (area) or, a point light, its position
-		const bool area = lightIsArea( Lt );
-		mn::D3 y, ny = mn::d3( 0, 0, 1 );
-		double lightArea = 0.0;
-		if( area ){
-			float3 nf;
-			float af;
-			y = mnD( lightSurfacePoint( Lt, u, v, nf, af ) );
-			ny = mnD( nf );
-			lightArea = af;
-			if( Lt.shape != LIGHT_RECT ){		// a sphere: the half facing x0 (its back never shows)
-				const mn::D3 c = mnD( Lt.position );
-				if( mn::dot( y - c, x0 - c ) < 0.0 ){ y = c * 2.0 - y;  ny = ny * -1.0; }
-				lightArea *= 0.5;
-			}
-		}
-		else
-			y = mnD( Lt.position );
-		const double scale = mn::len( y - x0 );
-		if( !( scale > 1e-9 ) ) continue;
-		const double same = 1e-5 * scale;
+	// pass 0: glass, one object j picked (x K), one random seed into it.
+	//  pass 1: mirrors, one prim P picked (x K). Interpolated normals: maybe several
+	//  chains, SMS as glass with the seeds on P. A flat triangle or a sphere: one chain,
+	//  seeded at it (p = 1)
+	for( int pass = 0; pass < 2; pass++ ){
+		const int K = pass ? params.numMneeMirrors : params.numMneeGlass;
+		if( K <= 0 ) continue;
+		const int pick = min( K - 1, (int)( ( pass ? in->um : in->ug ) * K ) );
+		const GpuMneeGlass* G = pass ? nullptr : &params.mneeGlass[pick];
+		const GpuMneeMirror* P = pass ? &params.mneeMirrors[pick] : nullptr;
+		const bool exact = pass && !( P->kind == HIT_TRIANGLE && params.triangles[P->prim].smooth );
 
-		// a solved chain's contribution, without the seed's 1/p (path.cc contrib)
-		auto contrib = [&]( const mn::Vtx* vx, int k, const MneeTracer& t ) -> float3 {
-			const float3 zero = f3( 0 );
-			const mn::D3 xk = vx[k - 1].p;
-			mn::D3 toY = y - xk;
-			const double dY = mn::len( toY );
-			if( !( dY > 1e-9 ) ) return zero;
-			toY = toY * ( 1.0 / dY );
-			mn::D3 ys, yt;
-			if( area ){
-				if( !( mn::dot( ny, xk - y ) > 0.0 ) || !lightEmitsToward( Lt, mnF( xk ) ) ) return zero;
-				mn::frameOf( ny, ys, yt );
-			}
-			else
-				mn::frameOf( toY * -1.0, ys, yt );
-			const float sp = Lt.spot ? lightSpot( Lt, mnF( xk ) ) : 1.0f;
-			if( sp <= 0.0f ) return zero;
-
-			// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
-			float3 T = f3( 1 );
-			double unfolded = 0.0;
-			for( int i = 0; i < k; i++ ){
-				const mn::D3 a = i == 0 ? x0 : vx[i - 1].p, q = vx[i].p;
-				const mn::D3 b = i + 1 < k ? vx[i + 1].p : y;
-				mn::D3 din = q - a, dout = b - q;
-				const double lin = mn::len( din ), lout = mn::len( dout );
-				if( !( lin > 0.0 && lout > 0.0 ) ) return zero;
-				din = din * ( 1.0 / lin );  dout = dout * ( 1.0 / lout );
-				unfolded += lin;
-				const double ci = mn::dot( din, vx[i].n ), co = mn::dot( dout, vx[i].n );
-				const GpuMaterial& m = params.materials[t.surf[i]];
-				if( vx[i].ior <= 0.0 ){
-					if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
-					T = mul( T, m.reflect );
-					continue;
-				}
-				if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
-				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
-				const double cosI = fmin( 1.0, fabs( ci ) );
-				const double sin2T = eta * eta * fmax( 0.0, 1.0 - cosI * cosI );
-				if( sin2T >= 1.0 ) return zero;		// total internal reflection
-				T = T * ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) );
-				if( !vx[i].entering ){		// Beer over the segment inside
-					T = mul( T, beer( m.glass.ext, (float)lin ) );
-					if( S.on && lambda > 0.0f && S.mat[t.surf[i]].absorb >= 0 )
-						T = T * expf( -curveAt( S.pool + S.mat[t.surf[i]].absorb, lambda ) * (float)lin );
-				}
-			}
-			unfolded += dY;
-			// the last segment, to the light (a traced light holding y lets it through);
-			//  a thin sheet in the way blocks it, as the CPU's occluded() does
-			const float3 dyf = mnF( toY );
-			if( !mneeVisible( leave( mnF( xk ), mnF( t.gn[k - 1] ), dyf ), dyf, (float)dY * ( 1.0f - 1e-4f ), t.time ) )
-				return zero;
-			double dwdA;
-#ifdef MNB_NOMEASURE
-			dwdA = 1.0;
-#else
-			if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
-#endif
-			const float3 f = evalF( mnF( mn::unit( vx[0].p - x0 ) ) );
-			if( sum3( f ) <= 0.0f ) return zero;
-			const float3 C = lightAt( S, Lt, li, lambda, lambda ) * sp;
-			// area: Le / p_A(y) = Le A; a point light: pi C unfolded^2 (path.cc)
-			const double g = area ? MN_PI_D / (double)lightSolidAngle( Lt, mnF( xk ) ) * lightArea : MN_PI_D * unfolded * unfolded;
-			const float3 c = mul( mul( f, T ), C ) * (float)( g * dwdA );
-			return isfinite( c.x + c.y + c.z ) ? c : zero;
-		};
-		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
-		auto trials = [&]( const mn::Vtx* vx, int k, auto seed ) -> int {
-			int L = 0;
-			while( L < SMS_MAX_TRIALS_GPU ){
+		mn::Vtx vx[mn::MAXV];		// the first chain
+		int k = 0;
+		float3 w = f3( 0 ), wi = f3( 0 );
+		bool have = false;
+		int L = 0;		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
+		for( ;; ){
+			if( have ){
+				if( L >= SMS_MAX_TRIALS_GPU ) break;
 				L++;
-				mn::Vtx wx[mn::MAXV];
-				int kk = 0;
-				MneeTracer t = tr0;
-				if( seed( wx, kk, t ) && MN_SOLVE( wx, kk, x0, y, scale, t ) && mneeSame( vx, k, wx, kk, same ) )
-					break;
 			}
-			return L;
-		};
-
-		// glass: one object picked (x K), one random seed into it
-#ifndef MNB_NOGLASS
-		if( params.numMneeGlass > 0 ){
-			const int K = params.numMneeGlass, j = min( K - 1, (int)( ug * K ) );
-			mn::Vtx vx[mn::MAXV];
-			int k = 0;
+			// a chain: a seed, then Newton
+			mn::Vtx wx[mn::MAXV];
+			int kk = 0;
 			MneeTracer t = tr0;
-			// the solution must start on object j (the trials are object j's seeds)
-			if( seedGlass( j, ua, ub, vx, k, t ) && MN_SOLVE( vx, k, x0, y, scale, t ) && t.surf[0] == params.mneeGlass[j].surf ){
-				const float3 c = contrib( vx, k, t );
-				if( sum3( c ) > 0.0f ){
-					const int L = trials( vx, k, [&]( mn::Vtx* w, int& kk, MneeTracer& tt ){
-						return seedGlass( j, ps.rng.uniform(), ps.rng.uniform(), w, kk, tt ); } );
-					sum += c * (float)( K * L );
+			const double a = have ? rng->uniform() : in->ua, b = have ? rng->uniform() : in->ub;
+			bool ok = true;
+			if( !pass ){
+				// a direction (a, b) into object j's bounding sphere, Snell on through up
+				//  to MAXV covered crossings (the first on object j)
+				mn::D3 o = x0, d = mneeConeDir( x0, mnD( G->c ), G->r, a, b ), og = t.gn0;
+				while( ok && kk < mn::MAXV ){
+					const float3 df = mnF( d );
+					const Hit h = mneeTrace( leave( mnF( o ), mnF( og ), df ), df, t.time );
+					if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) break;
+					const int s = hitSurface( h );
+					const GpuMaterial& m = params.materials[s];
+					if( !m.mneeGlass ) break;
+					mn::D3 q, n, g;
+					mn::Shape sh;
+					if( ( !kk && s != G->surf ) || !mneeHitD( h, o, d, q, n, g, sh ) ){ ok = false;  break; }
+					const bool ent = mn::dot( d, n ) < 0.0;
+					wx[kk].p = q;  wx[kk].n = n;  wx[kk].sh = sh;
+					wx[kk].ior = m.glass.ior;
+					wx[kk].entering = ent;
+					t.id[kk] = m.mneeId;  t.surf[kk] = s;  t.gn[kk] = g;
+					kk++;
+					const mn::D3 nn = ent ? n : n * -1.0;
+					const double eta = ent ? 1.0 / wx[kk - 1].ior : wx[kk - 1].ior;
+					const double ci = -mn::dot( d, nn ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
+					if( s2 >= 1.0 ){ ok = false;  break; }
+					d = mn::unit( d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) ) );
+					o = q;  og = g;
 				}
-			}
-		}
-
-#endif
-#ifndef MNB_NOMIRROR
-		// mirrors: one prim picked (x K)
-		if( params.numMneeMirrors > 0 ){
-			const int K = params.numMneeMirrors;
-			const GpuMneeMirror& P = params.mneeMirrors[min( K - 1, (int)( um * K ) )];
-			const bool smooth = P.kind == HIT_TRIANGLE && params.triangles[P.prim].smooth;
-			mn::Vtx vx[mn::MAXV];
-			MneeTracer t = tr0;
-			if( smooth ){
-				// interpolated normals: maybe several chains; SMS as glass, the seeds on P
-				if( seedMirror( P, ua, ub, vx, t ) && MN_SOLVE( vx, 1, x0, y, scale, t ) ){
-					const float3 c = contrib( vx, 1, t );
-					if( sum3( c ) > 0.0f ){
-						const int L = trials( vx, 1, [&]( mn::Vtx* w, int& kk, MneeTracer& tt ){
-							kk = 1;
-							return seedMirror( P, ps.rng.uniform(), ps.rng.uniform(), w, tt ); } );
-						sum += c * (float)( K * L );
-					}
-				}
+				ok = ok && kk > 0;
 			}
 			else{
-				// a flat triangle or a sphere: one chain, seeded at it (p = 1). The
-				//  triangle's centroid is on it, the sphere's centre behind it
-				mn::D3 c;
-				if( P.kind == HIT_TRIANGLE ){
-					const GpuTriangle& Tr = params.triangles[P.prim];
-					c = ( mnD( Tr.v0 ) + mnD( Tr.v1 ) + mnD( Tr.v2 ) ) * ( 1.0 / 3.0 );
-				}
-				else
-					c = mnD( params.spheres[P.prim].center );
-				mn::D3 d = c - x0;
-				if( !( mn::len( d ) > 1e-9 ) ) continue;
-				d = mn::unit( d );
-				double tt;
-				if( !mneePrimT( P, x0, d, tt ) ) continue;
-				const mn::D3 q = x0 + d * tt;
-				mn::D3 target = q;
-				if( P.kind == HIT_SPHERE ){
-					const GpuSphere& Sp = params.spheres[P.prim];
-					const mn::D3 sc = mnD( Sp.center );
-					const mn::D3 h = mn::unit( x0 - sc ) + mn::unit( y - sc );
-					if( mn::len( h ) > 1e-9 ) target = sc + mn::unit( h ) * (double)Sp.radius;
+				// a mirror seed on P, at the point the ray toward target meets it
+				kk = 1;
+				mn::D3 target;
+				if( !exact ){		// a direction (a, b) into P's bounds' sphere
+					const mn::D3 lo = mnD( P->lo ), hi = mnD( P->hi );
+					const mn::D3 d = mneeConeDir( x0, ( lo + hi ) * 0.5, mn::len( hi - lo ) * 0.5, a, b );
+					double tt;
+					ok = mneePrimT( *P, x0, d, tt );
+					target = x0 + d * tt;
 				}
 				else{
-					const mn::D3 n = mn::unit( mnD( params.triangles[P.prim].n ) );
-					const mn::D3 yr = y - n * ( 2.0 * mn::dot( y - q, n ) );	// y mirrored in the face's plane
-					const mn::D3 e = yr - x0;
-					const double den = mn::dot( e, n );
-					if( fabs( den ) > 1e-12 ){
-						const double s = mn::dot( q - x0, n ) / den;
-						if( s > 0.0 && s < 1.0 ) target = x0 + e * s;
+					// the triangle's centroid is on it, the sphere's centre behind it
+					mn::D3 c;
+					if( P->kind == HIT_TRIANGLE ){
+						const GpuTriangle& Tr = params.triangles[P->prim];
+						c = ( mnD( Tr.v0 ) + mnD( Tr.v1 ) + mnD( Tr.v2 ) ) * ( 1.0 / 3.0 );
+					}
+					else
+						c = mnD( params.spheres[P->prim].center );
+					mn::D3 d = c - x0;
+					double tt;
+					ok = mn::len( d ) > 1e-9;
+					if( ok ){ d = mn::unit( d );  ok = mneePrimT( *P, x0, d, tt ); }
+					if( ok ){
+						const mn::D3 q = x0 + d * tt;
+						target = q;
+						if( P->kind == HIT_SPHERE ){
+							const GpuSphere& Sp = params.spheres[P->prim];
+							const mn::D3 sc = mnD( Sp.center );
+							const mn::D3 h = mn::unit( x0 - sc ) + mn::unit( y - sc );
+							if( mn::len( h ) > 1e-9 ) target = sc + mn::unit( h ) * (double)Sp.radius;
+						}
+						else{
+							const mn::D3 n = mn::unit( mnD( params.triangles[P->prim].n ) );
+							const mn::D3 yr = y - n * ( 2.0 * mn::dot( y - q, n ) );	// y mirrored in the face's plane
+							const mn::D3 e = yr - x0;
+							const double den = mn::dot( e, n );
+							if( fabs( den ) > 1e-12 ){
+								const double s = mn::dot( q - x0, n ) / den;
+								if( s > 0.0 && s < 1.0 ) target = x0 + e * s;
+							}
+						}
 					}
 				}
-				t.id[0] = -1;  t.kind[0] = P.kind;  t.prim[0] = P.prim;
-				vx[0].ior = 0.0;
-				vx[0].entering = true;
-				if( !t.project( 0, x0, target, vx[0] ) ) continue;
-				if( !MN_SOLVE( vx, 1, x0, y, scale, t ) ) continue;
-				sum += contrib( vx, 1, t ) * (float)K;
+				if( ok ){
+					t.id[0] = -1;  t.kind[0] = P->kind;  t.prim[0] = P->prim;
+					wx[0].ior = 0.0;
+					wx[0].entering = true;
+					ok = t.project( 0, x0, target, wx[0] );
+				}
 			}
+			ok = ok && mn::solve( wx, kk, x0, y, scale, t );
+
+			if( have ){		// a trial
+				if( ok && mneeSame( vx, k, wx, kk, same ) ) break;
+				continue;
+			}
+			// the first chain (glass: it must start on object j, as the trials' seeds do)
+			if( !ok || ( !pass && t.surf[0] != G->surf ) ) break;
+			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, wi );
+			if( !( sum3( w ) > 0.0f ) ) break;
+			have = true;
+			for( int i = 0; i < kk; i++ ) vx[i] = wx[i];
+			k = kk;
+			if( exact ){ L = 1;  break; }
 		}
-#endif
+		if( have ){
+			out->wi[out->n] = wi;
+			out->w[out->n] = w * (float)( K * L );
+			out->n++;
+		}
 	}
-	return sum;
 }

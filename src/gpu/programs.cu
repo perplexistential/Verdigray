@@ -1116,7 +1116,7 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 }
 
 #include "shared/mnee.h"
-#include "mnee.cuh"		// mrt-100: traced caustics (mneeDirect)
+#include "mnee.cuh"		// mrt-100: traced caustics (__continuation_callable__mnee)
 
 // Scene::tracePath, the GPU's part of it (see the top)
 //  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
@@ -1710,13 +1710,30 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = params.mneeOn && !walkExit && m.kind == MAT_PHONG && !fl && bs.aD > 0.0f;
-#ifndef MRT_MNEE_OFF
 		if( mneeHere ){
-			const float3 E = mneeDirect( p, ngs, depth, lambda, ps, evalF );
+			// per light, the callable (mnee.cuh) finds the chains; the BSDF is ours
+			MneeIn in;
+			in.p = p;  in.gn = ngs;  in.lambda = lambda;  in.time = ps.time;
+			ps.sample2D( depth, PSLOT_MNEE, in.u, in.v );		// the light point
+			ps.sample2D( depth, PSLOT_MNEE_B, in.um, in.ug );	// mirror pick, glass-object pick
+			ps.sample2D( depth, PSLOT_MNEE_C, in.ua, in.ub );	// the glass seed's direction
+			float3 E = f3( 0 );
+			for( int li = 0; li < params.numLights; li++ ){
+				const GpuLight& Lt = params.lights[li];
+				if( Lt.directional || ( Lt.traced && !params.lightSampling ) ) continue;
+				in.li = li;
+				MneeOut out;
+				optixContinuationCall<void, const MneeIn*, Rng*, MneeOut*>( 0, &in, &ps.rng, &out );
+				for( int i = 0; i < out.n; i++ ){
+					const float3 f = evalF( out.wi[i] );
+					if( !( sum3( f ) > 0.0f ) ) continue;
+					const float3 c = mul( f, out.w[i] );
+					if( isfinite( c.x + c.y + c.z ) ) E += c;
+				}
+			}
 			if( sum3( E ) > 0.0f )
 				addRadiance( L, mul( beta, E ), rdepth );
 		}
-#endif
 
 		////////// the bounce //////////
 		if( bounces >= maxBounces || depth + 1 >= maxVertices )
