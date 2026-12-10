@@ -133,9 +133,9 @@ MRT_HD float lightPdfToward( const GpuLight& L, float3 p, float3 wi, float dist 
 	return dist * dist / ( a * c );
 }
 MRT_HD bool lightHitBy( const GpuLight& L, float3 p, float3 wi, float& t ){
-	if( L.traced ){		// its emitting side only
+	if( L.traced ){		// a sphere's outside, both sides of a rectangle (Light::hitBy; t-7c2182)
 		bool front;
-		return lightIntersect( L, p, wi, 1e-6f, INF, t, front ) && front;
+		return lightIntersect( L, p, wi, 1e-6f, INF, t, front ) && ( front || L.shape == LIGHT_RECT );
 	}
 	if( !lightIsArea( L ) || lightSampleArea( L ) <= 1e-12f ) return false;
 	float3 nrm = lightSampleNormal( L, p );
