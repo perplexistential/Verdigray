@@ -1038,11 +1038,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 		double lightArea = 0.0;
 		if( area ){
 			yG = light->surfacePoint( u, v, ny, lightArea );
-			if( !light->isRect() ){		// a sphere: the half facing x0 (its back never shows)
-				const gmVector3 c = light->getVector();
-				if( dot( yG - c, p - c ) < 0.0 ){ yG = c * 2.0 - yG;  ny = -ny; }
-				lightArea *= 0.5;
-			}
+			// a sphere: all of it (mrt-108). The chain's last vertex, not x0, sees y, so the half
+			//  facing x0 missed light (-3% via a pane beside the receiver); contrib drops y facing away
 		}
 		else
 			yG = light->getVector();

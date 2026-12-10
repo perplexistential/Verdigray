@@ -296,11 +296,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 		y = mnD( lightSurfacePoint( Lt, in->u, in->v, nf, af ) );
 		ny = mnD( nf );
 		lightArea = af;
-		if( Lt.shape != LIGHT_RECT ){		// a sphere: the half facing x0 (its back never shows)
-			const mn::D3 c = mnD( Lt.position );
-			if( mn::dot( y - c, x0 - c ) < 0.0 ){ y = c * 2.0 - y;  ny = ny * -1.0; }
-			lightArea *= 0.5;
-		}
+		// a sphere: all of it (mrt-108; path.cc): the chain's last vertex sees y, not x0
 	}
 	else
 		y = mnD( Lt.position );
