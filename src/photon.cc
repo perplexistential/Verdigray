@@ -215,6 +215,14 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		if( !s )
 			return;
 		const double t = hit.getT();
+		// a traced light before the surface (mrt-86): it is opaque from both sides and
+		//  reflects nothing, so the photon ends there (t-caf9ed: it went through)
+		if( !tracedLights.empty() ){
+			double tl;
+			bool front;
+			if( nearestLight( o, d, depth == 0 ? 0.0 : gmEPSILON, t, tl, front ) )
+				return;
+		}
 		pathLen += t;
 		const gmVector3 p = ray.get_p();
 		material* m = s->getMaterial();

@@ -377,6 +377,19 @@ static __forceinline__ __device__ float3 leave( float3 p, float3 gn, float3 w ){
 	return offsetRay( p, dot( gn, w ) >= 0.0f ? gn : -gn );
 }
 
+// a shadow ray to the point y from the offset origin o (leave() or offsetRay()), aimed
+//  at y itself: its direction ws and tmax |y - o| (1 - 1e-4); 0 if o is on y. Along wi
+//  (measured from p) with tmax from p it ran past y by up to offsetRay's ~2.4e-4 (at
+//  |x| = 8), so geometry just behind a light shadowed it falsely (mrt-94; t-ac18c7).
+//  wi, dist, the BSDF and the pdfs stay measured from p, as on the CPU (its rays start at p)
+static __forceinline__ __device__ float shadowToward( float3 o, float3 y, float3& ws ){
+	ws = y - o;
+	const float ds = length( ws );
+	if( !( ds > 0.0f ) ) return 0.0f;
+	ws = ws / ds;
+	return ds * ( 1.0f - 1e-4f );
+}
+
 // a hit's true (geometric) normal gn, shading normal n (hair: the tube's; hairT its
 //  tangent along the strand) and surface (the index of its material)
 static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float3 d, float3& gn, float3& n, float3& hairT ){
@@ -481,10 +494,10 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		float3 l;
 		float tMax = INF;
 		float scale = 1.0f;
+		float3 target = Lt.position;
 		if( Lt.directional )
 			l = Lt.direction;
 		else{
-			float3 target = Lt.position;
 			if( lightIsArea( Lt ) ){
 				const int g = Lt.grid, cells = g * g;
 				const int k = stratum >= 0 ? stratum % cells : min( (int)( ps.rng.uniform() * cells ), cells - 1 );
@@ -506,7 +519,11 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		// tr starts at 0: shadowAnyHit then finds nothing gets through a thin-walled sheet,
 		//  so sheets block here, as the CPU's occluded() (it has no shadowThrough)
 		float3 tr = f3( 0 );
-		if( !visible( offsetRay( p, n ), l, tMax, -1, tr, ps.time ) ) continue;
+		// an area light: aimed at its point from the offset origin (shadowToward)
+		const float3 o = offsetRay( p, n );
+		float3 ws = l;
+		if( tMax < INF && !( ( tMax = shadowToward( o, target, ws ) ) > 0.0f ) ) continue;
+		if( !visible( o, ws, tMax, -1, tr, ps.time ) ) continue;
 		E += Lt.color * ( ndotl * scale );		// scale 1: exact, the old sum's bits
 	}
 	return E;
@@ -906,7 +923,8 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		float3 C = lightAt( params.spectral, Lt, li, lambda, lambda );
-		if( Lt.spot ){
+		// a spot: a point light's from its centre; an area light's per point (below)
+		if( Lt.spot && !lightIsArea( Lt ) ){
 			const float sp = lightSpot( Lt, p );
 			if( sp <= 0.0f ) continue;
 			C = C * sp;
@@ -928,10 +946,16 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		if( Lt.traced && !params.lightSampling ) continue;	// brute force
 		float u, v;
 		ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
-		float3 wi = lightPointAt( Lt, p, u, v ) - p;
+		const float3 y = lightPointAt( Lt, p, u, v );
+		float3 wi = y - p;
 		const float dist = length( wi );
 		if( dist <= 1e-10f ) continue;
 		wi = wi / dist;
+		if( Lt.spot ){		// from the point it leaves (t-f04f26)
+			const float sp = lightSpotToward( Lt, p - y );
+			if( sp <= 0.0f ) continue;
+			C = C * sp;
+		}
 		const float pl = lightPdfToward( Lt, p, wi, dist );
 		if( pl <= 0.0f ) continue;
 		float3 tr = f3( 1 );
@@ -1037,7 +1061,7 @@ static __device__ bool glareLamp( float3 o, float lambda, float u0, float u1, fl
 	wi = wi / dist;
 	const float pl = lightPdfToward( Lt, o, wi, dist );
 	if( !( pl > 0.0f ) ) return false;
-	Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+	Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpotToward( Lt, o - y );
 	pdfW = ( 1.0f - pe ) / nT * pl;
 	return true;
 }
@@ -1060,7 +1084,7 @@ static __device__ bool glareLampSeen( float3 o, float3 w, float lambda, float ti
 		if( li >= 0 ){
 			if( !front || !params.lightSampling ) return false;
 			const GpuLight& Lt = params.lights[li];
-			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpotToward( Lt, -w );
 			pdfW = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, o, w, t );
 			return pdfW > 0.0f;
 		}
@@ -1266,7 +1290,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// in the caustic map already
 			if( mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling ) )
 				break;		// mneeDirect's already
-			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
+			// a spot: from where the ray hits it (t-f04f26)
+			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpotToward( Lt, -d );
 			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 			if constexpr( GLARE ){
 				if( camDirect && camDirect->pdfOn && depth == 0 && Lt.traced && params.lightSampling && params.numTraced > 0 ){
@@ -1586,7 +1611,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const GpuLight& Lt = params.lights[li];
 			float3 C = lightAt( S, Lt, li, lambda, lambda );
 			float sp = 1.0f;
-			if( Lt.spot ){
+			// a spot: a point light's from its centre; an area light's from each point
+			//  on it (lightSpotToward below), as its photons leave (t-f04f26)
+			const bool areaSpot = Lt.spot && lightIsArea( Lt );
+			if( Lt.spot && !areaSpot ){
 				sp = lightSpot( Lt, p );
 				if( sp <= 0.0f ) continue;
 				C = C * sp;
@@ -1622,10 +1650,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float u, v;
 				if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
 				else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
-				float3 wi = lightPointAt( Lt, p, u, v ) - p;
+				const float3 y = lightPointAt( Lt, p, u, v );
+				float3 wi = y - p;
 				const float dist = length( wi );
 				if( dist <= 1e-10f ) continue;
 				wi = wi / dist;
+				const float spk = areaSpot ? lightSpotToward( Lt, p - y ) : 1.0f;
+				if( spk <= 0.0f ) continue;
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
 				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
@@ -1633,12 +1664,18 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
 				float3 tr = f3( 1 );
-				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ) continue;
+				// aimed at y from the offset origin (shadowToward)
+				const float3 o = leave( p, gn, wi );
+				float3 ws;
+				const float ts = shadowToward( o, y, ws );
+				if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
 				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
-				sum += mul( cl, tr ) * shadowMedia( p, wi, dist, ps );
+				// spk: an exact 1 unless an area spot (a select between two products would
+				//  change nvcc's fused multiply-adds, and the bits)
+				sum += mul( cl * spk, tr ) * shadowMedia( p, wi, dist, ps );
 			}
 			direct += sum / (float)nL;
 		}
@@ -2402,6 +2439,13 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 	for( int depth = 0; depth < 24; depth++ ){
 		const Hit h = traceClosest( o, d, 0.0f, INF );
 		if( h.kind == HIT_MISS ) return;
+		// a traced light before the surface: opaque, reflects nothing, so the photon ends
+		//  (photon.cc; t-caf9ed: it went through)
+		if( params.numTraced > 0 ){
+			float tl;
+			bool front;
+			if( nearestTracedLight( params, o, d, 0.0f, h.t, tl, front ) >= 0 ) return;
+		}
 		pathLen += h.t;
 		const Shade sh = decodeHit( h, o, d );
 		const float3 p = sh.p, n = sh.n;
