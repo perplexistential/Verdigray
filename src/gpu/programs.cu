@@ -373,6 +373,19 @@ static __forceinline__ __device__ float3 leave( float3 p, float3 gn, float3 w ){
 	return offsetRay( p, dot( gn, w ) >= 0.0f ? gn : -gn );
 }
 
+// a shadow ray to the point y from the offset origin o (leave() or offsetRay()), aimed
+//  at y itself: its direction ws and tmax |y - o| (1 - 1e-4); 0 if o is on y. Along wi
+//  (measured from p) with tmax from p it ran past y by up to offsetRay's ~2.4e-4 (at
+//  |x| = 8), so geometry just behind a light shadowed it falsely (mrt-94; t-ac18c7).
+//  wi, dist, the BSDF and the pdfs stay measured from p, as on the CPU (its rays start at p)
+static __forceinline__ __device__ float shadowToward( float3 o, float3 y, float3& ws ){
+	ws = y - o;
+	const float ds = length( ws );
+	if( !( ds > 0.0f ) ) return 0.0f;
+	ws = ws / ds;
+	return ds * ( 1.0f - 1e-4f );
+}
+
 // a hit's true (geometric) normal gn, shading normal n (hair: the tube's; hairT its
 //  tangent along the strand) and surface (the index of its material)
 static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float3 d, float3& gn, float3& n, float3& hairT ){
@@ -477,10 +490,10 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		float3 l;
 		float tMax = INF;
 		float scale = 1.0f;
+		float3 target = Lt.position;
 		if( Lt.directional )
 			l = Lt.direction;
 		else{
-			float3 target = Lt.position;
 			if( lightIsArea( Lt ) ){
 				const int g = Lt.grid, cells = g * g;
 				const int k = stratum >= 0 ? stratum % cells : min( (int)( ps.rng.uniform() * cells ), cells - 1 );
@@ -502,7 +515,11 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 		// tr starts at 0: shadowAnyHit then finds nothing gets through a thin-walled sheet,
 		//  so sheets block here, as the CPU's occluded() (it has no shadowThrough)
 		float3 tr = f3( 0 );
-		if( !visible( offsetRay( p, n ), l, tMax, -1, tr, ps.time ) ) continue;
+		// an area light: aimed at its point from the offset origin (shadowToward)
+		const float3 o = offsetRay( p, n );
+		float3 ws = l;
+		if( tMax < INF && !( ( tMax = shadowToward( o, target, ws ) ) > 0.0f ) ) continue;
+		if( !visible( o, ws, tMax, -1, tr, ps.time ) ) continue;
 		E += Lt.color * ( ndotl * scale );		// scale 1: exact, the old sum's bits
 	}
 	return E;
@@ -1602,7 +1619,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float u, v;
 				if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
 				else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
-				float3 wi = lightPointAt( Lt, p, u, v ) - p;
+				const float3 y = lightPointAt( Lt, p, u, v );
+				float3 wi = y - p;
 				const float dist = length( wi );
 				if( dist <= 1e-10f ) continue;
 				wi = wi / dist;
@@ -1613,7 +1631,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
 				float3 tr = f3( 1 );
-				if( !shadowThrough( leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ) continue;
+				// aimed at y from the offset origin (shadowToward)
+				const float3 o = leave( p, gn, wi );
+				float3 ws;
+				const float ts = shadowToward( o, y, ws );
+				if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
 				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
