@@ -175,7 +175,7 @@ static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int
 //  Pi(1 - F or R) Beer Le dw0/dA_y / p(y); wi its direction at x0. 0: no light
 static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li, float lambda, const GpuSpectral& S,
 		const mn::D3& x0, const mn::D3& y, const mn::D3& ny, bool area, double lightArea, double scale,
-		const mn::Vtx* vx, int k, const MneeTracer& t, float3& wi ){
+		const mn::Vtx* vx, int k, const MneeTracer& t, const float3& lamFac, float3& wi ){
 	const float3 zero = f3( 0 );
 	const mn::D3 xk = vx[k - 1].p;
 	mn::D3 toY = y - xk;
@@ -196,6 +196,7 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
 	float3 T = f3( 1 );
 	double unfolded = 0.0;
+	bool disp = false;		// mrt-108: through dispersive glass, solved at MneeIn::lamS
 	for( int i = 0; i < k; i++ ){
 		const mn::D3 a = i == 0 ? x0 : vx[i - 1].p, q = vx[i].p;
 		const mn::D3 b = i + 1 < k ? vx[i + 1].p : y;
@@ -208,15 +209,22 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 		const GpuMaterial& m = params.materials[t.surf[i]];
 		if( vx[i].ior <= 0.0 ){
 			if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
-			T = mul( T, m.reflect );
+			// a sheet (mrt-108): its reflectance at this angle (Scene::shellReflectance)
+			T = mul( T, m.kind == MAT_SHEET ? shellReflectance( m, mnF( q ), (float)fmin( 1.0, fabs( ci ) ) ) : m.reflect );
 			continue;
 		}
 		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+		if( m.glass.abbe > 0.0f ) disp = true;
 		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
-		const double cosI = fmin( 1.0, fabs( ci ) );
+		double cosI = fmin( 1.0, fabs( ci ) ), gw = 1.0;
+		if( vx[i].alpha > 0.0 ){		// rough: Fresnel about m, and W / (1 - F) (mnee.h)
+			gw = mn::roughG( vx[i], din * -1.0, dout );
+			if( !( gw > 0.0 ) ) return zero;
+			cosI = fmin( 1.0, -mn::dot( din, mn::roughM( vx[i] ) ) );
+		}
 		const double sin2T = eta * eta * fmax( 0.0, 1.0 - cosI * cosI );
 		if( sin2T >= 1.0 ) return zero;		// total internal reflection
-		T = T * ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) );
+		T = T * ( ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) ) * (float)gw );
 		if( !vx[i].entering ){		// Beer over the segment inside
 			T = mul( T, beer( m.glass.ext, (float)lin ) );
 			if( S.on && lambda > 0.0f && S.mat[t.surf[i]].absorb >= 0 )
@@ -235,7 +243,8 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	const float3 C = lightAt( S, Lt, li, lambda, lambda ) * sp;
 	// area: Le / p_A(y) = Le A; a point light: pi C unfolded^2 (path.cc)
 	const double g = area ? MN_PI_D / (double)lightSolidAngle( Lt, mnF( xk ) ) * lightArea : MN_PI_D * unfolded * unfolded;
-	const float3 c = mul( T, C ) * (float)( g * dwdA );
+	float3 c = mul( T, C ) * (float)( g * dwdA );
+	if( disp ) c = mul( c, lamFac );
 	return isfinite( c.x + c.y + c.z ) ? c : zero;
 }
 
@@ -245,6 +254,13 @@ struct MneeIn {
 	float3 p, gn;
 	int li;
 	float lambda, time;
+	// mrt-108: the wavelength dispersive glass is solved at: lambda, or (an RGB path,
+	//  P.mneeDisp) one picked (PSLOT_MNEE_D) whose RGB weight / pdf is lamFac
+	float lamS;
+	float3 lamFac;
+	// mrt-108, rough glass (P.mneeRough): chain vertex i's microfacet normal draw
+	//  (PSLOT_MNEE_E/F), the same in all of the estimate's trials
+	float ur[mn::MAXV][2];
 	float u, v;		// the light point
 	float um, ug;	// mirror pick, glass-object pick
 	float ua, ub;	// the first seed's direction
@@ -280,11 +296,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 		y = mnD( lightSurfacePoint( Lt, in->u, in->v, nf, af ) );
 		ny = mnD( nf );
 		lightArea = af;
-		if( Lt.shape != LIGHT_RECT ){		// a sphere: the half facing x0 (its back never shows)
-			const mn::D3 c = mnD( Lt.position );
-			if( mn::dot( y - c, x0 - c ) < 0.0 ){ y = c * 2.0 - y;  ny = ny * -1.0; }
-			lightArea *= 0.5;
-		}
+		// a sphere: all of it (mrt-108; path.cc): the chain's last vertex sees y, not x0
 	}
 	else
 		y = mnD( Lt.position );
@@ -336,16 +348,30 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					if( ( !kk && s != G->surf ) || !mneeHitD( h, o, d, q, n, g, sh ) ){ ok = false;  break; }
 					const bool ent = mn::dot( d, n ) < 0.0;
 					wx[kk].p = q;  wx[kk].n = n;  wx[kk].sh = sh;
-					wx[kk].ior = m.glass.ior;
+					wx[kk].ior = m.glass.abbe > 0.0f ? cauchyIOR( m.glass.ior, m.glass.abbe, in->lamS ) : m.glass.ior;
 					wx[kk].entering = ent;
+					// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
+					wx[kk].alpha = m.glass.blur > 0.0f ? (double)ggx::blurAlpha( m.glass.blur, (float)wx[kk].ior ) : 0.0;
+					wx[kk].ms = wx[kk].mt = 0.0;
+					if( wx[kk].alpha > 0.0 ) mn::sampleRoughM( wx[kk].alpha, in->ur[kk][0], in->ur[kk][1], wx[kk].ms, wx[kk].mt );
 					t.id[kk] = m.mneeId;  t.surf[kk] = s;  t.gn[kk] = g;
 					kk++;
 					const mn::D3 nn = ent ? n : n * -1.0;
 					const double eta = ent ? 1.0 / wx[kk - 1].ior : wx[kk - 1].ior;
+					o = q;  og = g;
+					// rough: on about the vertex's m (path.cc seedGlass), else about nn
+					if( wx[kk - 1].alpha > 0.0 ){
+						mn::vtxFrame( wx[kk - 1] );
+						const mn::D3 mm = mn::roughM( wx[kk - 1] );
+						const double cm = -mn::dot( d, mm ), s2m = eta * eta * fmax( 0.0, 1.0 - cm * cm );
+						if( cm > 0.0 && s2m < 1.0 ){
+							const mn::D3 dm = mn::unit( d * eta + mm * ( eta * cm - sqrt( 1.0 - s2m ) ) );
+							if( mn::dot( dm, nn ) < 0.0 ){ d = dm;  continue; }
+						}
+					}
 					const double ci = -mn::dot( d, nn ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
 					if( s2 >= 1.0 ){ ok = false;  break; }
 					d = mn::unit( d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) ) );
-					o = q;  og = g;
 				}
 				ok = ok && kk > 0;
 			}
@@ -409,7 +435,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 			}
 			// the first chain (glass: it must start on object j, as the trials' seeds do)
 			if( !ok || ( !pass && t.surf[0] != G->surf ) ) break;
-			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, wi );
+			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, in->lamFac, wi );
 			if( !( sum3( w ) > 0.0f ) ) break;
 			have = true;
 			for( int i = 0; i < kk; i++ ) vx[i] = wx[i];

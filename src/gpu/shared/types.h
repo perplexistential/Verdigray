@@ -215,6 +215,9 @@ struct GpuMaterial {
 	//  a chain may refract / reflect here; mneeId: the CPU material's number (a glass
 	//  vertex stays on its material, as path.cc's Tracer matches it)
 	int        mneeGlass, mneeMirror, mneeId;
+	// mrt-108: photon.h photonFallbackCaster (a caster the chains cannot solve: its
+	//  caustics come from the photon map, LaunchParams::causticFallback)
+	int        photonFallback;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -436,6 +439,12 @@ struct LaunchParams {
 	int                  numMneeMirrors;
 	const GpuMneeGlass*  mneeGlass;		// per glass object (surface order): the seeds' target
 	int                  numMneeGlass;
+	int                  mneeDisp;		// mrt-108: Scene::mneeDispersive (an RGB path's chain picks a wavelength)
+	int                  mneeRough;		// mrt-108: Scene::mneeRoughGlass (chains draw microfacet normals, PSLOT_MNEE_E/F)
+	// mrt-108: Scene::causticFallbackOn (traced, with photonFallback casters): the map
+	//  holds only photons whose chain met one, and the path drops only light reached
+	//  through such a chain
+	int                  causticFallback;
 };
 
 } // namespace mrt

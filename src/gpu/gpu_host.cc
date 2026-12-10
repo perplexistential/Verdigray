@@ -417,8 +417,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.glass.blur = (float)m->getBlur();
 	g.glass.ext = F3( m->getRefractExtinction() );
 	g.causticCaster = isCausticCaster( m );
-	g.mneeGlass = ::mneeGlass( m ) ? 1 : 0;
+	g.mneeGlass = ::mneeGlass( m, scene.settings.glossCone ) ? 1 : 0;
 	g.mneeMirror = !g.mneeGlass && ::mneeMirror( m ) ? 1 : 0;
+	g.photonFallback = photonFallbackCaster( m, scene.settings.glossCone ) ? 1 : 0;
 	{
 		auto it = mneeIds.find( m );
 		g.mneeId = it != mneeIds.end() ? it->second : ( mneeIds[m] = (int)mneeIds.size() );
@@ -889,8 +890,12 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams& P, OptixPipeline pipeline,
 		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
-	const long N = rs.causticPhotons;
-	if( N <= 0 || rs.causticsMode != CAUSTICS_PHOTONS ) return true;	// traced: MNEE instead
+	// traced: SMS instead, but for the casters it cannot solve (mrt-108,
+	//  Scene::causticFallbackOn: caustic_photons of them, or CAUSTIC_FALLBACK_PHOTONS)
+	const bool fallback = rs.causticsMode == CAUSTICS_TRACED && scene.causticFallbackOn();
+	P.causticFallback = fallback ? 1 : 0;
+	const long N = fallback && rs.causticPhotons <= 0 ? (long)Scene::CAUSTIC_FALLBACK_PHOTONS : rs.causticPhotons;
+	if( N <= 0 || !( rs.causticsMode == CAUSTICS_PHOTONS || fallback ) ) return true;
 	if( B.spectral ){
 		cerr << "caustics: off in a scene with lamp spectra or spectral materials (as on the CPU)" << endl;
 		return true;
@@ -1857,6 +1862,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// traced caustics (path.cc mneeDirect; programs.cu): on as the CPU decided (Scene::buildMnee)
 	SceneBuf dMneeMirrors, dMneeGlass;
 	P.mneeOn = 0;
+	P.mneeDisp = 0;
+	P.mneeRough = 0;
 	if( scene.mneeActive() ){
 		if( !put( dMneeMirrors, "MneeMirrors", B.mneeMirrors ) || !put( dMneeGlass, "MneeGlass", B.mneeGlass ) ){
 			cerr << "gpu: out of device memory (traced caustics)" << endl;
@@ -1867,6 +1874,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.numMneeMirrors = (int)B.mneeMirrors.size();
 		P.mneeGlass = dMneeGlass.as<GpuMneeGlass>();
 		P.numMneeGlass = (int)B.mneeGlass.size();
+		P.mneeDisp = scene.mneeDispersive() ? 1 : 0;
+		P.mneeRough = scene.mneeRoughGlass() ? 1 : 0;
 	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;

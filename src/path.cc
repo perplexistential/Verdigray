@@ -186,6 +186,7 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
+	PSLOT_MNEE_D = 12, PSLOT_MNEE_E = 13, PSLOT_MNEE_F = 14,		// E, F: rough glass (mrt-108)
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -815,17 +816,29 @@ void Scene::buildMnee( void ){
 	mneeGlassCentres.clear();
 	mneeGlassRadii.clear();
 	mneeGlassObjs.clear();
+	causticFallback = false;
+	mneeDisp = false;
+	mneeRough = false;
 	smsEstimates = 0;  smsTrials = 0;  smsCapped = 0;
 	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
 		return;
 	std::vector<AccelPrim> prims, shells;
 	gatherAccelPrims( surfacesInScene, prims, shells );
-	long glass = 0;
+	long glass = 0, fallback = 0;
+	for( const AccelPrim& p : prims )
+		if( photonFallbackCaster( p.owner->getMaterial(), settings.glossCone ) ) fallback++;
+	if( fallback && !mediaOn ){		// in fog the bounces find all caustics, as below
+		causticFallback = true;
+		cerr << "caustics: " << fallback << " caster prims the traced chains cannot solve: their caustics"
+			" from the photon map" << endl;
+	}
 	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;	// glass object -> lo, hi
 	for( const AccelPrim& p : prims ){
 		material* m = p.owner->getMaterial();
-		if( mneeGlass( m ) ){
+		if( mneeGlass( m, settings.glossCone ) ){
 			glass++;
+			if( m->isDispersive() ) mneeDisp = true;
+			if( m->getBlur() > 0.0 ) mneeRough = true;		// mneeGlass: not the cone
 			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
 			auto it = box.find( p.surf );
 			if( it == box.end() ) box[p.surf] = std::make_pair( lo, hi );
@@ -879,6 +892,24 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 	sample2D( depth, PSLOT_MNEE_B, um, ug );		// mirror pick, glass-object pick
 	sample2D( depth, PSLOT_MNEE_C, ua, ub );		// the glass seed's direction
 	const mn::D3 x0 = toD( p );
+	// mrt-108, dispersive glass: the chain is solved at one wavelength, the path's
+	//  (spectral, or picked by a dispersive refraction before), else one picked here
+	//  whose RGB weight / pdf (lamFac) a chain through dispersive glass takes
+	double lamS = lambda;
+	gmVector3 lamFac( 1.0, 1.0, 1.0 );
+	if( mneeDisp && lamS <= 0.0 ){
+		double ul, unused;
+		sample2D( depth, PSLOT_MNEE_D, ul, unused );
+		lamS = spectrum::sampleWavelength( ul, lamFac );
+	}
+	// mrt-108, rough glass: chain vertex i's microfacet normal is drawn from (ur[i][0],
+	//  ur[i][1]) by its own alpha, once for this estimate (the same in all its trials)
+	double ur[mn::MAXV][2] = {};
+	static_assert( mn::MAXV == 2, "one sample slot per chain vertex" );
+	if( mneeRough ){
+		sample2D( depth, PSLOT_MNEE_E, ur[0][0], ur[0][1] );
+		sample2D( depth, PSLOT_MNEE_F, ur[1][0], ur[1][1] );
+	}
 
 	// the solver's ray casts: vertex i stays on its glass (same material, same side)
 	//  or on its mirror prim; surf[i] is what it is on
@@ -940,7 +971,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			surface_t* s = checkIntersections( r, gmEPSILON, inf, hit, time );
 			if( !s ) break;
 			material* m = s->getMaterial();
-			if( !mneeGlass( m ) ) break;
+			if( !mneeGlass( m, settings.glossCone ) ) break;
 			if( !k && s != mneeGlassObjs[j] ) return false;
 			gmVector3 n = hit.getNormal();
 			n.normalize();
@@ -948,8 +979,12 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			const bool ent = dot( d, n ) < 0.0;
 			vx[k].p = toD( q );
 			vx[k].n = toD( n );
-			vx[k].ior = m->getRefractIndex();
+			vx[k].ior = m->getRefractIndexAt( lamS );		// getRefractIndex() unless dispersive
 			vx[k].entering = ent;
+			// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
+			vx[k].alpha = m->getBlur() > 0.0 ? ggx::blurAlpha( m->getBlur(), vx[k].ior ) : 0.0;
+			vx[k].ms = vx[k].mt = 0.0;
+			if( vx[k].alpha > 0.0 ) mn::sampleRoughM( vx[k].alpha, ur[k][0], ur[k][1], vx[k].ms, vx[k].mt );
 			mneeShape( hit, vx[k].sh );
 			t.mat[k] = m;
 			t.prim[k] = NULL;
@@ -957,11 +992,24 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			k++;
 			const gmVector3 nn = ent ? n : -n;
 			const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
+			o = q;
+			// rough: on about the vertex's m, so the seed starts in the tilted chain's
+			//  basin (about nn, chains through strongly tilted m were never found: -2.8%
+			//  at blur 0.5); about nn if m turns it back or reflects it
+			if( vx[k - 1].alpha > 0.0 ){
+				mn::vtxFrame( vx[k - 1] );
+				const gmVector3 mm = toG( mn::roughM( vx[k - 1] ) );
+				const double cm = -dot( d, mm ), s2m = eta * eta * std::max( 0.0, 1.0 - cm * cm );
+				if( cm > 0.0 && s2m < 1.0 ){
+					gmVector3 dm = d * eta + mm * ( eta * cm - sqrt( 1.0 - s2m ) );
+					dm.normalize();
+					if( dot( dm, nn ) < 0.0 ){ d = dm;  continue; }
+				}
+			}
 			const double ci = -dot( d, nn ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
 			if( s2 >= 1.0 ) return false;
 			d = d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) );
 			d.normalize();
-			o = q;
 		}
 		return k > 0;
 	};
@@ -990,11 +1038,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 		double lightArea = 0.0;
 		if( area ){
 			yG = light->surfacePoint( u, v, ny, lightArea );
-			if( !light->isRect() ){		// a sphere: the half facing x0 (its back never shows)
-				const gmVector3 c = light->getVector();
-				if( dot( yG - c, p - c ) < 0.0 ){ yG = c * 2.0 - yG;  ny = -ny; }
-				lightArea *= 0.5;
-			}
+			// a sphere: all of it (mrt-108). The chain's last vertex, not x0, sees y, so the half
+			//  facing x0 missed light (-3% via a pane beside the receiver); contrib drops y facing away
 		}
 		else
 			yG = light->getVector();
@@ -1026,6 +1071,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
 			gmVector3 T( 1.0, 1.0, 1.0 );
 			double unfolded = 0.0;
+			bool disp = false;		// through dispersive glass: at lamS
 			for( int i = 0; i < k; i++ ){
 				const gmVector3 a = i == 0 ? p : toG( vx[i - 1].p ), q = toG( vx[i].p );
 				const gmVector3 b = i + 1 < k ? toG( vx[i + 1].p ) : yG;
@@ -1038,17 +1084,29 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 				const double ci = dot( din, n ), co = dot( dout, n );
 				if( vx[i].ior <= 0.0 ){
 					if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
-					gmVector3 R = tr.prim[i]->owner->getMaterial()->getReflect();
-					for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+					material* mm = tr.prim[i]->owner->getMaterial();
+					gmVector3 R;
+					if( mm->isThinWalled() )		// a sheet (mrt-108): its reflectance at this angle
+						R = shellReflectance( tr.surf[i], mm, q, std::min( 1.0, fabs( ci ) ), time );
+					else{
+						R = mm->getReflect();
+						for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+					}
 					T = mul( T, R );
 					continue;
 				}
 				if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+				if( tr.mat[i]->isDispersive() ) disp = true;
 				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
-				const double cosI = std::min( 1.0, fabs( ci ) );
+				double cosI = std::min( 1.0, fabs( ci ) ), gw = 1.0;
+				if( vx[i].alpha > 0.0 ){		// rough: Fresnel about m, and W / (1 - F) (mnee.h)
+					gw = mn::roughG( vx[i], toD( -din ), toD( dout ) );
+					if( !( gw > 0.0 ) ) return zero;
+					cosI = std::min( 1.0, -dot( din, toG( mn::roughM( vx[i] ) ) ) );
+				}
 				const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
 				if( sin2T >= 1.0 ) return zero;		// total internal reflection
-				T = T * ( 1.0 - fresnelDielectric( cosI, sqrt( 1.0 - sin2T ), eta ) );
+				T = T * ( ( 1.0 - fresnelDielectric( cosI, sqrt( 1.0 - sin2T ), eta ) ) * gw );
 				if( !vx[i].entering ){		// Beer over the segment inside
 					material* m = tr.mat[i];
 					const gmVector3 ext = m->getRefractExtinction();
@@ -1073,7 +1131,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			// area: Le / p_A(y) = Le A. A point light (no falloff, as its direct
 			//  light): intensity pi C unfolded^2, as the photon map gives it (photon.cc)
 			const double g = area ? M_PI / light->solidAngle( xk ) * lightArea : M_PI * unfolded * unfolded;
-			const gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
+			gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
+			if( disp ) c = mul( c, lamFac );
 			return std::isfinite( c[0] + c[1] + c[2] ) ? c : zero;
 		};
 		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
@@ -1263,6 +1322,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// mrt-108, causticFallback: the covered chain met a photonFallbackCaster (only
+	//  such light is in the map then)
+	bool causticFb = false;
+	auto causticDrop = [&](){ return causticCovered && specular && ( !causticFallback || causticFb ); };
 	// traced caustics (MNEE): from a diffuse bounce at a vertex that solved the
 	//  chains (mneeHere), the light reached through exactly such a chain is theirs:
 	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror)
@@ -1423,7 +1486,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( !hlFront )
 					break;		// a traced light's back: opaque and black
-				if( causticCovered && specular )
+				if( causticDrop() )
 					break;		// in the caustic map already
 				if( mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling ) )
 					break;		// the manifold chain's (mneeDirect) already
@@ -1544,7 +1607,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		// a glowing surface (its front only: the side its normal points to)
-		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticCovered && specular && emitterPdfArea( s ) > 0.0 ) ){
+		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticDrop() && emitterPdfArea( s ) > 0.0 ) ){
 			double w = 1.0;
 			if( !specular && rdepth > 0 ){
 				double pA = emitterPdfArea( s );
@@ -1643,7 +1706,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			gmVector3 wi;
 			const bool reflected = c < F;
 			if( mneeTrack ){
-				if( !reflected && !rough && !sheet && mneeGlass( m ) && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }	// mrt-108
 				else mneeTrack = false;
 			}
 			if( coloured )
@@ -1700,6 +1764,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				break;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
+			if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
 			specular = true;
 			pdfPrev = 0.0;
 			pPrev = p;
@@ -2230,6 +2295,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
+			if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
 			if( mneeTrack ){
 				if( mneeLen == 0 && g <= 0.0 && !relief && !walkExit && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }
 				else mneeTrack = false;
@@ -2320,6 +2386,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			pdfPrev = ggxSpec ? pdfB( wi ) : ( 1.0 - pMirror ) * z / M_PI;
 			specular = false;
 			causticCovered = causticHere;
+			causticFb = false;
 			bounces++;
 		}
 		if( !specular ){		// a new start for a manifold chain (or none)
