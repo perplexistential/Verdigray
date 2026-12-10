@@ -55,15 +55,18 @@
 //       a sphere's outside). Emissive polygons, meshes and spheres are also
 //       sampled directly, by power (not moving ones).
 //
-// Light units. mray's lights have no falloff: a light of colour C lights a white
-// Lambertian surface to C cos(theta) (irradiance pi C cos). An area light is
-// given the radiance Le = pi C / Omega(p), Omega(p) the solid angle it covers
+// Light units. A light with a size is traced geometry (mrt-86; the Light header
+// in scene.h): camera, mirror, glass and bounce rays all see it, it casts its own
+// shadows, and its radiance Le = pi C Dref^2 / A falls off as 1 / d^2. The others
+// have no falloff: a point light of colour C lights a white Lambertian surface to
+// C cos(theta) (irradiance pi C cos), and an untraced area light (`geometry off`)
+// is given the radiance Le = pi C / Omega(p), Omega(p) the solid angle it covers
 // from the receiving point p, as metal.cc does, so path-traced direct light
-// matches the Whitted image and old scenes keep their brightness. A rectangle
-// light emits on its `normal` side only here (Whitted lights both ways, so a
-// lamp just below the ceiling lit the ceiling; path tracing does not). Lights
-// themselves are invisible to camera rays (as in Whitted; the scene's visible
-// lamp is geometry), but bounce rays (mirrors, glass, diffuse) see them.
+// matches the Whitted image and old scenes keep their brightness. An untraced area
+// light is invisible to camera rays (as in Whitted), but bounce rays (mirrors,
+// glass, diffuse) see it. A rectangle light emits on its `normal` side only here
+// (Whitted lights both ways, so a lamp just below the ceiling lit the ceiling;
+// path tracing does not).
 // `emission` is plain radiance, with the usual inverse-square falloff.
 //
 // Colours: with `tonemap none` the colours are used as written (display values,
