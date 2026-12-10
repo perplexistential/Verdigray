@@ -127,6 +127,7 @@ void view_t::read( istream& ins )
     w = -( coi - eye );
     w.normalize();
     u = cross( up, w );
+    u.normalize();   // |up x w| = sin(tilt): unnormalised, a tilted camera zoomed in by 1/sin (audit #1)
     v = cross( w, u );
 }
 /*****************************************************************************/
