@@ -394,10 +394,12 @@ class Scene{
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
 		void buildCausticMap( int numThreads, uint64_t seed );
-		// `caustics traced` (path.cc, MNEE): note the mirrors a chain may reflect
-		//  off and decide mneeOn; after the accelerator is set
+		// `caustics traced` (path.cc, SMS): note the mirrors a chain may reflect
+		//  off and the glass objects, and decide mneeOn; after the accelerator is set
 		void buildMnee( void );
 		bool mneeActive( void ) const { return mneeOn; }
+		// after the render: how many SMS estimates hit the trial cap (their bias)
+		void mneeReport( void );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 
@@ -515,12 +517,15 @@ class Scene{
 			return tr;
 		}
 		// traced caustics (path.cc, gpu/shared/mnee.h): on when the scene has a
-		//  caster and a light MNEE handles; the caustic mirrors' prims (one is picked
-		//  per light sample for a reflection chain); the glass objects' bbox
-		//  centres (one is picked per light sample for the centre seed)
+		//  caster and a light the solver handles; the caustic mirrors' prims (one is
+		//  picked per light sample for a reflection chain); the glass objects (one is
+		//  picked per light sample, its seeds aimed into its bounding sphere: bbox
+		//  centre and half diagonal)
 		bool mneeOn = false;
 		std::vector<AccelPrim> mneeMirrors;
 		std::vector<gmVector3> mneeGlassCentres;
+		std::vector<double> mneeGlassRadii;
+		std::vector<surface_t*> mneeGlassObjs;
 		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
 				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
