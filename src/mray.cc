@@ -154,8 +154,11 @@ static void cameraInit( void ){
 	cam.numX = view.getNumXPixels();   cam.numY = view.getNumYPixels();
 	cam.ru  = view.getVPu() / cam.numX;
 	cam.rv  = view.getVPv() / cam.numY;
-	cam.llu = -(double)0.5 * view.getVPu() + (double)0.5 * cam.ru;
-	cam.llv = -(double)0.5 * view.getVPv() + (double)0.5 * cam.rv;
+	// the viewport's lower-left corner: film point (x, y) in pixel units, pixel px
+	//  covering [px, px + 1), aims at llu + x ru. (Until mrt-105 this was pixel 0's
+	//  centre, so every sample landed half a pixel up and right; audit #29, t-dd4cb4)
+	cam.llu = -(double)0.5 * view.getVPu();
+	cam.llv = -(double)0.5 * view.getVPv();
 	cam.wr  = -view.getFocalLength();
 	cam.eye = view.getEye();
 	cam.U = view.getVectorU();   cam.V = view.getVectorV();   cam.W = view.getVectorW();
@@ -181,7 +184,7 @@ static void cameraInit( void ){
 			const double f = tracedLens.focalLength, vf = -cam.wr;
 			const double vpu = 2.0 * vf * L.filmHalfX / f, vpv = 2.0 * vf * L.filmHalfY / f;
 			cam.ru = vpu / cam.numX;   cam.rv = vpv / cam.numY;
-			cam.llu = -0.5 * vpu + 0.5 * cam.ru;   cam.llv = -0.5 * vpv + 0.5 * cam.rv;
+			cam.llu = -0.5 * vpu;   cam.llv = -0.5 * vpv;	// the corner, as cameraInit
 			cam.halfDiag = 0.5 * sqrt( vpu * vpu + vpv * vpv );
 			cam.filmScale = f / vf;
 			if( cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 || cam.aperture > 0.0 )
