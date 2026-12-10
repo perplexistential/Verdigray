@@ -1156,16 +1156,6 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 //  dispersive refraction, camDirect an emitter's the camera ray sees directly.
 //  mrt-92: D = GlareDirect in the glare raygens only (camDirectPdf); the others keep
 //  float3, and the code they had (a new parameter moved old scenes' images before)
-// mrt-102: a path lane's BSDF x cos toward wi: bs.evalF with lane kd and f0 swapped in, then
-//  lane 0's put back. Out of line: inlined at the light loop's 4 lanesF calls, the whole
-//  evalF switch (hair, traced layers) doubled the OptiX JIT (944 s / 9.9 GB vs 473 s / 4.8 GB)
-static __device__ __noinline__ float3 laneEvalF( Bsdf& bs, float3 kd, float3 f0, float3 wi, float dShare ){
-	const float3 kd0 = bs.kd, f00 = bs.f0;
-	bs.kd = kd;  bs.f0 = f0;
-	const float3 f = bs.evalF( wi, dShare );
-	bs.kd = kd0;  bs.f0 = f00;
-	return f;
-}
 // mrt-102 (scene.h PathLanes): the traced camera's wavelengths as path lanes, lane k's
 //  wavelength, throughput and contribution weight (wLane[k] / the camera's weight)
 struct CamLanes { int n; float lam[4]; float3 beta[4]; float cw[4]; };
@@ -1760,12 +1750,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			bool none = true;
 			for( int j = 0; j < nS; j++ ){
 				if( laneSurf ){
-					const float3 kfl0 = kfl;
-					kfl = kflX[j];
-					const float3 f = laneEvalF( bs, kdX[j], f0X[j], wi, dShare );
-					fX[j] = relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+					const float3 kd0 = bs.kd, f00 = bs.f0, kfl0 = kfl;
+					bs.kd = kdX[j];  bs.f0 = f0X[j];  kfl = kflX[j];
+					fX[j] = evalF( wi );
 					fflX[j] = fl ? evalFl( wi ) : f3( 0 );
-					kfl = kfl0;
+					bs.kd = kd0;  bs.f0 = f00;  kfl = kfl0;
 				}
 				else{ fX[j] = fH;  fflX[j] = f3( 0 ); }
 				if( sum3( fX[j] ) + h > 0.0f || sum3( fflX[j] ) > 0.0f ) none = false;
