@@ -211,6 +211,10 @@ struct GpuMaterial {
 	GpuSurfTex tex;
 	int        causticCaster;	// photon.h isCausticCaster
 	int        photonStops;		// Whitted-shaded (NPR, unshaded): a photon ends here, unstored
+	// mrt-100 traced caustics (photon.h mneeGlass / mneeMirror; programs.cu mneeDirect):
+	//  a chain may refract / reflect here; mneeId: the CPU material's number (a glass
+	//  vertex stays on its material, as path.cc's Tracer matches it)
+	int        mneeGlass, mneeMirror, mneeId;
 };
 
 // one triangle: world-space corners, the face's normal as the CPU stores it (its
@@ -264,6 +268,21 @@ struct GpuLight {
 	// traced geometry (scene.h Light::isTraced, mrt-86) and its Dref^2
 	int    traced;
 	float  refD2;
+};
+
+// mrt-100: one caustic mirror primitive a manifold chain may reflect off (path.cc's
+//  mneeMirrors): a triangle or a sphere, as a Hit names it, and its bounds
+struct GpuMneeMirror {
+	unsigned kind, prim;	// HIT_TRIANGLE / HIT_SPHERE, its index in triangles / spheres
+	float3   lo, hi;
+};
+
+// mrt-100: one glass object a manifold chain is seeded into (path.cc's mneeGlassObjs /
+//  Centres / Radii): its bbox centre, half its bbox diagonal, its surface index
+struct GpuMneeGlass {
+	float3 c;
+	float  r;
+	int    surf;
 };
 
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
@@ -399,6 +418,8 @@ struct LaunchParams {
 	float*            aovInk;		// sum of the samples whose first hit is ink
 	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
 	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant; two passes
+	int               pilot;		// adaptive pass 1 (mrt-104): the pilot's launches (seed = the pilot's;
+									//  the host clears what they summed): they only decide
 	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample
 	float4*           sampleHi;
 	const unsigned char* refine;	// adaptive pass 2: the pixels that take the rest
@@ -408,6 +429,12 @@ struct LaunchParams {
 	const int*        instBase;		// per instance id: its first primitive in triangles / spheres
 	int               hasShells;
 	int               inkOn;		// mrt-72: some material draws ink lines (programs.cu inkSample)
+	// mrt-100: traced caustics (Scene::buildMnee; programs.cu mneeDirect); 0: off
+	int                  mneeOn;
+	const GpuMneeMirror* mneeMirrors;
+	int                  numMneeMirrors;
+	const GpuMneeGlass*  mneeGlass;		// per glass object (surface order): the seeds' target
+	int                  numMneeGlass;
 };
 
 } // namespace mrt

@@ -469,6 +469,13 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( !ins.fail() )
 			for( int i = 0; i < 3; i++ ) rs.fogColor[i] = std::max( 0.0, std::min( 1.0, c[i] ) );
 	}
+	// caustics traced (MNEE, the default) or photons (the photon map below)
+	else if( cmd == "caustics" ){
+		ins >> v;
+		if( v == "traced" ) rs.causticsMode = CAUSTICS_TRACED;
+		else if( v == "photons" ) rs.causticsMode = CAUSTICS_PHOTONS;
+		else cerr << "warning: scene line " << sceneInputLine() << ": caustics: 'traced' or 'photons', not '" << v << "'" << endl;
+	}
 	// caustic photon map (photon.cc): photons emitted, largest search radius, photons per estimate
 	else if( cmd == "caustic_photons" ){
 		long n = 0;
