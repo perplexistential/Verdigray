@@ -79,16 +79,17 @@ static int                 nSqrd = 16;
 static double              sampling_size = 0.25;
 static uint64_t            seed = 1;		// --seed: same seed, same image, any thread count
 
-// Adaptive supersampling (see renderTile). The scene's n x n is the cap: every
-// pixel first takes BASE_SAMPLES samples spread over its cell grid, and only goes
-// on to the full n x n where those samples, or the neighbouring pixels, disagree.
+// Adaptive supersampling (see renderTile). The scene's n x n is the cap: a pilot of
+// BASE_SAMPLES samples spread over each pixel's cell grid decides; the pixel then takes
+// the full n x n where those, or the neighbouring pixels' pilots, disagree, and
+// BASE_SAMPLES where they do not. The pilot never enters the image (unbiased, mrt-104).
 static bool                adaptive = true;		// --sampling fixed turns it off
 static double              thrSample = 0.06;	// samples of one pixel differ by more than this
 static double              thrNeighbour = 0.06;	// pixel differs from a neighbour by more than this
 static const int           BASE_SAMPLES = 4;
-static int                 baseCount = 16;		// samples in the first pass (= nSqrd when not adaptive)
-static std::vector<gmVector3> baseMean;			// first-pass colours, read in the second pass
-static std::vector<uint8_t>   refineFlag;		// the pixel's own samples disagreed
+static int                 baseCount = 16;		// pilot samples, and an unrefined pixel's (= nSqrd when not adaptive)
+static std::vector<gmVector3> baseMean;			// pilot means, read in the second pass
+static std::vector<uint8_t>   refineFlag;		// the pixel's pilot samples disagreed
 static std::atomic<long>   refinedPixels(0);
 
 // --stratify on (default): lens, area-light and SSS samples stratified over each
@@ -101,6 +102,7 @@ static bool                stratify = true;
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
 static bool                printMean = false;	// --print-mean
+static std::vector<int>    meanRects;			// --mean-rect X0 Y0 X1 Y1 (repeatable)
 static int                 cliTexFilter = -1;	// --texture-filter: -1 as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
@@ -442,11 +444,12 @@ static void frame_read( istream& ins )
 //
 // The cells are visited in a per-pixel order whose first baseCount entries (when
 // adaptive) are one random cell from each quadrant of the grid, so the early samples
-// are spread over the pixel, unbiased on average, and differ from pixel to pixel
-// (neighbours must not all miss the same thin feature). The rest follow row by row.
-// All of it comes from the pixel's own stream, so both passes see the same order.
-static void pixelPlan( unsigned px, unsigned py, uint16_t* perm, uint16_t* order ){
-	rngSeed( seed, (uint64_t)py * cam.numX + px, 0 );
+// are spread over the pixel (an unrefined pixel weights them by quadrant area:
+// quadrantWeight) and differ from pixel to pixel (neighbours must not all miss the
+// same thin feature). The rest follow row by row. All of it comes from the stream of
+// sd (the pixel's seed; the adaptive pilot's is pilotSeed), so a plan is repeatable.
+static void pixelPlan( unsigned px, unsigned py, uint16_t* perm, uint16_t* order, uint64_t sd = seed ){
+	rngSeed( sd, (uint64_t)py * cam.numX + px, 0 );
 	for( int i = 0; i < nSqrd; i++ )
 		perm[i] = i;
 	for( int i = nSqrd - 1; i > 0; i-- )
@@ -566,15 +569,15 @@ static bool inkSample( double x, double y, const gmVector3& o, gmVector3 d, doub
 }
 
 // Sample number k of a pixel: cell `cell` of the n x n grid, shutter slice `slice`.
-static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int k ){
+static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int k, uint64_t sd = seed ){
 	// every sample draws from its own stream, so the image does not depend on
 	// which thread rendered it, or in what order
-	rngSeed( seed, (uint64_t)py * cam.numX + px, (uint64_t)k + 1 );
+	rngSeed( sd, (uint64_t)py * cam.numX + px, (uint64_t)k + 1 );
 
 	// the camera ray's first hit: stratified across the pixel, AOVs noted
 	pixSamp.stratify = stratify;
 	pixSamp.primary = true;
-	pixSamp.seed = seed;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
+	pixSamp.seed = sd;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
 	pixSamp.k = k;   pixSamp.count = noiseMode ? noiseMax : nSqrd;
 	pixSamp.hit = false;   pixSamp.ink = false;
 	pixSamp.albedo = scene.getBGColor();   pixSamp.normal = gmVector3();
@@ -820,8 +823,32 @@ static inline double maxDiff( const gmVector3& a, const gmVector3& b ){
 	return std::max( { fabs( a[0]-b[0] ), fabs( a[1]-b[1] ), fabs( a[2]-b[2] ) } );
 }
 
-// Pass 1: every pixel takes baseCount samples. When adaptive, this is a few spread
-// samples; the pixel is flagged if they disagree. Otherwise it is all nSqrd, done.
+// Adaptive sampling is unbiased (mrt-104): the samples that decide whether a pixel
+// is refined never enter its colour. "If a set of samples is both used to decide if
+// more samples should be taken and is also added to the image, the end result is
+// biased" (pbrt-v3 7.11 Further Reading, after Kirk and Arvo, "Unbiased Sampling
+// Techniques for Image Synthesis", SIGGRAPH 1991). Before, a pixel whose first 4
+// samples all missed a rare light (all 0, so they agreed) kept 0, and spectral
+// metamers read 0.43x of fixed sampling (audit #7). Now pass 1 takes BASE_SAMPLES
+// pilot samples from an independent stream (pilotSeed: its own cells, jitter and
+// Sobol scramble) and only decides; pass 2 takes the pixel's estimate from its own
+// stream: all n x n samples where refined, else the first BASE_SAMPLES of its plan
+// (one per quadrant of the cell grid, weighted by the quadrant's area, which differs
+// for an odd n). The estimate is independent of the decision, so either way its
+// mean is the pixel's. The cost is BASE_SAMPLES more samples per pixel.
+static inline uint64_t pilotSeed( void ){ return seed ^ 0xA5A1C0DE5EEDF00DULL; }
+
+// the share of the pixel that quadrant k (pixelPlan's order: qx = k&1, qy = k>>1) covers,
+// times 4: 1 for an even n
+static inline double quadrantWeight( int k ){
+	const int qx = k & 1, qy = k >> 1;
+	const int sx = ( qx + 1 ) * n / 2 - qx * n / 2,  sy = ( qy + 1 ) * n / 2 - qy * n / 2;
+	return 4.0 * sx * sy / (double)nSqrd;
+}
+
+// Pass 1: fixed sampling: every pixel takes all its nSqrd samples, done. Adaptive: the
+// pilot, BASE_SAMPLES samples spread over the pixel; it is flagged if they disagree,
+// and its pilot mean is kept for the neighbour test. Nothing of it reaches the image.
 static void renderTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
@@ -831,40 +858,47 @@ static void renderTile( int tile ){
 
 	for( unsigned py = y0; py < y1; py++ ){
 		for( unsigned px = x0; px < x1; px++ ){
-			pixelPlan( px, py, perm, order );
-
-			gmVector3 sum, lo, hi, alb, nor;
-			float ink = 0.0f;
-			for( int k = 0; k < baseCount; k++ ){
-				gmVector3 c = filmSample( px, py, order[k], perm[k], k );
-				sum += c;
-				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
-				if( k == 0 ){ lo = c; hi = c; }
-				else for( int ch = 0; ch < 3; ch++ ){
-					lo[ch] = std::min( lo[ch], c[ch] );
-					hi[ch] = std::max( hi[ch], c[ch] );
-				}
-			}
-
 			const size_t i = px + (size_t)py*cam.numX;
-			finalImage[i] = sum / (double)baseCount;
-			if( wantAov ){
-				aovAlbedo[i] = alb / (double)baseCount;
-				aovNormal[i] = nor / (double)baseCount;
-				aovInk[i] = ink / baseCount;
-			}
 			if( adaptive ){
-				baseMean[i] = finalImage[i];
+				const uint64_t ps = pilotSeed();
+				pixelPlan( px, py, perm, order, ps );
+				gmVector3 sum, lo, hi;
+				for( int k = 0; k < baseCount; k++ ){
+					const gmVector3 c = samplePixel( px, py, order[k], perm[k], k, ps );
+					sum += c;
+					if( k == 0 ){ lo = c; hi = c; }
+					else for( int ch = 0; ch < 3; ch++ ){
+						lo[ch] = std::min( lo[ch], c[ch] );
+						hi[ch] = std::max( hi[ch], c[ch] );
+					}
+				}
+				baseMean[i] = sum / (double)baseCount;
 				refineFlag[i] = maxDiff( lo, hi ) > thrSample;
+				continue;
+			}
+
+			pixelPlan( px, py, perm, order );
+			gmVector3 sum, alb, nor;
+			float ink = 0.0f;
+			for( int k = 0; k < nSqrd; k++ ){
+				sum += filmSample( px, py, order[k], perm[k], k );
+				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
+			}
+			finalImage[i] = sum / (double)nSqrd;
+			if( wantAov ){
+				aovAlbedo[i] = alb / (double)nSqrd;
+				aovNormal[i] = nor / (double)nSqrd;
+				aovInk[i] = ink / nSqrd;
 			}
 		}
 	}
 }
 
-// Pass 2 (adaptive only): a pixel is refined to the full n x n samples if its own
-// samples disagreed, or its mean differs from a neighbour's. The neighbour test is
-// what catches an edge that all of a pixel's few samples happened to miss. It reads
-// only baseMean, which this pass never writes, so tiles do not interact.
+// Pass 2 (adaptive only): a pixel is refined to the full n x n samples if its pilot
+// samples disagreed, or its pilot mean differs from a neighbour's. The neighbour test
+// is what catches an edge that all of a pixel's few samples happened to miss. It
+// reads only baseMean, which this pass never writes, so tiles do not interact. Every
+// pixel then takes its estimate (see renderTile's header).
 static void refineTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
@@ -884,31 +918,25 @@ static void refineTile( int tile ){
 				if( !refine && py > 0 )	refine = maxDiff( baseMean[i], baseMean[i-cam.numX] ) > thrNeighbour;
 				if( !refine && py+1 < cam.numY ) refine = maxDiff( baseMean[i], baseMean[i+cam.numX] ) > thrNeighbour;
 			}
-			if( !refine )
-				continue;
 
-			// the remaining samples, with the same cells and time slices they would
-			// have had in a fixed run
+			// the pixel's own samples, with the same cells and time slices whether
+			// refined or not
 			pixelPlan( px, py, perm, order );
-			gmVector3 sum = baseMean[i] * (double)baseCount;
-			gmVector3 alb, nor;
+			const int count = refine ? nSqrd : baseCount;
+			gmVector3 sum, alb, nor;
 			float ink = 0.0f;
+			for( int k = 0; k < count; k++ ){
+				const double w = refine ? 1.0 : quadrantWeight( k );
+				sum += filmSample( px, py, order[k], perm[k], k ) * w;
+				if( wantAov ){ alb += pixSamp.albedo * w;  nor += pixSamp.normal * w;  ink += (float)( pixSamp.ink * w ); }
+			}
+			finalImage[i] = sum / (double)count;
 			if( wantAov ){
-				alb = aovAlbedo[i] * (double)baseCount;
-				nor = aovNormal[i] * (double)baseCount;
-				ink = aovInk[i] * baseCount;
+				aovAlbedo[i] = alb / (double)count;
+				aovNormal[i] = nor / (double)count;
+				aovInk[i] = ink / count;
 			}
-			for( int k = baseCount; k < nSqrd; k++ ){
-				sum += filmSample( px, py, order[k], perm[k], k );
-				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
-			}
-			finalImage[i] = sum / (double)nSqrd;
-			if( wantAov ){
-				aovAlbedo[i] = alb / (double)nSqrd;
-				aovNormal[i] = nor / (double)nSqrd;
-				aovInk[i] = ink / nSqrd;
-			}
-			refined++;
+			refined += refine;
 		}
 	}
 	refinedPixels += refined;
@@ -1135,6 +1163,9 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
 		else if( a == "--print-mean" )						printMean = true;
+		else if( a == "--mean-rect" && i+4 < argc ){
+			for( int k = 0; k < 4; k++ ) meanRects.push_back( atoi( argv[++i] ) );
+		}
 		else if( a == "--relief" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "bump" )			cliRelief = 1;
@@ -1210,7 +1241,7 @@ int main( int argc, char* argv[] )
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--bloom-image] [--glare-image] [--print-mean]\n"
+				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--relief bump|displace] [--relief-check]\n"
 				"            [--noise-target T [--max-samples M]]\n"
@@ -1490,7 +1521,7 @@ int main( int argc, char* argv[] )
 			gc.glareF = cam.glareF;  gc.glareNee = cam.glareNee;  gc.glare = &glareTable;
 			GpuRenderOptions go;
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
-			go.adaptive = adaptive;  go.threshold = thrSample;  go.warm = seqList.is_open();
+			go.adaptive = adaptive;  go.pilotSeed = pilotSeed();  go.threshold = thrSample;  go.warm = seqList.is_open();
 			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
 			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
@@ -1512,7 +1543,8 @@ int main( int argc, char* argv[] )
 		if( adaptive ){
 			runTiles( numThreads, numTiles, "pass 2", refineTile );
 			size_t total = finalImage.size();
-			double perPixel = ( (double)total * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
+			// the pilot's samples, then each pixel's own (baseCount, or nSqrd where refined)
+			double perPixel = ( (double)total * 2 * baseCount + (double)refinedPixels * ( nSqrd - baseCount ) ) / total;
 			cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
@@ -1527,6 +1559,28 @@ int main( int argc, char* argv[] )
 			cerr.precision( 9 );
 			cerr << "mean (linear): " << m[0] << " " << m[1] << " " << m[2] << endl;
 			cerr.precision( 6 );
+		}
+		// --mean-rect (mrt-104): the linear mean of pixels X0 <= x < X1, Y0 <= y < Y1
+		//  (y = 0 is the image's bottom row, as in the .ppm file) and its standard error
+		//  over those pixels (each pixel's samples are independent of its neighbours'):
+		//  unbiasedness checks that the 8-bit output's clipping would spoil
+		for( size_t r = 0; r + 4 <= meanRects.size(); r += 4 ){
+			const int x0 = std::max( 0, meanRects[r] ), y0 = std::max( 0, meanRects[r+1] ),
+				x1 = std::min( (int)cam.numX, meanRects[r+2] ), y1 = std::min( (int)cam.numY, meanRects[r+3] );
+			double s = 0.0, s2 = 0.0, m[3] = { 0, 0, 0 };
+			long cnt = 0;
+			for( int y = y0; y < y1; y++ )
+				for( int x = x0; x < x1; x++ ){
+					const gmVector3& c = finalImage[x + (size_t)y * cam.numX];
+					const double g = ( c[0] + c[1] + c[2] ) / 3.0;
+					s += g;  s2 += g * g;  cnt++;
+					for( int k = 0; k < 3; k++ ) m[k] += c[k];
+				}
+			if( cnt < 2 ){ cerr << "--mean-rect: fewer than 2 pixels in " << x0 << " " << y0 << " " << x1 << " " << y1 << endl;  continue; }
+			const double mean = s / cnt, se = std::sqrt( std::max( 0.0, ( s2 - s * mean ) / ( cnt - 1 ) ) / cnt );
+			cerr.precision( 6 );
+			cerr << "mean-rect " << x0 << " " << y0 << " " << x1 << " " << y1 << " (" << cnt << " px, linear): grey "
+				<< mean << " +- " << se << " (1 s.e.); rgb " << m[0] / cnt << " " << m[1] / cnt << " " << m[2] / cnt << endl;
 		}
 
 		if( wantAov ){

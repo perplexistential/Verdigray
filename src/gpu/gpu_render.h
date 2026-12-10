@@ -47,6 +47,7 @@ struct GpuRenderOptions {
 	bool     stratify = true;
 	bool     wantAov = false;	// fill albedo / normal for the denoiser
 	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
+	uint64_t pilotSeed = 0;		// adaptive: the pilot's seed (mray.cc pilotSeed; independent of seed's samples)
 	double   threshold = 0.06;	// thrSample = thrNeighbour
 	double   noiseTarget = 0.0;	// > 0: noise-target sampling (mray.cc renderNoiseTarget)
 	int      noiseMax = 1024;		//  up to this many samples (a power of 2)
