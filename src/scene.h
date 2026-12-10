@@ -422,6 +422,7 @@ class Scene{
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
 		//  the photons that met one (the path drops only that light)
 		bool causticFallbackOn( void ) const { return causticFallback; }
+		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
@@ -557,7 +558,6 @@ class Scene{
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		bool causticFallback = false;
-		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// the HDR environment (env.h); NULL = off
 		EnvMap* env = NULL;
 		void tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,

@@ -1208,6 +1208,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// mrt-108 (path.cc causticDrop): with LaunchParams::causticFallback the map holds
+	//  only light whose chain met a photonFallback caster (causticFb)
+	bool causticFb = false;
 	// traced caustics (path.cc): from a vertex where mneeDirect ran (mneeHere), the light
 	//  reached through exactly such a chain is its: tracked while the path follows one
 	//  (mneeLen vertices so far, mneeR a mirror)
@@ -1365,7 +1368,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				aov.albedo = hlFront ? clamp01( Lt.color ) : f3( 0 );
 			if( !hlFront )
 				break;		// a traced light's back: opaque and black
-			if( causticCovered && specular )
+			if( causticCovered && specular && ( !params.causticFallback || causticFb ) )
 				break;		// in the caustic map already
 			if( mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling ) )
 				break;		// mneeDirect's already
@@ -1463,7 +1466,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 
 		// a glowing surface (its front only)
-		if( m.emits && dot( n, wo ) > 0.0f && !( causticCovered && specular && m.emitPdfA > 0.0f ) ){
+		if( m.emits && dot( n, wo ) > 0.0f && !( causticCovered && specular && ( !params.causticFallback || causticFb ) && m.emitPdfA > 0.0f ) ){
 			float w = 1.0f;
 			if( !specular && rdepth > 0 && m.emitPdfA > 0.0f ){
 				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
@@ -1622,6 +1625,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			if( causticCovered && !m.causticCaster )
 				causticCovered = false;		// photons don't come this way
+			if( m.photonFallback ) causticFb = true;
 			if( mneeTrack ){
 				if( !reflected && !roughGlass && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
 				else mneeTrack = false;
@@ -2114,11 +2118,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticCovered = false;
 		else if( b.specular ){
 			if( causticCovered && !m.causticCaster ) causticCovered = false;	// photons don't come this way
+			if( m.photonFallback ) causticFb = true;
 		}
 		else if( !b.diffuse )
 			causticCovered = false;		// the GGX lobe: photons don't come this way
-		else
+		else{
 			causticCovered = causticHere;
+			causticFb = false;
+		}
 		if( relief ){
 			const float g = reliefTerminator( ngs, ns, cosNgNs, b.wi );
 			if( g <= 0.0f ) break;		// into the surface: lost
@@ -2739,6 +2746,7 @@ static __forceinline__ __device__ float3 sampleCone( float3 axis, float cosMax, 
 //  after a specular one; on along that surface's mirror lobe if it is a caustic mirror
 static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold, Rng& rng ){
 	int specularCount = 0;
+	bool fallback = false;		// met a photonFallback caster (LaunchParams::causticFallback)
 	float pathLen = 0.0f, lambda = 0.0f;
 	d = normalize( d );
 	for( int depth = 0; depth < 24; depth++ ){
@@ -2781,13 +2789,14 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 			}
 			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
 			specularCount++;
+			if( m.photonFallback ) fallback = true;
 			d = normalize( wi );
 			o = leave( p, sh.gn, d );
 			continue;
 		}
 		if( m.metal ) return;		// not a Lambertian surface: ends unstored
 		// a diffuse surface: store, if light got here through glass or a mirror
-		if( specularCount > 0 ){
+		if( specularCount > 0 && ( !params.causticFallback || fallback ) ){
 			const unsigned slot = atomicAdd( params.emit.count, 1u );
 			if( slot < params.emit.capacity ){
 				const float3 P = unfold ? phi * ( pathLen * pathLen ) : phi;
@@ -2819,6 +2828,7 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 		phi = mul( phi, R ) / pMirror;
 		if( max3( phi ) <= 0.0f ) return;
 		specularCount++;
+		if( m.photonFallback ) fallback = true;
 		d = wi;
 		o = leave( p, sh.gn, d );
 	}
