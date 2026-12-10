@@ -20,6 +20,7 @@
 #include "spectral.h"
 #include "acoustics.h"
 #include <memory>
+#include <functional>
 #include <cstdint>
 
 using namespace std;
@@ -195,6 +196,9 @@ typedef list<surface_t*> surfaceList;
 //   integrator whitted|path   max_bounces N   clamp_indirect X
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
+//   caustics traced|photons   (path only) traced (the default): caustics through
+//     glass, liquid and mirrors found by manifold next-event estimation (path.cc,
+//     gpu/shared/mnee.h); photons: the caustic photon map instead, with
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 //   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
 //   environment_visible on|off   (path only; env.h)
@@ -207,9 +211,10 @@ typedef list<surface_t*> surfaceList;
 //     materials without a Phong highlight (`specular 0`) or subsurface: those
 //     terms exist only as light samples, so brute force has none of them
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
-// --tonemap / --exposure / --bloom... / --glare...
+// --tonemap / --exposure / --bloom... / --glare... / --caustics
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
+enum CausticsMode { CAUSTICS_TRACED = 0, CAUSTICS_PHOTONS = 1 };
 struct RenderSettings {
 	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
 	int        maxBounces = 4;					// path: diffuse/glossy bounces
@@ -225,6 +230,9 @@ struct RenderSettings {
 	long       causticPhotons = 0;
 	double     causticRadius = 0.0;
 	int        causticK = 64;
+	// path: CAUSTICS_TRACED (MNEE, the default) or CAUSTICS_PHOTONS (the map above,
+	//  as before mrt-100; no MNEE)
+	int        causticsMode = 0;
 	// path: an HDR environment map lighting the scene (env.h); "" = none (the
 	//  background colours, as before)
 	std::string envPath;
@@ -386,6 +394,12 @@ class Scene{
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
 		void buildCausticMap( int numThreads, uint64_t seed );
+		// `caustics traced` (path.cc, SMS): note the mirrors a chain may reflect
+		//  off and the glass objects, and decide mneeOn; after the accelerator is set
+		void buildMnee( void );
+		bool mneeActive( void ) const { return mneeOn; }
+		// after the render: how many SMS estimates hit the trial cap (their bias)
+		void mneeReport( void );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 
@@ -502,6 +516,18 @@ class Scene{
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );
 			return tr;
 		}
+		// traced caustics (path.cc, gpu/shared/mnee.h): on when the scene has a
+		//  caster and a light the solver handles; the caustic mirrors' prims (one is
+		//  picked per light sample for a reflection chain); the glass objects (one is
+		//  picked per light sample, its seeds aimed into its bounding sphere: bbox
+		//  centre and half diagonal)
+		bool mneeOn = false;
+		std::vector<AccelPrim> mneeMirrors;
+		std::vector<gmVector3> mneeGlassCentres;
+		std::vector<double> mneeGlassRadii;
+		std::vector<surface_t*> mneeGlassObjs;
+		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
+				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		// the HDR environment (env.h); NULL = off

@@ -40,6 +40,23 @@ inline bool isCausticCaster( material* m ){
 	return false;
 }
 
+// `caustics traced` (MNEE, path.cc and gpu/shared/mnee.h): the casters a
+// manifold chain may pass through, on both sides as above. Smooth glass or liquid
+// whose index is one number and whose normal is the geometry's (no dispersion,
+// thin film, thin-walled sheet, blur, normal map or bump), or a caustic mirror
+// with no bump. Light reached through any other specular surface is the BSDF
+// path's, as before.
+inline bool reliefFree( material* m ){
+	return !m->getNormalMap() && !( m->hasProcTexture() && m->getProcTexture()->getBump() != 0.0 );
+}
+inline bool mneeGlass( material* m ){
+	return isCausticCaster( m ) && m->isDielectric() && m->getRefractIndex() > 0.0 && !m->isDispersive()
+		&& !m->isThinWalled() && !m->hasThinFilm() && m->getBlur() <= 0.0 && reliefFree( m );
+}
+inline bool mneeMirror( material* m ){
+	return isCausticCaster( m ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && reliefFree( m );
+}
+
 struct Photon {
 	float pos[3];		// where it landed
 	float power[3];		// flux it carries (mray's light units: see photon.cc)

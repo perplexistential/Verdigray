@@ -50,8 +50,11 @@ ifeq ($(GPU),1)
   OPTIX_DIR ?= /usr/local/optix
   NVCC      ?= $(CUDA_DIR)/bin/nvcc
   # device code only (OptiX-IR), so the host compiler is just the preprocessor here:
-  #  -allow-unsupported-compiler lets a newer g++ than nvcc lists do that
-  NVCCFLAGS ?= -optix-ir -arch=compute_75 -m64 --std=c++17 -use_fast_math -lineinfo -allow-unsupported-compiler
+  #  -allow-unsupported-compiler lets a newer g++ than nvcc lists do that.
+  #  -rdc=true (as the OptiX SDK builds) keeps extern "C" callables that nothing references
+  #  (__continuation_callable__mnee) in the IR; without it nvcc drops them and
+  #  optixProgramGroupCreate cannot find them.
+  NVCCFLAGS ?= -optix-ir -rdc=true -arch=compute_75 -m64 --std=c++17 -use_fast_math -lineinfo -allow-unsupported-compiler
   override CXXFLAGS += -DMRAY_HAVE_GPU -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include
   LDLIBS   += -L$(CUDA_DIR)/lib64 -L$(CUDA_DIR)/lib -lcudart_static -ldl -lrt
   SRCS     += src/gpu/gpu_host.cc
