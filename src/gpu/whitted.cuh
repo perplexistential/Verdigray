@@ -269,11 +269,16 @@ static __device__ float3 phongW( const GpuMaterial& m, float3 p, float3 gn, floa
 					u = ( k % g + ps.rng.uniform() ) / g;
 					v = ( k / g + ps.rng.uniform() ) / g;
 				}
-				float3 toL = lightPointAt( Lt, p, u, v ) - p;
+				const float3 y = lightPointAt( Lt, p, u, v );
+				float3 toL = y - p;
 				const float dist = length( toL );
 				if( dist <= 1e-10f ){ reached++;  continue; }
 				toL = toL / dist;
-				if( clearW( st.time, leave( p, gn, toL ), toL, dist * ( 1.0f - 1e-4f ) ) ) reached++;
+				// aimed at y from the offset origin (shadowToward)
+				const float3 o = leave( p, gn, toL );
+				float3 ws;
+				const float ts = shadowToward( o, y, ws );
+				if( ts > 0.0f && clearW( st.time, o, ws, ts ) ) reached++;
 			}
 			vis = (float)reached / nRays;
 		}
@@ -350,7 +355,8 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 		float3 sum = f3( 0 );
 		for( int k = 0; k < nL; k++ ){
 			const float u = ( k % g + rng.uniform() ) / g, v = ( k / g + rng.uniform() ) / g;
-			float3 dd = lightPointAt( Lt, p, u, v ) - p;
+			const float3 y = lightPointAt( Lt, p, u, v );
+			float3 dd = y - p;
 			const float dist = length( dd );
 			if( dist <= 1e-10f ) continue;
 			const float3 wi = dd / dist, wiL = toLocal( wi );
@@ -358,7 +364,11 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			if( sum3( fc ) <= 0.0f ) continue;
 			const float pl = lightPdfToward( Lt, p, wi, dist );
 			if( pl <= 0.0f ) continue;
-			if( !clearW( st.time, leave( p, gn, wi ), wi, dist * ( 1.0f - 1e-4f ) ) ) continue;
+			// aimed at y from the offset origin (shadowToward)
+			const float3 o = leave( p, gn, wi );
+			float3 ws;
+			const float ts = shadowToward( o, y, ws );
+			if( !( ts > 0.0f ) || !clearW( st.time, o, ws, ts ) ) continue;
 			const float wgt = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0f;
 			sum += mul( fc, Le ) * ( wgt / pl );
 		}
@@ -380,7 +390,11 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			float tl;
 			if( lightHitBy( params.lights[li], p, wi, tl ) && tl < tLight ){ tLight = tl;  hl = li; }
 		}
-		if( hl >= 0 && clearW( st.time, leave( p, gn, wi ), wi, tLight * ( 1.0f - 1e-4f ) ) ){
+		// aimed at the light's point p + wi tLight from the offset origin (shadowToward)
+		float3 wsL;
+		const float3 oL = leave( p, gn, wi );
+		const float tsL = hl >= 0 ? shadowToward( oL, p + wi * tLight, wsL ) : 0.0f;
+		if( hl >= 0 && tsL > 0.0f && clearW( st.time, oL, wsL, tsL ) ){
 			const GpuLight& Lt = params.lights[hl];
 			const int nL = Lt.grid * Lt.grid;
 			const float pl = lightPdfToward( Lt, p, wi, tLight ), pb = ggx::pdfVNDF( woL, wiL, ax, ay );
