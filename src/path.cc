@@ -2119,7 +2119,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
 		if( mneeHere ){
 			const gmVector3 E = mneeDirect( p, depth, lambda, time,
-				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss ); } );
+				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
 			if( E[0] + E[1] + E[2] > 0.0 )
 				addRadiance( L, mul( beta, E ), rdepth, clampMax );
 		}
