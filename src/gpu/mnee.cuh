@@ -25,6 +25,17 @@ static __forceinline__ __device__ mn::D3 mnD( float3 v ){ return mn::d3( v.x, v.
 static __forceinline__ __device__ float3 mnF( const mn::D3& v ){ return f3( (float)v.x, (float)v.y, (float)v.z ); }
 
 #define MN_PI_D 3.14159265358979323846
+// The chain's rays go through these two, not inlined: traceClosest and visible are
+//  inlined everywhere else, and a copy at each of mneeDirect's call sites made the
+//  OptiX JIT run for more than 15 minutes
+static __device__ __noinline__ Hit mneeTrace( float3 o, float3 d, float time ){
+	return traceClosest( o, d, 0.0f, INF, -1, time );
+}
+static __device__ __noinline__ bool mneeVisible( float3 o, float3 d, float tmax, float time ){
+	float3 trs = f3( 1 );
+	return visible( o, d, tmax, -1, trs, time ) && trs.x == 1.0f && trs.y == 1.0f && trs.z == 1.0f;
+}
+
 enum { SMS_MAX_TRIALS_GPU = 256 };		// path.cc SMS_MAX_TRIALS
 
 // the hit h of the ray o + t d (d unit), again in double: position, shading and
@@ -118,7 +129,7 @@ struct MneeTracer {
 		if( !( l > 0.0 ) ) return false;
 		d = d * ( 1.0 / l );
 		const float3 df = mnF( d );
-		const Hit h = traceClosest( leave( mnF( o ), mnF( i ? gn[i - 1] : gn0 ), df ), df, 0.0f, INF, -1, time );
+		const Hit h = mneeTrace( leave( mnF( o ), mnF( i ? gn[i - 1] : gn0 ), df ), df, time );
 		if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) return false;
 		const int s = hitSurface( h );
 		if( id[i] < 0 ){
@@ -199,7 +210,7 @@ static __device__ MRT_MNEE_DIRECT float3 mneeDirect( float3 pf, float3 gnf, int 
 		mn::D3 o = x0, d = mneeConeDir( x0, mnD( G.c ), G.r, a, b ), og = t.gn0;
 		while( k < mn::MAXV ){
 			const float3 df = mnF( d );
-			const Hit h = traceClosest( leave( mnF( o ), mnF( og ), df ), df, 0.0f, INF, -1, t.time );
+			const Hit h = mneeTrace( leave( mnF( o ), mnF( og ), df ), df, t.time );
 			if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) break;
 			const int s = hitSurface( h );
 			const GpuMaterial& m = params.materials[s];
@@ -312,10 +323,8 @@ static __device__ MRT_MNEE_DIRECT float3 mneeDirect( float3 pf, float3 gnf, int 
 			// the last segment, to the light (a traced light holding y lets it through);
 			//  a thin sheet in the way blocks it, as the CPU's occluded() does
 			const float3 dyf = mnF( toY );
-			float3 trs = f3( 1 );
-			if( !visible( leave( mnF( xk ), mnF( t.gn[k - 1] ), dyf ), dyf, (float)dY * ( 1.0f - 1e-4f ), -1, trs, t.time ) )
+			if( !mneeVisible( leave( mnF( xk ), mnF( t.gn[k - 1] ), dyf ), dyf, (float)dY * ( 1.0f - 1e-4f ), t.time ) )
 				return zero;
-			if( trs.x != 1.0f || trs.y != 1.0f || trs.z != 1.0f ) return zero;
 			double dwdA;
 #ifdef MNB_NOMEASURE
 			dwdA = 1.0;
