@@ -422,6 +422,7 @@ class Scene{
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
 		//  the photons that met one (the path drops only that light)
 		bool causticFallbackOn( void ) const { return causticFallback; }
+		bool mneeDispersive( void ) const { return mneeDisp; }		// mrt-108: a traced glass object is dispersive
 		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );

@@ -175,7 +175,7 @@ static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int
 //  Pi(1 - F or R) Beer Le dw0/dA_y / p(y); wi its direction at x0. 0: no light
 static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li, float lambda, const GpuSpectral& S,
 		const mn::D3& x0, const mn::D3& y, const mn::D3& ny, bool area, double lightArea, double scale,
-		const mn::Vtx* vx, int k, const MneeTracer& t, float3& wi ){
+		const mn::Vtx* vx, int k, const MneeTracer& t, const float3& lamFac, float3& wi ){
 	const float3 zero = f3( 0 );
 	const mn::D3 xk = vx[k - 1].p;
 	mn::D3 toY = y - xk;
@@ -196,6 +196,7 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
 	float3 T = f3( 1 );
 	double unfolded = 0.0;
+	bool disp = false;		// mrt-108: through dispersive glass, solved at MneeIn::lamS
 	for( int i = 0; i < k; i++ ){
 		const mn::D3 a = i == 0 ? x0 : vx[i - 1].p, q = vx[i].p;
 		const mn::D3 b = i + 1 < k ? vx[i + 1].p : y;
@@ -212,6 +213,7 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 			continue;
 		}
 		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+		if( m.glass.abbe > 0.0f ) disp = true;
 		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 		const double cosI = fmin( 1.0, fabs( ci ) );
 		const double sin2T = eta * eta * fmax( 0.0, 1.0 - cosI * cosI );
@@ -235,7 +237,8 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	const float3 C = lightAt( S, Lt, li, lambda, lambda ) * sp;
 	// area: Le / p_A(y) = Le A; a point light: pi C unfolded^2 (path.cc)
 	const double g = area ? MN_PI_D / (double)lightSolidAngle( Lt, mnF( xk ) ) * lightArea : MN_PI_D * unfolded * unfolded;
-	const float3 c = mul( T, C ) * (float)( g * dwdA );
+	float3 c = mul( T, C ) * (float)( g * dwdA );
+	if( disp ) c = mul( c, lamFac );
 	return isfinite( c.x + c.y + c.z ) ? c : zero;
 }
 
@@ -245,6 +248,10 @@ struct MneeIn {
 	float3 p, gn;
 	int li;
 	float lambda, time;
+	// mrt-108: the wavelength dispersive glass is solved at: lambda, or (an RGB path,
+	//  P.mneeDisp) one picked (PSLOT_MNEE_D) whose RGB weight / pdf is lamFac
+	float lamS;
+	float3 lamFac;
 	float u, v;		// the light point
 	float um, ug;	// mirror pick, glass-object pick
 	float ua, ub;	// the first seed's direction
@@ -336,7 +343,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					if( ( !kk && s != G->surf ) || !mneeHitD( h, o, d, q, n, g, sh ) ){ ok = false;  break; }
 					const bool ent = mn::dot( d, n ) < 0.0;
 					wx[kk].p = q;  wx[kk].n = n;  wx[kk].sh = sh;
-					wx[kk].ior = m.glass.ior;
+					wx[kk].ior = m.glass.abbe > 0.0f ? cauchyIOR( m.glass.ior, m.glass.abbe, in->lamS ) : m.glass.ior;
 					wx[kk].entering = ent;
 					t.id[kk] = m.mneeId;  t.surf[kk] = s;  t.gn[kk] = g;
 					kk++;
@@ -409,7 +416,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 			}
 			// the first chain (glass: it must start on object j, as the trials' seeds do)
 			if( !ok || ( !pass && t.surf[0] != G->surf ) ) break;
-			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, wi );
+			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, in->lamFac, wi );
 			if( !( sum3( w ) > 0.0f ) ) break;
 			have = true;
 			for( int i = 0; i < kk; i++ ) vx[i] = wx[i];

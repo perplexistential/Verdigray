@@ -1992,6 +1992,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_MNEE, in.u, in.v );		// the light point
 			ps.sample2D( depth, PSLOT_MNEE_B, in.um, in.ug );	// mirror pick, glass-object pick
 			ps.sample2D( depth, PSLOT_MNEE_C, in.ua, in.ub );	// the glass seed's direction
+			in.lamS = lambda;  in.lamFac = f3( 1 );
+			if( params.mneeDisp && lambda <= 0.0f ){		// mrt-108: dispersive glass, an RGB path
+				float ul, unused;
+				ps.sample2D( depth, PSLOT_MNEE_D, ul, unused );
+				in.lamS = sampleWavelength( params.lambdaW, params.lambdaCdf, ul, in.lamFac );
+			}
 			float3 E = f3( 0 );
 			for( int li = 0; li < params.numLights; li++ ){
 				const GpuLight& Lt = params.lights[li];
