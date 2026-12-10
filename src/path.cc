@@ -815,12 +815,20 @@ void Scene::buildMnee( void ){
 	mneeGlassCentres.clear();
 	mneeGlassRadii.clear();
 	mneeGlassObjs.clear();
+	causticFallback = false;
 	smsEstimates = 0;  smsTrials = 0;  smsCapped = 0;
 	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
 		return;
 	std::vector<AccelPrim> prims, shells;
 	gatherAccelPrims( surfacesInScene, prims, shells );
-	long glass = 0;
+	long glass = 0, fallback = 0;
+	for( const AccelPrim& p : prims )
+		if( photonFallbackCaster( p.owner->getMaterial() ) ) fallback++;
+	if( fallback ){
+		causticFallback = true;
+		cerr << "caustics: " << fallback << " caster prims the traced chains cannot solve: their caustics"
+			" from the photon map" << endl;
+	}
 	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;	// glass object -> lo, hi
 	for( const AccelPrim& p : prims ){
 		material* m = p.owner->getMaterial();
@@ -1263,6 +1271,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// mrt-108, causticFallback: the covered chain met a photonFallbackCaster (only
+	//  such light is in the map then)
+	bool causticFb = false;
+	auto causticDrop = [&](){ return causticCovered && specular && ( !causticFallback || causticFb ); };
 	// traced caustics (MNEE): from a diffuse bounce at a vertex that solved the
 	//  chains (mneeHere), the light reached through exactly such a chain is theirs:
 	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror)
@@ -1421,7 +1433,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( !hlFront )
 					break;		// a traced light's back: opaque and black
-				if( causticCovered && specular )
+				if( causticDrop() )
 					break;		// in the caustic map already
 				if( mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling ) )
 					break;		// the manifold chain's (mneeDirect) already
@@ -1542,7 +1554,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		// a glowing surface (its front only: the side its normal points to)
-		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticCovered && specular && emitterPdfArea( s ) > 0.0 ) ){
+		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticDrop() && emitterPdfArea( s ) > 0.0 ) ){
 			double w = 1.0;
 			if( !specular && rdepth > 0 ){
 				double pA = emitterPdfArea( s );
@@ -1698,6 +1710,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				break;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
+			if( photonFallbackCaster( m ) ) causticFb = true;
 			specular = true;
 			pdfPrev = 0.0;
 			pPrev = p;
@@ -2228,6 +2241,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
+			if( photonFallbackCaster( m ) ) causticFb = true;
 			if( mneeTrack ){
 				if( mneeLen == 0 && g <= 0.0 && !relief && !walkExit && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }
 				else mneeTrack = false;
@@ -2318,6 +2332,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			pdfPrev = ggxSpec ? pdfB( wi ) : ( 1.0 - pMirror ) * z / M_PI;
 			specular = false;
 			causticCovered = causticHere;
+			causticFb = false;
 			bounces++;
 		}
 		if( !specular ){		// a new start for a manifold chain (or none)

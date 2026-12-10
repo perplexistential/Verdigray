@@ -418,6 +418,10 @@ class Scene{
 		//  off and the glass objects, and decide mneeOn; after the accelerator is set
 		void buildMnee( void );
 		bool mneeActive( void ) const { return mneeOn; }
+		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
+		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
+		//  the photons that met one (the path drops only that light)
+		bool causticFallbackOn( void ) const { return causticFallback; }
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
@@ -552,6 +556,8 @@ class Scene{
 				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
+		bool causticFallback = false;
+		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// the HDR environment (env.h); NULL = off
 		EnvMap* env = NULL;
 		void tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
