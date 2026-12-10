@@ -1287,11 +1287,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		beta = *camBeta;
 	}
 	else if( spectralOn ){
-		double ul, unused;
-		sample2D( 0, PSLOT_LAMBDA, ul, unused );
+		double ul, vl;
+		sample2D( 0, PSLOT_LAMBDA, ul, vl );
+		nA = spectralLanes();
+		// mrt-106: with lanes, stratify the lanes' offset, not the hero's quarter
+		if( nA > 1 && pixSamp.stratify ) ul = optics::heroStratU( ul, vl );
 		lambda = spectral::cameraWavelength( ul, beta );
 		// mrt-102: the others at u + k / n (camera_optics.h heroU), each an equal share
-		nA = spectralLanes();
 		for( int k = 1; k < nA; k++ )
 			lam[k] = spectral::cameraWavelength( optics::heroU( ul, k ), bet[k] );
 		if( nA > 1 )
