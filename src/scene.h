@@ -553,6 +553,7 @@ class Scene{
 		std::vector<gmVector3> mneeGlassCentres;
 		std::vector<double> mneeGlassRadii;
 		std::vector<surface_t*> mneeGlassObjs;
+		bool mneeDisp = false;		// mrt-108: a glass object is dispersive (an RGB path's chain picks a wavelength)
 		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
 				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off

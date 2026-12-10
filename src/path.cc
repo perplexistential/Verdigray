@@ -186,6 +186,7 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
+	PSLOT_MNEE_D = 12,
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -816,6 +817,7 @@ void Scene::buildMnee( void ){
 	mneeGlassRadii.clear();
 	mneeGlassObjs.clear();
 	causticFallback = false;
+	mneeDisp = false;
 	smsEstimates = 0;  smsTrials = 0;  smsCapped = 0;
 	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
 		return;
@@ -824,7 +826,7 @@ void Scene::buildMnee( void ){
 	long glass = 0, fallback = 0;
 	for( const AccelPrim& p : prims )
 		if( photonFallbackCaster( p.owner->getMaterial() ) ) fallback++;
-	if( fallback ){
+	if( fallback && !mediaOn ){		// in fog the bounces find all caustics, as below
 		causticFallback = true;
 		cerr << "caustics: " << fallback << " caster prims the traced chains cannot solve: their caustics"
 			" from the photon map" << endl;
@@ -834,6 +836,7 @@ void Scene::buildMnee( void ){
 		material* m = p.owner->getMaterial();
 		if( mneeGlass( m ) ){
 			glass++;
+			if( m->isDispersive() ) mneeDisp = true;
 			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
 			auto it = box.find( p.surf );
 			if( it == box.end() ) box[p.surf] = std::make_pair( lo, hi );
@@ -887,6 +890,16 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 	sample2D( depth, PSLOT_MNEE_B, um, ug );		// mirror pick, glass-object pick
 	sample2D( depth, PSLOT_MNEE_C, ua, ub );		// the glass seed's direction
 	const mn::D3 x0 = toD( p );
+	// mrt-108, dispersive glass: the chain is solved at one wavelength, the path's
+	//  (spectral, or picked by a dispersive refraction before), else one picked here
+	//  whose RGB weight / pdf (lamFac) a chain through dispersive glass takes
+	double lamS = lambda;
+	gmVector3 lamFac( 1.0, 1.0, 1.0 );
+	if( mneeDisp && lamS <= 0.0 ){
+		double ul, unused;
+		sample2D( depth, PSLOT_MNEE_D, ul, unused );
+		lamS = spectrum::sampleWavelength( ul, lamFac );
+	}
 
 	// the solver's ray casts: vertex i stays on its glass (same material, same side)
 	//  or on its mirror prim; surf[i] is what it is on
@@ -956,7 +969,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			const bool ent = dot( d, n ) < 0.0;
 			vx[k].p = toD( q );
 			vx[k].n = toD( n );
-			vx[k].ior = m->getRefractIndex();
+			vx[k].ior = m->getRefractIndexAt( lamS );		// getRefractIndex() unless dispersive
 			vx[k].entering = ent;
 			mneeShape( hit, vx[k].sh );
 			t.mat[k] = m;
@@ -1034,6 +1047,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
 			gmVector3 T( 1.0, 1.0, 1.0 );
 			double unfolded = 0.0;
+			bool disp = false;		// through dispersive glass: at lamS
 			for( int i = 0; i < k; i++ ){
 				const gmVector3 a = i == 0 ? p : toG( vx[i - 1].p ), q = toG( vx[i].p );
 				const gmVector3 b = i + 1 < k ? toG( vx[i + 1].p ) : yG;
@@ -1052,6 +1066,7 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 					continue;
 				}
 				if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+				if( tr.mat[i]->isDispersive() ) disp = true;
 				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 				const double cosI = std::min( 1.0, fabs( ci ) );
 				const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
@@ -1081,7 +1096,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			// area: Le / p_A(y) = Le A. A point light (no falloff, as its direct
 			//  light): intensity pi C unfolded^2, as the photon map gives it (photon.cc)
 			const double g = area ? M_PI / light->solidAngle( xk ) * lightArea : M_PI * unfolded * unfolded;
-			const gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
+			gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
+			if( disp ) c = mul( c, lamFac );
 			return std::isfinite( c[0] + c[1] + c[2] ) ? c : zero;
 		};
 		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
