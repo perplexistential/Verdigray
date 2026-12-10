@@ -14,6 +14,13 @@
 
 namespace mn = mrt::mnee;
 
+// mrt-100 JIT bisect switches (temporary)
+#ifdef MNB_NOSOLVE
+#  define MN_SOLVE( ... ) true
+#else
+#  define MN_SOLVE( ... ) mn::solve( __VA_ARGS__ )
+#endif
+
 static __forceinline__ __device__ mn::D3 mnD( float3 v ){ return mn::d3( v.x, v.y, v.z ); }
 static __forceinline__ __device__ float3 mnF( const mn::D3& v ){ return f3( (float)v.x, (float)v.y, (float)v.z ); }
 
@@ -140,7 +147,15 @@ static __device__ mn::D3 mneeConeDir( const mn::D3& p, const mn::D3& c, double r
 	const double ct = 1.0 - a * ( 1.0 - cosMax ), st = sqrt( fmax( 0.0, 1.0 - ct * ct ) ), ph = 2.0 * MN_PI_D * b;
 	mn::D3 e1, e2;
 	mn::frameOf( w, e1, e2 );
+#ifdef MNB_DOUBLETRIG
 	return e1 * ( st * cos( ph ) ) + e2 * ( st * sin( ph ) ) + w * ct;
+#else
+	// float sin/cos: the OptiX JIT segfaulted on libdevice's double __nv_sin/__nv_cos here.
+	//  It is only the seed's direction (the trials draw from the same law): no bias
+	float sf, cf;
+	sincosf( (float)ph, &sf, &cf );
+	return e1 * ( st * (double)cf ) + e2 * ( st * (double)sf ) + w * ct;
+#endif
 }
 
 static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int kb, double tol ){
@@ -153,8 +168,16 @@ static __device__ bool mneeSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int
 // the light at p (a diffuse vertex, geometric normal gn) through glass and caustic
 //  mirrors, f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed), summed over the lights.
 //  Not inlined: the megakernel's code for scenes without casters stays as it was
+#ifdef MRT_MNEE_INLINE
+#  define MRT_MNEE_DIRECT __forceinline__
+#else
+#  define MRT_MNEE_DIRECT __noinline__
+#endif
 template<class F>
-static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int depth, float lambda, PixelSampler& ps, F evalF ){
+static __device__ MRT_MNEE_DIRECT float3 mneeDirect( float3 pf, float3 gnf, int depth, float lambda, PixelSampler& ps, F evalF ){
+#ifdef MNB_EMPTY
+	return f3( 0 );
+#endif
 	const GpuSpectral& S = params.spectral;
 	float3 sum = f3( 0 );
 	float u, v, um, ug, ua, ub;
@@ -294,7 +317,11 @@ static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int dep
 				return zero;
 			if( trs.x != 1.0f || trs.y != 1.0f || trs.z != 1.0f ) return zero;
 			double dwdA;
+#ifdef MNB_NOMEASURE
+			dwdA = 1.0;
+#else
 			if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
+#endif
 			const float3 f = evalF( mnF( mn::unit( vx[0].p - x0 ) ) );
 			if( sum3( f ) <= 0.0f ) return zero;
 			const float3 C = lightAt( S, Lt, li, lambda, lambda ) * sp;
@@ -311,20 +338,21 @@ static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int dep
 				mn::Vtx wx[mn::MAXV];
 				int kk = 0;
 				MneeTracer t = tr0;
-				if( seed( wx, kk, t ) && mn::solve( wx, kk, x0, y, scale, t ) && mneeSame( vx, k, wx, kk, same ) )
+				if( seed( wx, kk, t ) && MN_SOLVE( wx, kk, x0, y, scale, t ) && mneeSame( vx, k, wx, kk, same ) )
 					break;
 			}
 			return L;
 		};
 
 		// glass: one object picked (x K), one random seed into it
+#ifndef MNB_NOGLASS
 		if( params.numMneeGlass > 0 ){
 			const int K = params.numMneeGlass, j = min( K - 1, (int)( ug * K ) );
 			mn::Vtx vx[mn::MAXV];
 			int k = 0;
 			MneeTracer t = tr0;
 			// the solution must start on object j (the trials are object j's seeds)
-			if( seedGlass( j, ua, ub, vx, k, t ) && mn::solve( vx, k, x0, y, scale, t ) && t.surf[0] == params.mneeGlass[j].surf ){
+			if( seedGlass( j, ua, ub, vx, k, t ) && MN_SOLVE( vx, k, x0, y, scale, t ) && t.surf[0] == params.mneeGlass[j].surf ){
 				const float3 c = contrib( vx, k, t );
 				if( sum3( c ) > 0.0f ){
 					const int L = trials( vx, k, [&]( mn::Vtx* w, int& kk, MneeTracer& tt ){
@@ -334,6 +362,8 @@ static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int dep
 			}
 		}
 
+#endif
+#ifndef MNB_NOMIRROR
 		// mirrors: one prim picked (x K)
 		if( params.numMneeMirrors > 0 ){
 			const int K = params.numMneeMirrors;
@@ -343,7 +373,7 @@ static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int dep
 			MneeTracer t = tr0;
 			if( smooth ){
 				// interpolated normals: maybe several chains; SMS as glass, the seeds on P
-				if( seedMirror( P, ua, ub, vx, t ) && mn::solve( vx, 1, x0, y, scale, t ) ){
+				if( seedMirror( P, ua, ub, vx, t ) && MN_SOLVE( vx, 1, x0, y, scale, t ) ){
 					const float3 c = contrib( vx, 1, t );
 					if( sum3( c ) > 0.0f ){
 						const int L = trials( vx, 1, [&]( mn::Vtx* w, int& kk, MneeTracer& tt ){
@@ -390,10 +420,11 @@ static __device__ __noinline__ float3 mneeDirect( float3 pf, float3 gnf, int dep
 				vx[0].ior = 0.0;
 				vx[0].entering = true;
 				if( !t.project( 0, x0, target, vx[0] ) ) continue;
-				if( !mn::solve( vx, 1, x0, y, scale, t ) ) continue;
+				if( !MN_SOLVE( vx, 1, x0, y, scale, t ) ) continue;
 				sum += contrib( vx, 1, t ) * (float)K;
 			}
 		}
+#endif
 	}
 	return sum;
 }

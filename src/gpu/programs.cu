@@ -1710,11 +1710,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = params.mneeOn && !walkExit && m.kind == MAT_PHONG && !fl && bs.aD > 0.0f;
+#ifndef MRT_MNEE_OFF
 		if( mneeHere ){
 			const float3 E = mneeDirect( p, ngs, depth, lambda, ps, evalF );
 			if( sum3( E ) > 0.0f )
 				addRadiance( L, mul( beta, E ), rdepth );
 		}
+#endif
 
 		////////// the bounce //////////
 		if( bounces >= maxBounces || depth + 1 >= maxVertices )

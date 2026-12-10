@@ -36,7 +36,11 @@
 
 #if defined( __CUDACC__ )
 #  define MRT_MN __host__ __device__ __forceinline__
-#  define MRT_MN_CALL __host__ __device__ __noinline__
+#  ifdef MRT_MN_INLINE
+#    define MRT_MN_CALL __host__ __device__ __forceinline__
+#  else
+#    define MRT_MN_CALL __host__ __device__ __noinline__
+#  endif
 #else
 #  define MRT_MN inline
 #  define MRT_MN_CALL inline
