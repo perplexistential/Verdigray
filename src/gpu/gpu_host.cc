@@ -1833,6 +1833,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SceneBuf dMneeMirrors, dMneeGlass;
 	P.mneeOn = 0;
 	P.mneeDisp = 0;
+	P.mneeRough = 0;
 	if( scene.mneeActive() ){
 		if( !put( dMneeMirrors, "MneeMirrors", B.mneeMirrors ) || !put( dMneeGlass, "MneeGlass", B.mneeGlass ) ){
 			cerr << "gpu: out of device memory (traced caustics)" << endl;
@@ -1844,6 +1845,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.mneeGlass = dMneeGlass.as<GpuMneeGlass>();
 		P.numMneeGlass = (int)B.mneeGlass.size();
 		P.mneeDisp = scene.mneeDispersive() ? 1 : 0;
+		P.mneeRough = scene.mneeRoughGlass() ? 1 : 0;
 	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;

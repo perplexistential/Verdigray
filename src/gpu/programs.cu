@@ -1627,7 +1627,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				causticCovered = false;		// photons don't come this way
 			if( m.photonFallback ) causticFb = true;
 			if( mneeTrack ){
-				if( !reflected && !roughGlass && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				if( !reflected && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
 				else mneeTrack = false;
 			}
 			specular = true;
@@ -1997,6 +1997,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float ul, unused;
 				ps.sample2D( depth, PSLOT_MNEE_D, ul, unused );
 				in.lamS = sampleWavelength( params.lambdaW, params.lambdaCdf, ul, in.lamFac );
+			}
+			// mrt-108, rough glass: chain vertex i's microfacet normal from ur[i] (path.cc)
+			in.ur[0][0] = in.ur[0][1] = in.ur[1][0] = in.ur[1][1] = 0.0f;
+			if( params.mneeRough ){
+				ps.sample2D( depth, PSLOT_MNEE_E, in.ur[0][0], in.ur[0][1] );
+				ps.sample2D( depth, PSLOT_MNEE_F, in.ur[1][0], in.ur[1][1] );
 			}
 			float3 E = f3( 0 );
 			for( int li = 0; li < params.numLights; li++ ){
