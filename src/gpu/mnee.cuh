@@ -215,10 +215,15 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
 		if( m.glass.abbe > 0.0f ) disp = true;
 		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
-		const double cosI = fmin( 1.0, fabs( ci ) );
+		double cosI = fmin( 1.0, fabs( ci ) ), gw = 1.0;
+		if( vx[i].alpha > 0.0 ){		// rough: Fresnel about m, and W / (1 - F) (mnee.h)
+			gw = mn::roughG( vx[i], din * -1.0, dout );
+			if( !( gw > 0.0 ) ) return zero;
+			cosI = fmin( 1.0, -mn::dot( din, mn::roughM( vx[i] ) ) );
+		}
 		const double sin2T = eta * eta * fmax( 0.0, 1.0 - cosI * cosI );
 		if( sin2T >= 1.0 ) return zero;		// total internal reflection
-		T = T * ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) );
+		T = T * ( ( 1.0f - fresnelDielectric( (float)cosI, (float)sqrt( 1.0 - sin2T ), (float)eta ) ) * (float)gw );
 		if( !vx[i].entering ){		// Beer over the segment inside
 			T = mul( T, beer( m.glass.ext, (float)lin ) );
 			if( S.on && lambda > 0.0f && S.mat[t.surf[i]].absorb >= 0 )
@@ -252,6 +257,9 @@ struct MneeIn {
 	//  P.mneeDisp) one picked (PSLOT_MNEE_D) whose RGB weight / pdf is lamFac
 	float lamS;
 	float3 lamFac;
+	// mrt-108, rough glass (P.mneeRough): chain vertex i's microfacet normal draw
+	//  (PSLOT_MNEE_E/F), the same in all of the estimate's trials
+	float ur[mn::MAXV][2];
 	float u, v;		// the light point
 	float um, ug;	// mirror pick, glass-object pick
 	float ua, ub;	// the first seed's direction
@@ -345,6 +353,10 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					wx[kk].p = q;  wx[kk].n = n;  wx[kk].sh = sh;
 					wx[kk].ior = m.glass.abbe > 0.0f ? cauchyIOR( m.glass.ior, m.glass.abbe, in->lamS ) : m.glass.ior;
 					wx[kk].entering = ent;
+					// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
+					wx[kk].alpha = m.glass.blur > 0.0f ? (double)ggx::blurAlpha( m.glass.blur, (float)wx[kk].ior ) : 0.0;
+					wx[kk].ms = wx[kk].mt = 0.0;
+					if( wx[kk].alpha > 0.0 ) mn::sampleRoughM( wx[kk].alpha, in->ur[kk][0], in->ur[kk][1], wx[kk].ms, wx[kk].mt );
 					t.id[kk] = m.mneeId;  t.surf[kk] = s;  t.gn[kk] = g;
 					kk++;
 					const mn::D3 nn = ent ? n : n * -1.0;
