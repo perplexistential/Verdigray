@@ -1498,7 +1498,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		////////// a thin-walled sheet (path.cc's glass branch, `sheet`): its RGB
 		//  reflectance picks reflection (by its mean) or straight through //////////
 		if( m.kind == MAT_SHEET ){
-			mneeTrack = false;		// not a manifold chain's
 			if( depth + 1 >= maxVertices ) break;
 			const bool entering = dot( d, n ) < 0.0f;
 			const float3 nn = entering ? n : -n;		// faces the incoming ray
@@ -1509,6 +1508,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_BSDF, u, v );
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 			const bool reflected = c < F;
+			if( mneeTrack ){		// mrt-108: a sheet's reflection is a mirror chain's (path.cc)
+				if( reflected && mneeLen == 0 && m.mneeMirror ){ mneeLen = 1;  mneeR = true; }
+				else mneeTrack = false;
+			}
 			beta = reflected ? mul( beta, Fc ) / F : mul( beta, f3( 1 ) - Fc ) / ( 1.0f - F );
 			for( int j = 0; j < nS; j++ )		// mrt-102: Fc is lambda-free
 				betX[j] = reflected ? mul( betX[j], Fc ) / F : mul( betX[j], f3( 1 ) - Fc ) / ( 1.0f - F );

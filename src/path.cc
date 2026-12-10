@@ -1074,8 +1074,14 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 				const double ci = dot( din, n ), co = dot( dout, n );
 				if( vx[i].ior <= 0.0 ){
 					if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
-					gmVector3 R = tr.prim[i]->owner->getMaterial()->getReflect();
-					for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+					material* mm = tr.prim[i]->owner->getMaterial();
+					gmVector3 R;
+					if( mm->isThinWalled() )		// a sheet (mrt-108): its reflectance at this angle
+						R = shellReflectance( tr.surf[i], mm, q, std::min( 1.0, fabs( ci ) ), time );
+					else{
+						R = mm->getReflect();
+						for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+					}
 					T = mul( T, R );
 					continue;
 				}
@@ -1689,6 +1695,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool reflected = c < F;
 			if( mneeTrack ){
 				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }	// mrt-108
 				else mneeTrack = false;
 			}
 			if( coloured )

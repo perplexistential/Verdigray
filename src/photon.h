@@ -45,8 +45,11 @@ inline bool isCausticCaster( material* m ){
 // normal is the geometry's (no thin film, thin-walled sheet, normal map or bump); a
 // dispersive one is solved at one wavelength, a rough one (`blur`, the GGX
 // dielectric; not the `gloss_cone on` jitter) about a sampled microfacet normal
-// (mrt-108), or a caustic mirror with no bump. Light reached through any other
-// specular surface is the BSDF path's, as before. glossCone: settings.glossCone.
+// (mrt-108), or a caustic mirror with no bump. A thin-walled sheet is a mirror
+// vertex with the sheet's reflectance (Scene::shellReflectance; mrt-108): its
+// transmission is straight on, the shadow rays' (shadowThrough), so only its
+// reflection makes a caustic. Light reached through any other specular surface is
+// the BSDF path's, as before. glossCone: settings.glossCone.
 inline bool reliefFree( material* m ){
 	return !m->getNormalMap() && !( m->hasProcTexture() && m->getProcTexture()->getBump() != 0.0 );
 }
@@ -55,7 +58,8 @@ inline bool mneeGlass( material* m, bool glossCone ){
 		&& !m->isThinWalled() && !m->hasThinFilm() && ( m->getBlur() <= 0.0 || !glossCone ) && reliefFree( m );
 }
 inline bool mneeMirror( material* m ){
-	return isCausticCaster( m ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && reliefFree( m );
+	return isCausticCaster( m ) && ( !( m->isDielectric() && m->getRefractIndex() > 0.0 ) || m->isThinWalled() )
+		&& reliefFree( m );
 }
 // mrt-108: a caster `caustics traced` has no manifold chain for yet. Its caustics
 //  come from the photon map instead (Scene::causticFallback): photons are stored only
