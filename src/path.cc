@@ -303,7 +303,10 @@ void Scene::buildEmitters( void ){
 		for( surface_t* s : surfacesInScene )
 			if( s->getMaterial()->getFluorescence() ) dye = true;
 		spectralClampScale = 3.0 * peak * ( dye ? 4.0 : 1.0 );
-		cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)";
+		if( spectralLanes() > 1 )
+			cerr << "path: lamps or materials with spectra: each path carries " << spectralLanes()
+				<< " wavelengths (hero-wavelength sampling; spectral.h, --spectral-lanes 1 for one)";
+		else cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)";
 		if( settings.clampIndirect > 0.0 )
 			cerr << "; clamp_indirect scaled by " << spectralClampScale << " to " << settings.clampIndirect * spectralClampScale;
 		cerr << endl;
