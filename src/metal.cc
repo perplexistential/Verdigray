@@ -68,9 +68,14 @@ double Light::pdfToward( const gmVector3& p, const gmVector3& wi, double dist ){
 
 // does the ray p + t wi (wi unit) hit the light's shape? t > 0 on a hit
 bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
-	if( traced ){		// its emitting side only; a back is black (castRay, path.cc)
+	// traced (only Whitted metal asks; path.cc skips them): a sphere's outside, and both
+	//  sides of a rectangle, which Whitted lights and shows from both sides (castRay, the
+	//  NEE above). The back left to castRay was counted twice: there at weight 1 as well
+	//  as by the MIS-weighted NEE (t-7c2182)
+	if( traced ){
 		bool front;
-		return intersect( p, wi, gmEPSILON, std::numeric_limits<double>::infinity(), t, front ) && front;
+		return intersect( p, wi, gmEPSILON, std::numeric_limits<double>::infinity(), t, front )
+			&& ( front || shape == RECT );
 	}
 	if( !isArea() || sampleArea() <= 1e-12 ) return false;
 	gmVector3 nrm = sampleNormal( p );
