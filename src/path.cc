@@ -135,10 +135,13 @@
 #include "hair.h"
 #include "texfilter.h"
 #include "camera_optics.h"
+#include "gpu/shared/mnee.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <atomic>
 #include <optional>
 
 namespace {
@@ -179,7 +182,7 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
-	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8,
+	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -731,6 +734,455 @@ bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda
 	return pdfW > 0.0;
 }
 
+///////////// traced caustics: specular manifold sampling (gpu/shared/mnee.h) /////////////
+//
+// `caustics traced` (the default). At a diffuse vertex x0, for each light, one
+// point y on it; then the chains x0 -> glass (1 or 2 refractions) -> y and
+// x0 -> one picked caustic mirror -> y are solved by the manifold Newton solver
+// (Hanika, Droske & Fascione 2015) and added as
+//   f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed finds this chain).
+// Specular manifold sampling (Zeltner, Georgiev & Jakob 2020, sec. 4): a glass
+// chain is seeded at random (one glass object picked, a direction into its
+// bounding sphere, refracted on through up to 2 crossings), so every chain is
+// found with some probability p, and 1/p is estimated without bias by
+// Bernoulli trials: fresh seeds until one finds the same chain again, their
+// count L (E[L] = 1/p). The count is capped (SMS_MAX_TRIALS; mneeReport tells how
+// often the cap was hit, the estimator's only bias besides float precision).
+// Several chains to the same y (a ball's fold) are each found with their own p,
+// so all count. A flat mirror face or a mirror sphere has one chain per y, its
+// exact seed is solved directly (p = 1); a mirror triangle with interpolated
+// normals is sampled like glass. The BSDF path drops the light it reaches by
+// exactly such a chain from such a vertex (tracePath's mneeTrack), so nothing is
+// counted twice.
+
+namespace mn = mrt::mnee;
+static inline mn::D3 toD( const gmVector3& v ){ return mn::d3( v[0], v[1], v[2] ); }
+static inline gmVector3 toG( const mn::D3& v ){ return gmVector3( v.x, v.y, v.z ); }
+
+// SMS trial cap, and the render's counts for mneeReport
+enum { SMS_MAX_TRIALS = 256 };
+static std::atomic<long> smsEstimates( 0 ), smsTrials( 0 ), smsCapped( 0 );
+
+// the surface around a hit, for the solver's normal moves
+static void mneeShape( hit_t& hit, mn::Shape& sh ){
+	sh = mn::Shape();
+	const double r = hit.getSphereRadius();
+	if( r > 0.0 ){
+		sh.kind = 1;  sh.c = toD( hit.getSphereCenter() );  sh.r = r;
+		return;
+	}
+	const plane* f = hit.getFace();
+	const gmVector3* cn = f ? f->getCornerNormals() : NULL;
+	if( !cn ) return;
+	sh.kind = 2;
+	const gmVector3 q0 = f->corner( 0 );
+	sh.q0 = toD( q0 );
+	sh.e1 = toD( f->corner( 1 ) - q0 );
+	sh.e2 = toD( f->corner( 2 ) - q0 );
+	sh.n0 = toD( cn[0] );  sh.n1 = toD( cn[1] );  sh.n2 = toD( cn[2] );
+	gmVector3 n = hit.getNormal();
+	sh.sgn = dot( n, f->faceNormal() ) < 0.0 ? -1.0 : 1.0;		// as plane::intersect turns it
+}
+
+// a direction from p into the sphere (c, r), uniform over its cone; from inside
+//  it, uniform over all directions (a, b in [0,1))
+static gmVector3 smsConeDir( const gmVector3& p, const gmVector3& c, double r, double a, double b ){
+	gmVector3 w = c - p;
+	const double d = w.length();
+	double cosMax = -1.0;
+	if( d > r ) cosMax = sqrt( std::max( 0.0, 1.0 - ( r / d ) * ( r / d ) ) );
+	w = d > 0.0 ? w / d : gmVector3( 0.0, 0.0, 1.0 );
+	const double ct = 1.0 - a * ( 1.0 - cosMax ), st = sqrt( std::max( 0.0, 1.0 - ct * ct ) ), ph = 2.0 * M_PI * b;
+	gmVector3 e1, e2;
+	frameAround( w, e1, e2 );
+	return e1 * ( st * cos( ph ) ) + e2 * ( st * sin( ph ) ) + w * ct;
+}
+
+// two solved chains are the same chain
+static bool smsSame( const mn::Vtx* a, int ka, const mn::Vtx* b, int kb, double tol ){
+	if( ka != kb ) return false;
+	for( int i = 0; i < ka; i++ )
+		if( mn::len( a[i].p - b[i].p ) > tol ) return false;
+	return true;
+}
+
+void Scene::buildMnee( void ){
+	mneeOn = false;
+	mneeMirrors.clear();
+	mneeGlassCentres.clear();
+	mneeGlassRadii.clear();
+	mneeGlassObjs.clear();
+	smsEstimates = 0;  smsTrials = 0;  smsCapped = 0;
+	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
+		return;
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( surfacesInScene, prims, shells );
+	long glass = 0;
+	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;	// glass object -> lo, hi
+	for( const AccelPrim& p : prims ){
+		material* m = p.owner->getMaterial();
+		if( mneeGlass( m ) ){
+			glass++;
+			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
+			auto it = box.find( p.surf );
+			if( it == box.end() ) box[p.surf] = std::make_pair( lo, hi );
+			else for( int a = 0; a < 3; a++ ){
+				it->second.first[a] = std::min( it->second.first[a], lo[a] );
+				it->second.second[a] = std::max( it->second.second[a], hi[a] );
+			}
+		}
+		else if( mneeMirror( m ) ) mneeMirrors.push_back( p );
+	}
+	// in scene-file order, so the pick is the same run to run (gatherAccelPrims
+	//  goes in that order)
+	for( const AccelPrim& p : prims ){
+		auto it = box.find( p.surf );
+		if( it == box.end() ) continue;
+		mneeGlassObjs.push_back( p.surf );
+		mneeGlassCentres.push_back( ( it->second.first + it->second.second ) * 0.5 );
+		mneeGlassRadii.push_back( ( it->second.second - it->second.first ).length() * 0.5 );
+		box.erase( it );
+	}
+	int lights = 0;
+	for( Light* l : lightsInScene )
+		if( l->getIdentity() != DIR_LIGHT && !( l->isTraced() && !settings.lightSampling ) ) lights++;
+	if( ( !glass && mneeMirrors.empty() ) || !lights || mediaOn ){
+		if( mediaOn && ( glass || !mneeMirrors.empty() ) )
+			cerr << "caustics: traced caustics off in fog or volumes (the bounces find them, noisily)" << endl;
+		mneeMirrors.clear();
+		mneeGlassCentres.clear();
+		mneeGlassRadii.clear();
+		mneeGlassObjs.clear();
+		return;
+	}
+	mneeOn = true;
+	cerr << "caustics: traced (SMS), " << glass << " glass/liquid prims (" << mneeGlassObjs.size() << " objects), " << mneeMirrors.size()
+		<< " mirror prims, " << lights << " lights" << endl;
+}
+
+void Scene::mneeReport( void ){
+	if( !mneeOn || !smsEstimates ) return;
+	cerr << "caustics: " << smsEstimates << " SMS estimates, " << (double)smsTrials / smsEstimates
+		<< " trials each on average, " << smsCapped << " (" << 100.0 * smsCapped / smsEstimates
+		<< "%) stopped at the cap of " << SMS_MAX_TRIALS << " (counted short: the only bias)" << endl;
+}
+
+gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, double time,
+		const std::function<gmVector3( const gmVector3& )>& evalF ){
+	const double inf = std::numeric_limits<double>::infinity();
+	gmVector3 sum;
+	double u, v, um, ug, ua, ub;
+	sample2D( depth, PSLOT_MNEE, u, v );		// the light point
+	sample2D( depth, PSLOT_MNEE_B, um, ug );		// mirror pick, glass-object pick
+	sample2D( depth, PSLOT_MNEE_C, ua, ub );		// the glass seed's direction
+	const mn::D3 x0 = toD( p );
+
+	// the solver's ray casts: vertex i stays on its glass (same material, same side)
+	//  or on its mirror prim; surf[i] is what it is on
+	struct Tracer {
+		Scene* sc;
+		double time;
+		material* mat[mn::MAXV];
+		const AccelPrim* prim[mn::MAXV];
+		surface_t* surf[mn::MAXV];
+		bool hitOn( int i, const gmVector3& o, const gmVector3& d, hit_t& hit, gmVector3& q, surface_t*& s ){
+			ray_t r;
+			r.set_origin( o );
+			r.set_dir( d );
+			s = sc->checkIntersections( r, gmEPSILON, std::numeric_limits<double>::infinity(), hit, time );
+			if( !s ) return false;
+			q = o + d * hit.getT();
+			if( prim[i] )
+				return s == prim[i]->surf && ( prim[i]->face < 0 || hit.getHitFaceIndex() == prim[i]->face );
+			return s->getMaterial() == mat[i];
+		}
+		bool project( int i, const mn::D3& o, const mn::D3& target, mn::Vtx& vx ){
+			gmVector3 og = toG( o ), d = toG( target - o );
+			const double l = d.length();
+			if( !( l > 0.0 ) ) return false;
+			d = d / l;
+			hit_t hit;
+			gmVector3 q;
+			surface_t* s;
+			// from a hair along: a ray starting exactly ON a sphere (the previous
+			//  vertex) must not take it again at t ~ 0
+			if( !hitOn( i, og + d * ( 1e-9 * l ), d, hit, q, s ) ) return false;
+			gmVector3 n = hit.getNormal();
+			n.normalize();
+			if( !prim[i] && ( dot( d, n ) < 0.0 ) != vx.entering ) return false;
+			vx.p = toD( q );
+			vx.n = toD( n );
+			mneeShape( hit, vx.sh );
+			surf[i] = s;
+			return true;
+		}
+	};
+	Tracer tr0;
+	tr0.sc = this;
+	tr0.time = time;
+	for( int i = 0; i < mn::MAXV; i++ ){ tr0.mat[i] = NULL;  tr0.prim[i] = NULL;  tr0.surf[i] = NULL; }
+
+	// a glass seed: glass object j, direction (a, b) into its bounding sphere,
+	//  Snell on through up to MAXV covered crossings (the first on object j)
+	auto seedGlass = [&]( int j, double a, double b, mn::Vtx* vx, int& k, Tracer& t ) -> bool {
+		k = 0;
+		gmVector3 o = p, d = smsConeDir( p, mneeGlassCentres[j], mneeGlassRadii[j], a, b );
+		const double scale = mneeGlassRadii[j] + ( mneeGlassCentres[j] - p ).length();
+		while( k < mn::MAXV ){
+			ray_t r;
+			const double off = k ? 1e-9 * scale : 0.0;
+			r.set_origin( o + d * off );
+			r.set_dir( d );
+			hit_t hit;
+			surface_t* s = checkIntersections( r, gmEPSILON, inf, hit, time );
+			if( !s ) break;
+			material* m = s->getMaterial();
+			if( !mneeGlass( m ) ) break;
+			if( !k && s != mneeGlassObjs[j] ) return false;
+			gmVector3 n = hit.getNormal();
+			n.normalize();
+			const gmVector3 q = o + d * ( off + hit.getT() );
+			const bool ent = dot( d, n ) < 0.0;
+			vx[k].p = toD( q );
+			vx[k].n = toD( n );
+			vx[k].ior = m->getRefractIndex();
+			vx[k].entering = ent;
+			mneeShape( hit, vx[k].sh );
+			t.mat[k] = m;
+			t.prim[k] = NULL;
+			t.surf[k] = s;
+			k++;
+			const gmVector3 nn = ent ? n : -n;
+			const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
+			const double ci = -dot( d, nn ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+			if( s2 >= 1.0 ) return false;
+			d = d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) );
+			d.normalize();
+			o = q;
+		}
+		return k > 0;
+	};
+	// a mirror seed on prim P: a direction (a, b) into its bounds' sphere
+	auto seedMirror = [&]( const AccelPrim& P, double a, double b, mn::Vtx* vx, Tracer& t ) -> bool {
+		const gmVector3 lo( P.lo[0], P.lo[1], P.lo[2] ), hi( P.hi[0], P.hi[1], P.hi[2] );
+		const gmVector3 d = smsConeDir( p, ( lo + hi ) * 0.5, ( hi - lo ).length() * 0.5, a, b );
+		ray_t r;
+		r.set_origin( p );
+		r.set_dir( d );
+		hit_t hit;
+		if( !intersectPrim( P, r, gmEPSILON, inf, hit, time ) ) return false;
+		t.mat[0] = NULL;
+		t.prim[0] = &P;
+		vx[0].ior = 0.0;
+		vx[0].entering = true;
+		return t.project( 0, x0, toD( p + d * hit.getT() ), vx[0] );
+	};
+
+	for( Light* light : lightsInScene ){
+		if( light->getIdentity() == DIR_LIGHT || ( light->isTraced() && !settings.lightSampling ) )
+			continue;
+		// the light point and its pdf (area) or, a point light, its position
+		const bool area = light->isArea();
+		gmVector3 yG, ny;
+		double lightArea = 0.0;
+		if( area ){
+			yG = light->surfacePoint( u, v, ny, lightArea );
+			if( !light->isRect() ){		// a sphere: the half facing x0 (its back never shows)
+				const gmVector3 c = light->getVector();
+				if( dot( yG - c, p - c ) < 0.0 ){ yG = c * 2.0 - yG;  ny = -ny; }
+				lightArea *= 0.5;
+			}
+		}
+		else
+			yG = light->getVector();
+		const mn::D3 y = toD( yG );
+		const double scale = len( y - x0 );
+		if( !( scale > gmEPSILON ) ) continue;
+		const double same = 1e-5 * scale;
+
+		// a solved chain's contribution, without the seed's 1/p
+		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
+			const gmVector3 zero;
+			// the light's side of the last vertex, and the light's front
+			const gmVector3 xk = toG( vx[k - 1].p );
+			gmVector3 toY = yG - xk;
+			const double dY = toY.length();
+			if( !( dY > gmEPSILON ) ) return zero;
+			toY = toY / dY;
+			mn::D3 ys, yt;
+			if( area ){
+				if( !( dot( ny, xk - yG ) > 0.0 ) || !light->emitsToward( xk ) ) return zero;
+				mn::frameOf( toD( ny ), ys, yt );
+			}
+			else
+				mn::frameOf( toD( -toY ), ys, yt );
+			// a spot: an area light's from y, the point it leaves (t-f04f26); a point light's from its centre
+			const double sp = !light->getIsSpot() ? 1.0 : area ? light->spotToward( xk - yG ) : light->spot( xk );
+			if( sp <= 0.0 ) return zero;
+
+			// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
+			gmVector3 T( 1.0, 1.0, 1.0 );
+			double unfolded = 0.0;
+			for( int i = 0; i < k; i++ ){
+				const gmVector3 a = i == 0 ? p : toG( vx[i - 1].p ), q = toG( vx[i].p );
+				const gmVector3 b = i + 1 < k ? toG( vx[i + 1].p ) : yG;
+				gmVector3 din = q - a, dout = b - q;
+				const double lin = din.length(), lout = dout.length();
+				if( !( lin > 0.0 && lout > 0.0 ) ) return zero;
+				din = din / lin;  dout = dout / lout;
+				unfolded += lin;
+				const gmVector3 n = toG( vx[i].n );
+				const double ci = dot( din, n ), co = dot( dout, n );
+				if( vx[i].ior <= 0.0 ){
+					if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
+					gmVector3 R = tr.prim[i]->owner->getMaterial()->getReflect();
+					for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+					T = mul( T, R );
+					continue;
+				}
+				if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
+				const double cosI = std::min( 1.0, fabs( ci ) );
+				const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
+				if( sin2T >= 1.0 ) return zero;		// total internal reflection
+				T = T * ( 1.0 - fresnelDielectric( cosI, sqrt( 1.0 - sin2T ), eta ) );
+				if( !vx[i].entering ){		// Beer over the segment inside
+					material* m = tr.mat[i];
+					const gmVector3 ext = m->getRefractExtinction();
+					T = mul( T, gmVector3( exp( -ext[0] * lin ), exp( -ext[1] * lin ), exp( -ext[2] * lin ) ) );
+					if( spectralOn && lambda > 0.0 && m->getAbsorption() )
+						T = T * exp( -m->getAbsorption()->at( lambda ) * lin );
+				}
+			}
+			unfolded += dY;
+			// the last segment, to the light (a traced light holding y lets it through)
+			ray_t sr;
+			sr.set_origin( xk );
+			sr.set_dir( toY );
+			if( occluded( sr, gmEPSILON, dY - gmEPSILON, time ) ) return zero;
+			double dwdA;
+			if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
+			gmVector3 w0 = toG( vx[0].p ) - p;
+			w0.normalize();
+			const gmVector3 f = evalF( w0 );
+			if( f[0] + f[1] + f[2] <= 0.0 ) return zero;
+			const gmVector3 C = lightAt( light, lambda, lambda ) * sp;
+			// area: Le / p_A(y) = Le A. A point light (no falloff, as its direct
+			//  light): intensity pi C unfolded^2, as the photon map gives it (photon.cc)
+			const double g = area ? M_PI / light->solidAngle( xk ) * lightArea : M_PI * unfolded * unfolded;
+			const gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
+			return std::isfinite( c[0] + c[1] + c[2] ) ? c : zero;
+		};
+		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
+		auto trials = [&]( const mn::Vtx* vx, int k, const std::function<bool( mn::Vtx*, int&, Tracer& )>& seed ) -> long {
+			long L = 0;
+			bool found = false;
+			while( L < SMS_MAX_TRIALS ){
+				L++;
+				mn::Vtx wx[mn::MAXV];
+				int kk = 0;
+				Tracer t = tr0;
+				if( seed( wx, kk, t ) && mn::solve( wx, kk, x0, y, scale, t ) && smsSame( vx, k, wx, kk, same ) ){
+					found = true;
+					break;
+				}
+			}
+			smsEstimates++;
+			smsTrials += L;
+			if( !found ) smsCapped++;
+			return L;
+		};
+
+		// glass: one object picked (x K), one random seed into it
+		if( !mneeGlassObjs.empty() ){
+			const int K = (int)mneeGlassObjs.size(), j = std::min( K - 1, (int)( ug * K ) );
+			mn::Vtx vx[mn::MAXV];
+			int k = 0;
+			Tracer t = tr0;
+			// the solution must start on object j: the trials (object j's seeds) then
+			//  see all the seeds that can find it
+			if( seedGlass( j, ua, ub, vx, k, t ) && mn::solve( vx, k, x0, y, scale, t ) && t.surf[0] == mneeGlassObjs[j] ){
+				const gmVector3 c = contrib( vx, k, t );
+				if( c[0] + c[1] + c[2] > 0.0 ){
+					const long L = trials( vx, k, [&]( mn::Vtx* w, int& kk, Tracer& tt ){
+						return seedGlass( j, randDouble(), randDouble(), w, kk, tt ); } );
+					sum += c * ( (double)K * L );
+				}
+			}
+		}
+
+		// mirrors: one prim picked (x K)
+		if( !mneeMirrors.empty() ){
+			const int K = (int)mneeMirrors.size();
+			const AccelPrim& P = mneeMirrors[std::min( K - 1, (int)( um * K ) )];
+			const plane* face = P.face >= 0 ? ( (polygon*)P.surf )->getFacePtr( P.face ) : NULL;
+			mn::Vtx vx[mn::MAXV];
+			Tracer t = tr0;
+			if( face && face->getCornerNormals() ){
+				// interpolated normals: maybe several chains; SMS as glass, the seeds on P
+				if( seedMirror( P, ua, ub, vx, t ) && mn::solve( vx, 1, x0, y, scale, t ) ){
+					const gmVector3 c = contrib( vx, 1, t );
+					if( c[0] + c[1] + c[2] > 0.0 ){
+						const long L = trials( vx, 1, [&]( mn::Vtx* w, int& kk, Tracer& tt ){
+							kk = 1;
+							return seedMirror( P, randDouble(), randDouble(), w, tt ); } );
+						sum += c * ( (double)K * L );
+					}
+				}
+			}
+			else{
+				// a flat face or a sphere: one chain, seeded at it (p = 1). The face's
+				//  corner centroid is on it (convex), the sphere's centre is behind it
+				gmVector3 c( 0.0, 0.0, 0.0 );
+				if( face ){
+					plane* fp = (plane*)face;
+					const int nv = fp->getNumVertices();
+					for( int i = 0; i < nv; i++ ) c += fp->corner( i );
+					c = c / std::max( 1, nv );
+				}
+				else
+					c = gmVector3( 0.5 * ( P.lo[0] + P.hi[0] ), 0.5 * ( P.lo[1] + P.hi[1] ), 0.5 * ( P.lo[2] + P.hi[2] ) );
+				gmVector3 d = c - p;
+				if( !( d.length() > gmEPSILON ) ) continue;
+				d.normalize();
+				ray_t r;
+				r.set_origin( p );
+				r.set_dir( d );
+				hit_t hit;
+				if( !intersectPrim( P, r, gmEPSILON, inf, hit, time ) ) continue;
+				const gmVector3 q = p + d * hit.getT();
+				gmVector3 target = q;
+				if( hit.getSphereRadius() > 0.0 ){
+					const gmVector3 sc = hit.getSphereCenter();
+					gmVector3 a = p - sc, b = yG - sc;
+					a.normalize();  b.normalize();
+					gmVector3 h = a + b;
+					if( h.length() > 1e-9 ){ h.normalize();  target = sc + h * hit.getSphereRadius(); }
+				}
+				else{
+					gmVector3 n = hit.getNormal();
+					n.normalize();
+					const gmVector3 yr = yG - n * ( 2.0 * dot( yG - q, n ) );	// y mirrored in the face's plane
+					const gmVector3 e = yr - p;
+					const double den = dot( e, n );
+					if( fabs( den ) > 1e-12 ){
+						const double tt = dot( q - p, n ) / den;
+						if( tt > 0.0 && tt < 1.0 ) target = p + e * tt;
+					}
+				}
+				t.mat[0] = NULL;
+				t.prim[0] = &P;
+				vx[0].ior = 0.0;
+				vx[0].entering = true;
+				if( !t.project( 0, x0, toD( target ), vx[0] ) ) continue;
+				if( !mn::solve( vx, 1, x0, y, scale, t ) ) continue;
+				sum += contrib( vx, 1, t ) * (double)K;
+			}
+		}
+	}
+	return sum;
+}
+
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
 		gmVector3* camDirect, double* camDirectPdf, const PathLanes* camLanes ){
 	const double inf = std::numeric_limits<double>::infinity();
@@ -808,6 +1260,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
+	// traced caustics (MNEE): from a diffuse bounce at a vertex that solved the
+	//  chains (mneeHere), the light reached through exactly such a chain is theirs:
+	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror)
+	bool mneeTrack = false, mneeR = false;
+	int mneeLen = 0;
 	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda). lambda is lam[0] (above)
@@ -939,6 +1396,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				specular = false;
 				prevFog = true;
 				causticCovered = false;
+				mneeTrack = false;
 				bounces++;
 				pPrev = pm;
 				tShell = 0.0;
@@ -962,6 +1420,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					break;		// a traced light's back: opaque and black
 				if( causticCovered && specular )
 					break;		// in the caustic map already
+				if( mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling ) )
+					break;		// the manifold chain's (mneeDirect) already
 				gmVector3 LeK[PathLanes::N];
 				for( int k = 0; k < nA; k++ ){
 					LeK[k] = lightAt( hl, lam[k], lam[k] ) * ( M_PI / hl->solidAngle( pPrev ) );
@@ -1177,6 +1637,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			sample2D( depth, PSLOT_CHOICE, c, c2 );
 			gmVector3 wi;
 			const bool reflected = c < F;
+			if( mneeTrack ){
+				if( !reflected && !rough && !sheet && mneeGlass( m ) && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				else mneeTrack = false;
+			}
 			if( coloured )
 				for( int k = 0; k < nA; k++ )
 					bet[k] = reflected ? mul( bet[k], Fc ) / F : mul( bet[k], gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
@@ -1651,6 +2115,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * ( ggxSpec ? 1.0 - Eo : 1.0 ) ); }, 0 );
 		}
 
+		// traced caustics: the chains through glass or a mirror to the lights
+		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
+		if( mneeHere ){
+			const gmVector3 E = mneeDirect( p, depth, lambda, time,
+				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss ); } );
+			if( E[0] + E[1] + E[2] > 0.0 )
+				addRadiance( L, mul( beta, E ), rdepth, clampMax );
+		}
+
 		pixSamp.primary = false;	// from here on, not the camera ray's first hit
 
 		////////// the bounce //////////
@@ -1752,6 +2225,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
+			if( mneeTrack ){
+				if( mneeLen == 0 && g <= 0.0 && !relief && !walkExit && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }
+				else mneeTrack = false;
+			}
 		}
 		else if( ggxSpec && ( c - pMirror ) / ( 1.0 - pMirror ) < pS ){
 			// the GGX lobe (mrt-97): a visible normal (Heitz 2018), weight
@@ -1839,6 +2316,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			specular = false;
 			causticCovered = causticHere;
 			bounces++;
+		}
+		if( !specular ){		// a new start for a manifold chain (or none)
+			mneeTrack = mneeHere;
+			mneeLen = 0;
+			mneeR = false;
 		}
 		if( relief ){
 			const double g = terminator( wi );

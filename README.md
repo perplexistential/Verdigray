@@ -117,7 +117,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Hard shadows](https://github.com/perplexistential/Verdigray/wiki/Feature-Hard-shadows): the floor is dark where something stands between it and the light.
 - [Soft shadows (area lights)](https://github.com/perplexistential/Verdigray/wiki/Feature-Soft-shadows): give a light a size and its shadows soften (`radius`, `size`).
 - [Path tracing and filmic tone](https://github.com/perplexistential/Verdigray/wiki/Feature-Path-tracing-and-filmic-tone): light that bounces from wall to wall, with ACES or AgX-style tone curves (`integrator path`, `tonemap`).
-- [Caustics](https://github.com/perplexistential/Verdigray/wiki/Feature-Caustics): glass and mirrors focusing light into bright shapes, by photon map (`caustic_photons`; path).
+- [Caustics](https://github.com/perplexistential/Verdigray/wiki/Feature-Caustics): glass and mirrors focusing light into bright shapes, traced by specular manifold sampling (`caustics traced`, the default; path), or by the older photon map (`caustics photons` with `caustic_photons`).
 - [Studio and sky lighting](https://github.com/perplexistential/Verdigray/wiki/Feature-Studio-and-sky-lighting): light a scene with an HDR photograph of a studio or a sky (`environment`; path).
 
 ### Colour by wavelength

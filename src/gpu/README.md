@@ -170,8 +170,9 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   `bloom eye` 2.0, 0.999 (linear means within 0.05% per channel).
 - **Sampling** is mray.cc's, sample for sample: pixelPlan (the per-pixel Fisher-Yates slice
   permutation and cell order), the same draws in the same order (x, y jitter, time, lens), and
-  with `--sampling adaptive` (mray's default) the same two passes: 4 spread samples, then all
-  n^2 where the pixel's own samples or a neighbour's mean differ by more than `--threshold`.
+  with `--sampling adaptive` (mray's default) the same two passes: a pilot of 4 spread samples
+  from its own seed (decides only, then cleared: unbiased, mrt-104), then each pixel's own 4, or
+  all n^2 where the pilot's samples or a neighbour's pilot mean differ by more than `--threshold`.
   The flags are computed on the host between the passes; the refined-pixel counts equal the
   CPU's (part2 5579, depth_of_field 54430; part3 12593 vs 12559, float vs double at the
   threshold).
