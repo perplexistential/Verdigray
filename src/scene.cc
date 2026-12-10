@@ -1738,8 +1738,11 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 					gmEPSILON, std::numeric_limits<double>::infinity(),
 					time, recDepth) * weight;
 
-		// calculate the reflectance
-		double r0 = pow( (nt - 1), 2 ) / pow( (nt + 1), 2 );	
+		// calculate the reflectance: Schlick with c on the air side (entering: the
+		//  incident cosine; leaving: the transmitted one) and r0 from the relative
+		//  index, the same on both sides. ((nt-1)/(nt+1))^2 gave r0 = 0 on exit
+		//  (nt = 1), so light left glass with no Fresnel reflection (audit #9b)
+		double r0 = pow( (n - nt), 2 ) / pow( (n + nt), 2 );
 		double R = r0 + ( 1 - r0 ) * pow( ( 1 - c ) , 5 );
 
 		// the final, attenuated, refracted color
