@@ -193,6 +193,8 @@ typedef list<surface_t*> surfaceList;
 
 // How the image is made (path.cc, tonemap.h). Set by scene/frame tokens
 //   integrator whitted|path   max_bounces N   clamp_indirect X
+//   spectral_lanes 1|4   (path, spectral scenes; mrt-102) wavelengths per path:
+//     4 (default) hero-wavelength sampling (Wilkie et al. 2014), 1 one per path
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
@@ -206,9 +208,20 @@ typedef list<surface_t*> surfaceList;
 //     reference for checking the MIS estimator; slow and noisy). Compare on
 //     materials without a Phong highlight (`specular 0`) or subsurface: those
 //     terms exist only as light samples, so brute force has none of them
-// and overridden by mray's --integrator / --max-bounces / --clamp-indirect /
+// and overridden by mray's --integrator / --max-bounces / --clamp-indirect / --spectral-lanes /
 // --tonemap / --exposure / --bloom... / --glare...
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
+// mrt-102: hero-wavelength sampling (Wilkie et al. 2014). A spectral path carries n
+//  wavelengths (lam[0] the hero), each with its RGB throughput beta[k]; its radiance is
+//  sum_k cw[k] x beta[k] x L(lam[k]) until an event whose pdf depends on the wavelength
+//  ends the others (pbrt-v4 TerminateSecondary), after which the hero alone counts, x 1
+struct PathLanes {
+	enum { N = 4 };
+	int n = 1;
+	double lam[N] = { 0, 0, 0, 0 };
+	gmVector3 beta[N];
+	double cw[N] = { 1, 1, 1, 1 };
+};
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
 struct RenderSettings {
 	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
@@ -216,6 +229,7 @@ struct RenderSettings {
 	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
 	double     clampIndirect = 10.0;			// path: brightest light found after the first hit (0 = off)
+	int        spectralLanes = 4;				// path, spectral scenes: wavelengths per path (1 or 4)
 	// path: a homogeneous fog filling the scene's bounding box (path.cc)
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
 	gmVector3  fogColor = gmVector3( 1, 1, 1 );	// single-scattering albedo sigma_s / sigma_t
@@ -343,8 +357,14 @@ class Scene{
 		//  wavelength, and camBeta is its throughput (cameraWavelength)
 		// camSplit (mrt-85, hero wavelengths): set to the radiance gathered before the
 		//  path's first wavelength-dependent event (all of it if there is none)
+		// camLanes (mrt-102, a spectral scene's traced camera): its wavelengths (hero
+		//  first), throughputs and contribution weights; null or n = 1: camLambda alone
 		gmVector3 tracePath( ray_t& ray, double time, double camLambda = 0.0, const gmVector3* camBeta = nullptr,
-				gmVector3* camSplit = nullptr, gmVector3* camDirect = nullptr, double* camDirectPdf = nullptr );
+				gmVector3* camSplit = nullptr, gmVector3* camDirect = nullptr, double* camDirectPdf = nullptr,
+				const PathLanes* camLanes = nullptr );
+		// wavelengths per path in a spectral path-traced scene (mrt-102): 1 or 4
+		int spectralLanes( void ) const {
+			return spectralOn && settings.integrator == INTEGRATOR_PATH && settings.spectralLanes > 1 ? PathLanes::N : 1; }
 		// camDirect (mrt-85, the stars): the emission of a sampled emitter (emitterPdfArea
 		//  > 0) the camera ray hits first. starEmitter: a point on the emitters for the
 		//  camera's next-event estimation (camera_optics.h starNee), false if there is
@@ -491,7 +511,9 @@ class Scene{
 		double fogLo[3] = { 0, 0, 0 }, fogHi[3] = { 0, 0, 0 };
 		bool   fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 );
 		double fogTr( const gmVector3& o, const gmVector3& d, double tMax );
-		gmVector3 fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time );
+		// nl wavelengths lam[] (nm; 0 = RGB) -> out[0..nl-1]
+		void fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time,
+				int nl, const double* lam, gmVector3* out );
 		// bounded uneven media (volume.h): delta tracking for collisions, ratio
 		//  tracking for the light through them. mediaTr = fog x volumes
 		std::vector<Volume> volumes;

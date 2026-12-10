@@ -397,6 +397,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "agx" )	rs.tonemap = TONEMAP_AGX;
 		else cerr << "warning: scene line " << sceneInputLine() << ": tonemap: none, aces or agx, not '" << v << "'" << endl;
 	}
+	else if( cmd == "spectral_lanes" ){
+		int n = 4;
+		ins >> n;
+		if( !ins.fail() && ( n == 1 || n == 4 ) ) rs.spectralLanes = n;
+		else cerr << "warning: scene line " << sceneInputLine() << ": spectral_lanes: 1 or 4" << endl;
+	}
 	else if( cmd == "clamp_indirect" ){
 		double c = 10.0;
 		ins >> c;

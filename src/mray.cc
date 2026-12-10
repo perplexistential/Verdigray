@@ -1063,7 +1063,8 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --no-denoise overrides the scene
 //   --integrator   whitted (default) or path: path tracing (path.cc); overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
-//                  --clamp-indirect X: its `clamp_indirect` (0 = off)
+//                  --clamp-indirect X: its `clamp_indirect` (0 = off);
+//                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
 //   --bloom S|eye  veiling glare traced in the camera (0 = off, the default; eye:
@@ -1105,6 +1106,7 @@ int main( int argc, char* argv[] )
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
+	int cliLanes = 0;		// --spectral-lanes (0: the scene's)
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
 	bool cliBloomEye = false;
@@ -1189,6 +1191,10 @@ int main( int argc, char* argv[] )
 		else if( a == "--max-samples" && i+1 < argc )	cliNoiseMax = std::max( 1, atoi( argv[++i] ) );
 		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--spectral-lanes" && i+1 < argc ){
+			cliLanes = atoi( argv[++i] );
+			if( cliLanes != 1 && cliLanes != 4 ){ cerr << "--spectral-lanes: 1 or 4" << endl; return 1; }
+		}
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
 		// sound instead of an image (acoustics.h)
@@ -1201,7 +1207,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--spectral-lanes 1|4]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--bloom-image] [--glare-image] [--print-mean]\n"
@@ -1278,6 +1284,7 @@ int main( int argc, char* argv[] )
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
+		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
 		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
 		if( cliBloomImage >= 0 )				rs.post.image = cliBloomImage == 1;
 		if( cliGlareImage >= 0 )				rs.post.glareImage = cliGlareImage == 1;
