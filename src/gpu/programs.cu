@@ -1140,13 +1140,39 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 //  dispersive refraction, camDirect an emitter's the camera ray sees directly.
 //  mrt-92: D = GlareDirect in the glare raygens only (camDirectPdf); the others keep
 //  float3, and the code they had (a new parameter moved old scenes' images before)
+// mrt-102 (scene.h PathLanes): the traced camera's wavelengths as path lanes, lane k's
+//  wavelength, throughput and contribution weight (wLane[k] / the camera's weight)
+struct CamLanes { int n; float lam[4]; float3 beta[4]; float cw[4]; };
 template<class D = float3>
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
-		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, D* camDirect = nullptr ){
+		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, D* camDirect = nullptr,
+		const CamLanes* camLanes = nullptr ){
 	constexpr bool GLARE = IsGlareDirect<D>::v;
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
+	// mrt-102, hero-wavelength sampling (path.cc, scene.h PathLanes): lane 0 (the hero) is
+	//  lambda and beta, and every expression on them is as it was, so with one lane this
+	//  is the single-wavelength tracer. nS secondary lanes j (wavelength lamX[j] =
+	//  lane j + 1) with throughputs betX and contribution weights cwX, the hero's cw0.
+	//  Every sampling decision is shared and no pdf depends on the wavelength, so each
+	//  lane's weight is its own f / pdf; where a pdf would (dispersion, the subsurface walk,
+	//  layered materials, the dye's re-emission) the others end (nS = 0) and the hero goes
+	//  on alone, x 1. Code for the secondaries runs only when nS > 0
+	int nS = 0;
+	float lamX[3] = { 0.0f, 0.0f, 0.0f }, cwX[3] = { 0.0f, 0.0f, 0.0f }, cw0 = 1.0f;
+	float3 betX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };
+	auto terminateSecondary = [&](){ nS = 0; };
+	// the throughput a lambda-free radiance X reaches the camera with: sum_k cw_k beta_k
+	auto betaSum = [&]() -> float3 {
+		if( nS == 0 ) return beta;
+		float3 b = beta * cw0;
+		for( int j = 0; j < nS; j++ ) b = b + betX[j] * cwX[j];
+		return b;
+	};
+	// the secondaries' throughput x= f (lambda-free) or x= s (lane 0 keeps its own line)
+	auto mulX = [&]( float3 f ){ for( int j = 0; j < nS; j++ ) betX[j] = mul( betX[j], f ); };
+	auto scaleX = [&]( float s ){ for( int j = 0; j < nS; j++ ) betX[j] = betX[j] * s; };
 	int bounces = 0;
 	bool specular = true;		// the last bounce was a mirror (the camera counts)
 	float pdfPrev = 0.0f;
@@ -1167,7 +1193,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	bool splitDone = false;
 	if( camDirect ) setDirect( camDirect, f3( 0 ) );
 	if constexpr( GLARE ) if( camDirect ) camDirect->pdf = 0.0f;
-	if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
+	if( camLanes && camLanes->n > 1 ){		// the traced camera's, several (mrt-102)
+		lambda = camLanes->lam[0];  beta = camLanes->beta[0];  cw0 = camLanes->cw[0];
+		nS = min( camLanes->n, 4 ) - 1;
+		for( int j = 0; j < nS; j++ ){
+			lamX[j] = camLanes->lam[j + 1];  betX[j] = camLanes->beta[j + 1];  cwX[j] = camLanes->cw[j + 1]; }
+	}
+	else if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = camBeta;
 	}
@@ -1175,6 +1207,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float ul, unused;
 		ps.sample2D( 0, PSLOT_LAMBDA, ul, unused );
 		lambda = cameraWavelength( S, params.lambdaW, params.lambdaCdf, ul, beta );
+		// mrt-102: the others at u + k / n (camera_optics.h heroU), each an equal share
+		const int nA = min( params.spectralLanes, 4 );
+		if( nA > 1 ){
+			nS = nA - 1;
+			cw0 = 1.0f / nA;
+			for( int j = 0; j < nS; j++ ){
+				betX[j] = f3( 1 );
+				lamX[j] = cameraWavelength( S, params.lambdaW, params.lambdaCdf, optics::heroU( ul, j + 1 ), betX[j] );
+				cwX[j] = 1.0f / nA;
+			}
+		}
 	}
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
