@@ -89,6 +89,7 @@ static double              thrNeighbour = 0.06;	// pixel differs from a neighbou
 static const int           BASE_SAMPLES = 4;
 static int                 baseCount = 16;		// pilot samples, and an unrefined pixel's (= nSqrd when not adaptive)
 static std::vector<gmVector3> baseMean;			// pilot means, read in the second pass
+static std::vector<gmVector3> baseVar;			// pilot sample variances (pilotNoise)
 static std::vector<uint8_t>   refineFlag;		// the pixel's pilot samples disagreed
 static std::atomic<long>   refinedPixels(0);
 
@@ -633,8 +634,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	const bool camLanes = cam.pickLambda && !cam.hero && scene.spectralLanes() > 1;
 	double wLane[optics::HERO_N] = { 0, 0, 0, 0 };
 	if( cam.pickLambda ){
-		double u, unused;
-		if( stratify ) stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
+		double u, v;
+		if( stratify ){
+			stratified2D( DIM_CAMLAMBDA, 0, 1, u, v );
+			// mrt-106: the path lanes' offset stratified (camera_optics.h heroStratU)
+			if( camLanes ) u = optics::heroStratU( u, v );
+		}
 		else u = randDouble();
 		lambda = scene.cameraWavelength( u, lbeta );
 		for( int k = 0; k < optics::HERO_N; k++ ){
@@ -885,10 +890,11 @@ static void renderTile( int tile ){
 			if( adaptive ){
 				const uint64_t ps = pilotSeed();
 				pixelPlan( px, py, perm, order, ps );
-				gmVector3 sum, lo, hi;
+				gmVector3 sum, sq, lo, hi;
 				for( int k = 0; k < baseCount; k++ ){
 					const gmVector3 c = samplePixel( px, py, order[k], perm[k], k, ps );
 					sum += c;
+					for( int ch = 0; ch < 3; ch++ ) sq[ch] += c[ch] * c[ch];
 					if( k == 0 ){ lo = c; hi = c; }
 					else for( int ch = 0; ch < 3; ch++ ){
 						lo[ch] = std::min( lo[ch], c[ch] );
@@ -896,6 +902,8 @@ static void renderTile( int tile ){
 					}
 				}
 				baseMean[i] = sum / (double)baseCount;
+				for( int ch = 0; ch < 3; ch++ )
+					baseVar[i][ch] = std::max( 0.0, ( sq[ch] - sum[ch] * sum[ch] / baseCount ) / ( baseCount - 1 ) );
 				refineFlag[i] = maxDiff( lo, hi ) > thrSample;
 				continue;
 			}
@@ -917,11 +925,39 @@ static void renderTile( int tile ){
 	}
 }
 
+// The window test (mrt-106, t-9bc082): the noise an unrefined pixel would show,
+// estimated from the pilot over the (2 WINDOW_R + 1)^2 pixels around it (clipped at
+// the frame): the pilot's per-pixel sample variances (baseVar), averaged over the
+// window, divided by the BASE_SAMPLES samples an unrefined pixel takes; its square
+// root (largest channel) is compared with the threshold. Where light is rare
+// (spectral_meta_sodium: the camera's wavelength must land on the sodium line) a
+// pixel's 4 pilot samples and its 4 neighbours' often all miss, so the other tests
+// see no difference; the window's 324 pilot samples do not all miss. Within-pixel
+// variances, not the spread of the means, so an edge a few pixels away does not
+// count (only its own pixels' variance does, a 1/9 share). Estimating the error over
+// a block of pixels rather than per pixel is Dammertz et al.'s (WSCG 2010, see
+// renderNoiseTarget). It reads only the pilot, so the image stays unbiased
+// (renderTile's header). (For an odd n the quadrant weights make the true noise a
+// little larger; the test ignores that.)
+static const int WINDOW_R = 4;
+static double pilotNoise( unsigned px, unsigned py ){
+	const int x0 = std::max( 0, (int)px - WINDOW_R ), x1 = std::min( (int)cam.numX - 1, (int)px + WINDOW_R ),
+			  y0 = std::max( 0, (int)py - WINDOW_R ), y1 = std::min( (int)cam.numY - 1, (int)py + WINDOW_R );
+	gmVector3 v;
+	for( int y = y0; y <= y1; y++ )
+		for( int x = x0; x <= x1; x++ )
+			v += baseVar[x + (size_t)y*cam.numX];
+	const double k = ( x1 - x0 + 1 ) * ( y1 - y0 + 1 );
+	return sqrt( std::max( { v[0], v[1], v[2] } ) / ( k * BASE_SAMPLES ) );
+}
+
 // Pass 2 (adaptive only): a pixel is refined to the full n x n samples if its pilot
-// samples disagreed, or its pilot mean differs from a neighbour's. The neighbour test
-// is what catches an edge that all of a pixel's few samples happened to miss. It
-// reads only baseMean, which this pass never writes, so tiles do not interact. Every
-// pixel then takes its estimate (see renderTile's header).
+// samples disagreed, or its pilot mean differs from a neighbour's, or the pilot says an
+// unrefined pixel here would be noisier than the threshold (pilotNoise). The neighbour
+// test is what catches an edge that all of a pixel's few samples happened to miss; the
+// window test, a light so rare that they all did. It reads only baseMean and baseVar,
+// which this pass never writes, so tiles do not interact. Every pixel then takes its estimate (see
+// renderTile's header).
 static void refineTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
@@ -940,6 +976,7 @@ static void refineTile( int tile ){
 				if( !refine && px+1 < cam.numX ) refine = maxDiff( baseMean[i], baseMean[i+1] ) > thrNeighbour;
 				if( !refine && py > 0 )	refine = maxDiff( baseMean[i], baseMean[i-cam.numX] ) > thrNeighbour;
 				if( !refine && py+1 < cam.numY ) refine = maxDiff( baseMean[i], baseMean[i+cam.numX] ) > thrNeighbour;
+				if( !refine ) refine = pilotNoise( px, py ) > thrNeighbour;
 			}
 
 			// the pixel's own samples, with the same cells and time slices whether
@@ -979,8 +1016,17 @@ static void refineTile( int tile ){
 // by a pixel), so a lone pixel that converged by luck on a noisy edge does not stop.
 // The sub-pixel point and the shutter time come from their own Sobol dimensions, so
 // any round's samples, and their halves, are evenly spread.
+//
+// The test reads a second, independent buffer, never the image's samples (mrt-106,
+// t-132199; the rule as for adaptive sampling, renderTile's header: Kirk and Arvo
+// 1991). Each round every active pixel takes as many decision samples, numbers
+// k0 .. k1-1 from pilotSeed's stream, as image samples; I and A above are the
+// decision buffer's. Before, the image's own samples decided: a rare-light pixel
+// whose first 16 all missed the light had error 0 and stopped dark (spectral
+// metamers read 3-7% low at --noise-target 0.5). The stop is now independent of
+// the image's samples, so every pixel's mean is unbiased. The cost: twice the samples.
 // ---------------------------------------------------------------------------
-static std::vector<gmVector3> nzSum, nzSumA;
+static std::vector<gmVector3> nzSum, nzDec, nzDecA;
 static std::vector<int>       nzCount;
 static std::vector<uint8_t>   nzActive;
 static int nzK0 = 0, nzK1 = 0;
@@ -994,23 +1040,27 @@ static void noiseTile( int tile ){
 			const size_t i = px + (size_t)py*cam.numX;
 			if( !nzActive[i] ) continue;
 			for( int k = nzK0; k < nzK1; k++ ){
-				const gmVector3 c = filmSample( px, py, 0, 0, k );
-				nzSum[i] += c;
-				if( !( k & 1 ) ) nzSumA[i] += c;
+				nzSum[i] += filmSample( px, py, 0, 0, k );
 				if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
+			}
+			// the decision buffer: its own stream, never in the image (nor its AOVs or film)
+			for( int k = nzK0; k < nzK1; k++ ){
+				const gmVector3 c = samplePixel( px, py, 0, 0, k, pilotSeed() );
+				nzDec[i] += c;
+				if( !( k & 1 ) ) nzDecA[i] += c;
 			}
 			nzCount[i] += nzK1 - nzK0;
 		}
 }
 
-// the error test between rounds; returns how many pixels go on
+// the error test between rounds, on the decision buffer; returns how many pixels go on
 static size_t noiseRound( double target ){
 	const size_t N = (size_t)cam.numX * cam.numY;
 	std::vector<uint8_t> over( N, 0 );
 	for( size_t i = 0; i < N; i++ ){
 		if( !nzActive[i] ) continue;
 		const double n = nzCount[i], nA = ( n + 1 ) / 2;		// even-numbered samples of 0 .. n-1
-		const gmVector3 I = nzSum[i] / n, A = nzSumA[i] / std::floor( nA );
+		const gmVector3 I = nzDec[i] / n, A = nzDecA[i] / std::floor( nA );
 		const double err = ( fabs( I[0] - A[0] ) + fabs( I[1] - A[1] ) + fabs( I[2] - A[2] ) )
 			/ ( 0.0001 + sqrt( std::max( 0.0, I[0] + I[1] + I[2] ) ) );
 		over[i] = err > target;
@@ -1036,7 +1086,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 
 static void renderNoiseTarget( int numThreads, int numTiles ){
 	const size_t N = (size_t)cam.numX * cam.numY;
-	nzSum.assign( N, gmVector3() );   nzSumA.assign( N, gmVector3() );
+	nzSum.assign( N, gmVector3() );   nzDec.assign( N, gmVector3() );   nzDecA.assign( N, gmVector3() );
 	nzCount.assign( N, 0 );   nzActive.assign( N, 1 );
 	size_t active = N;
 	nzK0 = 0;
@@ -1057,7 +1107,7 @@ static void renderNoiseTarget( int numThreads, int numTiles ){
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
 		atMax += nzCount[i] >= noiseMax;
 	}
-	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average; "
+	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average (and as many decision samples); "
 		<< atMax << " pixels (" << 100.0 * atMax / N << "%) took all " << noiseMax << endl;
 }
 
@@ -1521,6 +1571,7 @@ int main( int argc, char* argv[] )
 		}
 		if( adaptive ){
 			baseMean.assign( finalImage.size(), gmVector3() );
+			baseVar.assign( finalImage.size(), gmVector3() );
 			refineFlag.assign( finalImage.size(), 0 );
 		}
 		if( cam.pickLambda )

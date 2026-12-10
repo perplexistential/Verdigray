@@ -1232,11 +1232,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		beta = camBeta;
 	}
 	else if( S.on ){
-		float ul, unused;
-		ps.sample2D( 0, PSLOT_LAMBDA, ul, unused );
+		float ul, vl;
+		ps.sample2D( 0, PSLOT_LAMBDA, ul, vl );
+		const int nA = min( params.spectralLanes, 4 );
+		// mrt-106: with lanes, stratify the lanes' offset, not the hero's quarter (path.cc)
+		if( nA > 1 && ps.stratify ) ul = optics::heroStratU( ul, vl );
 		lambda = cameraWavelength( S, params.lambdaW, params.lambdaCdf, ul, beta );
 		// mrt-102: the others at u + k / n (camera_optics.h heroU), each an equal share
-		const int nA = min( params.spectralLanes, 4 );
 		if( nA > 1 ){
 			nS = nA - 1;
 			cw0 = 1.0f / nA;
@@ -2368,8 +2370,12 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 		}
 	};
 	if( cam.pickLambda ){
-		float u, unused;
-		if( ps.stratify ) ps.stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
+		float u, v;
+		if( ps.stratify ){
+			ps.stratified2D( DIM_CAMLAMBDA, 0, 1, u, v );
+			// mrt-106: the path lanes' offset stratified (camera_optics.h heroStratU)
+			if( camLanes ) u = optics::heroStratU( u, v );
+		}
 		else u = (float)ps.rng.uniformD();
 		// Scene::cameraWavelength
 		auto wavelength = [&]( float uu, float3& b ){
@@ -2602,7 +2608,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 }
 
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
-	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's pilot samples
+	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's pilot samples, and the sum of their squares
 	if( params.pilot ){
 		float4& lo = params.sampleLo[pixel];
 		float4& hi = params.sampleHi[pixel];
@@ -2611,6 +2617,11 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 			lo = make_float4( fminf( lo.x, c.x ), fminf( lo.y, c.y ), fminf( lo.z, c.z ), 0.0f );
 			hi = make_float4( fmaxf( hi.x, c.x ), fmaxf( hi.y, c.y ), fmaxf( hi.z, c.z ), 0.0f );
 		}
+		// mrt-106: the sum of the pilot samples' squares, for the host's pilotNoise (gpu_host.cc refineFlags)
+		float4& sq = params.sampleSq[pixel];
+		const float4 c2 = make_float4( c.x * c.x, c.y * c.y, c.z * c.z, 0.0f );
+		if( params.sampleIndex == 0 ) sq = c2;
+		else sq = make_float4( sq.x + c2.x, sq.y + c2.y, sq.z + c2.z, 0.0f );
 	}
 	// adaptive, an unrefined pixel's 4 samples (one per quadrant of the cell grid) weighted
 	//  by the quadrant's share of the pixel (mray.cc quadrantWeight; 1 for an even n)

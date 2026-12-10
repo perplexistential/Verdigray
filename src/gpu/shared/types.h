@@ -422,6 +422,7 @@ struct LaunchParams {
 									//  the host clears what they summed): they only decide
 	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample
 	float4*           sampleHi;
+	float4*           sampleSq;		// adaptive pass 1 (mrt-106): sum of its samples' squares (pilotNoise)
 	const unsigned char* refine;	// adaptive pass 2: the pixels that take the rest
 	int               shellBase;	// edge shells: their triangles start here (mask 4)
 	const GpuMotion*  motions;
