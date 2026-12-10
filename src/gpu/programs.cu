@@ -919,7 +919,8 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		float3 C = lightAt( params.spectral, Lt, li, lambda, lambda );
-		if( Lt.spot ){
+		// a spot: a point light's from its centre; an area light's per point (below)
+		if( Lt.spot && !lightIsArea( Lt ) ){
 			const float sp = lightSpot( Lt, p );
 			if( sp <= 0.0f ) continue;
 			C = C * sp;
@@ -941,10 +942,16 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		if( Lt.traced && !params.lightSampling ) continue;	// brute force
 		float u, v;
 		ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
-		float3 wi = lightPointAt( Lt, p, u, v ) - p;
+		const float3 y = lightPointAt( Lt, p, u, v );
+		float3 wi = y - p;
 		const float dist = length( wi );
 		if( dist <= 1e-10f ) continue;
 		wi = wi / dist;
+		if( Lt.spot ){		// from the point it leaves (t-f04f26)
+			const float sp = lightSpotToward( Lt, p - y );
+			if( sp <= 0.0f ) continue;
+			C = C * sp;
+		}
 		const float pl = lightPdfToward( Lt, p, wi, dist );
 		if( pl <= 0.0f ) continue;
 		float3 tr = f3( 1 );
@@ -1050,7 +1057,7 @@ static __device__ bool glareLamp( float3 o, float lambda, float u0, float u1, fl
 	wi = wi / dist;
 	const float pl = lightPdfToward( Lt, o, wi, dist );
 	if( !( pl > 0.0f ) ) return false;
-	Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+	Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpotToward( Lt, o - y );
 	pdfW = ( 1.0f - pe ) / nT * pl;
 	return true;
 }
@@ -1073,7 +1080,7 @@ static __device__ bool glareLampSeen( float3 o, float3 w, float lambda, float ti
 		if( li >= 0 ){
 			if( !front || !params.lightSampling ) return false;
 			const GpuLight& Lt = params.lights[li];
-			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpot( Lt, o );
+			Le = lightAt( params.spectral, Lt, li, lambda, lambda ) * ( PI / lightSolidAngle( Lt, o ) ) * lightSpotToward( Lt, -w );
 			pdfW = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, o, w, t );
 			return pdfW > 0.0f;
 		}
@@ -1268,7 +1275,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// a traced light's back: opaque and black
 			if( causticCovered && specular )
 				break;		// in the caustic map already
-			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpot( Lt, pPrev );
+			// a spot: from where the ray hits it (t-f04f26)
+			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpotToward( Lt, -d );
 			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 			if constexpr( GLARE ){
 				if( camDirect && camDirect->pdfOn && depth == 0 && Lt.traced && params.lightSampling && params.numTraced > 0 ){
@@ -1583,7 +1591,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const GpuLight& Lt = params.lights[li];
 			float3 C = lightAt( S, Lt, li, lambda, lambda );
 			float sp = 1.0f;
-			if( Lt.spot ){
+			// a spot: a point light's from its centre; an area light's from each point
+			//  on it (lightSpotToward below), as its photons leave (t-f04f26)
+			const bool areaSpot = Lt.spot && lightIsArea( Lt );
+			if( Lt.spot && !areaSpot ){
 				sp = lightSpot( Lt, p );
 				if( sp <= 0.0f ) continue;
 				C = C * sp;
@@ -1624,6 +1635,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float dist = length( wi );
 				if( dist <= 1e-10f ) continue;
 				wi = wi / dist;
+				const float spk = areaSpot ? lightSpotToward( Lt, p - y ) : 1.0f;
+				if( spk <= 0.0f ) continue;
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
 				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
@@ -1640,7 +1653,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
 				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
-				sum += mul( cl, tr ) * shadowMedia( p, wi, dist, ps );
+				// spk: an exact 1 unless an area spot (a select between two products would
+				//  change nvcc's fused multiply-adds, and the bits)
+				sum += mul( cl * spk, tr ) * shadowMedia( p, wi, dist, ps );
 			}
 			direct += sum / (float)nL;
 		}
