@@ -423,6 +423,7 @@ class Scene{
 		//  the photons that met one (the path drops only that light)
 		bool causticFallbackOn( void ) const { return causticFallback; }
 		bool mneeDispersive( void ) const { return mneeDisp; }		// mrt-108: a traced glass object is dispersive
+		bool mneeRoughGlass( void ) const { return mneeRough; }		// mrt-108: a traced glass object is rough (blur)
 		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );
@@ -555,6 +556,7 @@ class Scene{
 		std::vector<double> mneeGlassRadii;
 		std::vector<surface_t*> mneeGlassObjs;
 		bool mneeDisp = false;		// mrt-108: a glass object is dispersive (an RGB path's chain picks a wavelength)
+		bool mneeRough = false;		// mrt-108: a glass object is rough (its chains draw microfacet normals)
 		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
 				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
