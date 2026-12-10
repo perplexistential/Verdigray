@@ -189,7 +189,8 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	}
 	else
 		mn::frameOf( toY * -1.0, ys, yt );
-	const float sp = Lt.spot ? lightSpot( Lt, mnF( xk ) ) : 1.0f;
+	// a spot: an area light's from y, the point it leaves (t-f04f26); a point light's from its centre
+	const float sp = !Lt.spot ? 1.0f : area ? lightSpotToward( Lt, mnF( xk - y ) ) : lightSpot( Lt, mnF( xk ) );
 	if( sp <= 0.0f ) return zero;
 
 	// each vertex: the right sides, Fresnel or the mirror's R, Beer inside

@@ -77,6 +77,10 @@ MRT_HD float lightSpot( const GpuLight& L, float3 p ){
 	return x * x * ( 3.0f - 2.0f * x );
 }
 
+// Light::spotToward: the spot's share along direction d (any length) leaving the light.
+//  An area spot's light leaving y toward p is spotToward(p - y) (t-f04f26)
+MRT_HD float lightSpotToward( const GpuLight& L, float3 d ){ return lightSpot( L, L.position + d ); }
+
 // the point at (u, v) on the light, seen from p (a sphere: the disc facing p)
 MRT_HD float3 lightPointAt( const GpuLight& L, float3 p, float u, float v ){
 	if( L.shape == LIGHT_RECT )
@@ -133,9 +137,9 @@ MRT_HD float lightPdfToward( const GpuLight& L, float3 p, float3 wi, float dist 
 	return dist * dist / ( a * c );
 }
 MRT_HD bool lightHitBy( const GpuLight& L, float3 p, float3 wi, float& t ){
-	if( L.traced ){		// its emitting side only
+	if( L.traced ){		// a sphere's outside, both sides of a rectangle (Light::hitBy; t-7c2182)
 		bool front;
-		return lightIntersect( L, p, wi, 1e-6f, INF, t, front ) && front;
+		return lightIntersect( L, p, wi, 1e-6f, INF, t, front ) && ( front || L.shape == LIGHT_RECT );
 	}
 	if( !lightIsArea( L ) || lightSampleArea( L ) <= 1e-12f ) return false;
 	float3 nrm = lightSampleNormal( L, p );

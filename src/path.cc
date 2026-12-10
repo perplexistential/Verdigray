@@ -543,7 +543,8 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 	for( Light* light : lightsInScene ){
 		li++;
 		gmVector3 C = lightAt( light, pathLambda, pathLambda );
-		if( light->getIsSpot() ){
+		// a spot: a point light's from its centre; an area light's per point (below)
+		if( light->getIsSpot() && !light->isArea() ){
 			const double sp = light->spot( p );
 			if( sp <= 0.0 ) continue;
 			C = C * sp;
@@ -566,10 +567,16 @@ gmVector3 Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g,
 		if( light->isTraced() && !settings.lightSampling ) continue;	// brute force
 		double u, v;
 		sample2D( depth, PSLOT_LIGHT + li, u, v );
-		gmVector3 wi = light->pointAt( p, u, v ) - p;
+		const gmVector3 y = light->pointAt( p, u, v );
+		gmVector3 wi = y - p;
 		double dist = wi.length();
 		if( dist <= gmEPSILON ) continue;
 		wi = wi / dist;
+		if( light->getIsSpot() ){		// from the point it leaves (spotToward; t-f04f26)
+			const double sp = light->spotToward( p - y );
+			if( sp <= 0.0 ) continue;
+			C = C * sp;
+		}
 		double pl = light->pdfToward( p, wi, dist );
 		if( pl <= 0.0 ) continue;
 		shadowRay.set_dir( wi );
@@ -681,7 +688,7 @@ bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, 
 	const double pl = l->pdfToward( o, wi, dist );
 	if( !( pl > 0.0 ) ) return false;
 	Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
-	if( l->getIsSpot() ) Le = Le * l->spot( o );
+	if( l->getIsSpot() ) Le = Le * l->spotToward( o - y );		// from y (t-f04f26)
 	pdfW = ( 1.0 - pe ) / nT * pl;
 	return true;
 }
@@ -704,7 +711,7 @@ bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda
 		if( l ){
 			if( !front || !settings.lightSampling ) return false;
 			Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
-			if( l->getIsSpot() ) Le = Le * l->spot( o );
+			if( l->getIsSpot() ) Le = Le * l->spotToward( -w );		// from where w hits it (t-f04f26)
 			pdfW = ( 1.0 - glareSelEmit() ) / tracedLights.size() * l->pdfToward( o, w, t );
 			return pdfW > 0.0;
 		}
@@ -1001,7 +1008,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			}
 			else
 				mn::frameOf( toD( -toY ), ys, yt );
-			const double sp = light->getIsSpot() ? light->spot( xk ) : 1.0;
+			// a spot: an area light's from y, the point it leaves (t-f04f26); a point light's from its centre
+			const double sp = !light->getIsSpot() ? 1.0 : area ? light->spotToward( xk - yG ) : light->spot( xk );
 			if( sp <= 0.0 ) return zero;
 
 			// each vertex: the right sides, Fresnel or the mirror's R, Beer inside
@@ -1347,8 +1355,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling ) )
 					break;		// the manifold chain's (mneeDirect) already
 				gmVector3 Le = lightAt( hl, lambda, lambda ) * ( M_PI / hl->solidAngle( pPrev ) );
-				if( hl->getIsSpot() )
-					Le = Le * hl->spot( pPrev );
+				if( hl->getIsSpot() )		// an area light: from where the ray hits it (t-f04f26)
+					Le = Le * hl->spotToward( -d );
 				// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 				if( camDirectPdf && depth == 0 && hl->isTraced() && settings.lightSampling && !tracedLights.empty() ){
 					*camDirect = mul( beta, Le );
@@ -1833,7 +1841,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			li++;
 			gmVector3 C = lightAt( light, lambda, lambda );
 			double sp = 1.0;
-			if( light->getIsSpot() ){
+			// a spot: a point light's from its centre; an area light's from each point
+			//  on it (spotToward below), as its photons leave (t-f04f26)
+			const bool areaSpot = light->getIsSpot() && light->isArea();
+			if( light->getIsSpot() && !areaSpot ){
 				sp = light->spot( p );
 				if( sp <= 0.0 ) continue;
 				C = C * sp;
@@ -1879,10 +1890,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				else
 					sample2D( depth, PSLOT_LIGHT + li, u, v );
 				if( !light->emitsToward( p ) ) break;	// p is behind the rectangle
-				gmVector3 wi = light->pointAt( p, u, v ) - p;
+				const gmVector3 y = light->pointAt( p, u, v );
+				gmVector3 wi = y - p;
 				double dist = wi.length();
 				if( dist <= gmEPSILON ) continue;
 				wi = wi / dist;
+				const double spk = areaSpot ? light->spotToward( p - y ) : 1.0;
+				if( spk <= 0.0 ) continue;
 				gmVector3 f = evalF( wi, 1.0 - sss );
 				double h = highlight( wi );
 				const gmVector3 ffl = fl ? evalFl( wi, 1.0 - sss ) : gmVector3();
@@ -1897,6 +1911,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
 				gmVector3 cl = mul( f, Le ) * ( w / pl ) + C * h;
 				if( fl ) cl += mul( ffl, LeS ) * ( w / pl );
+				if( areaSpot ) cl = cl * spk;
 				if( thinShells ) cl = mul( cl, tr );
 				if( mediaOn )
 					sum += cl * mediaTr( p, wi, dist );
