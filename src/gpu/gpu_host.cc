@@ -417,9 +417,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.glass.blur = (float)m->getBlur();
 	g.glass.ext = F3( m->getRefractExtinction() );
 	g.causticCaster = isCausticCaster( m );
-	g.mneeGlass = ::mneeGlass( m ) ? 1 : 0;
+	g.mneeGlass = ::mneeGlass( m, scene.settings.glossCone ) ? 1 : 0;
 	g.mneeMirror = !g.mneeGlass && ::mneeMirror( m ) ? 1 : 0;
-	g.photonFallback = photonFallbackCaster( m ) ? 1 : 0;
+	g.photonFallback = photonFallbackCaster( m, scene.settings.glossCone ) ? 1 : 0;
 	{
 		auto it = mneeIds.find( m );
 		g.mneeId = it != mneeIds.end() ? it->second : ( mneeIds[m] = (int)mneeIds.size() );

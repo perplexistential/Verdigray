@@ -298,7 +298,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				return;
 			wi.normalize();
 			specularCount++;
-			if( photonFallbackCaster( m ) ) fallback = true;
+			if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
 			o = p;  d = wi;
 			continue;
 		}
@@ -348,7 +348,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		if( max3v( phi ) <= 0.0 )
 			return;
 		specularCount++;
-		if( photonFallbackCaster( m ) ) fallback = true;
+		if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
 		o = p;  d = wi;
 	}
 }

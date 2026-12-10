@@ -28,7 +28,7 @@ enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_CAMLAMBDA = 5
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
-	PSLOT_MNEE_D = 12,
+	PSLOT_MNEE_D = 12, PSLOT_MNEE_E = 13, PSLOT_MNEE_F = 14,		// E, F: rough glass, the microfacet normals of chain vertices 0, 1 (mrt-108)
 	PSLOT_LIGHT = 16 };
 
 MRT_HD uint64_t splitmix64( uint64_t& x ){

@@ -41,17 +41,18 @@ inline bool isCausticCaster( material* m ){
 }
 
 // `caustics traced` (MNEE, path.cc and gpu/shared/mnee.h): the casters a
-// manifold chain may pass through, on both sides as above. Smooth glass or liquid
-// whose normal is the geometry's (no thin film, thin-walled sheet, blur, normal
-// map or bump); a dispersive one is solved at one wavelength (mrt-108), or a caustic mirror
-// with no bump. Light reached through any other specular surface is the BSDF
-// path's, as before.
+// manifold chain may pass through, on both sides as above. Glass or liquid whose
+// normal is the geometry's (no thin film, thin-walled sheet, normal map or bump); a
+// dispersive one is solved at one wavelength, a rough one (`blur`, the GGX
+// dielectric; not the `gloss_cone on` jitter) about a sampled microfacet normal
+// (mrt-108), or a caustic mirror with no bump. Light reached through any other
+// specular surface is the BSDF path's, as before. glossCone: settings.glossCone.
 inline bool reliefFree( material* m ){
 	return !m->getNormalMap() && !( m->hasProcTexture() && m->getProcTexture()->getBump() != 0.0 );
 }
-inline bool mneeGlass( material* m ){
+inline bool mneeGlass( material* m, bool glossCone ){
 	return isCausticCaster( m ) && m->isDielectric() && m->getRefractIndex() > 0.0
-		&& !m->isThinWalled() && !m->hasThinFilm() && m->getBlur() <= 0.0 && reliefFree( m );
+		&& !m->isThinWalled() && !m->hasThinFilm() && ( m->getBlur() <= 0.0 || !glossCone ) && reliefFree( m );
 }
 inline bool mneeMirror( material* m ){
 	return isCausticCaster( m ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && reliefFree( m );
@@ -62,11 +63,11 @@ inline bool mneeMirror( material* m ){
 //  through such a chain, so the map and the manifold chains share nothing. A
 //  thin-walled sheet is not one: its transmission is straight on (the shadow rays let
 //  it through, shadowThrough), and photons would refract through it as solid glass.
-inline bool smsCaster( material* m ){
-	return mneeGlass( m ) || mneeMirror( m );
+inline bool smsCaster( material* m, bool glossCone ){
+	return mneeGlass( m, glossCone ) || mneeMirror( m );
 }
-inline bool photonFallbackCaster( material* m ){
-	return isCausticCaster( m ) && !smsCaster( m ) && !m->isThinWalled();
+inline bool photonFallbackCaster( material* m, bool glossCone ){
+	return isCausticCaster( m ) && !smsCaster( m, glossCone ) && !m->isThinWalled();
 }
 
 struct Photon {
