@@ -1741,6 +1741,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.texFilter = texfilter::enabled ? 1 : 0;
 	P.glossCone = scene.settings.glossCone ? 1 : 0;
 	P.layersWeighted = scene.settings.layersWeighted ? 1 : 0;
+	P.spectralLanes = scene.spectralLanes();		// mrt-102: hero-wavelength lanes (1: the hero alone)
 	P.shadingPhong = scene.settings.shadingPhong ? 1 : 0;
 	P.procTex = dProcs.as<GpuProcTex>();
 	P.triTex = B.triTex.empty() ? nullptr : dTriTex.as<GpuTriTex>();

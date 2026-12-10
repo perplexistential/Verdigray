@@ -408,10 +408,13 @@ template<class T> OPT_HD T heroU( T u, int k ){
 //  radiance of an emitter the ray sees directly, from wavelengths whose PSF draw is in
 //  the tail (beyond rhoCore lambda / D) with the rear-plane point inside the pixel point's
 //  exit pupil bounds: starNee estimates that part, so the caller takes it out here.
+//  wLane (mrt-102, a spectral scene's path lanes): each wavelength's scalar share,
+//  wMis = sum_k wLane[k] x lbeta[k]; the hero alone: wLane = { weight, 0, 0, 0 }.
 template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf, T kPsf, T fx0, T fy0, const T* rect,
 		const T* lambda, const T* lbeta, T u, T v, T su, T sv, V3<T>& o, V3<T>& d, T& weight, T* wHero, T* wMis,
-		T rhoCore = T( 0 ), T* wSkip = nullptr ){
+		T rhoCore = T( 0 ), T* wSkip = nullptr, T* wLane = nullptr ){
 	if( wSkip ) wSkip[0] = wSkip[1] = wSkip[2] = T( 0 );
+	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = T( 0 );
 	T sx = 0, sy = 0, fx = fx0, fy = fy0;
 	if( psf ){
 		samplePsf<T>( psf->row, psf->col, psf->n, psf->perUnit, su, sv, sx, sy );
@@ -456,16 +459,23 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 		den += F / ( A * J );
 		if( k == 0 ) heroIn = true;
 		const T g = F * filmWeight<T>( L, q[0], q[1], q[2], q[3] ) / J;
+		if( wLane ) wLane[k] = g;
 		for( int c = 0; c < 3; c++ ) num[c] += g * lbeta[3 * k + c];
 		if( wSkip && rhoCore > T( 0 ) && sk2 > rhoCore * rhoCore && pupilArea<T>( L, fx0, fy0, q[2], q[3] ) > T( 0 ) )
 			for( int c = 0; c < 3; c++ ) skip[c] += g * lbeta[3 * k + c];
 	}
 	// without the hero's term the others alone would drop its share: the hero alone
-	if( den > T( 0 ) && heroIn )
+	if( den > T( 0 ) && heroIn ){
 		for( int c = 0; c < 3; c++ ){
 			wMis[c] = num[c] / den;
 			if( wSkip ) wSkip[c] = skip[c] / den;
 		}
+		if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] /= den;
+	}
+	else if( wLane ){		// the hero alone: wLane[0] = weight, the others 0
+		for( int k = 1; k < HERO_N; k++ ) wLane[k] = T( 0 );
+		wLane[0] = weight;
+	}
 	else if( wSkip && rhoCore > T( 0 ) && psf && sx * sx + sy * sy > rhoCore * rhoCore
 			&& pupilArea<T>( L, fx0, fy0, pR.x, pR.y ) > T( 0 ) )
 		for( int c = 0; c < 3; c++ ) wSkip[c] = wHero[c];
@@ -475,9 +485,9 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 // The thin lens (or pinhole) with diffraction: the lens is the same at every
 //  wavelength, only the PSF's scale differs. The film offset (dx, dy) is drawn at
 //  the hero's scale (kPsf: film units per (lambda / D) per nm); the weights are the
-//  balance heuristic over the four scales. wHero = lbeta[0].
+//  balance heuristic over the four scales. wHero = lbeta[0]; wLane (mrt-102) as heroLens's.
 template<class T> OPT_HD void heroPsf( const PsfView& P, T kPsf, const T* lambda, const T* lbeta, T su, T sv,
-		T& dx, T& dy, T* wHero, T* wMis ){
+		T& dx, T& dy, T* wHero, T* wMis, T* wLane = nullptr ){
 	T sx, sy;
 	samplePsf<T>( P.row, P.col, P.n, P.perUnit, su, sv, sx, sy );
 	dx = sx * lambda[0] * kPsf;  dy = sy * lambda[0] * kPsf;
@@ -486,8 +496,10 @@ template<class T> OPT_HD void heroPsf( const PsfView& P, T kPsf, const T* lambda
 		const T s = lambda[k] * kPsf;
 		const T F = psfDensity<T>( P, dx / s, dy / s ) / ( s * s );
 		den += F;
+		if( wLane ) wLane[k] = F;
 		for( int c = 0; c < 3; c++ ) num[c] += F * lbeta[3 * k + c];
 	}
+	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = den > T( 0 ) ? wLane[k] / den : T( k == 0 );
 	for( int c = 0; c < 3; c++ ){
 		wHero[c] = lbeta[c];
 		wMis[c] = den > T( 0 ) ? num[c] / den : lbeta[c];

@@ -917,17 +917,24 @@ static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
 
 // Scene::fogInScatter: at a point p in a medium, the ray having come along d, the
 //  light of the lights, emitters and environment scattered toward -d (phase x Le x Tr),
-//  before the albedo and the throughput. MIS with the phase-sampled bounce
-static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, float lambda, PixelSampler& ps ){
+//  before the albedo and the throughput. MIS with the phase-sampled bounce.
+//  mrt-102: nS secondary wavelengths lamX[j] too, outX[j] theirs (the lights' colours
+//  differ by lane, all else is shared); the return is lambda's
+static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, float lambda, PixelSampler& ps,
+		int nS = 0, const float* lamX = nullptr, float3* outX = nullptr ){
 	float3 direct = f3( 0 );
+	for( int j = 0; j < nS; j++ ) outX[j] = f3( 0 );
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		float3 C = lightAt( params.spectral, Lt, li, lambda, lambda );
+		float3 CX[3];
+		for( int j = 0; j < nS; j++ ) CX[j] = lightAt( params.spectral, Lt, li, lamX[j], lamX[j] );
 		// a spot: a point light's from its centre; an area light's per point (below)
 		if( Lt.spot && !lightIsArea( Lt ) ){
 			const float sp = lightSpot( Lt, p );
 			if( sp <= 0.0f ) continue;
 			C = C * sp;
+			for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
 		}
 		if( !lightIsArea( Lt ) ){
 			// point and directional lights: no falloff (irradiance pi C), as on surfaces
@@ -938,7 +945,9 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 			if( Lt.directional ) dist = INF;
 			float3 tr = f3( 1 );
 			if( !visible( p, wi, Lt.directional ? INF : dist * ( 1.0f - 1e-4f ), -1, tr, ps.time ) ) continue;
-			direct += mul( C, tr ) * ( PI * phaseHG( dot( d, wi ), g ) * mediaTr( params.media, p, wi, dist, ps.rng ) );
+			const float mt = mediaTr( params.media, p, wi, dist, ps.rng );		// once for all lanes
+			direct += mul( C, tr ) * ( PI * phaseHG( dot( d, wi ), g ) * mt );
+			for( int j = 0; j < nS; j++ ) outX[j] += mul( CX[j], tr ) * ( PI * phaseHG( dot( d, wi ), g ) * mt );
 			continue;
 		}
 		// area light: one point, MIS with the phase function
@@ -955,6 +964,7 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 			const float sp = lightSpotToward( Lt, p - y );
 			if( sp <= 0.0f ) continue;
 			C = C * sp;
+			for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
 		}
 		const float pl = lightPdfToward( Lt, p, wi, dist );
 		if( pl <= 0.0f ) continue;
@@ -963,7 +973,9 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		const float3 Le = mul( C, tr ) * ( PI / lightSolidAngle( Lt, p ) );
 		const float f = phaseHG( dot( d, wi ), g );
 		const float w = pl / ( pl + f );
-		direct += Le * ( f * mediaTr( params.media, p, wi, dist, ps.rng ) * w / pl );
+		const float mt = mediaTr( params.media, p, wi, dist, ps.rng );
+		direct += Le * ( f * mt * w / pl );
+		for( int j = 0; j < nS; j++ ) outX[j] += mul( CX[j], tr ) * ( PI / lightSolidAngle( Lt, p ) ) * ( f * mt * w / pl );
 	}
 	// one point on the emissive surfaces
 	if( params.numEmitters > 0 ){
@@ -983,7 +995,9 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 				const float pe = pA * dist * dist / cosY;
 				const float f = phaseHG( dot( d, wi ), g );
 				const float w = pe / ( pe + f );
-				direct += mul( E, tr ) * ( f * mediaTr( params.media, p, wi, dist, ps.rng ) * w / pe );
+				const float mt = mediaTr( params.media, p, wi, dist, ps.rng );
+				direct += mul( E, tr ) * ( f * mt * w / pe );
+				for( int j = 0; j < nS; j++ ) outX[j] += mul( E, tr ) * ( f * mt * w / pe );		// lambda-free
 			}
 		}
 	}
@@ -997,7 +1011,9 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, f
 		if( pe > 0.0f && visible( p, wi, INF, -1, tr, ps.time ) ){
 			const float f = phaseHG( dot( d, wi ), g );
 			const float w = pe / ( pe + f );
-			direct += mul( Le, tr ) * ( f * mediaTr( params.media, p, wi, INF, ps.rng ) * w / pe );
+			const float mt = mediaTr( params.media, p, wi, INF, ps.rng );
+			direct += mul( Le, tr ) * ( f * mt * w / pe );
+			for( int j = 0; j < nS; j++ ) outX[j] += mul( Le, tr ) * ( f * mt * w / pe );		// lambda-free
 		}
 	}
 	return direct;
@@ -1147,13 +1163,39 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 //  dispersive refraction, camDirect an emitter's the camera ray sees directly.
 //  mrt-92: D = GlareDirect in the glare raygens only (camDirectPdf); the others keep
 //  float3, and the code they had (a new parameter moved old scenes' images before)
+// mrt-102 (scene.h PathLanes): the traced camera's wavelengths as path lanes, lane k's
+//  wavelength, throughput and contribution weight (wLane[k] / the camera's weight)
+struct CamLanes { int n; float lam[4]; float3 beta[4]; float cw[4]; };
 template<class D = float3>
 static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float time, PixelSampler& ps, Aov& aov,
-		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, D* camDirect = nullptr ){
+		RayDiffG rd, float camLambda, float3 camBeta, float3* camSplit = nullptr, D* camDirect = nullptr,
+		const CamLanes* camLanes = nullptr ){
 	constexpr bool GLARE = IsGlareDirect<D>::v;
 	ps.time = time;
 	const int maxBounces = params.maxBounces, maxVertices = params.maxBounces + 8;
 	float3 L = f3( 0 ), beta = f3( 1 );
+	// mrt-102, hero-wavelength sampling (path.cc, scene.h PathLanes): lane 0 (the hero) is
+	//  lambda and beta, and every expression on them is as it was, so with one lane this
+	//  is the single-wavelength tracer. nS secondary lanes j (wavelength lamX[j] =
+	//  lane j + 1) with throughputs betX and contribution weights cwX, the hero's cw0.
+	//  Every sampling decision is shared and no pdf depends on the wavelength, so each
+	//  lane's weight is its own f / pdf; where a pdf would (dispersion, the subsurface walk,
+	//  layered materials, the dye's re-emission) the others end (nS = 0) and the hero goes
+	//  on alone, x 1. Code for the secondaries runs only when nS > 0
+	int nS = 0;
+	float lamX[3] = { 0.0f, 0.0f, 0.0f }, cwX[3] = { 0.0f, 0.0f, 0.0f }, cw0 = 1.0f;
+	float3 betX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };
+	auto terminateSecondary = [&](){ nS = 0; };
+	// the throughput a lambda-free radiance X reaches the camera with: sum_k cw_k beta_k
+	auto betaSum = [&]() -> float3 {
+		if( nS == 0 ) return beta;
+		float3 b = beta * cw0;
+		for( int j = 0; j < nS; j++ ) b = b + betX[j] * cwX[j];
+		return b;
+	};
+	// the secondaries' throughput x= f (lambda-free) or x= s (lane 0 keeps its own line)
+	auto mulX = [&]( float3 f ){ for( int j = 0; j < nS; j++ ) betX[j] = mul( betX[j], f ); };
+	auto scaleX = [&]( float s ){ for( int j = 0; j < nS; j++ ) betX[j] = betX[j] * s; };
 	int bounces = 0;
 	bool specular = true;		// the last bounce was a mirror (the camera counts)
 	float pdfPrev = 0.0f;
@@ -1179,7 +1221,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	bool splitDone = false;
 	if( camDirect ) setDirect( camDirect, f3( 0 ) );
 	if constexpr( GLARE ) if( camDirect ) camDirect->pdf = 0.0f;
-	if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
+	if( camLanes && camLanes->n > 1 ){		// the traced camera's, several (mrt-102)
+		lambda = camLanes->lam[0];  beta = camLanes->beta[0];  cw0 = camLanes->cw[0];
+		nS = min( camLanes->n, 4 ) - 1;
+		for( int j = 0; j < nS; j++ ){
+			lamX[j] = camLanes->lam[j + 1];  betX[j] = camLanes->beta[j + 1];  cwX[j] = camLanes->cw[j + 1]; }
+	}
+	else if( camLambda > 0.0f ){		// the traced camera's (mrt-76)
 		lambda = camLambda;
 		beta = camBeta;
 	}
@@ -1187,6 +1235,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float ul, unused;
 		ps.sample2D( 0, PSLOT_LAMBDA, ul, unused );
 		lambda = cameraWavelength( S, params.lambdaW, params.lambdaCdf, ul, beta );
+		// mrt-102: the others at u + k / n (camera_optics.h heroU), each an equal share
+		const int nA = min( params.spectralLanes, 4 );
+		if( nA > 1 ){
+			nS = nA - 1;
+			cw0 = 1.0f / nA;
+			for( int j = 0; j < nS; j++ ){
+				betX[j] = f3( 1 );
+				lamX[j] = cameraWavelength( S, params.lambdaW, params.lambdaCdf, optics::heroU( ul, j + 1 ), betX[j] );
+				cwX[j] = 1.0f / nA;
+			}
+		}
 	}
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
@@ -1246,15 +1305,29 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 alb = ( S.on && lambda > 0.0f ) ? f3( specReflectance( S, albRGB, lambda ) ) : albRGB;
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t);
 				//  with a light_proxy only where its light cannot stand in (volume.h)
-				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) )
-					addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
+				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
+					if( nS == 0 ) addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
+					else addRadiance( L, mul( betaSum(), volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
+				}
 				beta = mul( beta, alb );		// sigma_s / sigma_t; Tr / pdf = 1
+				// mrt-102: each lane's albedo at its own wavelength
+				for( int j = 0; j < nS; j++ )
+					betX[j] = mul( betX[j], ( S.on && lamX[j] > 0.0f ) ? f3( specReflectance( S, albRGB, lamX[j] ) ) : albRGB );
 				if( depth == 0 ){				// the medium is what the denoiser sees here
 					aov.albedo = albRGB;
 					aov.normal = f3( 0 );
 				}
-				addRadiance( L, mul( beta, fogInScatter( pm, d, g, depth, lambda, ps ) ), depth );
-				if( bounces >= maxBounces || depth + 1 >= maxVertices || max3( beta ) <= 0.0f )
+				float3 fsX[3];
+				const float3 fs = fogInScatter( pm, d, g, depth, lambda, ps, nS, lamX, fsX );
+				if( nS == 0 ) addRadiance( L, mul( beta, fs ), depth );
+				else{
+					float3 c = mul( beta, fs ) * cw0;
+					for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], fsX[j] ) * cwX[j];
+					addRadiance( L, c, depth );
+				}
+				bool deadX = true;		// mrt-102: a dead hero does not end live secondaries
+				for( int j = 0; j < nS; j++ ) if( max3( betX[j] ) > 0.0f ) deadX = false;
+				if( bounces >= maxBounces || depth + 1 >= maxVertices || ( max3( beta ) <= 0.0f && deadX ) )
 					break;
 				float u, v, c, c2;
 				ps.sample2D( depth, PSLOT_BSDF, u, v );
@@ -1272,9 +1345,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				d = normalize( wi );
 				rd = noDiff();
 				if( depth >= 3 ){
-					const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+					float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+					if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
+						float cs = cw0;
+						for( int j = 0; j < nS; j++ ) cs += cwX[j];
+						q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+					}
 					if( c2 < q ) break;
 					beta = beta / ( 1.0f - q );
+					for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 				}
 				continue;
 			}
@@ -1292,10 +1371,20 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// mneeDirect's already
 			// a spot: from where the ray hits it (t-f04f26)
 			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpotToward( Lt, -d );
+			// mrt-102: each lane's colour, and what the lanes see together (path.cc seen)
+			float3 LeX[3];
+			for( int j = 0; j < nS; j++ )
+				LeX[j] = lightAt( S, Lt, hl, lamX[j], lamX[j] ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpotToward( Lt, -d );
+			auto seenX = [&]() -> float3 {
+				float3 c = mul( beta, Le ) * cw0;
+				for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], LeX[j] ) * cwX[j];
+				return c;
+			};
 			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 			if constexpr( GLARE ){
 				if( camDirect && camDirect->pdfOn && depth == 0 && Lt.traced && params.lightSampling && params.numTraced > 0 ){
-					camDirect->c = mul( beta, Le );
+					if( nS == 0 ) camDirect->c = mul( beta, Le );
+					else camDirect->c = seenX();
 					camDirect->pdf = ( 1.0f - glareSelEmit() ) / params.numTraced * lightPdfToward( Lt, pPrev, d, tShell + tl );
 				}
 			}
@@ -1306,7 +1395,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 				w = pdfPrev / ( nL * pl + pdfPrev );
 			}
-			addRadiance( L, mul( beta, Le ) * w, rdepth );
+			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, rdepth );
+			else addRadiance( L, seenX() * w, rdepth );
 			break;
 		}
 
@@ -1319,12 +1409,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					w = pdfPrev / ( pdfPrev + pe );
 				}
 				if( rdepth == 0 ) aov.albedo = clamp01( Le );
-				addRadiance( L, mul( beta, Le ) * w, rdepth );
+				if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, rdepth );
+				else addRadiance( L, mul( betaSum(), Le ) * w, rdepth );		// lambda-free
 				break;
 			}
 			const float3 bg = toLinear( background( d ) );
 			if( rdepth == 0 ) aov.albedo = bg;
-			addRadiance( L, mul( beta, bg ), rdepth );
+			if( nS == 0 ) addRadiance( L, mul( beta, bg ), rdepth );
+			else addRadiance( L, mul( betaSum(), bg ), rdepth );
 			break;
 		}
 
@@ -1365,7 +1457,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( depth == 0 && st.hit ){
 				aov.albedo = st.albedo;  aov.normal = st.normal;  aov.ink = (float)st.ink;
 			}
-			addRadiance( L, mul( beta, toLinear( c ) ), rdepth );
+			if( nS == 0 ) addRadiance( L, mul( beta, toLinear( c ) ), rdepth );
+			else addRadiance( L, mul( betaSum(), toLinear( c ) ), rdepth );		// RGB, as path.cc
 			break;
 		}
 
@@ -1377,13 +1470,18 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pe = m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 				w = pdfPrev / ( pdfPrev + pe );
 			}
-			addRadiance( L, mul( beta, m.emission ) * w, rdepth );
+			if( nS == 0 ) addRadiance( L, mul( beta, m.emission ) * w, rdepth );
+			else addRadiance( L, mul( betaSum(), m.emission ) * w, rdepth );		// lambda-free
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if constexpr( !GLARE ){
-				if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ) *camDirect = mul( beta, m.emission ) * w;
+				if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ){
+					if( nS == 0 ) *camDirect = mul( beta, m.emission ) * w;
+					else *camDirect = mul( betaSum(), m.emission ) * w;
+				}
 			}
 			else if( camDirect && depth == 0 && dot( ng, wo ) > 0.0f && m.starSampled ){
-				camDirect->c = mul( beta, m.emission ) * w;
+				if( nS == 0 ) camDirect->c = mul( beta, m.emission ) * w;
+				else camDirect->c = mul( betaSum(), m.emission ) * w;
 				// mrt-92, the glare's MIS: the emitter sampling's density for this point, per
 				//  steradian from the ray's origin (geometric normal, as the NEE uses)
 				if( camDirect->pdfOn ){
@@ -1409,6 +1507,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 			const bool reflected = c < F;
 			beta = reflected ? mul( beta, Fc ) / F : mul( beta, f3( 1 ) - Fc ) / ( 1.0f - F );
+			for( int j = 0; j < nS; j++ )		// mrt-102: Fc is lambda-free
+				betX[j] = reflected ? mul( betX[j], Fc ) / F : mul( betX[j], f3( 1 ) - Fc ) / ( 1.0f - F );
 			if( reflected ){
 				const float3 wi = d + nn * ( 2.0f * cosI );
 				if( length( wi ) <= 1e-10f ) break;
@@ -1433,11 +1533,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
-				const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
+					float cs = cw0;
+					for( int j = 0; j < nS; j++ ) cs += cwX[j];
+					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
+				for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 			}
-			if( max3( beta ) <= 0.0f ) break;
+			bool deadX = true;		// mrt-102: a dead hero does not end live secondaries
+			for( int j = 0; j < nS; j++ ) if( max3( betX[j] ) > 0.0f ) deadX = false;
+			if( max3( beta ) <= 0.0f && deadX ) break;
 			continue;
 		}
 
@@ -1446,15 +1554,20 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const bool entering = dot( d, n ) < 0.0f;
 			if( !entering ){	// Beer: the ray crossed the inside
 				beta = mul( beta, beer( m.glass.ext, tHit ) );
-				// `absorption` (spectral.h): Beer at the path's wavelength
-				if( S.on && lambda > 0.0f && S.mat[surf].absorb >= 0 )
+				mulX( beer( m.glass.ext, tHit ) );
+				// `absorption` (spectral.h): Beer at the path's wavelength (each lane's own)
+				if( S.on && lambda > 0.0f && S.mat[surf].absorb >= 0 ){
 					beta = beta * expf( -curveAt( S.pool + S.mat[surf].absorb, lambda ) * tHit );
+					for( int j = 0; j < nS; j++ )
+						betX[j] = betX[j] * expf( -curveAt( S.pool + S.mat[surf].absorb, lamX[j] ) * tHit );
+				}
 			}
 			if( depth + 1 >= maxVertices )
 				break;
 			float ior = m.glass.ior;
 			if( m.glass.abbe > 0.0f ){
 				if( camSplit && !splitDone ){ *camSplit = L;  splitDone = true; }
+				terminateSecondary();		// mrt-102: the refraction depends on the wavelength
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
 				if( lambda <= 0.0f ){
@@ -1478,6 +1591,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) )
 					break;
 				beta = beta * gw;
+				scaleX( gw );
 			}
 			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
 				break;
@@ -1521,9 +1635,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			o = leave( p, gn, d );
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
-				const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
+					float cs = cw0;
+					for( int j = 0; j < nS; j++ ) cs += cwX[j];
+					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
+				for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 			}
 			continue;
 		}
@@ -1531,6 +1651,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// (a subsurface walk's exit comes back here, walkExit: there the surface is a white
 		//  Lambertian boundary, the walk's throughput already holds the colour)
 	shadeVertex:
+		// mrt-102: a layered material's pdf depends on the wavelength (its albedo and f0; the
+		//  traced walk's is stochastic): the hero alone from here, before its light samples
+		if( !walkExit && m.kind == MAT_LAYERED ) terminateSecondary();
 		// the side the ray arrived on, read from the surface, not the relief's normal
 		const bool ngFront = dot( ng, wo ) >= 0.0f;
 		const float3 ns = ngFront ? n : -n;
@@ -1563,6 +1686,24 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
 		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
+		// mrt-102: each secondary's kd and F0 at its wavelength (lane 0's: bs.kd, bs.f0). The
+		//  Phong base's colour and a bare metal's Fresnel depend on it; the rest (hair, the
+		//  walk's exit, the film, built from the RGB f0) is lambda-free and reuses lane 0's f
+		const bool laneSurf = spec && !walkExit && ( m.kind == MAT_PHONG || ( m.kind == MAT_METAL && !hasFilm ) );
+		float3 kdX[3], f0X[3], kflX[3];
+		float lamSX[3], flRatioX[3];
+		for( int j = 0; j < nS; j++ ){
+			kdX[j] = bs.kd;  f0X[j] = bs.f0;  kflX[j] = f3( 0 );
+			lamSX[j] = 0.0f;  flRatioX[j] = 0.0f;
+			if( !laneSurf ) continue;
+			if( m.kind == MAT_METAL ){
+				f0X[j] = f3( specReflectance( S, toLinear( m.f0 ), lamX[j] ) );
+				continue;
+			}
+			const int refl = S.mat[surf].refl;
+			const float3 a = f3( refl >= 0 ? curveAt( S.pool + refl, lamX[j] ) : specReflectance( S, toLinear( color ), lamX[j] ) );
+			kdX[j] = mul( a, f3( 1.0f - bs.R.x, 1.0f - bs.R.y, 1.0f - bs.R.z ) );
+		}
 
 		// subsurface: its share of the diffuse. The random walk (default) takes it at every
 		//  vertex, as a lobe of the bounce; the profile its share of the first hit's direct light
@@ -1584,8 +1725,26 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				kfl = ( f3( 1 ) - bs.R ) * fluorReemission( S, *fl, lambda );
 				flRatio = specWhite( S, lamS ) / specWhite( S, lambda );
 			}
+			// mrt-102: the secondaries' dye, from the same draw u1
+			for( int j = 0; j < nS; j++ ){
+				kdX[j] = kdX[j] * ( 1.0f - fluorAbsorb( S, *fl, lamX[j] ) );
+				lamSX[j] = fluorSampleSource( S, *fl, u1, lamX[j] );
+				if( lamSX[j] > 0.0f ){
+					kflX[j] = ( f3( 1 ) - bs.R ) * fluorReemission( S, *fl, lamX[j] );
+					flRatioX[j] = specWhite( S, lamSX[j] ) / specWhite( S, lamX[j] );
+				}
+			}
 			const float aR = mean3( bs.R );
 			bs.aD = mean3( bs.kd + kfl );
+			bs.pMirror = aR <= 0.0f ? 0.0f : bs.aD <= 0.0f ? 1.0f : clampf( aR / ( aR + bs.aD ), 0.05f, 0.95f );
+			if( bs.ggxSpec ) bs.setSpecPick();
+		}
+		// mrt-102: the diffuse's pick by the lanes' mean albedo, one pdf for all of them (path.cc)
+		if( nS > 0 && m.kind == MAT_PHONG ){
+			float aD = mean3( bs.kd + kfl );
+			for( int j = 0; j < nS; j++ ) aD += mean3( kdX[j] + kflX[j] );
+			bs.aD = aD / ( nS + 1 );
+			const float aR = mean3( bs.R );
 			bs.pMirror = aR <= 0.0f ? 0.0f : bs.aD <= 0.0f ? 1.0f : clampf( aR / ( aR + bs.aD ), 0.05f, 0.95f );
 			if( bs.ggxSpec ) bs.setSpecPick();
 		}
@@ -1604,12 +1763,33 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
 			return bs.highlight( wi );
 		};
+		// mrt-102: the secondaries' f and the dye's ffl toward wi (lane j's kd, f0 and kfl in
+		//  bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f). True:
+		//  none of them reflects anything (lane 0's skip test; h the highlight)
+		auto lanesF = [&]( float3 wi, float3 fH, float h, float3* fX, float3* fflX ) -> bool {
+			bool none = true;
+			for( int j = 0; j < nS; j++ ){
+				if( laneSurf ){
+					const float3 kd0 = bs.kd, f00 = bs.f0, kfl0 = kfl;
+					bs.kd = kdX[j];  bs.f0 = f0X[j];  kfl = kflX[j];
+					fX[j] = evalF( wi );
+					fflX[j] = fl ? evalFl( wi ) : f3( 0 );
+					bs.kd = kd0;  bs.f0 = f00;  kfl = kfl0;
+				}
+				else{ fX[j] = fH;  fflX[j] = f3( 0 ); }
+				if( sum3( fX[j] ) + h > 0.0f || sum3( fflX[j] ) > 0.0f ) none = false;
+			}
+			return none;
+		};
 
 		////////// direct light //////////
 		float3 direct = f3( 0 );
+		float3 directX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };		// the secondaries'
 		for( int li = 0; li < params.numLights; li++ ){
 			const GpuLight& Lt = params.lights[li];
 			float3 C = lightAt( S, Lt, li, lambda, lambda );
+			float3 CX[3], CsX[3];		// mrt-102: the secondaries' C and Cs
+			for( int j = 0; j < nS; j++ ) CX[j] = lightAt( S, Lt, li, lamX[j], lamX[j] );
 			float sp = 1.0f;
 			// a spot: a point light's from its centre; an area light's from each point
 			//  on it (lightSpotToward below), as its photons leave (t-f04f26)
@@ -1618,9 +1798,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				sp = lightSpot( Lt, p );
 				if( sp <= 0.0f ) continue;
 				C = C * sp;
+				for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
 			}
 			// the dye's share: this light at lamS
 			const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
+			for( int j = 0; j < nS; j++ ) CsX[j] = fl ? lightAt( S, Lt, li, lamSX[j], lamX[j] ) * sp : f3( 0 );
 			if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
 			if( !lightIsArea( Lt ) ){
 				float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
@@ -1630,14 +1812,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
 				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
-				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f ) continue;
+				float3 fX[3], fflX[3];
+				const bool offX = lanesF( wi, f, hl, fX, fflX );
+				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
 				// path.cc tests the whole ray (t up to inf) for a point light too: what
 				//  stands beyond the light also shadows it. Kept, so the images match
 				float3 tr = f3( 1 );		// through thin-walled sheets
 				if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ) continue;
 				// through the fog and volumes to the light (or the fog's side)
+				const float mt = shadowMedia( p, wi, Lt.directional ? INF : len, ps );
 				direct += mul( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI, tr )
-					* shadowMedia( p, wi, Lt.directional ? INF : len, ps );
+					* mt;
+				for( int j = 0; j < nS; j++ )
+					directX[j] += mul( mul( fX[j], CX[j] ) * PI + CX[j] * hl + mul( fflX[j], CsX[j] ) * PI, tr ) * mt;
 				continue;
 			}
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
@@ -1646,6 +1833,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
 			const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
 			float3 sum = f3( 0 );
+			float3 LeX[3], LeSX[3], sumX[3];
+			for( int j = 0; j < nS; j++ ){
+				LeX[j] = CX[j] * ( PI / lightSolidAngle( Lt, p ) );
+				LeSX[j] = CsX[j] * ( PI / lightSolidAngle( Lt, p ) );
+				sumX[j] = f3( 0 );
+			}
 			for( int k = 0; k < nL; k++ ){
 				float u, v;
 				if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
@@ -1660,7 +1853,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 f = evalF( wi );
 				const float hl = highlight( wi );
 				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
-				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f ) continue;
+				float3 fX[3], fflX[3];
+				const bool offX = lanesF( wi, f, hl, fX, fflX );
+				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
 				const float pl = lightPdfToward( Lt, p, wi, dist );
 				if( pl <= 0.0f ) continue;
 				float3 tr = f3( 1 );
@@ -1675,9 +1870,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
 				// spk: an exact 1 unless an area spot (a select between two products would
 				//  change nvcc's fused multiply-adds, and the bits)
-				sum += mul( cl * spk, tr ) * shadowMedia( p, wi, dist, ps );
+				const float mt = shadowMedia( p, wi, dist, ps );
+				sum += mul( cl * spk, tr ) * mt;
+				for( int j = 0; j < nS; j++ ){
+					const float3 clj = mul( fX[j], LeX[j] ) * ( w / pl ) + CX[j] * hs + mul( fflX[j], LeSX[j] ) * ( w / pl );
+					sumX[j] += mul( clj * spk, tr ) * mt;
+				}
 			}
 			direct += sum / (float)nL;
+			for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
 		}
 		// one point on the emissive surfaces
 		if( params.numEmitters > 0 ){
@@ -1694,6 +1895,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
 				float3 f = evalF( wi );
 				if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
+				float3 fX[3], fflX[3];
+				lanesF( wi, f, 0.0f, fX, fflX );
+				bool someX = false;
+				for( int j = 0; j < nS; j++ ){
+					if( fl ) fX[j] += fflX[j] * flRatioX[j];
+					if( sum3( fX[j] ) > 0.0f ) someX = true;
+				}
 				float3 tr = f3( 1 );
 				// the shadow ray runs from the offset origin to y itself (mrt-94). Along wi
 				//  from leave()'s point (offsetRay moves it ~2.4e-4 at |x| = 8) with tmax from
@@ -1702,7 +1910,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
 				float3 o, ws;
 				float ds = 0.0f;
-				if( cosY > 1e-6f && sum3( f ) > 0.0f ){
+				if( cosY > 1e-6f && ( sum3( f ) > 0.0f || someX ) ){
 					o = leave( p, gn, wi );
 					ws = y - o;
 					ds = length( ws );
@@ -1711,7 +1919,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
 					const float pe = pA * dist * dist / cosY;
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( mul( f, E ) * ( w / pe * shadowMedia( p, wi, dist, ps ) ), tr );
+					const float mt = shadowMedia( p, wi, dist, ps );
+					direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
+					for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
 				}
 			}
 		}
@@ -1725,24 +1935,48 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				float3 f = evalF( wi );
 				if( fl ) f += evalFl( wi ) * flRatio;		// the sky at lamS
 				const float hl = highlight( wi );
+				float3 fX[3], fflX[3];
+				lanesF( wi, f, hl, fX, fflX );
+				bool someX = false;
+				for( int j = 0; j < nS; j++ ){
+					if( fl ) fX[j] += fflX[j] * flRatioX[j];
+					if( sum3( fX[j] ) + hl > 0.0f ) someX = true;
+				}
 				float3 tr = f3( 1 );
-				if( sum3( f ) + hl > 0.0f && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
+				if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
 					const float w = pe / ( pe + bs.pdf( wi ) );
-					direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * shadowMedia( p, wi, INF, ps );
+					const float mt = shadowMedia( p, wi, INF, ps );
+					direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
+					for( int j = 0; j < nS; j++ )
+						directX[j] += mul( mul( fX[j], Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
 				}
 			}
 		}
-		if( sssShare > 0.0f && !m.sssWalk )
-			direct += calcSubsurface( m, surf, p, n, toLinear( color ), ps, ps.stratify && depth == 0, h, d ) * sssShare;
-		addRadiance( L, mul( beta, direct ), rdepth );
+		if( sssShare > 0.0f && !m.sssWalk ){
+			// mrt-102: lambda-free here (the RGB albedo), every lane's
+			const float3 Ess = calcSubsurface( m, surf, p, n, toLinear( color ), ps, ps.stratify && depth == 0, h, d );
+			direct += Ess * sssShare;
+			for( int j = 0; j < nS; j++ ) directX[j] += Ess * sssShare;
+		}
+		if( nS == 0 ) addRadiance( L, mul( beta, direct ), rdepth );
+		else{
+			float3 c = mul( beta, direct ) * cw0;
+			for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], directX[j] ) * cwX[j];
+			addRadiance( L, c, rdepth );
+		}
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
 		if( params.caustics.n > 0 && !causticLooked && !walkExit && m.kind == MAT_PHONG && bs.aD > 0.0f ){
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
-			if( sum3( E ) > 0.0f )
+			if( sum3( E ) > 0.0f && nS == 0 )
 				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
+			else if( sum3( E ) > 0.0f ){		// mrt-102: each lane's kd (path.cc kdK)
+				float3 c = mul( beta, mul( bs.kd, E ) ) * cw0;
+				for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], mul( kdX[j], E ) ) * cwX[j];
+				addRadiance( L, c * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );
+			}
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -1786,6 +2020,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  the MIS weights still sum to one
 		if( sssShare > 0.0f && m.sssWalk && bs.kind != MAT_METAL && c >= bs.pMirror && !bs.specPicked( c )
 				&& ps.rng.uniform() < sssShare ){
+			terminateSecondary();		// mrt-102: the walk depends on the albedo
 			float3 pi, ni, gi, T;
 			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
 				break;		// absorbed inside
@@ -1813,7 +2048,29 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		const BounceSample b = bs.sample( d, u, v, c );
 		if( !b.ok ) break;
-		if( fl && b.diffuse ){
+		if( fl && b.diffuse && nS > 0 ){
+			// mrt-102: picked by the lanes' summed albedos (path.cc); the dye's light goes on
+			//  in the hero alone
+			float ul, uw;
+			ps.sample2D( depth, PSLOT_FLUOR_B, ul, uw );
+			float sKd = mean3( bs.kd ), sKfl = mean3( kfl );
+			for( int j = 0; j < nS; j++ ){ sKd += mean3( kdX[j] );  sKfl += mean3( kflX[j] ); }
+			const float pE = sKd / ( sKd + sKfl );
+			if( bs.ggxSpec ){ beta = beta * b.dScale;  scaleX( b.dScale ); }
+			if( ul < pE ){
+				beta = mul( beta, bs.kd ) / ( pE * ( 1.0f - bs.pMirror ) );
+				for( int j = 0; j < nS; j++ ) betX[j] = mul( betX[j], kdX[j] ) / ( pE * ( 1.0f - bs.pMirror ) );
+			}
+			else{
+				terminateSecondary();
+				const float ls = fluorSampleSource( S, *fl, uw, lambda );
+				if( ls <= 0.0f ) break;
+				beta = mul( beta, kfl ) * ( specWhite( S, ls ) / specWhite( S, lambda )
+					/ ( ( 1.0f - pE ) * ( 1.0f - bs.pMirror ) ) );
+				lambda = ls;
+			}
+		}
+		else if( fl && b.diffuse ){
 			// the diffuse bounce: the base's reflection or the dye's light, picked by their
 			//  albedos; the dye's comes from a shorter wavelength, where the path goes on
 			float ul, uw;
@@ -1830,8 +2087,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				lambda = ls;
 			}
 		}
-		else
+		else{
 			beta = mul( beta, b.weight );
+			// mrt-102: the secondaries' weight for the same bounce: a diffuse's kd and a bare
+			//  metal's Fresnel at their wavelengths; the other lobes' are lambda-free
+			for( int j = 0; j < nS; j++ )
+				betX[j] = mul( betX[j], !laneSurf ? b.weight : b.diffuse ? kdX[j] / ( 1.0f - bs.pMirror ) * b.dScale
+					: ( bs.kind == MAT_METAL && !bs.hasFilm ) ? ggx::schlick( f0X[j], b.cosH ) * b.gRatio : b.weight );
+		}
 		prevFog = false;
 		pdfPrev = b.pdf;
 		specular = b.specular;
@@ -1860,8 +2123,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const float g = reliefTerminator( ngs, ns, cosNgNs, b.wi );
 			if( g <= 0.0f ) break;		// into the surface: lost
 			beta = beta * g;
+			scaleX( g );
 		}
-		if( max3( beta ) <= 0.0f ) break;
+		// mrt-102: a dead hero goes on while a secondary lives (path.cc deadAll)
+		bool deadX = true;
+		for( int j = 0; j < nS; j++ ) if( max3( betX[j] ) > 0.0f ) deadX = false;
+		if( max3( beta ) <= 0.0f && deadX ) break;
 		pPrev = p;
 		tShell = 0.0f;
 		// texture filtering: a perfect mirror carries the differentials; any other bounce drops them
@@ -1875,7 +2142,16 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		o = leave( p, gn, b.wi );
 		d = b.wi;
 		// Russian roulette after bounce 3
-		if( depth >= 3 ){
+		if( depth >= 3 && nS > 0 ){
+			// mrt-102: on the lanes' mean throughput (path.cc roulette)
+			float w = cw0;
+			for( int j = 0; j < nS; j++ ) w += cwX[j];
+			const float q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / w ) );
+			if( c2 < q ) break;
+			beta = beta / ( 1.0f - q );
+			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
+		}
+		else if( depth >= 3 ){
 			const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
@@ -1970,6 +2246,9 @@ struct CamRay {
 	//  share (wMis), the hero's alone (wHero), the stars' part of a directly seen
 	//  emitter (wSkip) and the stars themselves
 	float3 wHero, wMis, wSkip, stars;
+	// mrt-102 (mray.cc samplePixel): a spectral scene's four wavelengths as path lanes
+	//  (n = 1: the hero alone, as before)
+	CamLanes lanes;
 };
 // mrt-92: the glare raygens' camera sample: is it scattered by the optics (glScat), and
 //  the wings' draw (glU: the angle, glV: the azimuth); the others keep CamRay as it was
@@ -2072,7 +2351,22 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
 	r.lambda = 0.0f;  r.lbeta = f3( 1 );  r.weight = 1.0f;
 	r.wHero = r.wMis = f3( 1 );  r.wSkip = r.stars = f3( 0 );
+	r.lanes.n = 1;
 	float lams[optics::HERO_N], lbs[3 * optics::HERO_N];
+	// mrt-102 (mray.cc camLanes): a spectral scene's path lanes, each wavelength's share
+	//  of wMis (heroLens's wLane); lane k's contribution weight wLane[k] / the lens's
+	//  weight (which stays outside), so the lanes' sum is wMis's estimator
+	const bool camLanes = cam.pickLambda && !cam.hero && params.spectralLanes > 1;
+	float wLane[optics::HERO_N] = { 0.0f, 0.0f, 0.0f, 0.0f };
+	auto setLanes = [&](){
+		if( !camLanes || r.weight <= 0.0f || !( wLane[1] > 0.0f || wLane[2] > 0.0f || wLane[3] > 0.0f ) ) return;
+		r.lanes.n = optics::HERO_N;
+		for( int k = 0; k < optics::HERO_N; k++ ){
+			r.lanes.lam[k] = lams[k];
+			r.lanes.beta[k] = f3( lbs[3 * k], lbs[3 * k + 1], lbs[3 * k + 2] );
+			r.lanes.cw[k] = wLane[k] / r.weight;
+		}
+	};
 	if( cam.pickLambda ){
 		float u, unused;
 		if( ps.stratify ) ps.stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
@@ -2126,12 +2420,14 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 		optics::V3<float> lo, ld;
 		float w, wh[3], wm[3], ws[3];
 		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
-				u, v, su, sv, lo, ld, w, wh, wm, cam.stars && !glScat ? (float)optics::STAR_CORE : 0.0f, ws ) ){
+				u, v, su, sv, lo, ld, w, wh, wm, cam.stars && !glScat ? (float)optics::STAR_CORE : 0.0f, ws,
+				camLanes ? wLane : nullptr ) ){
 			r.weight = 0.0f;		// the lens blocks it: vignetting (the stars stay)
 			r.diff = noDiff();
 			return r;
 		}
 		r.weight = w;
+		setLanes();
 		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
 		if( cam.stars && !glScat ) r.wSkip = f3( ws[0], ws[1], ws[2] );
 		const float s = 1.0f / cam.lens.mmPerUnit, zp = cam.lens.pupilZ;
@@ -2142,7 +2438,8 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	//  aperture's pattern on the film, before the lens
 	else if( cam.diffract ){
 		float dx, dy, wh[3], wm[3];
-		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm );
+		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr );
+		setLanes();		// (r.weight is 1 here, as mray.cc's camWeight)
 		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
 		r.dRaw = cam.U * (float)( ur + dx ) + cam.V * (float)( vr + dy ) + cam.W * cam.wr;
 	}
@@ -2402,7 +2699,8 @@ static __device__ __forceinline__ void renderSample(){
 	if constexpr( GLARE ){ direct.c = f3( 0 );  direct.pdf = 0.0f;  direct.pdfOn = glMis; }
 	else direct = f3( 0 );
 	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
-		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr );
+		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr,
+		r.lanes.n > 1 ? &r.lanes : nullptr );
 	if constexpr( GLARE ){
 		// (pdfOn has tracePath report the traced lights too; direct.pdf is unused now)
 		if( hero ){

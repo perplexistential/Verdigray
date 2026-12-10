@@ -102,6 +102,7 @@ static bool                stratify = true;
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
 static bool                printMean = false;	// --print-mean
+static std::string         linearOut;			// --linear-out F.pfm: the linear image before denoise (mrt-102)
 static std::vector<int>    meanRects;			// --mean-rect X0 Y0 X1 Y1 (repeatable)
 static int                 cliTexFilter = -1;	// --texture-filter: -1 as the scene says; 0 off; 1 on
 static bool                sceneDenoise = false;	// `denoise on` in the frame
@@ -627,6 +628,10 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	double lambda = 0.0, camWeight = 1.0;
 	gmVector3 lbeta( 1, 1, 1 ), wHero( 1, 1, 1 ), wMis( 1, 1, 1 ), wSkip, stars;
 	double lams[optics::HERO_N], lbs[3 * optics::HERO_N];
+	// mrt-102: a spectral scene's path lanes, each wavelength's share of wMis (heroLens's
+	//  wLane); used only with spectral lanes, else the hero alone as before
+	const bool camLanes = cam.pickLambda && !cam.hero && scene.spectralLanes() > 1;
+	double wLane[optics::HERO_N] = { 0, 0, 0, 0 };
 	if( cam.pickLambda ){
 		double u, unused;
 		if( stratify ) stratified2D( DIM_CAMLAMBDA, 0, 1, u, unused );
@@ -674,7 +679,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		// the stars first: they don't depend on the camera ray getting through
 		if( starsHere ) stars = starNee( fx0, fy0, lams, lbs, u, v, time );
 		if( !optics::heroLens<double>( tracedLens.L, cam.diffract ? &psfView : nullptr, cam.kPsf,
-				fx0, fy0, rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, starsHere ? STAR_CORE : 0.0, ws ) )
+				fx0, fy0, rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, starsHere ? STAR_CORE : 0.0, ws,
+				camLanes ? wLane : nullptr ) )
 			return stars;		// the lens blocks it: vignetting
 		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
 		if( starsHere ) wSkip = gmVector3( ws[0], ws[1], ws[2] );
@@ -687,7 +693,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	//  the aperture's pattern on the film, before the lens
 	else if( cam.diffract ){
 		double dx, dy, wh[3], wm[3];
-		optics::heroPsf<double>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm );
+		optics::heroPsf<double>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr );
 		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
 		thisRay.set_dir( ( ur + dx )*cam.U + ( vr + dy )*cam.V + cam.wr*cam.W );
 	}
@@ -778,8 +784,22 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 
 	if( cam.pickLambda ){
 		const bool path = scene.settings.integrator == INTEGRATOR_PATH;
-		if( !cam.hero )			// a spectral scene: the hero alone, its throughput spectral.h's
+		if( !cam.hero ){		// a spectral scene: the hero alone, its throughput spectral.h's
+			// mrt-102: or its four wavelengths as path lanes, lane k's contribution weight
+			//  wLane[k] / camWeight (camWeight stays outside), so the lanes' sum is wMis's
+			//  estimator, and after a lane-ending event the hero alone (weight 1) is wHero's
+			if( camLanes && camWeight > 0.0 && ( wLane[1] > 0.0 || wLane[2] > 0.0 || wLane[3] > 0.0 ) ){
+				PathLanes pl;
+				pl.n = optics::HERO_N;
+				for( int k = 0; k < pl.n; k++ ){
+					pl.lam[k] = lams[k];
+					pl.beta[k] = gmVector3( lbs[3 * k], lbs[3 * k + 1], lbs[3 * k + 2] );
+					pl.cw[k] = wLane[k] / camWeight;
+				}
+				return scene.tracePath( thisRay, time, lambda, &lbeta, nullptr, nullptr, nullptr, &pl ) * camWeight;
+			}
 			return scene.tracePath( thisRay, time, lambda, &lbeta ) * camWeight;
+		}
 		// mrt-85: radiance the four wavelengths share takes wMis, what only the hero's
 		//  path could carry (after a dispersive glass) wHero
 		if( path ){
@@ -1094,7 +1114,8 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --no-denoise overrides the scene
 //   --integrator   whitted (default) or path: path tracing (path.cc); overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
-//                  --clamp-indirect X: its `clamp_indirect` (0 = off)
+//                  --clamp-indirect X: its `clamp_indirect` (0 = off);
+//                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
 //   --bloom S|eye  veiling glare traced in the camera (0 = off, the default; eye:
@@ -1136,6 +1157,7 @@ int main( int argc, char* argv[] )
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
+	int cliLanes = 0;		// --spectral-lanes (0: the scene's)
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
 	bool cliBloomEye = false;
@@ -1166,6 +1188,7 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
 		else if( a == "--print-mean" )						printMean = true;
+		else if( a == "--linear-out" && i+1 < argc )		linearOut = argv[++i];
 		else if( a == "--mean-rect" && i+4 < argc ){
 			for( int k = 0; k < 4; k++ ) meanRects.push_back( atoi( argv[++i] ) );
 		}
@@ -1229,6 +1252,10 @@ int main( int argc, char* argv[] )
 		else if( a == "--max-samples" && i+1 < argc )	cliNoiseMax = std::max( 1, atoi( argv[++i] ) );
 		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--spectral-lanes" && i+1 < argc ){
+			cliLanes = atoi( argv[++i] );
+			if( cliLanes != 1 && cliLanes != 4 ){ cerr << "--spectral-lanes: 1 or 4" << endl; return 1; }
+		}
 		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
 		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
 		// sound instead of an image (acoustics.h)
@@ -1242,9 +1269,10 @@ int main( int argc, char* argv[] )
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
+				"            [--spectral-lanes 1|4]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1]\n"
+				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1] [--linear-out F.pfm]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--relief bump|displace] [--relief-check]\n"
 				"            [--noise-target T [--max-samples M]]\n"
@@ -1319,6 +1347,7 @@ int main( int argc, char* argv[] )
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
+		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
 		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
 		if( cliBloomImage >= 0 )				rs.post.image = cliBloomImage == 1;
 		if( cliGlareImage >= 0 )				rs.post.glareImage = cliGlareImage == 1;
@@ -1496,6 +1525,7 @@ int main( int argc, char* argv[] )
 		}
 		if( cam.pickLambda )
 			cerr << "lens/diffraction: " << ( cam.hero ? "four wavelengths per camera ray (hero-wavelength sampling)"
+				: scene.spectralLanes() > 1 ? "four wavelengths per camera ray, the spectral scene's path lanes (mrt-102)"
 				: "one wavelength per camera ray (the spectral scene's path follows one)" ) << endl;
 
 		// film_grains (mrt-96): keep the camera samples by film position, K x K cells a
@@ -1562,6 +1592,17 @@ int main( int argc, char* argv[] )
 			cerr.precision( 9 );
 			cerr << "mean (linear): " << m[0] << " " << m[1] << " " << m[2] << endl;
 			cerr.precision( 6 );
+		}
+		// --linear-out (mrt-102): the same linear image as a PFM (float RGB, rows top to bottom
+		//  as finalImage stores them, so scale -1 and no flip), for bias/noise checks and exact compares
+		if( !linearOut.empty() ){
+			FILE* f = fopen( linearOut.c_str(), "wb" );
+			if( !f ) cerr << "--linear-out: cannot open " << linearOut << endl;
+			else {
+				fprintf( f, "PF\n%u %u\n-1.0\n", cam.numX, cam.numY );
+				for( const gmVector3& c : finalImage ){ float v[3] = { (float)c[0], (float)c[1], (float)c[2] }; fwrite( v, sizeof v, 1, f ); }
+				fclose( f );
+			}
 		}
 		// --mean-rect (mrt-104): the linear mean of pixels X0 <= x < X1, Y0 <= y < Y1
 		//  (y = 0 is the image's bottom row, as in the .ppm file) and its standard error

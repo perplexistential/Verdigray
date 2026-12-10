@@ -224,6 +224,9 @@ struct BounceSample {
 	bool   ok;				// false: the path ends here
 	bool   diffuse;			// the (Phong) diffuse lobe: a fluorescent dye's bounce overrides it
 	float  dScale;			// the diffuse's coupling to the GGX lobe over its pick (1 without)
+	// mrt-102: the bare metal's Fresnel angle and G2 / G1, so another wavelength's F0 can
+	//  weight the same bounce (weight = schlick( f0, cosH ) x gRatio); set by MAT_METAL only
+	float  cosH, gRatio;
 };
 
 // The material at one path vertex: the one dispatch point
@@ -403,7 +406,7 @@ struct Bsdf {
 	MRT_HD BounceSample sample( float3 d, float u, float v, float c ) const {
 		BounceSample b;
 		b.ok = false;  b.specular = false;  b.countsBounce = true;  b.pdf = 0.0f;
-		b.diffuse = false;  b.dScale = 1.0f;
+		b.diffuse = false;  b.dScale = 1.0f;  b.cosH = 0.0f;  b.gRatio = 0.0f;
 		b.weight = f3( 0 );  b.wi = f3( 0 );
 		if( kind == MAT_HAIR ){
 			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
@@ -445,6 +448,8 @@ struct Bsdf {
 			if( wiL.z <= 0.0f ) return b;
 			b.weight = ( hasFilm ? film.R( dot( woL, wm ) ) : ggx::schlick( f0, dot( woL, wm ) ) )
 				* ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
+			b.cosH = dot( woL, wm );
+			b.gRatio = ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay );
 			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
 			b.pdf = ggx::pdfVNDF( woL, wiL, ax, ay );
 			b.ok = true;
