@@ -77,6 +77,10 @@ MRT_HD float lightSpot( const GpuLight& L, float3 p ){
 	return x * x * ( 3.0f - 2.0f * x );
 }
 
+// Light::spotToward: the spot's share along direction d (any length) leaving the light.
+//  An area spot's light leaving y toward p is spotToward(p - y) (t-f04f26)
+MRT_HD float lightSpotToward( const GpuLight& L, float3 d ){ return lightSpot( L, L.position + d ); }
+
 // the point at (u, v) on the light, seen from p (a sphere: the disc facing p)
 MRT_HD float3 lightPointAt( const GpuLight& L, float3 p, float u, float v ){
 	if( L.shape == LIGHT_RECT )
