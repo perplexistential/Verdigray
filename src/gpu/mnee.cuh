@@ -209,7 +209,8 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 		const GpuMaterial& m = params.materials[t.surf[i]];
 		if( vx[i].ior <= 0.0 ){
 			if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
-			T = mul( T, m.reflect );
+			// a sheet (mrt-108): its reflectance at this angle (Scene::shellReflectance)
+			T = mul( T, m.kind == MAT_SHEET ? shellReflectance( m, mnF( q ), (float)fmin( 1.0, fabs( ci ) ) ) : m.reflect );
 			continue;
 		}
 		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
