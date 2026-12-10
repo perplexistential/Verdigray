@@ -979,8 +979,17 @@ static void refineTile( int tile ){
 // by a pixel), so a lone pixel that converged by luck on a noisy edge does not stop.
 // The sub-pixel point and the shutter time come from their own Sobol dimensions, so
 // any round's samples, and their halves, are evenly spread.
+//
+// The test reads a second, independent buffer, never the image's samples (mrt-106,
+// t-132199; the rule as for adaptive sampling, renderTile's header: Kirk and Arvo
+// 1991). Each round every active pixel takes as many decision samples, numbers
+// k0 .. k1-1 from pilotSeed's stream, as image samples; I and A above are the
+// decision buffer's. Before, the image's own samples decided: a rare-light pixel
+// whose first 16 all missed the light had error 0 and stopped dark (spectral
+// metamers read 3-7% low at --noise-target 0.5). The stop is now independent of
+// the image's samples, so every pixel's mean is unbiased. The cost: twice the samples.
 // ---------------------------------------------------------------------------
-static std::vector<gmVector3> nzSum, nzSumA;
+static std::vector<gmVector3> nzSum, nzDec, nzDecA;
 static std::vector<int>       nzCount;
 static std::vector<uint8_t>   nzActive;
 static int nzK0 = 0, nzK1 = 0;
@@ -994,23 +1003,27 @@ static void noiseTile( int tile ){
 			const size_t i = px + (size_t)py*cam.numX;
 			if( !nzActive[i] ) continue;
 			for( int k = nzK0; k < nzK1; k++ ){
-				const gmVector3 c = filmSample( px, py, 0, 0, k );
-				nzSum[i] += c;
-				if( !( k & 1 ) ) nzSumA[i] += c;
+				nzSum[i] += filmSample( px, py, 0, 0, k );
 				if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
+			}
+			// the decision buffer: its own stream, never in the image (nor its AOVs or film)
+			for( int k = nzK0; k < nzK1; k++ ){
+				const gmVector3 c = samplePixel( px, py, 0, 0, k, pilotSeed() );
+				nzDec[i] += c;
+				if( !( k & 1 ) ) nzDecA[i] += c;
 			}
 			nzCount[i] += nzK1 - nzK0;
 		}
 }
 
-// the error test between rounds; returns how many pixels go on
+// the error test between rounds, on the decision buffer; returns how many pixels go on
 static size_t noiseRound( double target ){
 	const size_t N = (size_t)cam.numX * cam.numY;
 	std::vector<uint8_t> over( N, 0 );
 	for( size_t i = 0; i < N; i++ ){
 		if( !nzActive[i] ) continue;
 		const double n = nzCount[i], nA = ( n + 1 ) / 2;		// even-numbered samples of 0 .. n-1
-		const gmVector3 I = nzSum[i] / n, A = nzSumA[i] / std::floor( nA );
+		const gmVector3 I = nzDec[i] / n, A = nzDecA[i] / std::floor( nA );
 		const double err = ( fabs( I[0] - A[0] ) + fabs( I[1] - A[1] ) + fabs( I[2] - A[2] ) )
 			/ ( 0.0001 + sqrt( std::max( 0.0, I[0] + I[1] + I[2] ) ) );
 		over[i] = err > target;
@@ -1036,7 +1049,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 
 static void renderNoiseTarget( int numThreads, int numTiles ){
 	const size_t N = (size_t)cam.numX * cam.numY;
-	nzSum.assign( N, gmVector3() );   nzSumA.assign( N, gmVector3() );
+	nzSum.assign( N, gmVector3() );   nzDec.assign( N, gmVector3() );   nzDecA.assign( N, gmVector3() );
 	nzCount.assign( N, 0 );   nzActive.assign( N, 1 );
 	size_t active = N;
 	nzK0 = 0;
@@ -1057,7 +1070,7 @@ static void renderNoiseTarget( int numThreads, int numTiles ){
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
 		atMax += nzCount[i] >= noiseMax;
 	}
-	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average; "
+	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average (and as many decision samples); "
 		<< atMax << " pixels (" << 100.0 * atMax / N << "%) took all " << noiseMax << endl;
 }
 
