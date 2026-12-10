@@ -1517,6 +1517,7 @@ int main( int argc, char* argv[] )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
 		}
+		scene.mneeReport();
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)
 		if( printMean ){
