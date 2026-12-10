@@ -191,6 +191,10 @@ class GpuSceneBuilder {
 		std::vector<float>               motionKeys;
 		// per surface: a `deforming` mesh (mesh.h), its triangles a run (and a GAS) of their own
 		std::vector<char>                surfDeforming;
+		// mrt-100 traced caustics (path.cc buildMnee): the caustic mirror prims and the
+		//  glass objects' bbox centres, in surface order
+		std::vector<GpuMneeMirror>       mneeMirrors;
+		std::vector<GpuMneeGlass>        mneeGlass;
 
 		void build( Scene& scene );
 
@@ -198,6 +202,7 @@ class GpuSceneBuilder {
 		void note( const std::string& feature, const std::string& group ){ missing.emplace( feature, group ); }
 
 	private:
+		std::map<const ::material*, int> mneeIds;		// GpuMaterial::mneeId
 		std::map<std::string, std::string> missing;
 		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
 		std::vector<std::pair<polygon*, int>> shells;	// edge shell, its polygon's surface
@@ -412,6 +417,12 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.glass.blur = (float)m->getBlur();
 	g.glass.ext = F3( m->getRefractExtinction() );
 	g.causticCaster = isCausticCaster( m );
+	g.mneeGlass = ::mneeGlass( m ) ? 1 : 0;
+	g.mneeMirror = !g.mneeGlass && ::mneeMirror( m ) ? 1 : 0;
+	{
+		auto it = mneeIds.find( m );
+		g.mneeId = it != mneeIds.end() ? it->second : ( mneeIds[m] = (int)mneeIds.size() );
+	}
 	g.photonStops = npr || !( m->isMetal() || m->hasShadingOn() );
 	// textures and relief (Scene::surfaceAlbedo)
 	GpuSurfTex& T = g.tex;
@@ -644,6 +655,49 @@ void GpuSceneBuilder::build( Scene& scene ){
 
 	if( wantTriTex ) triTex.swap( tt );
 
+	// traced caustics: the mirror prims (as Hit names them, after the sort) and the glass
+	//  objects' centres (path.cc buildMnee; still geometry, motion ignored)
+	{
+		std::map<int, std::pair<float3, float3> > box;
+		auto grow = [&]( int surf, float3 lo, float3 hi ){
+			auto it = box.find( surf );
+			if( it == box.end() ){ box[surf] = std::make_pair( lo, hi );  return; }
+			float3& a = it->second.first;  float3& b = it->second.second;
+			a = make_float3( std::min( a.x, lo.x ), std::min( a.y, lo.y ), std::min( a.z, lo.z ) );
+			b = make_float3( std::max( b.x, hi.x ), std::max( b.y, hi.y ), std::max( b.z, hi.z ) );
+		};
+		for( int i = 0; i < shellBase; i++ ){
+			const GpuTriangle& t = triangles[i];
+			const GpuMaterial& gm = materials[t.surface];
+			if( !gm.mneeGlass && !gm.mneeMirror ) continue;
+			const float3 lo = make_float3( std::min( { t.v0.x, t.v1.x, t.v2.x } ), std::min( { t.v0.y, t.v1.y, t.v2.y } ), std::min( { t.v0.z, t.v1.z, t.v2.z } ) );
+			const float3 hi = make_float3( std::max( { t.v0.x, t.v1.x, t.v2.x } ), std::max( { t.v0.y, t.v1.y, t.v2.y } ), std::max( { t.v0.z, t.v1.z, t.v2.z } ) );
+			if( gm.mneeGlass ) grow( t.surface, lo, hi );
+			else{ GpuMneeMirror mm;  mm.kind = 0;	// programs.cu HIT_TRIANGLE
+			  mm.prim = (unsigned)i;  mm.lo = lo;  mm.hi = hi;  mneeMirrors.push_back( mm ); }
+		}
+		for( size_t i = 0; i < spheres.size(); i++ ){
+			const GpuSphere& sp = spheres[i];
+			const GpuMaterial& gm = materials[sp.surface];
+			if( !gm.mneeGlass && !gm.mneeMirror ) continue;
+			const float r = sp.radius;
+			const float3 lo = make_float3( sp.center.x - r, sp.center.y - r, sp.center.z - r );
+			const float3 hi = make_float3( sp.center.x + r, sp.center.y + r, sp.center.z + r );
+			if( gm.mneeGlass ) grow( sp.surface, lo, hi );
+			else{ GpuMneeMirror mm;  mm.kind = 1;	// programs.cu HIT_SPHERE
+			  mm.prim = (unsigned)i;  mm.lo = lo;  mm.hi = hi;  mneeMirrors.push_back( mm ); }
+		}
+		for( auto& b : box ){		// std::map: surface order
+			const float3 lo = b.second.first, hi = b.second.second;
+			GpuMneeGlass g;
+			g.c = make_float3( 0.5f * ( lo.x + hi.x ), 0.5f * ( lo.y + hi.y ), 0.5f * ( lo.z + hi.z ) );
+			const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
+			g.r = 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz );		// path.cc buildMnee's radius
+			g.surf = b.first;
+			mneeGlass.push_back( g );
+		}
+	}
+
 	for( Light* l : *scene.getLightList() ){
 		GpuLight g;
 		memset( &g, 0, sizeof( g ) );
@@ -836,7 +890,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
 	const long N = rs.causticPhotons;
-	if( N <= 0 ) return true;
+	if( N <= 0 || rs.causticsMode != CAUSTICS_PHOTONS ) return true;	// traced: MNEE instead
 	if( B.spectral ){
 		cerr << "caustics: off in a scene with lamp spectra or spectral materials (as on the CPU)" << endl;
 		return true;
@@ -957,7 +1011,7 @@ struct PipeSet {
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[12] = {};
+	OptixProgramGroup groups[13] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1034,8 +1088,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 
 	// 0 raygen, 1-2 miss, 3-4 triangle and sphere hits, 5 the photon raygen (group A),
 	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
-	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1)
-	OptixProgramGroupDesc desc[12] = {};
+	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1), 12 the
+	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0)
+	OptixProgramGroupDesc desc[13] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1069,8 +1124,10 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 	desc[11].hitgroup.moduleCH = P.module;  desc[11].hitgroup.entryFunctionNameCH = "__closesthit__whitted";
 	desc[11].hitgroup.moduleIS = P.curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
+	desc[12].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+	desc[12].callables.moduleCC = P.module;  desc[12].callables.entryFunctionNameCC = "__continuation_callable__mnee";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
-	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10 };
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12 };
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -1093,7 +1150,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		OptixStackSizes ss = {};
 		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, P.pipeline ) );
 		unsigned dcTrav, dcState, cont;
-		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 0, 0, &dcTrav, &dcState, &cont ) );
+		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee callable
 		OPTIX_CHECK( optixPipelineSetStackSize( P.pipeline, dcTrav, dcState, cont, 2 ) );
 	}
 	return true;
@@ -1511,16 +1568,19 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms3[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms3[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[8], &ms3[2] ) );
-	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
+	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 && g != 12 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
 	// by SBT offset: 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query
 	//  (without hair, 4-7 are unused triangle copies)
 	std::vector<SbtRecord<Empty>> hitRecords{ hg[3], hg[9], hg[4], hg[10] };
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	DevBuf dRg, dRgPhotons, dMs, dHg;
+	SbtRecord<Empty> cc;
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc ) );
+	DevBuf dRg, dRgPhotons, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
-			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords ) )
+			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
+			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc } ) )
 		return false;
 	stage( "pipeline linked" );
 	OptixShaderBindingTable sbt = {};
@@ -1531,6 +1591,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordBase = dHg.dptr();
 	sbt.hitgroupRecordStrideInBytes = sizeof( SbtRecord<Empty> );
 	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
+	sbt.callablesRecordBase = dCc.dptr();
+	sbt.callablesRecordStrideInBytes = sizeof( SbtRecord<Empty> );
+	sbt.callablesRecordCount = 1;
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data (warm: WarmData, only what changed is sent) and outputs
@@ -1758,6 +1821,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.refine = dRefine.as<unsigned char>();
 	}
 	P.shellBase = B.shellBase;
+	// traced caustics (path.cc mneeDirect; programs.cu): on as the CPU decided (Scene::buildMnee)
+	SceneBuf dMneeMirrors, dMneeGlass;
+	P.mneeOn = 0;
+	if( scene.mneeActive() ){
+		if( !put( dMneeMirrors, "MneeMirrors", B.mneeMirrors ) || !put( dMneeGlass, "MneeGlass", B.mneeGlass ) ){
+			cerr << "gpu: out of device memory (traced caustics)" << endl;
+			return false;
+		}
+		P.mneeOn = 1;
+		P.mneeMirrors = dMneeMirrors.as<GpuMneeMirror>();
+		P.numMneeMirrors = (int)B.mneeMirrors.size();
+		P.mneeGlass = dMneeGlass.as<GpuMneeGlass>();
+		P.numMneeGlass = (int)B.mneeGlass.size();
+	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
