@@ -2365,6 +2365,13 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 	for( int depth = 0; depth < 24; depth++ ){
 		const Hit h = traceClosest( o, d, 0.0f, INF );
 		if( h.kind == HIT_MISS ) return;
+		// a traced light before the surface: opaque, reflects nothing, so the photon ends
+		//  (photon.cc; t-caf9ed: it went through)
+		if( params.numTraced > 0 ){
+			float tl;
+			bool front;
+			if( nearestTracedLight( params, o, d, 0.0f, h.t, tl, front ) >= 0 ) return;
+		}
 		pathLen += h.t;
 		const Shade sh = decodeHit( h, o, d );
 		const float3 p = sh.p, n = sh.n;
