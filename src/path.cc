@@ -992,11 +992,24 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			k++;
 			const gmVector3 nn = ent ? n : -n;
 			const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
+			o = q;
+			// rough: on about the vertex's m, so the seed starts in the tilted chain's
+			//  basin (about nn, chains through strongly tilted m were never found: -2.8%
+			//  at blur 0.5); about nn if m turns it back or reflects it
+			if( vx[k - 1].alpha > 0.0 ){
+				mn::vtxFrame( vx[k - 1] );
+				const gmVector3 mm = toG( mn::roughM( vx[k - 1] ) );
+				const double cm = -dot( d, mm ), s2m = eta * eta * std::max( 0.0, 1.0 - cm * cm );
+				if( cm > 0.0 && s2m < 1.0 ){
+					gmVector3 dm = d * eta + mm * ( eta * cm - sqrt( 1.0 - s2m ) );
+					dm.normalize();
+					if( dot( dm, nn ) < 0.0 ){ d = dm;  continue; }
+				}
+			}
 			const double ci = -dot( d, nn ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
 			if( s2 >= 1.0 ) return false;
 			d = d * eta + nn * ( eta * ci - sqrt( 1.0 - s2 ) );
 			d.normalize();
-			o = q;
 		}
 		return k > 0;
 	};
