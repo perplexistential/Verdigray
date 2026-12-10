@@ -605,33 +605,45 @@ void material::read( std::istream& ins ){
 
 				texIn.open(texPath.data(), std::ifstream::in);
 
-				// if successful, read-in the width and height of the texture
+				// if successful, read the plain (P3) PPM: "P3", width, height, maxval,
+				//  then R G B per texel, '#' comments allowed in the header. The 2007
+				//  reader skipped the "P3" line and never read the maxval, so the maxval
+				//  became texel 0's red and every (R,G,B) shifted to (B,R,G) (audit #10)
 				////
 				if( texIn.is_open() ){
-
-					// skip the "P#" line
-					texIn.ignore( std::numeric_limits<int>::max(), '\n' );
-
-					// get the extents of the texture
-					texIn >> texWidth;
-					texIn >> texHeight;
-				
-					// indicate a successful texture load
-					bIsTextureMapped = true;
-
-					// create a texture structure big enough to hold the image
-					texMap = new gmVector3[texWidth*texHeight];
-
-					// read-in the texture map to the array
-					for(int v=0; v<texHeight; v++){
-						for(int u=0; u<texWidth; u++){
-
-							texIn >> texMap[u + (v * texWidth)];
-							texMap[u + (v * texWidth)] = texMap[u + (v * texWidth)] / 255;
-							
-							// a little output
-							//std::cerr << x << " " << y << " " << z << "; ";
-							//std::cerr << texMap[u + (v*width)] << "; " << std::endl;
+					auto token = [&]( std::string& t ){
+						while( texIn >> t ){
+							if( t[0] != '#' ) return true;
+							texIn.ignore( std::numeric_limits<int>::max(), '\n' );
+						}
+						return false;
+					};
+					std::string magic, ws, hs, ms;
+					int w = 0, h = 0;
+					double maxval = 0.0;
+					if( !token( magic ) || magic != "P3" )
+						std::cerr << "texture " << texPath << ": not a plain PPM (P3); got \"" << magic << "\"" << std::endl;
+					else if( !token( ws ) || !token( hs ) || !token( ms )
+							|| ( w = atoi( ws.c_str() ) ) <= 0 || ( h = atoi( hs.c_str() ) ) <= 0
+							|| ( maxval = atof( ms.c_str() ) ) <= 0.0 )
+						std::cerr << "texture " << texPath << ": bad PPM header (" << ws << " " << hs << " " << ms << ")" << std::endl;
+					else{
+						std::vector<gmVector3> px( (size_t)w * h );
+						bool ok = true;
+						for( size_t i = 0; ok && i < px.size(); i++ )
+							for( int c = 0; c < 3; c++ ){
+								double x;
+								if( !( texIn >> x ) ){ ok = false;  break; }
+								px[i][c] = x / maxval;
+							}
+						if( !ok )
+							std::cerr << "texture " << texPath << ": truncated (" << w << "x" << h << " texels expected)" << std::endl;
+						else{
+							texWidth = w;  texHeight = h;
+							texMap = new gmVector3[px.size()];
+							std::copy( px.begin(), px.end(), texMap );
+							// indicate a successful texture load
+							bIsTextureMapped = true;
 						}
 					}
 				}
@@ -707,12 +719,14 @@ void material::read( std::istream& ins ){
 
 gmVector3 material::getColor(double x, double y){
 
-	// map the pixel to the appropriate location
-	//  in the texture map
-	
-	int mappedX= (int)( x * (texWidth-1) ),
-		mappedY= (int)( y * (texHeight-1) );
-	
+	// the nearest texel: texel i covers [i/W, (i+1)/W), its centre at (i + 1/2)/W.
+	//  (It was (int)(x (W-1)), so the last texel showed only at x = 1 exactly.)
+	//  x wraps (a sphere's u runs 0.5 .. 1.5, which used to read into the next row,
+	//  and past the array on the last one); y clamps. GPU: legacyTexel (gpu/shared/texture.h)
+	x -= floor( x );
+	const int mappedX = std::min( texWidth - 1, std::max( 0, (int)floor( x * texWidth ) ) ),
+		mappedY = std::min( texHeight - 1, std::max( 0, (int)floor( y * texHeight ) ) );
+
 	return texMap[mappedX + (mappedY*texWidth)];
 }
 
