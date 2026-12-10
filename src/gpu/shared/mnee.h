@@ -25,6 +25,17 @@
 // the light's cosine is inside it). The caller weighs it with Fresnel, Beer, the
 // light and the pdf it drew y with.
 //
+// Rough glass (`blur`, the GGX dielectric; mrt-108, glossy SMS after Zeltner,
+// Georgiev & Jakob 2020, sec. 5.3): each rough vertex has a microfacet normal m
+// drawn once per estimate from D(m) (m.n) (sampleRoughM; the same m in all of the
+// estimate's trials), fixed in the vertex's frame (frameRough, one smooth function
+// of the normal). Its constraint is h = m instead of h along n, so the solved chain
+// is a specular chain about the tilted normals and the measure above holds
+// unchanged. The BSDF path (VNDF m, Fresnel's pick, G2/G1) is in expectation
+// D(m) (m.n) dm times W = (1 - F(wo.m)) G2 (wo.m) / ((wo.n) (m.n)) (Walter et al.
+// 2007); the caller weighs a rough vertex with W in place of 1 - F (roughG is
+// W / (1 - F)), and no D or Jacobian of m is left over.
+//
 // Doubles on both sides: the solve is a few 4x4 systems per light sample, small
 // next to the rays it casts, and floats cannot difference C to 1e-6.
 // *****************************************************************************
@@ -78,6 +89,9 @@ struct Vtx {
 	double ior = 0.0;	// > 0: refracts (glass, liquid); 0: a mirror
 	bool entering = true;	// refraction: the chain, followed from x0, goes into the medium here
 	D3 s, t;			// tangent frame (the solver's)
+	// mrt-108, rough glass: GGX alpha (> 0: rough) and the microfacet normal's
+	//  components along s, t (it faces the incoming side: entering ? n : -n)
+	double alpha = 0.0, ms = 0.0, mt = 0.0;
 };
 
 // dn for a move dp in the tangent plane at p
@@ -109,6 +123,61 @@ MRT_MN void frameOf( const D3& n, D3& s, D3& t ){
 	t = cross( n, s );
 }
 
+// a rough vertex's frame: m is fixed in it, so the solve and the Jacobians (which
+//  move the vertex) must see the same smooth function of n. One fixed axis, off
+//  the coordinate planes: singular only at n = +-a
+MRT_MN void frameRough( const D3& n, D3& s, D3& t ){
+	const D3 a = d3( 0.3302842108, 0.5432510036, 0.7718747873 );
+	s = unit( cross( a, n ) );
+	t = cross( n, s );
+}
+MRT_MN void vtxFrame( Vtx& v ){
+	if( v.alpha > 0.0 ) frameRough( v.n, v.s, v.t );
+	else frameOf( v.n, v.s, v.t );
+}
+
+// m ~ D(m) (m.n) for GGX alpha (u in [0,1)): its components along s, t
+MRT_MN void sampleRoughM( double alpha, double u, double v, double& ms, double& mt ){
+	const double t2 = alpha * alpha * u / ( 1.0 - u );
+	const double ct = 1.0 / sqrt( 1.0 + t2 ), st = sqrt( t2 ) * ct, ph = 6.283185307179586 * v;
+#if defined( __CUDA_ARCH__ )
+	// float sincosf on the device: libdevice's double sin/cos segfaults the driver's
+	//  OptiX compiler (libnvidia-gpucomp, optixModuleCreate; mrt-100 166ef83, mrt-108)
+	float sf, cf;
+	sincosf( (float)ph, &sf, &cf );
+	ms = st * (double)cf;
+	mt = st * (double)sf;
+#else
+	ms = st * cos( ph );
+	mt = st * sin( ph );
+#endif
+}
+
+// a rough vertex's microfacet normal (world): on the incoming side
+MRT_MN D3 roughM( const Vtx& v ){
+	const D3 nn = v.entering ? v.n : v.n * -1.0;
+	const double mz2 = 1.0 - v.ms * v.ms - v.mt * v.mt;
+	return v.s * v.ms + v.t * v.mt + nn * sqrt( mz2 > 0.0 ? mz2 : 0.0 );
+}
+
+MRT_MN double roughLambda( double z, double alpha ){
+	const double z2 = z * z;
+	if( !( z2 > 0.0 ) ) return 1e30;
+	const double a2t2 = alpha * alpha * ( z2 < 1.0 ? 1.0 - z2 : 0.0 ) / z2;
+	return 0.5 * ( sqrt( 1.0 + a2t2 ) - 1.0 );
+}
+
+// a rough vertex's weight W / (1 - F(wo.m)) (see the top): G2 (wo.m) / ((wo.n) (m.n)),
+//  wo / wi the unit directions to the previous / next vertex; 0 unless wo is above
+//  m and the macro surface and wi below both (a refraction through m)
+MRT_MN double roughG( const Vtx& v, const D3& wo, const D3& wi ){
+	const D3 nn = v.entering ? v.n : v.n * -1.0, m = roughM( v );
+	const double om = dot( wo, m ), on = dot( wo, nn ), mnn = dot( m, nn );
+	if( !( om > 0.0 && on > 0.0 && mnn > 0.0 && dot( wi, m ) < 0.0 && dot( wi, nn ) < 0.0 ) ) return 0.0;
+	const double G2 = 1.0 / ( 1.0 + roughLambda( on, v.alpha ) + roughLambda( dot( wi, nn ), v.alpha ) );
+	return G2 * om / ( on * mnn );
+}
+
 // the constraint at one vertex (position p, normal n, frame s t) between a and b
 MRT_MN bool halfC( const Vtx& v, const D3& p, const D3& n, const D3& s, const D3& t,
 		const D3& a, const D3& b, double* c ){
@@ -123,7 +192,12 @@ MRT_MN bool halfC( const Vtx& v, const D3& p, const D3& n, const D3& s, const D3
 	const double l = len( h );
 	if( !( l > 1e-12 ) ) return false;
 	h = h * ( 1.0 / l );
-	(void)n;
+	if( v.alpha > 0.0 ){		// rough: h = m, m on the incoming side
+		if( dot( h, n ) * ( v.entering ? 1.0 : -1.0 ) < 0.0 ) h = h * -1.0;
+		c[0] = dot( h, s ) - v.ms;
+		c[1] = dot( h, t ) - v.mt;
+		return true;
+	}
 	c[0] = dot( h, s );
 	c[1] = dot( h, t );
 	return true;
@@ -141,8 +215,13 @@ MRT_MN bool evalC( const Vtx* v, int k, const D3& x0, const D3& y, int j, double
 		const D3 dp = v[j].s * du + v[j].t * dv;
 		P[j + 1] = P[j + 1] + dp;
 		const D3 n2 = unit( v[j].n + normalMove( v[j].sh, v[j].p, dp ) );
-		const D3 s2 = unit( v[j].s - n2 * dot( n2, v[j].s ) );
-		N[j] = n2;  S[j] = s2;  T[j] = cross( n2, s2 );
+		N[j] = n2;
+		if( v[j].alpha > 0.0 )
+			frameRough( n2, S[j], T[j] );
+		else{
+			const D3 s2 = unit( v[j].s - n2 * dot( n2, v[j].s ) );
+			S[j] = s2;  T[j] = cross( n2, s2 );
+		}
 	}
 	else if( j == k )
 		P[k + 1] = y + ys * du + yt * dv;
@@ -212,7 +291,7 @@ template<class Tracer>
 MRT_MN_CALL bool solve( Vtx* v, int k, const D3& x0, const D3& y, double scale, Tracer& tr,
 		double tol = 1e-7, int maxIter = 24 ){
 	const double eps = 1e-6 * scale;
-	for( int i = 0; i < k; i++ ) frameOf( v[i].n, v[i].s, v[i].t );
+	for( int i = 0; i < k; i++ ) vtxFrame( v[i] );
 	const D3 z = d3( 0, 0, 0 );
 	double C[2 * MAXV];
 	if( !evalC( v, k, x0, y, -1, 0, 0, z, z, C ) ) return false;
@@ -232,7 +311,7 @@ MRT_MN_CALL bool solve( Vtx* v, int k, const D3& x0, const D3& y, double scale, 
 				nv[i] = v[i];
 				const D3 target = v[i].p + v[i].s * ( beta * dx[2 * i] ) + v[i].t * ( beta * dx[2 * i + 1] );
 				ok = tr.project( i, o, target, nv[i] );
-				if( ok ){ frameOf( nv[i].n, nv[i].s, nv[i].t );  o = nv[i].p; }
+				if( ok ){ vtxFrame( nv[i] );  o = nv[i].p; }
 			}
 			double C2[2 * MAXV];
 			if( ok && evalC( nv, k, x0, y, -1, 0, 0, z, z, C2 ) && maxAbs( C2, 2 * k ) < err ){

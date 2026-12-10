@@ -203,6 +203,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 	const double inf = std::numeric_limits<double>::infinity();
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 	int specularCount = 0;
+	bool fallback = false;		// met a photonFallbackCaster (Scene::causticFallback)
 	double pathLen = 0.0;
 	double lambda = 0.0;		// dispersion: the photon's wavelength (nm) once it has one
 	d.normalize();
@@ -297,6 +298,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				return;
 			wi.normalize();
 			specularCount++;
+			if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
 			o = p;  d = wi;
 			continue;
 		}
@@ -305,7 +307,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 			return;		// not a Lambertian surface: the photon ends unstored
 
 		// a diffuse (Phong) surface: store, if light got here through glass or a mirror
-		if( specularCount > 0 ){
+		if( specularCount > 0 && ( !causticFallback || fallback ) ){
 			Photon ph;
 			const gmVector3 P = unfold ? phi * ( pathLen * pathLen ) : phi;
 			for( int a = 0; a < 3; a++ ){
@@ -346,6 +348,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		if( max3v( phi ) <= 0.0 )
 			return;
 		specularCount++;
+		if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
 		o = p;  d = wi;
 	}
 }
@@ -353,7 +356,9 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 	delete caustics;
 	caustics = NULL;
-	const long N = settings.causticPhotons;
+	// mrt-108, `caustics traced` with casters it cannot solve: the map for those only,
+	//  caustic_photons of them or CAUSTIC_FALLBACK_PHOTONS
+	const long N = causticFallback && settings.causticPhotons <= 0 ? (long)CAUSTIC_FALLBACK_PHOTONS : settings.causticPhotons;
 	if( N <= 0 )
 		return;
 	if( spectralOn ){		// photons are RGB: they would skip `absorption`, dyes and lamp spectra
