@@ -360,15 +360,14 @@ MRT_HD float3 imageFilter( const GpuImage& I, float u, float v, float dudx, floa
 	return a * ( 1 - f ) + imageEwa( I, il + 1, s, t, ds0, dt0, ds1, dt1 ) * f;
 }
 
-// material::getColor(x, y): the 2007 lookup, texel (int)(x (w - 1)), (int)(y (h - 1)),
-//  row-major as read from the PPM. Out-of-range (u, v) read past the row on the CPU
-//  (a sphere's u runs 0.5 .. 1.5); the same linear index is kept, clamped to the image
+// material::getColor(x, y): the 2007 lookup, the nearest texel floor(x w), floor(y h),
+//  row-major as read from the PPM; x wraps (a sphere's u runs 0.5 .. 1.5), y clamps
 MRT_HD float3 legacyTexel( const GpuImage& I, float x, float y ){
-	const int mx = (int)( x * ( I.w - 1 ) ), my = (int)( y * ( I.h - 1 ) );
-	long long i = (long long)mx + (long long)my * I.w;
-	const long long last = (long long)I.w * I.h - 1;
-	i = i < 0 ? 0 : i > last ? last : i;
-	const float* c = &I.rgb[3 * i];
+	x -= floorf( x );
+	int mx = (int)floorf( x * I.w ), my = (int)floorf( y * I.h );
+	mx = mx < 0 ? 0 : mx > I.w - 1 ? I.w - 1 : mx;
+	my = my < 0 ? 0 : my > I.h - 1 ? I.h - 1 : my;
+	const float* c = &I.rgb[3 * ( (long long)mx + (long long)my * I.w )];
 	return f3( c[0], c[1], c[2] );
 }
 
