@@ -387,6 +387,7 @@ struct LaunchParams {
 
 	// group C (groupc_types.h): spectral paths, the fog and volumes
 	GpuSpectral       spectral;		// on == 0: an RGB scene
+	int               spectralLanes;	// mrt-102: wavelengths per spectral path (Scene::spectralLanes(): 1 or 4)
 	GpuMedia          media;		// on == 0: none
 
 	// group D: the Whitted integrator, NPR, the camera
