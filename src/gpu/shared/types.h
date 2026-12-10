@@ -277,6 +277,14 @@ struct GpuMneeMirror {
 	float3   lo, hi;
 };
 
+// mrt-100: one glass object a manifold chain is seeded into (path.cc's mneeGlassObjs /
+//  Centres / Radii): its bbox centre, half its bbox diagonal, its surface index
+struct GpuMneeGlass {
+	float3 c;
+	float  r;
+	int    surf;
+};
+
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
 struct GpuEmitter {
 	int    sphere;
@@ -422,7 +430,7 @@ struct LaunchParams {
 	int                  mneeOn;
 	const GpuMneeMirror* mneeMirrors;
 	int                  numMneeMirrors;
-	const float3*        mneeGlassCentres;	// per glass object its bbox centre (the centre seed)
+	const GpuMneeGlass*  mneeGlass;		// per glass object (surface order): the seeds' target
 	int                  numMneeGlass;
 };
 

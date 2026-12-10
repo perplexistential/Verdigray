@@ -194,7 +194,7 @@ class GpuSceneBuilder {
 		// mrt-100 traced caustics (path.cc buildMnee): the caustic mirror prims and the
 		//  glass objects' bbox centres, in surface order
 		std::vector<GpuMneeMirror>       mneeMirrors;
-		std::vector<float3>              mneeGlassCentres;
+		std::vector<GpuMneeGlass>        mneeGlass;
 
 		void build( Scene& scene );
 
@@ -687,9 +687,15 @@ void GpuSceneBuilder::build( Scene& scene ){
 			else{ GpuMneeMirror mm;  mm.kind = 1;	// programs.cu HIT_SPHERE
 			  mm.prim = (unsigned)i;  mm.lo = lo;  mm.hi = hi;  mneeMirrors.push_back( mm ); }
 		}
-		for( auto& b : box )		// std::map: surface order
-			mneeGlassCentres.push_back( make_float3( 0.5f * ( b.second.first.x + b.second.second.x ),
-				0.5f * ( b.second.first.y + b.second.second.y ), 0.5f * ( b.second.first.z + b.second.second.z ) ) );
+		for( auto& b : box ){		// std::map: surface order
+			const float3 lo = b.second.first, hi = b.second.second;
+			GpuMneeGlass g;
+			g.c = make_float3( 0.5f * ( lo.x + hi.x ), 0.5f * ( lo.y + hi.y ), 0.5f * ( lo.z + hi.z ) );
+			const float dx = hi.x - lo.x, dy = hi.y - lo.y, dz = hi.z - lo.z;
+			g.r = 0.5f * std::sqrt( dx * dx + dy * dy + dz * dz );		// path.cc buildMnee's radius
+			g.surf = b.first;
+			mneeGlass.push_back( g );
+		}
 	}
 
 	for( Light* l : *scene.getLightList() ){
@@ -1810,15 +1816,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SceneBuf dMneeMirrors, dMneeGlass;
 	P.mneeOn = 0;
 	if( scene.mneeActive() ){
-		if( !put( dMneeMirrors, "MneeMirrors", B.mneeMirrors ) || !put( dMneeGlass, "MneeGlass", B.mneeGlassCentres ) ){
+		if( !put( dMneeMirrors, "MneeMirrors", B.mneeMirrors ) || !put( dMneeGlass, "MneeGlass", B.mneeGlass ) ){
 			cerr << "gpu: out of device memory (traced caustics)" << endl;
 			return false;
 		}
 		P.mneeOn = 1;
 		P.mneeMirrors = dMneeMirrors.as<GpuMneeMirror>();
 		P.numMneeMirrors = (int)B.mneeMirrors.size();
-		P.mneeGlassCentres = dMneeGlass.as<float3>();
-		P.numMneeGlass = (int)B.mneeGlassCentres.size();
+		P.mneeGlass = dMneeGlass.as<GpuMneeGlass>();
+		P.numMneeGlass = (int)B.mneeGlass.size();
 	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
