@@ -96,8 +96,10 @@ static bool parseLens( std::istream& in, LensSystem& L, std::string& err ){
 }
 
 // lens-space trace from the scene side toward the film (pbrt-v4 TraceLensesFromScene),
-//  at n_d; xStop: the ray's height where it crosses the stop
-static bool traceFromScene( const LensSystem& L, D3 o, D3 d, D3& oOut, D3& dOut, double* xStop = nullptr ){
+//  at n_d; xStop: the ray's height where it crosses the stop; clip false: no clear
+//  aperture stops it (mrt-109: the chief ray that sizes the film)
+static bool traceFromScene( const LensSystem& L, D3 o, D3 d, D3& oOut, D3& dOut, double* xStop = nullptr,
+		bool clip = true ){
 	double z = -L.frontZ;
 	for( int i = 0; i < L.count; i++ ){
 		const LensElement& e = L.e[i];
@@ -111,7 +113,7 @@ static bool traceFromScene( const LensSystem& L, D3 o, D3 d, D3& oOut, D3& dOut,
 		}
 		else if( !intersectSphere<double>( e.radius, z + e.radius, o, d, t, n ) ) return false;
 		const D3 p = o + d * t;
-		if( p.x * p.x + p.y * p.y > (double)e.apRadius * e.apRadius && !( stop && xStop ) ) return false;
+		if( clip && p.x * p.x + p.y * p.y > (double)e.apRadius * e.apRadius && !( stop && xStop ) ) return false;
 		if( stop && xStop ) *xStop = p.x;
 		o = p;
 		if( !stop ){
@@ -195,6 +197,30 @@ static bool entrancePupil( const LensSystem& L, double& zPupil, double& mag ){
 	return true;
 }
 
+// mrt-109: where the chief ray (through the stop's centre) entering at angle theta
+//  from the axis lands on the film (lens-space z = 0), |x| in mm; the clear
+//  apertures don't stop it (that is vignetting, not framing)
+static bool chiefOnFilm( const LensSystem& L, double theta, double zPupil, double& xFilm ){
+	const double sx = sin( theta ), cz = cos( theta );
+	const double z0 = -L.frontZ - 1.0;
+	auto xAt = [&]( double h, double& xs, D3& o, D3& d ){
+		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs, false );
+	};
+	// start from the paraxial guess: aimed at the entrance pupil
+	double h0 = -( zPupil - z0 ) * sx / cz, h1 = h0 + 0.01 * L.e[0].apRadius, x0, x1;
+	D3 o, d;
+	if( !xAt( h0, x0, o, d ) || !xAt( h1, x1, o, d ) ) return false;
+	for( int it = 0; it < 60 && fabs( x1 ) > 1e-10; it++ ){
+		if( x1 == x0 ) break;
+		const double h2 = h1 - x1 * ( h1 - h0 ) / ( x1 - x0 );
+		h0 = h1;  x0 = x1;  h1 = h2;
+		if( !xAt( h1, x1, o, d ) ) return false;
+	}
+	if( fabs( x1 ) > 1e-6 * L.e[L.stopIndex].apRadius || d.z <= 0.0 ) return false;
+	xFilm = fabs( o.x + d.x * ( -o.z / d.z ) );
+	return true;
+}
+
 // pbrt-v4 BoundExitPupil, for each film radius bin, on threads
 static void boundExitPupil( LensSystem& L ){
 	double rearR = L.e[L.count - 1].apRadius;
@@ -232,6 +258,15 @@ static void boundExitPupil( LensSystem& L ){
 	for( auto& t : th ) t.join();
 }
 
+void autoTracedLens( double tanHalfX, double aspect, double apertureUnits, TracedCameraSettings& s ){
+	const double tanHalfDiag = tanHalfX * sqrt( 1.0 + 1.0 / ( aspect * aspect ) );
+	const double fEq = 0.5 * 43.2666 / tanHalfDiag;		// mm, on 35 mm full frame
+	s.lens = fEq < 33.0 ? "wide22" : fEq < 112.0 ? "dgauss50" : "tele250";
+	s.scaleToF = fEq;
+	s.pupilMm = apertureUnits > 0.0 ? 2.0 * apertureUnits * s.mmPerUnit : 0.0;
+	if( s.pupilMm <= 0.0 && s.fstop <= 0.0 ) s.fstop = 16.0;
+}
+
 bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		double aspect, int blades, double bladeRot, TracedLens& out, std::string& err ){
 	LensSystem& L = out.L;
@@ -257,10 +292,31 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	if( L.e[L.count - 1].thickness <= 0.0f ) L.e[L.count - 1].thickness = 50.0f;	// a start for focusing
 	setZ( L );
 
+	// mrt-109, the auto lens (autoTracedLens): the design scaled to the view's focal
+	//  length, and further up if the thin lens's pupil is wider than it opens
+	out.scale = 1.0;
+	if( s.scaleToF > 0.0 ){
+		double pz[2], fz[2], zp, mag;
+		if( !thickLens( L, 1e-3 * wideOpen, pz, fz ) || !entrancePupil( L, zp, mag ) ){
+			err = "lens: a paraxial ray does not get through";  return false; }
+		const double f0 = fz[0] - pz[0], openN0 = f0 / ( 2.0 * wideOpen * mag );
+		double k = s.scaleToF / f0;
+		if( s.pupilMm > 0.0 ) k = std::max( k, s.pupilMm * openN0 / f0 );
+		for( int i = 0; i < L.count; i++ ){
+			LensElement& e = L.e[i];
+			e.radius = (float)( e.radius * k );  e.thickness = (float)( e.thickness * k );
+			e.apRadius = (float)( e.apRadius * k );
+		}
+		out.scale = k;
+		setZ( L );
+	}
+	const double apStop = L.e[L.stopIndex].apRadius;	// wide open, after any scaling
+	L.stopRadius = (float)apStop;
+
 	// focal length (pbrt: f = fz[0] - pz[0]), and the film (lens_film, or 35 mm full
 	//  frame's 43.27 mm diagonal at the view's aspect)
 	double pz[2], fz[2];
-	const double xPar = 1e-3 * wideOpen;
+	const double xPar = 1e-3 * apStop;
 	if( !thickLens( L, xPar, pz, fz ) ){ err = "lens: a paraxial ray does not get through"; return false; }
 	out.focalLength = fz[0] - pz[0];
 	if( !( out.focalLength > 0.0 ) ){ err = "lens: no positive focal length"; return false; }
@@ -289,9 +345,39 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	if( !entrancePupil( L, zp, mag ) ){ err = "lens: no chief ray through the stop"; return false; }
 	L.pupilZ = (float)zp;
 
+	// mrt-109 (t-4258e5): no lens_film, the film's width is where the chief ray at the
+	//  view's horizontal half-angle lands, so the frame is the view's
+	if( s.filmWidth <= 0.0 && s.fitTanX > 0.0 ){
+		double xf;
+		if( !chiefOnFilm( L, atan( s.fitTanX ), zp, xf ) || !( xf > 0.0 ) ){
+			err = "lens: no chief ray reaches the film at the view's field of " +
+				std::to_string( 2.0 * atan( s.fitTanX ) * 180.0 / M_PI ) + " degrees";
+			return false;
+		}
+		L.filmHalfX = (float)xf;
+		L.filmHalfY = (float)( xf / aspect );
+		L.filmHalfDiag = (float)sqrt( (double)L.filmHalfX * L.filmHalfX + (double)L.filmHalfY * L.filmHalfY );
+	}
+	// the field the film takes in, measured the same way (the chief ray at its edge)
+	{
+		double lo = 0.0, hi = 0.5 * M_PI * 0.999, xf;
+		for( int it = 0; it < 60; it++ ){
+			const double mid = 0.5 * ( lo + hi );
+			if( chiefOnFilm( L, mid, zp, xf ) && xf < L.filmHalfX ) lo = mid;
+			else hi = mid;
+		}
+		out.fovX = 2.0 * lo * 180.0 / M_PI;
+	}
+
 	// the f-number: entrance pupil diameter = f / N
-	const double openN = out.focalLength / ( 2.0 * wideOpen * mag );
-	if( s.fstop > 0.0 ){
+	const double openN = out.focalLength / ( 2.0 * apStop * mag );
+	if( s.pupilMm > 0.0 ){
+		// mrt-109: the thin lens's pupil, kept exactly (the scale made it fit wide open;
+		//  float rounding of the scaled prescription aside)
+		const double N = out.focalLength / s.pupilMm;
+		if( N > openN * 1.000001 ) L.stopRadius = (float)( out.focalLength / ( 2.0 * N * mag ) );
+	}
+	else if( s.fstop > 0.0 ){
 		if( s.fstop < openN )
 			std::cerr << "lens_fstop " << s.fstop << ": this lens opens to f/" << openN << " only" << std::endl;
 		else L.stopRadius = (float)( out.focalLength / ( 2.0 * s.fstop * mag ) );
