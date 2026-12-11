@@ -25,10 +25,8 @@
 
 #if defined( __CUDACC__ )
 #  define OPT_HD __host__ __device__ __forceinline__
-#  define OPT_HD_CALL __host__ __device__ __noinline__
 #else
 #  define OPT_HD inline
-#  define OPT_HD_CALL inline
 #  include <cmath>
 #endif
 
@@ -139,17 +137,14 @@ template<class T> OPT_HD bool intersectSphere( T radius, T zCenter, V3<T> o, V3<
 	return true;
 }
 
-// mrt-111: does interface e carry an even asphere?
-OPT_HD bool aspheric( const LensElement& e ){
-	return e.asph[0] != 0.0f || e.asph[1] != 0.0f || e.asph[2] != 0.0f || e.asph[3] != 0.0f || e.asph[4] != 0.0f;
-}
-
-// mrt-111: refine a hit (t, n) on aspheric interface e's base sphere (vertex at zVertex)
-//  onto its sag: Newton along the ray, the normal from the sag's gradient. Not inlined
-//  on the GPU and called only for aspheric e, so the spherical path's code (and its
-//  GPU output) stays as it was before aspheres.
-template<class T> OPT_HD_CALL bool refineAsphere( const LensElement& e, T zVertex, V3<T> o, V3<T> d, T& t, V3<T>& n ){
+// mrt-111: interface e with its vertex at zVertex. A spherical one is exactly
+//  intersectSphere; an aspheric one starts from that (its base sphere) and Newton-
+//  iterates along the ray onto the sag above, the normal from the sag's gradient.
+template<class T> OPT_HD bool intersectElement( const LensElement& e, T zVertex, V3<T> o, V3<T> d, T& t, V3<T>& n ){
 	const T R = (T)e.radius;
+	if( !intersectSphere<T>( R, zVertex + R, o, d, t, n ) ) return false;
+	if( e.asph[0] == 0.0f && e.asph[1] == 0.0f && e.asph[2] == 0.0f && e.asph[3] == 0.0f && e.asph[4] == 0.0f )
+		return true;
 	for( int k = 0; k < 8; k++ ){
 		const V3<T> p = o + d * t;
 		const T u = ( p.x * p.x + p.y * p.y ) / ( R * R );
@@ -176,14 +171,6 @@ template<class T> OPT_HD_CALL bool refineAsphere( const LensElement& e, T zVerte
 	n = normalized( v3<T>( T( -2 ) * p.x * dSag, T( -2 ) * p.y * dSag, T( 1 ) ) );
 	if( dot( n, d ) > T( 0 ) ) n = n * T( -1 );		// faces the incoming ray
 	return true;
-}
-
-// mrt-111: interface e with its vertex at zVertex: the base sphere, then the asphere
-//  refine if any (host callers; the film traces below inline the same two steps).
-template<class T> OPT_HD bool intersectElement( const LensElement& e, T zVertex, V3<T> o, V3<T> d, T& t, V3<T>& n ){
-	const T R = (T)e.radius;
-	if( !intersectSphere<T>( R, zVertex + R, o, d, t, n ) ) return false;
-	return !aspheric( e ) || refineAsphere<T>( e, zVertex, o, d, t, n );
 }
 
 // pbrt-v4 Refract: wi points away from the surface, n on its side; eta = eta_t / eta_i
@@ -227,10 +214,7 @@ template<class T> OPT_HD bool traceFromFilm( const LensSystem& L, V3<T> o, V3<T>
 			if( t < T( 0 ) ) return false;
 			n = v3<T>( 0, 0, d.z < T( 0 ) ? T( 1 ) : T( -1 ) );
 		}
-		else{
-			if( !intersectSphere<T>( (T)e.radius, z + (T)e.radius, o, d, t, n ) ) return false;
-			if( aspheric( e ) && !refineAsphere<T>( e, z, o, d, t, n ) ) return false;
-		}
+		else if( !intersectElement<T>( e, z, o, d, t, n ) ) return false;
 		const V3<T> p = o + d * t;
 		if( !clip ){}
 		else if( stop ){
@@ -359,10 +343,7 @@ template<class T> OPT_HD bool traceToFilm( const LensSystem& L, V3<T> o, V3<T> d
 			if( t < T( 0 ) ) return false;
 			n = v3<T>( 0, 0, d.z < T( 0 ) ? T( 1 ) : T( -1 ) );
 		}
-		else{
-			if( !intersectSphere<T>( (T)e.radius, z + (T)e.radius, o, d, t, n ) ) return false;
-			if( aspheric( e ) && !refineAsphere<T>( e, z, o, d, t, n ) ) return false;
-		}
+		else if( !intersectElement<T>( e, z, o, d, t, n ) ) return false;
 		const V3<T> p = o + d * t;
 		if( stop ){
 			if( !insideStop<T>( L, p.x, p.y ) ) return false;
