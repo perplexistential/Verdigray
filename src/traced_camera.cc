@@ -74,7 +74,7 @@ static const BuiltinLens builtins[] = {
 		"49.5325 12.52 1.603 60.6 33.5\n"
 		"-50.945 0 1 0 37\n" },
 	// mrt-111: the rectilinear ultra-wide, auto-picked past wide22's 38 degree half
-	//  field. Canon US 4,310,222 (Fujii et al., 1982), the second embodiment (the
+	//  field. Canon US 4,310,222 (Ikemori, 1982), the second embodiment (the
 	//  patent's col. 10 table, read off the scan): f 14.2 mm, bf 36.3, f/2.8, 114
 	//  degree field; R3 an even asphere (A 0, B 9.556e-6, C 2.591e-9, D -1.015e-11,
 	//  E 2.128e-14), the R12/R13 plate the patent's filter. n_d and V_d are the
