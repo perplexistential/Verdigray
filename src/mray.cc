@@ -1202,6 +1202,10 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  (diffraction). --bloom-image / --glare-image: the image-space
 //                  post-process instead, with --bloom-radius R, --bloom-threshold
 //                  T, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --lens-model traced|thin  traced (default): a view with the thin-lens or
+//                  image-space lens words and no `lens` gets a traced lens
+//                  (autoTracedLens, traced_camera.h); thin: the old shortcuts, the
+//                  same image byte for byte. Overrides the view's `lens_model`
 //   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
