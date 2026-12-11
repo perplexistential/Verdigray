@@ -69,6 +69,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--bloom-threshold T` | luminance above which pixels glow (default 1). Overrides the scene |
 | `--glare S` | aperture-style light streaks (default 0 = off). Overrides the scene |
 | `--glare-streaks 4\|6\|8` | number of streaks (default 6). Overrides the scene |
+| `--lens-model traced\|thin` | `traced` (default): a view with the thin-lens or image-space lens words (`aperture`, `chromatic_aberration`, `vignette`, `natural_vignette`, `lens_distortion`, `bokeh_cat_eye`) and no `lens` is shot through a real lens (`dgauss50`, `wide22` or `tele250`, scaled to the view's field, aperture and focus); `thin` keeps the old shortcuts, the same image as before byte for byte. Overrides the scene (`lens_model`) |
 | `--texture-filter on\|off` | filter image and solid textures over each pixel's footprint (default `on`); `off` point samples them, the same image as before byte for byte. Overrides the scene (`texture_filter off`) |
 | `--grain-frame N` | which frame the `film_grain` is drawn for, with `--seed` (`movie.py` passes it) |
 | `--impulse-response OUT.wav` | trace the scene's **sound** instead of its light: write the room's impulse response, no image |
@@ -139,9 +140,9 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Rays and the camera](https://github.com/perplexistential/Verdigray/wiki/Feature-Rays-and-camera): one ray per pixel from the eye into the scene (`begin_view`).
 - [Supersampling](https://github.com/perplexistential/Verdigray/wiki/Feature-Supersampling): several jittered rays per pixel for smooth edges (`n`).
 - [Motion blur](https://github.com/perplexistential/Verdigray/wiki/Feature-Motion-blur): things that move during the exposure smear (`motion_sphere`, `motion_transform`, `shutter` in movies).
-- [Depth of field](https://github.com/perplexistential/Verdigray/wiki/Feature-Depth-of-field): one distance sharp, the rest blurred (`aperture`, `focus_distance`).
+- [Depth of field](https://github.com/perplexistential/Verdigray/wiki/Feature-Depth-of-field): one distance sharp, the rest blurred (`aperture`, `focus_distance`). Shot through a traced lens by default (`lens_model thin` for the thin lens).
 - [Bloom and glare](https://github.com/perplexistential/Verdigray/wiki/Feature-Bloom-and-glare): bright light spilling past its edges, with star-like streaks (`bloom`, `glare`).
-- [Lens character](https://github.com/perplexistential/Verdigray/wiki/Feature-Lens-character): shaped bokeh, colour fringes, vignetting, film grain and distortion (`aperture_blades`, `bokeh_cat_eye`, `chromatic_aberration`, `vignette`, `film_grain`, `lens_distortion`).
+- [Lens character](https://github.com/perplexistential/Verdigray/wiki/Feature-Lens-character): shaped bokeh, colour fringes, vignetting, film grain and distortion (`aperture_blades`, `bokeh_cat_eye`, `chromatic_aberration`, `vignette`, `film_grain`, `lens_distortion`). With the traced lens (the default) the glass makes the fringes, falloff, bokeh shape and distortion, and those amounts are ignored; `lens_model thin` keeps them as image-space effects.
 
 ### Speed, movies and Blender
 
