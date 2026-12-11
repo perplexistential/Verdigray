@@ -73,6 +73,24 @@ static const BuiltinLens builtins[] = {
 		"-32.13 3.755 1.613 44 31.5\n"
 		"49.5325 12.52 1.603 60.6 33.5\n"
 		"-50.945 0 1 0 37\n" },
+	// mrt-111: the ultra-wide, for views past wide22's 38 degree half field.
+	//  MLD p. 164 (Muller), pbrt-v4-scenes lenses/fisheye.10mm.dat (scaled 100 -> 10
+	//  mm, read second-hand: MLD not to hand). V_d assumed, the catalogue glass of
+	//  that n_d: N-SK16 60.3, N-SK18 55.4, N-SSK5 50.9 (1.658, the nearest), then
+	//  the cemented N-BK7 64.2 + N-SF6 25.4, and N-SF5 32.2
+	{ "fisheye10", "fisheye 10 mm f/4, 155.9 degree field (Muller; MLD p. 164)",
+		"30.2249 0.8335 1.62 60.3 30.34\n"
+		"11.3931 7.4136 1 0 20.68\n"
+		"75.2019 1.0654 1.639 55.4 17.8\n"
+		"8.3349 11.1549 1 0 13.42\n"
+		"9.5882 2.0054 1.654 50.9 9.02\n"
+		"43.8677 5.3895 1 0 8.14\n"
+		"0 1.4163 0 0 6.08\n"
+		"29.4541 2.1934 1.517 64.2 5.96\n"
+		"-5.2265 0.9714 1.805 25.4 5.84\n"
+		"-14.2884 0.0627 1 0 5.96\n"
+		"-22.3726 0.94 1.673 32.2 5.96\n"
+		"-15.0404 0 1 0 6.52\n" },
 };
 
 static bool parseLens( std::istream& in, LensSystem& L, std::string& err ){
@@ -182,7 +200,9 @@ static bool entrancePupil( const LensSystem& L, double& zPupil, double& mag ){
 	const double z0 = -L.frontZ - 1.0;
 	auto xAt = [&]( double h, double& xs ){
 		D3 o, d;
-		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs );
+		// unclipped (mrt-111): the fisheye's first guess misses its small rear group;
+		//  the secant only needs the geometry, and a ray that gets through is unchanged
+		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs, false );
 	};
 	double h0 = 0.0, h1 = 0.1 * L.e[0].apRadius, x0, x1;
 	if( !xAt( h0, x0 ) || !xAt( h1, x1 ) ) return false;
@@ -261,7 +281,10 @@ static void boundExitPupil( LensSystem& L ){
 void autoTracedLens( double tanHalfX, double aspect, double apertureUnits, TracedCameraSettings& s ){
 	const double tanHalfDiag = tanHalfX * sqrt( 1.0 + 1.0 / ( aspect * aspect ) );
 	const double fEq = 0.5 * 43.2666 / tanHalfDiag;		// mm, on 35 mm full frame
-	s.lens = fEq < 33.0 ? "wide22" : fEq < 112.0 ? "dgauss50" : "tele250";
+	// mrt-111: past wide22's design half field (38 degrees) its corners go dark; the
+	//  fisheye covers 78 degrees
+	if( tanHalfDiag > tan( 38.0 * M_PI / 180.0 ) ) s.lens = "fisheye10";
+	else s.lens = fEq < 33.0 ? "wide22" : fEq < 112.0 ? "dgauss50" : "tele250";
 	s.scaleToF = fEq;
 	s.pupilMm = apertureUnits > 0.0 ? 2.0 * apertureUnits * s.mmPerUnit : 0.0;
 	if( s.pupilMm <= 0.0 && s.fstop <= 0.0 ) s.fstop = 16.0;
@@ -280,7 +303,7 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		}
 	if( !found ){
 		std::ifstream in( s.lens );
-		if( !in ){ err = "lens: '" + s.lens + "' is neither dgauss50, wide22, tele250 nor a readable file"; return false; }
+		if( !in ){ err = "lens: '" + s.lens + "' is neither dgauss50, wide22, tele250, fisheye10 nor a readable file"; return false; }
 		if( !parseLens( in, L, err ) ) return false;
 	}
 	if( L.stopIndex < 0 ){ err = "lens: the prescription has no aperture stop (a line `0 t 0 0 diameter`)"; return false; }
@@ -297,8 +320,9 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	out.scale = 1.0;
 	if( s.scaleToF > 0.0 ){
 		double pz[2], fz[2], zp, mag;
-		if( !thickLens( L, 1e-3 * wideOpen, pz, fz ) || !entrancePupil( L, zp, mag ) ){
-			err = "lens: a paraxial ray does not get through";  return false; }
+		// (mrt-111: says which failed; the fisheye's pupil search once did, silently)
+		if( !thickLens( L, 1e-3 * wideOpen, pz, fz ) ){ err = "lens: a paraxial ray does not get through";  return false; }
+		if( !entrancePupil( L, zp, mag ) ){ err = "lens: no entrance pupil (the chief-ray search does not get through)";  return false; }
 		const double f0 = fz[0] - pz[0], openN0 = f0 / ( 2.0 * wideOpen * mag );
 		double k = s.scaleToF / f0;
 		if( s.pupilMm > 0.0 ) k = std::max( k, s.pupilMm * openN0 / f0 );

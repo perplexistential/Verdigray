@@ -161,7 +161,7 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   stratified (DIM_LENS) or from the random stream exactly as mray.cc lensPoint. The lens maths
   is in float: double sin/cos there crashed OptiX 9.1's compiler (a host segfault in
   optixModuleCreate).
-- **Traced lens** (`lens dgauss50|wide22|tele250`, mrt-76/85): the camera ray goes through
+- **Traced lens** (`lens dgauss50|wide22|tele250|fisheye10`, mrt-76/85/111): the camera ray goes through
   the real elements by camera_optics.h `heroLens`, the same code as the CPU (float here),
   with hero wavelengths (spectral CA), optical vignetting, bokeh from the stop, distortion,
   `diffraction on` stars (`__raygen__renderStars`) and the mrt-92 glare through it
