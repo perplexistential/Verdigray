@@ -73,6 +73,62 @@ static const BuiltinLens builtins[] = {
 		"-32.13 3.755 1.613 44 31.5\n"
 		"49.5325 12.52 1.603 60.6 33.5\n"
 		"-50.945 0 1 0 37\n" },
+	// mrt-111: the rectilinear ultra-wide, auto-picked past wide22's 38 degree half
+	//  field. Canon US 4,310,222 (Ikemori, 1982), the second embodiment (the
+	//  patent's col. 10 table, read off the scan): f 14.2 mm, bf 36.3, f/2.8, 114
+	//  degree field; R3 an even asphere (A 0, B 9.556e-6, C 2.591e-9, D -1.015e-11,
+	//  E 2.128e-14), the R12/R13 plate the patent's filter. n_d and V_d are the
+	//  patent's. Checked: a paraxial trace gives f 14.28, bf 36.30 and the patent's
+	//  marginal-ray heights (h nu) to 0.001 at all 25 surfaces. NOT in the patent,
+	//  from lentil's lens database (zpelgrims/lentil, "0005"; second-hand): the clear
+	//  apertures, and the stop 1.0 mm behind R17 (the patent's D17 is 1.7); its
+	//  diameter set here to f/2.8 paraxially. (Lentil drops the asphere and changes
+	//  R3 to 40.28; this is the patent's 58.28 with the asphere.)
+	{ "wide14", "rectilinear ultra-wide 14.2 mm f/2.8, 114 degree field (Canon, US 4,310,222)",
+		"38.794 3.1 1.72 50.2 60\n"
+		"24.997 12.41 1 0 46\n"
+		"58.28 5.02 1.6031 60.7 44 0 9.556e-6 2.591e-9 -1.015e-11 2.128e-14\n"
+		"46.009 0.15 1 0 44\n"
+		"33.022 1.7 1.6968 55.5 36\n"
+		"17.647 5.39 1 0 30\n"
+		"32.787 1.3 1.7725 49.7 28\n"
+		"17.218 6.32 1 0 28\n"
+		"266.96 1.5 1.6968 55.5 21\n"
+		"13.984 12.08 1.60342 38 21\n"
+		"-43.016 2.2 1 0 21\n"
+		"0 1.8 1.51633 64.1 13\n"
+		"0 0.8 1 0 13\n"
+		"74.564 7.84 1.51118 51 13\n"
+		"-14.201 0.94 1 0 13\n"
+		"-12.614 0.9 1.7725 49.7 13\n"
+		"-26.958 1.0 1 0 13\n"
+		"0 0.7 0 0 12.09\n"
+		"129.909 2 1.64769 33.8 15\n"
+		"12.278 6.9 1.69895 30.1 15\n"
+		"50.377 0.83 1 0 15\n"
+		"-80.749 0.8 1.84666 23.9 15\n"
+		"28.151 4.4 1.48749 70.1 16\n"
+		"-15.466 0.15 1 0 17\n"
+		"493.467 2.85 1.7725 49.7 20\n"
+		"-33.952 0 1 0 20\n" },
+	// mrt-111: a true fisheye (barrel, not rectilinear), only by name: lens fisheye10.
+	//  MLD p. 164 (Muller), pbrt-v4-scenes lenses/fisheye.10mm.dat (scaled 100 -> 10
+	//  mm, read second-hand: MLD not to hand). V_d assumed, the catalogue glass of
+	//  that n_d: N-SK16 60.3, N-SK18 55.4, N-SSK5 50.9 (1.658, the nearest), then
+	//  the cemented N-BK7 64.2 + N-SF6 25.4, and N-SF5 32.2
+	{ "fisheye10", "fisheye 10 mm f/4, 155.9 degree field (Muller; MLD p. 164)",
+		"30.2249 0.8335 1.62 60.3 30.34\n"
+		"11.3931 7.4136 1 0 20.68\n"
+		"75.2019 1.0654 1.639 55.4 17.8\n"
+		"8.3349 11.1549 1 0 13.42\n"
+		"9.5882 2.0054 1.654 50.9 9.02\n"
+		"43.8677 5.3895 1 0 8.14\n"
+		"0 1.4163 0 0 6.08\n"
+		"29.4541 2.1934 1.517 64.2 5.96\n"
+		"-5.2265 0.9714 1.805 25.4 5.84\n"
+		"-14.2884 0.0627 1 0 5.96\n"
+		"-22.3726 0.94 1.673 32.2 5.96\n"
+		"-15.0404 0 1 0 6.52\n" },
 };
 
 static bool parseLens( std::istream& in, LensSystem& L, std::string& err ){
@@ -90,6 +146,19 @@ static bool parseLens( std::istream& in, LensSystem& L, std::string& err ){
 		e.radius = (float)r;  e.thickness = (float)t;  e.nd = (float)nd;  e.abbe = (float)V;  e.apRadius = (float)( 0.5 * ap );
 		if( nd == 0.0 && r != 0.0 ){ err = "lens: the stop (n_d 0) must have radius 0"; return false; }
 		if( nd == 0.0 ) L.stopIndex = L.count - 1;
+		// mrt-111: up to five more columns, an even asphere's A B C D E (mm^-1, mm^-3,
+		//  ..., mm^-9: X = R(1 - sqrt(1 - H^2/R^2)) + A H^2 + B H^4 + ... + E H^10),
+		//  stored dimensionless (camera_optics.h LensElement)
+		double c, Rpow = r;
+		for( int m = 0; m < 5; m++ ){
+			e.asph[m] = 0.0f;
+			if( ls >> c ){
+				if( r == 0.0 ){ err = "lens: an asphere needs a base radius (not 0)"; return false; }
+				e.asph[m] = (float)( c * Rpow );
+			}
+			Rpow *= r * r;
+		}
+		if( ls >> c ){ err = "lens: a line has at most radius thickness n_d V_d aperture A B C D E"; return false; }
 	}
 	if( L.count < 2 ){ err = "lens: no interfaces"; return false; }
 	return true;
@@ -111,7 +180,7 @@ static bool traceFromScene( const LensSystem& L, D3 o, D3 d, D3& oOut, D3& dOut,
 			t = ( z - o.z ) / d.z;
 			n = v3<double>( 0, 0, d.z < 0 ? 1 : -1 );
 		}
-		else if( !intersectSphere<double>( e.radius, z + e.radius, o, d, t, n ) ) return false;
+		else if( !intersectElement<double>( e, z, o, d, t, n ) ) return false;
 		const D3 p = o + d * t;
 		if( clip && p.x * p.x + p.y * p.y > (double)e.apRadius * e.apRadius && !( stop && xStop ) ) return false;
 		if( stop && xStop ) *xStop = p.x;
@@ -182,7 +251,9 @@ static bool entrancePupil( const LensSystem& L, double& zPupil, double& mag ){
 	const double z0 = -L.frontZ - 1.0;
 	auto xAt = [&]( double h, double& xs ){
 		D3 o, d;
-		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs );
+		// unclipped (mrt-111): the fisheye's first guess misses its small rear group;
+		//  the secant only needs the geometry, and a ray that gets through is unchanged
+		return traceFromScene( L, v3<double>( h, 0, z0 ), v3<double>( sx, 0, cz ), o, d, &xs, false );
 	};
 	double h0 = 0.0, h1 = 0.1 * L.e[0].apRadius, x0, x1;
 	if( !xAt( h0, x0 ) || !xAt( h1, x1 ) ) return false;
@@ -261,7 +332,10 @@ static void boundExitPupil( LensSystem& L ){
 void autoTracedLens( double tanHalfX, double aspect, double apertureUnits, TracedCameraSettings& s ){
 	const double tanHalfDiag = tanHalfX * sqrt( 1.0 + 1.0 / ( aspect * aspect ) );
 	const double fEq = 0.5 * 43.2666 / tanHalfDiag;		// mm, on 35 mm full frame
-	s.lens = fEq < 33.0 ? "wide22" : fEq < 112.0 ? "dgauss50" : "tele250";
+	// mrt-111: past wide22's design half field (38 degrees) its corners go dark;
+	//  wide14 (rectilinear) covers 57 degrees
+	if( tanHalfDiag > tan( 38.0 * M_PI / 180.0 ) ) s.lens = "wide14";
+	else s.lens = fEq < 33.0 ? "wide22" : fEq < 112.0 ? "dgauss50" : "tele250";
 	s.scaleToF = fEq;
 	s.pupilMm = apertureUnits > 0.0 ? 2.0 * apertureUnits * s.mmPerUnit : 0.0;
 	if( s.pupilMm <= 0.0 && s.fstop <= 0.0 ) s.fstop = 16.0;
@@ -280,7 +354,7 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		}
 	if( !found ){
 		std::ifstream in( s.lens );
-		if( !in ){ err = "lens: '" + s.lens + "' is neither dgauss50, wide22, tele250 nor a readable file"; return false; }
+		if( !in ){ err = "lens: '" + s.lens + "' is neither dgauss50, wide22, tele250, wide14, fisheye10 nor a readable file"; return false; }
 		if( !parseLens( in, L, err ) ) return false;
 	}
 	if( L.stopIndex < 0 ){ err = "lens: the prescription has no aperture stop (a line `0 t 0 0 diameter`)"; return false; }
@@ -297,8 +371,9 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	out.scale = 1.0;
 	if( s.scaleToF > 0.0 ){
 		double pz[2], fz[2], zp, mag;
-		if( !thickLens( L, 1e-3 * wideOpen, pz, fz ) || !entrancePupil( L, zp, mag ) ){
-			err = "lens: a paraxial ray does not get through";  return false; }
+		// (mrt-111: says which failed; the fisheye's pupil search once did, silently)
+		if( !thickLens( L, 1e-3 * wideOpen, pz, fz ) ){ err = "lens: a paraxial ray does not get through";  return false; }
+		if( !entrancePupil( L, zp, mag ) ){ err = "lens: no entrance pupil (the chief-ray search does not get through)";  return false; }
 		const double f0 = fz[0] - pz[0], openN0 = f0 / ( 2.0 * wideOpen * mag );
 		double k = s.scaleToF / f0;
 		if( s.pupilMm > 0.0 ) k = std::max( k, s.pupilMm * openN0 / f0 );

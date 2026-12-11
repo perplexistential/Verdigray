@@ -7,10 +7,13 @@
 //   lens NAME|FILE     trace every camera ray through a real lens (Kolb et al. 1995,
 //                      pbrt-v4 RealisticCamera), at its own wavelength: dgauss50
 //                      (double Gauss 50 mm f/2), wide22 (22 mm wide angle), tele250
-//                      (250 mm f/5.6 telephoto), or a file of lines
-//                      `radius thickness n_d V_d aperture_diameter` (mm, front
-//                      first; n_d 1 for air; a line `0 thickness 0 0 diameter` is
-//                      the stop). Chromatic aberration (lateral and longitudinal),
+//                      (250 mm f/5.6 telephoto), wide14 (14.2 mm f/2.8 rectilinear
+//                      ultra-wide, 114 degree field, one asphere; mrt-111),
+//                      fisheye10 (10 mm f/4 fisheye, 156 degree field; mrt-111), or
+//                      a file of lines `radius thickness n_d V_d aperture_diameter
+//                      [A B C D E]` (mm, front first; n_d 1 for air; a line `0
+//                      thickness 0 0 diameter` is the stop; A..E an even asphere,
+//                      X = R(1 - sqrt(1 - H^2/R^2)) + A H^2 + B H^4 + ... + E H^10). Chromatic aberration (lateral and longitudinal),
 //                      optical and natural vignetting, distortion and the bokeh's
 //                      shape all come from the glass. The view's eye is the lens's
 //                      entrance pupil; `focus_distance` focuses it by moving the
@@ -65,7 +68,8 @@ struct TracedCameraSettings {
 //  settings for buildTracedLens:
 //   - the design by the half-diagonal field's 35 mm-equivalent focal length f_eq =
 //     21.63 mm / tan(half-diagonal): under 33 mm wide22, under 112 mm dgauss50, else
-//     tele250 (the geometric means of 22, 50 and 250);
+//     tele250 (the geometric means of 22, 50 and 250); past wide22's 38 degree
+//     design half field (half-diagonal), wide14 (mrt-111; fisheye10 only by name);
 //   - scaled to f_eq (full-frame film), then further up if the thin lens's pupil
 //     D = 2 x radius x lens_units mm is wider than the design opens (f_eq / N_open):
 //     D is kept exactly, so the depth of field (blur angle D |1/z - 1/z_focus|) and
