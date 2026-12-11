@@ -17,10 +17,18 @@
 //                      lens (pbrt-v4 FocusThickLens; 0 or absent: infinity).
 //   lens_fstop N       the aperture (default: wide open); `aperture_blades`,
 //                      `aperture_rotation` shape the stop
-//   lens_film W        film width in mm (default: 35 mm full frame, a 43.27 mm
-//                      diagonal, at the view's aspect). With `lens`, the lens and
-//                      the film decide the field of view: `vwidth` and `focal` don't
+//   lens_film W        film width in mm. Absent, the film is as wide as the lens's
+//                      chief ray at the view's horizontal half-angle (focused, so
+//                      focus breathing and the edge's distortion included) lands,
+//                      so the frame is the view's horizontal field (mrt-109; until
+//                      then 35 mm full frame, which framed tighter, t-4258e5)
 //   lens_units MM      millimetres per scene unit (default 1000: the scene is in metres)
+//   lens_model M       mrt-109: `traced` (default) or `thin`. With traced, a view that
+//                      uses the thin lens or the image-space lens words (`aperture`,
+//                      `chromatic_aberration`, `vignette`, `natural_vignette`,
+//                      `lens_distortion`, `bokeh_cat_eye`) and no `lens` gets a traced
+//                      lens chosen for it (autoTracedLens below); `thin` keeps those
+//                      shortcuts as they were. CLI: --lens-model thin|traced.
 //   diffraction on     every camera ray bends by a draw from the aperture's
 //                      Fraunhofer diffraction pattern at its wavelength: the PSF
 //                      |FT(aperture)|^2 (Goodman, Introduction to Fourier Optics,
@@ -43,7 +51,27 @@ struct TracedCameraSettings {
 	double filmWidth = 0.0;		// mm; 0 = from the view
 	double mmPerUnit = 1000.0;
 	bool   diffraction = false;
+	int    model = 0;			// lens_model: 0 traced (default), 1 thin; the CLI's wins
+	// set by mray.cc, not by words:
+	double fitTanX = 0.0;		// tan of the view's horizontal half-angle: the film's fit (filmWidth 0)
+	double scaleToF = 0.0;		// > 0: the prescription scaled to this focal length (mm)...
+	double pupilMm = 0.0;		// ...and further up if this entrance pupil (mm) needs it; the f-number = f / it
 };
+
+// mrt-109: the traced lens that stands in for the thin lens and the image-space lens
+//  words (lens_model traced, the default). In: the view's tan of its horizontal
+//  half-angle and aspect, the thin lens's radius (scene units; 0 = pinhole), the
+//  user's settings (lens_units, lens_fstop, lens_film, diffraction kept). Out: the
+//  settings for buildTracedLens:
+//   - the design by the half-diagonal field's 35 mm-equivalent focal length f_eq =
+//     21.63 mm / tan(half-diagonal): under 33 mm wide22, under 112 mm dgauss50, else
+//     tele250 (the geometric means of 22, 50 and 250);
+//   - scaled to f_eq (full-frame film), then further up if the thin lens's pupil
+//     D = 2 x radius x lens_units mm is wider than the design opens (f_eq / N_open):
+//     D is kept exactly, so the depth of field (blur angle D |1/z - 1/z_focus|) and
+//     the diffraction (lambda / D) are the thin lens's; the f-number is f / D;
+//   - a pinhole (radius 0, the other words only): f/16 (lens_fstop if given).
+void autoTracedLens( double tanHalfX, double aspect, double apertureUnits, TracedCameraSettings& s );
 
 // What mray.cc and the GPU need, besides the LensSystem.
 struct TracedLens {
@@ -51,6 +79,8 @@ struct TracedLens {
 	double focalLength = 0;		// effective, mm
 	double pupilDiameter = 0;	// entrance pupil, mm
 	double fNumber = 0;
+	double scale = 1;			// the prescription's scale (mrt-109 auto lens)
+	double fovX = 0;			// the traced horizontal field, degrees (the chief ray at the film's edge)
 };
 
 // Builds the lens: prescription, aperture, film (at the view's aspect), focus at

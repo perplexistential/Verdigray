@@ -150,6 +150,8 @@ static GlareTable glareTable;	// cam.glareF > 0, built once
 
 // mrt-76 noise-target sampling (see renderNoiseTarget): `noise_target T` in the frame
 //  or --noise-target T; up to `max_samples` / --max-samples (default 1024)
+// mrt-109: --lens-model thin|traced (-1: as the view says, `lens_model`)
+static int        cliLensModel = -1;
 static double     noiseTarget = 0.0;
 static int        noiseMax = 1024;
 static bool       noiseMode = false;
@@ -172,13 +174,28 @@ static void cameraInit( void ){
 	cam.blades = view.getApertureBlades();   cam.bladeRot = view.getApertureRotation() * M_PI / 180.0;
 
 	// mrt-76: the traced lens and diffraction
-	const TracedCameraSettings& ts = view.getTraced();
+	TracedCameraSettings ts = view.getTraced();
 	cam.traced = cam.diffract = cam.pickLambda = false;
 	cam.filmScale = 1;  cam.diffD = 0;  cam.kPsf = 0;
+	// mrt-109: the film fits the view's horizontal field (when no lens_film)
+	ts.fitTanX = 0.5 * view.getVPu() / view.getFocalLength();
+	// mrt-109: lens_model traced (the default): the thin lens and the image-space lens
+	//  words become a traced lens chosen for the view (traced_camera.h autoTracedLens);
+	//  lens_model thin / --lens-model thin keeps them as they were
+	const int lensModel = cliLensModel >= 0 ? cliLensModel : ts.model;
+	const bool autoLens = ts.lens.empty() && lensModel == 0 && ( cam.aperture > 0.0
+		|| cam.lens.chromatic != 0.0 || cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0
+		|| cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 );
+	double focusDist = view.getFocusDistance();
+	if( autoLens ){
+		autoTracedLens( ts.fitTanX, view.getAspectRatio(), cam.aperture, ts );
+		// a pinhole (only the image-space words): focused on the centre of interest
+		if( cam.aperture <= 0.0 && focusDist <= 0.0 ) focusDist = ( view.getCoi() - view.getEye() ).length();
+	}
 	if( !ts.lens.empty() ){
 		std::string err;
 		auto t0 = std::chrono::steady_clock::now();
-		if( !buildTracedLens( ts, view.getFocusDistance(), view.getAspectRatio(), cam.blades, cam.bladeRot, tracedLens, err ) )
+		if( !buildTracedLens( ts, focusDist, view.getAspectRatio(), cam.blades, cam.bladeRot, tracedLens, err ) )
 			cerr << err << "; rendering without the lens" << endl;
 		else{
 			cam.traced = true;
@@ -191,14 +208,26 @@ static void cameraInit( void ){
 			cam.llu = -0.5 * vpu;   cam.llv = -0.5 * vpv;	// the corner, as cameraInit
 			cam.halfDiag = 0.5 * sqrt( vpu * vpu + vpv * vpv );
 			cam.filmScale = f / vf;
-			if( cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 || cam.aperture > 0.0 )
+			if( autoLens ){
+				// the glass makes the colour, the falloff and the distortion: the amounts go
+				if( cam.lens.chromatic != 0.0 || cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0
+						|| cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 )
+					cerr << "lens: traced by default; the amounts of chromatic_aberration, vignette, natural_vignette,"
+						" lens_distortion and bokeh_cat_eye are ignored (the glass makes them; `lens_model thin`"
+						" or --lens-model thin keeps the image-space versions)" << endl;
+				cam.lens.chromatic = 0.0;   cam.lens.vignette = 0.0;   cam.lens.naturalVignette = 0.0;
+			}
+			else if( cam.lens.distortion != 0.0 || cam.lens.catEye > 0.0 || cam.aperture > 0.0 )
 				cerr << "lens: lens_distortion, bokeh_cat_eye and aperture are ignored (the glass does them)" << endl;
 			cam.lens.distortion = 0.0;   cam.lens.catEye = 0.0;   cam.aperture = 0.0;
 			cam.pickLambda = true;
 			cam.diffD = tracedLens.pupilDiameter;
-			cerr << "lens: " << ts.lens << ", f " << f << " mm, f/" << tracedLens.fNumber << ", film "
-				<< 2.0 * L.filmHalfX << " x " << 2.0 * L.filmHalfY << " mm, focus "
-				<< ( view.getFocusDistance() > 0.0 ? view.getFocusDistance() : INFINITY ) << " (" << ts.mmPerUnit
+			cerr << "lens: " << ts.lens << ( autoLens ? " (traced default for the thin lens; x" : "" );
+			if( autoLens ) cerr << tracedLens.scale << ")";
+			cerr << ", f " << f << " mm, f/" << tracedLens.fNumber << ", pupil " << tracedLens.pupilDiameter
+				<< " mm, film " << 2.0 * L.filmHalfX << " x " << 2.0 * L.filmHalfY << " mm, field "
+				<< tracedLens.fovX << " deg (view " << 2.0 * atan( ts.fitTanX ) * 180.0 / M_PI << "), focus "
+				<< ( focusDist > 0.0 ? focusDist : INFINITY ) << " (" << ts.mmPerUnit
 				<< " mm per unit); set up in " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
@@ -1173,6 +1202,10 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  (diffraction). --bloom-image / --glare-image: the image-space
 //                  post-process instead, with --bloom-radius R, --bloom-threshold
 //                  T, --glare-streaks 4|6|8 (bloom.h); override the scene
+//   --lens-model traced|thin  traced (default): a view with the thin-lens or
+//                  image-space lens words and no `lens` gets a traced lens
+//                  (autoTracedLens, traced_camera.h); thin: the old shortcuts, the
+//                  same image byte for byte. Overrides the view's `lens_model`
 //   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
@@ -1288,6 +1321,12 @@ int main( int argc, char* argv[] )
 			cliBloom = cliBloomEye ? 1.0 : std::max( 0.0, atof( w.c_str() ) );
 		}
 		else if( a == "--bloom-image" )						cliBloomImage = 1;
+		else if( a == "--lens-model" && i+1 < argc ){
+			const std::string m = argv[++i];
+			if( m == "traced" )		cliLensModel = 0;
+			else if( m == "thin" )	cliLensModel = 1;
+			else { cerr << "--lens-model: traced or thin" << endl; return 1; }
+		}
 		else if( a == "--glare-image" )						cliGlareImage = 1;
 		else if( a == "--bloom-radius" && i+1 < argc )		cliBloomRadius = std::max( 0.0, std::min( atof( argv[++i] ), 1.0 ) );
 		else if( a == "--bloom-threshold" && i+1 < argc )	cliBloomThreshold = std::max( 0.0, atof( argv[++i] ) );
@@ -1322,6 +1361,7 @@ int main( int argc, char* argv[] )
 				"            [--spectral-lanes 1|4]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
+				"            [--lens-model traced|thin]\n"
 				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1] [--linear-out F.pfm]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--relief bump|displace] [--relief-check]\n"

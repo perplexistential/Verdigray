@@ -78,6 +78,12 @@ void view_t::read( istream& ins )
 	else if( cmd == "lens_fstop" )  { ins >> traced.fstop; }
 	else if( cmd == "lens_film" )   { ins >> traced.filmWidth; }
 	else if( cmd == "lens_units" )  { ins >> traced.mmPerUnit; }
+	else if( cmd == "lens_model" ) {
+		string v;  ins >> v;
+		if( v == "traced" )     traced.model = 0;
+		else if( v == "thin" )  traced.model = 1;
+		else cerr << "lens_model: traced or thin, not '" << v << "'" << endl;
+	}
 	else if( cmd == "diffraction" ) {
 		string v;  ins >> v;
 		if( v == "on" || v == "1" )        traced.diffraction = true;
