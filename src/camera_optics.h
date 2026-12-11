@@ -66,8 +66,14 @@ template<class T> OPT_HD V3<T> normalized( V3<T> a ){
 //  lists them: radius of curvature (0: flat; the stop is flat), the axial distance to
 //  the next interface toward the film, the glass behind it toward the film (n_d, V_d;
 //  n_d 1: air, 0: this is the aperture stop) and the clear aperture's radius.
+//  mrt-111: asph, an even asphere (all 0: spherical). Dimensionless, so scaling
+//  the lens leaves them alone: the sag toward the film at height h is
+//    radius (1 - sqrt(1 - u)) + radius sum_m asph[m-1] u^m,  u = h^2 / radius^2, m = 1..5,
+//  i.e. the patents' X = R(1 - sqrt(1 - H^2/R^2)) + A H^2 + B H^4 + ... + E H^10 with
+//  asph = A R, B R^3, C R^5, D R^7, E R^9 (traced_camera.cc parseLens converts).
 struct LensElement {
 	float radius, thickness, nd, abbe, apRadius;
+	float asph[5];
 };
 
 // The whole traced camera, a plain struct (copied by value into the GPU's launch
@@ -131,6 +137,42 @@ template<class T> OPT_HD bool intersectSphere( T radius, T zCenter, V3<T> o, V3<
 	return true;
 }
 
+// mrt-111: interface e with its vertex at zVertex. A spherical one is exactly
+//  intersectSphere; an aspheric one starts from that (its base sphere) and Newton-
+//  iterates along the ray onto the sag above, the normal from the sag's gradient.
+template<class T> OPT_HD bool intersectElement( const LensElement& e, T zVertex, V3<T> o, V3<T> d, T& t, V3<T>& n ){
+	const T R = (T)e.radius;
+	if( !intersectSphere<T>( R, zVertex + R, o, d, t, n ) ) return false;
+	if( e.asph[0] == 0.0f && e.asph[1] == 0.0f && e.asph[2] == 0.0f && e.asph[3] == 0.0f && e.asph[4] == 0.0f )
+		return true;
+	for( int k = 0; k < 8; k++ ){
+		const V3<T> p = o + d * t;
+		const T u = ( p.x * p.x + p.y * p.y ) / ( R * R );
+		if( u >= T( 1 ) ) return false;
+		const T sq = osqrt( T( 1 ) - u );
+		T q = 0, dq = 0;			// Q(u) = asph[0] + asph[1] u + ... ; P = u Q
+		for( int m = 4; m >= 0; m-- ){ dq = dq * u + q;  q = q * u + (T)e.asph[m]; }
+		const T sag = R * ( T( 1 ) - sq ) + R * u * q;
+		const T dSag = T( 0.5 ) / ( R * sq ) + ( q + u * dq ) / R;	// d sag / d h^2
+		const T gx = T( -2 ) * p.x * dSag, gy = T( -2 ) * p.y * dSag;
+		const T F = p.z - zVertex - sag, dF = d.z + gx * d.x + gy * d.y;
+		if( dF == T( 0 ) ) return false;
+		const T dt = F / dF;
+		t -= dt;
+		if( ofabs( dt ) <= T( 1e-7 ) * ( ofabs( t ) + ofabs( R ) ) ) break;
+	}
+	if( t < T( 0 ) ) return false;
+	const V3<T> p = o + d * t;
+	const T u = ( p.x * p.x + p.y * p.y ) / ( R * R );
+	if( u >= T( 1 ) ) return false;
+	T q = 0, dq = 0;
+	for( int m = 4; m >= 0; m-- ){ dq = dq * u + q;  q = q * u + (T)e.asph[m]; }
+	const T dSag = T( 0.5 ) / ( R * osqrt( T( 1 ) - u ) ) + ( q + u * dq ) / R;
+	n = normalized( v3<T>( T( -2 ) * p.x * dSag, T( -2 ) * p.y * dSag, T( 1 ) ) );
+	if( dot( n, d ) > T( 0 ) ) n = n * T( -1 );		// faces the incoming ray
+	return true;
+}
+
 // pbrt-v4 Refract: wi points away from the surface, n on its side; eta = eta_t / eta_i
 template<class T> OPT_HD bool refract( V3<T> wi, V3<T> n, T eta, V3<T>& wt ){
 	T ci = dot( n, wi );
@@ -172,7 +214,7 @@ template<class T> OPT_HD bool traceFromFilm( const LensSystem& L, V3<T> o, V3<T>
 			if( t < T( 0 ) ) return false;
 			n = v3<T>( 0, 0, d.z < T( 0 ) ? T( 1 ) : T( -1 ) );
 		}
-		else if( !intersectSphere<T>( (T)e.radius, z + (T)e.radius, o, d, t, n ) ) return false;
+		else if( !intersectElement<T>( e, z, o, d, t, n ) ) return false;
 		const V3<T> p = o + d * t;
 		if( !clip ){}
 		else if( stop ){
@@ -301,7 +343,7 @@ template<class T> OPT_HD bool traceToFilm( const LensSystem& L, V3<T> o, V3<T> d
 			if( t < T( 0 ) ) return false;
 			n = v3<T>( 0, 0, d.z < T( 0 ) ? T( 1 ) : T( -1 ) );
 		}
-		else if( !intersectSphere<T>( (T)e.radius, z + (T)e.radius, o, d, t, n ) ) return false;
+		else if( !intersectElement<T>( e, z, o, d, t, n ) ) return false;
 		const V3<T> p = o + d * t;
 		if( stop ){
 			if( !insideStop<T>( L, p.x, p.y ) ) return false;
