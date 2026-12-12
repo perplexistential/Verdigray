@@ -1158,6 +1158,249 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #include "shared/mnee.h"
 #include "mnee.cuh"		// mrt-100: traced caustics (__continuation_callable__mnee)
 
+// mrt-116 (t-1689ac): a surface vertex's direct light, every lane's: the lights, one point
+//  on the emitters and one direction on the environment, MIS with the bounce. Moved out of
+//  tracePath into a continuation callable (SBT callable 1), as mnee was (mrt-100): inlined,
+//  this block with its (1 + nS) evalF per light sample held the uncached OptiX JIT at ~1.75x
+//  the pre-lanes one (825-842 s vs 473 s). The code is tracePath's as it was, the same
+//  arithmetic in the same order (the same bits); the lanes share each sample with the hero,
+//  so the two cannot be split.
+struct DirectIn {
+	Bsdf* bs;			// tracePath's, built in place (lanesF swaps a lane's kd, f0 in and back)
+	PixelSampler* ps;	// its stream: the light samples and the media's tracking draw from it
+	const GpuFluor* fl;	// the dye, or null
+	float3 p, gn, ns, ngs, kfl;
+	float cosNgNs, dShare, lambda, lamS, flRatio;
+	int depth, rdepth, skip, nS;
+	bool relief, laneSurf;
+	float lamX[3], lamSX[3], flRatioX[3];		// the secondaries' (nS of them)
+	float3 kdX[3], f0X[3], kflX[3];
+};
+struct DirectOut { float3 direct, directX[3]; };
+extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, DirectOut* out ){
+	Bsdf& bs = *in->bs;
+	PixelSampler& ps = *in->ps;
+	const GpuSpectral& S = params.spectral;
+	const GpuFluor* fl = in->fl;
+	const float3 p = in->p, gn = in->gn, ns = in->ns, ngs = in->ngs;
+	float3 kfl = in->kfl;
+	const float cosNgNs = in->cosNgNs, dShare = in->dShare, lambda = in->lambda, lamS = in->lamS, flRatio = in->flRatio;
+	const int depth = in->depth, rdepth = in->rdepth, skip = in->skip, nS = in->nS;
+	const bool relief = in->relief, laneSurf = in->laneSurf;
+	const float* lamX = in->lamX;
+	const float* lamSX = in->lamSX;
+	const float* flRatioX = in->flRatioX;
+	const float3* kdX = in->kdX;
+	const float3* f0X = in->f0X;
+	const float3* kflX = in->kflX;
+
+	auto evalFl = [&]( float3 wi ) -> float3 {
+		const float c = dot( ns, wi );
+		if( c <= 0.0f ) return f3( 0 );
+		float3 f = kfl * ( c * INV_PI );
+		if( bs.ggxSpec ) f = f * bs.coupling( wi );
+		return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+	};
+	auto evalF = [&]( float3 wi ) -> float3 {
+		const float3 f = bs.evalF( wi, dShare );
+		return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+	};
+	auto highlight = [&]( float3 wi ) -> float {
+		if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
+		return bs.highlight( wi );
+	};
+	// mrt-102: the secondaries' f and the dye's ffl toward wi (lane j's kd, f0 and kfl in
+	//  bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f). True:
+	//  none of them reflects anything (lane 0's skip test; h the highlight)
+	auto lanesF = [&]( float3 wi, float3 fH, float h, float3* fX, float3* fflX ) -> bool {
+		bool none = true;
+		for( int j = 0; j < nS; j++ ){
+			if( laneSurf ){
+				const float3 kd0 = bs.kd, f00 = bs.f0, kfl0 = kfl;
+				bs.kd = kdX[j];  bs.f0 = f0X[j];  kfl = kflX[j];
+				fX[j] = evalF( wi );
+				fflX[j] = fl ? evalFl( wi ) : f3( 0 );
+				bs.kd = kd0;  bs.f0 = f00;  kfl = kfl0;
+			}
+			else{ fX[j] = fH;  fflX[j] = f3( 0 ); }
+			if( sum3( fX[j] ) + h > 0.0f || sum3( fflX[j] ) > 0.0f ) none = false;
+		}
+		return none;
+	};
+
+	float3 direct = f3( 0 );
+	float3 directX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };		// the secondaries'
+	for( int li = 0; li < params.numLights; li++ ){
+		const GpuLight& Lt = params.lights[li];
+		float3 C = lightAt( S, Lt, li, lambda, lambda );
+		float3 CX[3], CsX[3];		// mrt-102: the secondaries' C and Cs
+		for( int j = 0; j < nS; j++ ) CX[j] = lightAt( S, Lt, li, lamX[j], lamX[j] );
+		float sp = 1.0f;
+		// a spot: a point light's from its centre; an area light's from each point
+		//  on it (lightSpotToward below), as its photons leave (t-f04f26)
+		const bool areaSpot = Lt.spot && lightIsArea( Lt );
+		if( Lt.spot && !areaSpot ){
+			sp = lightSpot( Lt, p );
+			if( sp <= 0.0f ) continue;
+			C = C * sp;
+			for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
+		}
+		// the dye's share: this light at lamS
+		const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
+		for( int j = 0; j < nS; j++ ) CsX[j] = fl ? lightAt( S, Lt, li, lamSX[j], lamX[j] ) * sp : f3( 0 );
+		if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
+		if( !lightIsArea( Lt ) ){
+			float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
+			const float len = length( wi );
+			if( len <= 1e-10f ) continue;
+			wi = wi / len;
+			const float3 f = evalF( wi );
+			const float hl = highlight( wi );
+			const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
+			float3 fX[3], fflX[3];
+			const bool offX = lanesF( wi, f, hl, fX, fflX );
+			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
+			// path.cc tests the whole ray (t up to inf) for a point light too: what
+			//  stands beyond the light also shadows it. Kept, so the images match
+			float3 tr = f3( 1 );		// through thin-walled sheets
+			if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ) continue;
+			// through the fog and volumes to the light (or the fog's side)
+			const float mt = shadowMedia( p, wi, Lt.directional ? INF : len, ps );
+			direct += mul( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI, tr )
+				* mt;
+			for( int j = 0; j < nS; j++ )
+				directX[j] += mul( mul( fX[j], CX[j] ) * PI + CX[j] * hl + mul( fflX[j], CsX[j] ) * PI, tr ) * mt;
+			continue;
+		}
+		// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+		const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
+		if( !lightEmitsToward( Lt, p ) ) continue;
+		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
+		const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
+		float3 sum = f3( 0 );
+		float3 LeX[3], LeSX[3], sumX[3];
+		for( int j = 0; j < nS; j++ ){
+			LeX[j] = CX[j] * ( PI / lightSolidAngle( Lt, p ) );
+			LeSX[j] = CsX[j] * ( PI / lightSolidAngle( Lt, p ) );
+			sumX[j] = f3( 0 );
+		}
+		for( int k = 0; k < nL; k++ ){
+			float u, v;
+			if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
+			else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
+			const float3 y = lightPointAt( Lt, p, u, v );
+			float3 wi = y - p;
+			const float dist = length( wi );
+			if( dist <= 1e-10f ) continue;
+			wi = wi / dist;
+			const float spk = areaSpot ? lightSpotToward( Lt, p - y ) : 1.0f;
+			if( spk <= 0.0f ) continue;
+			const float3 f = evalF( wi );
+			const float hl = highlight( wi );
+			const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
+			float3 fX[3], fflX[3];
+			const bool offX = lanesF( wi, f, hl, fX, fflX );
+			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
+			const float pl = lightPdfToward( Lt, p, wi, dist );
+			if( pl <= 0.0f ) continue;
+			float3 tr = f3( 1 );
+			// aimed at y from the offset origin (shadowToward)
+			const float3 o = leave( p, gn, wi );
+			float3 ws;
+			const float ts = shadowToward( o, y, ws );
+			if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
+			const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
+			// the Phong highlight falls off with a traced light (Light::colorScale)
+			const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
+			const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
+			// spk: an exact 1 unless an area spot (a select between two products would
+			//  change nvcc's fused multiply-adds, and the bits)
+			const float mt = shadowMedia( p, wi, dist, ps );
+			sum += mul( cl * spk, tr ) * mt;
+			for( int j = 0; j < nS; j++ ){
+				const float3 clj = mul( fX[j], LeX[j] ) * ( w / pl ) + CX[j] * hs + mul( fflX[j], LeSX[j] ) * ( w / pl );
+				sumX[j] += mul( clj * spk, tr ) * mt;
+			}
+		}
+		direct += sum / (float)nL;
+		for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
+	}
+	// one point on the emissive surfaces
+	if( params.numEmitters > 0 ){
+		float u0, u1, u2, unused;
+		ps.sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+		ps.sample2D( depth, PSLOT_EMIT_B, u0, unused );
+		float3 y, ny;
+		float pA;
+		const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA );
+		float3 wi = y - p;
+		const float dist = length( wi );
+		if( dist > 1e-10f ){
+			wi = wi / dist;
+			const float cosY = -dot( ny, wi );		// one-sided: p must be in front
+			float3 f = evalF( wi );
+			if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
+			float3 fX[3], fflX[3];
+			lanesF( wi, f, 0.0f, fX, fflX );
+			bool someX = false;
+			for( int j = 0; j < nS; j++ ){
+				if( fl ) fX[j] += fflX[j] * flRatioX[j];
+				if( sum3( fX[j] ) > 0.0f ) someX = true;
+			}
+			float3 tr = f3( 1 );
+			// the shadow ray runs from the offset origin to y itself (mrt-94). Along wi
+			//  from leave()'s point (offsetRay moves it ~2.4e-4 at |x| = 8) with tmax from
+			//  p, it ended past y whenever the offset toward the emitter exceeded the 1e-4
+			//  margin, and hit the emitter's own surface: a lamp within a few units of a
+			//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
+			float3 o, ws;
+			float ds = 0.0f;
+			if( cosY > 1e-6f && ( sum3( f ) > 0.0f || someX ) ){
+				o = leave( p, gn, wi );
+				ws = y - o;
+				ds = length( ws );
+				ws = ws / ds;
+			}
+			if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
+				const float pe = pA * dist * dist / cosY;
+				const float w = pe / ( pe + bs.pdf( wi ) );
+				const float mt = shadowMedia( p, wi, dist, ps );
+				direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
+				for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
+			}
+		}
+	}
+	// one direction on the environment, MIS with the bounce
+	if( params.env.w > 0 ){
+		float u, v, pe;
+		ps.sample2D( depth, PSLOT_ENV, u, v );
+		float3 wi;
+		const float3 Le = envSample( params.env, u, v, wi, pe );
+		if( pe > 0.0f ){
+			float3 f = evalF( wi );
+			if( fl ) f += evalFl( wi ) * flRatio;		// the sky at lamS
+			const float hl = highlight( wi );
+			float3 fX[3], fflX[3];
+			lanesF( wi, f, hl, fX, fflX );
+			bool someX = false;
+			for( int j = 0; j < nS; j++ ){
+				if( fl ) fX[j] += fflX[j] * flRatioX[j];
+				if( sum3( fX[j] ) + hl > 0.0f ) someX = true;
+			}
+			float3 tr = f3( 1 );
+			if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
+				const float w = pe / ( pe + bs.pdf( wi ) );
+				const float mt = shadowMedia( p, wi, INF, ps );
+				direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
+				for( int j = 0; j < nS; j++ )
+					directX[j] += mul( mul( fX[j], Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
+			}
+		}
+	}
+	out->direct = direct;
+	for( int j = 0; j < 3; j++ ) out->directX[j] = directX[j];
+}
+
 // Scene::tracePath, the GPU's part of it (see the top)
 //  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
 //  dispersive refraction, camDirect an emitter's the camera ray sees directly.
@@ -1757,210 +2000,29 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			bs.pMirror = aR <= 0.0f ? 0.0f : bs.aD <= 0.0f ? 1.0f : clampf( aR / ( aR + bs.aD ), 0.05f, 0.95f );
 			if( bs.ggxSpec ) bs.setSpecPick();
 		}
-		auto evalFl = [&]( float3 wi ) -> float3 {
-			const float c = dot( ns, wi );
-			if( c <= 0.0f ) return f3( 0 );
-			float3 f = kfl * ( c * INV_PI );
-			if( bs.ggxSpec ) f = f * bs.coupling( wi );
-			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
-		};
 		auto evalF = [&]( float3 wi ) -> float3 {
 			const float3 f = bs.evalF( wi, dShare );
 			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
 		};
-		auto highlight = [&]( float3 wi ) -> float {
-			if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
-			return bs.highlight( wi );
-		};
-		// mrt-102: the secondaries' f and the dye's ffl toward wi (lane j's kd, f0 and kfl in
-		//  bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f). True:
-		//  none of them reflects anything (lane 0's skip test; h the highlight)
-		auto lanesF = [&]( float3 wi, float3 fH, float h, float3* fX, float3* fflX ) -> bool {
-			bool none = true;
-			for( int j = 0; j < nS; j++ ){
-				if( laneSurf ){
-					const float3 kd0 = bs.kd, f00 = bs.f0, kfl0 = kfl;
-					bs.kd = kdX[j];  bs.f0 = f0X[j];  kfl = kflX[j];
-					fX[j] = evalF( wi );
-					fflX[j] = fl ? evalFl( wi ) : f3( 0 );
-					bs.kd = kd0;  bs.f0 = f00;  kfl = kfl0;
-				}
-				else{ fX[j] = fH;  fflX[j] = f3( 0 ); }
-				if( sum3( fX[j] ) + h > 0.0f || sum3( fflX[j] ) > 0.0f ) none = false;
-			}
-			return none;
-		};
 
 		////////// direct light //////////
-		float3 direct = f3( 0 );
-		float3 directX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };		// the secondaries'
-		for( int li = 0; li < params.numLights; li++ ){
-			const GpuLight& Lt = params.lights[li];
-			float3 C = lightAt( S, Lt, li, lambda, lambda );
-			float3 CX[3], CsX[3];		// mrt-102: the secondaries' C and Cs
-			for( int j = 0; j < nS; j++ ) CX[j] = lightAt( S, Lt, li, lamX[j], lamX[j] );
-			float sp = 1.0f;
-			// a spot: a point light's from its centre; an area light's from each point
-			//  on it (lightSpotToward below), as its photons leave (t-f04f26)
-			const bool areaSpot = Lt.spot && lightIsArea( Lt );
-			if( Lt.spot && !areaSpot ){
-				sp = lightSpot( Lt, p );
-				if( sp <= 0.0f ) continue;
-				C = C * sp;
-				for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
-			}
-			// the dye's share: this light at lamS
-			const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
-			for( int j = 0; j < nS; j++ ) CsX[j] = fl ? lightAt( S, Lt, li, lamSX[j], lamX[j] ) * sp : f3( 0 );
-			if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
-			if( !lightIsArea( Lt ) ){
-				float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
-				const float len = length( wi );
-				if( len <= 1e-10f ) continue;
-				wi = wi / len;
-				const float3 f = evalF( wi );
-				const float hl = highlight( wi );
-				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
-				float3 fX[3], fflX[3];
-				const bool offX = lanesF( wi, f, hl, fX, fflX );
-				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
-				// path.cc tests the whole ray (t up to inf) for a point light too: what
-				//  stands beyond the light also shadows it. Kept, so the images match
-				float3 tr = f3( 1 );		// through thin-walled sheets
-				if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ) continue;
-				// through the fog and volumes to the light (or the fog's side)
-				const float mt = shadowMedia( p, wi, Lt.directional ? INF : len, ps );
-				direct += mul( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI, tr )
-					* mt;
-				for( int j = 0; j < nS; j++ )
-					directX[j] += mul( mul( fX[j], CX[j] ) * PI + CX[j] * hl + mul( fflX[j], CsX[j] ) * PI, tr ) * mt;
-				continue;
-			}
-			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
-			const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
-			if( !lightEmitsToward( Lt, p ) ) continue;
-			const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
-			const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
-			float3 sum = f3( 0 );
-			float3 LeX[3], LeSX[3], sumX[3];
-			for( int j = 0; j < nS; j++ ){
-				LeX[j] = CX[j] * ( PI / lightSolidAngle( Lt, p ) );
-				LeSX[j] = CsX[j] * ( PI / lightSolidAngle( Lt, p ) );
-				sumX[j] = f3( 0 );
-			}
-			for( int k = 0; k < nL; k++ ){
-				float u, v;
-				if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
-				else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
-				const float3 y = lightPointAt( Lt, p, u, v );
-				float3 wi = y - p;
-				const float dist = length( wi );
-				if( dist <= 1e-10f ) continue;
-				wi = wi / dist;
-				const float spk = areaSpot ? lightSpotToward( Lt, p - y ) : 1.0f;
-				if( spk <= 0.0f ) continue;
-				const float3 f = evalF( wi );
-				const float hl = highlight( wi );
-				const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
-				float3 fX[3], fflX[3];
-				const bool offX = lanesF( wi, f, hl, fX, fflX );
-				if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
-				const float pl = lightPdfToward( Lt, p, wi, dist );
-				if( pl <= 0.0f ) continue;
-				float3 tr = f3( 1 );
-				// aimed at y from the offset origin (shadowToward)
-				const float3 o = leave( p, gn, wi );
-				float3 ws;
-				const float ts = shadowToward( o, y, ws );
-				if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
-				const float w = nL * pl / ( nL * pl + bs.pdf( wi ) );
-				// the Phong highlight falls off with a traced light (Light::colorScale)
-				const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
-				const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
-				// spk: an exact 1 unless an area spot (a select between two products would
-				//  change nvcc's fused multiply-adds, and the bits)
-				const float mt = shadowMedia( p, wi, dist, ps );
-				sum += mul( cl * spk, tr ) * mt;
-				for( int j = 0; j < nS; j++ ){
-					const float3 clj = mul( fX[j], LeX[j] ) * ( w / pl ) + CX[j] * hs + mul( fflX[j], LeSX[j] ) * ( w / pl );
-					sumX[j] += mul( clj * spk, tr ) * mt;
-				}
-			}
-			direct += sum / (float)nL;
-			for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
+		// mrt-116: in a continuation callable (__continuation_callable__direct above, SBT callable 1)
+		DirectIn din;
+		din.bs = &bs;  din.ps = &ps;  din.fl = fl;
+		din.p = p;  din.gn = gn;  din.ns = ns;  din.ngs = ngs;  din.kfl = kfl;
+		din.cosNgNs = cosNgNs;  din.dShare = dShare;  din.lambda = lambda;  din.lamS = lamS;  din.flRatio = flRatio;
+		din.depth = depth;  din.rdepth = rdepth;  din.skip = skip;  din.nS = nS;
+		din.relief = relief;  din.laneSurf = laneSurf;
+		for( int j = 0; j < 3; j++ ){
+			din.lamX[j] = lamX[j];
+			if( j >= nS ) continue;
+			din.lamSX[j] = lamSX[j];  din.flRatioX[j] = flRatioX[j];
+			din.kdX[j] = kdX[j];  din.f0X[j] = f0X[j];  din.kflX[j] = kflX[j];
 		}
-		// one point on the emissive surfaces
-		if( params.numEmitters > 0 ){
-			float u0, u1, u2, unused;
-			ps.sample2D( depth, PSLOT_EMIT_A, u1, u2 );
-			ps.sample2D( depth, PSLOT_EMIT_B, u0, unused );
-			float3 y, ny;
-			float pA;
-			const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA );
-			float3 wi = y - p;
-			const float dist = length( wi );
-			if( dist > 1e-10f ){
-				wi = wi / dist;
-				const float cosY = -dot( ny, wi );		// one-sided: p must be in front
-				float3 f = evalF( wi );
-				if( fl ) f += evalFl( wi ) * flRatio;		// RGB emission at lamS
-				float3 fX[3], fflX[3];
-				lanesF( wi, f, 0.0f, fX, fflX );
-				bool someX = false;
-				for( int j = 0; j < nS; j++ ){
-					if( fl ) fX[j] += fflX[j] * flRatioX[j];
-					if( sum3( fX[j] ) > 0.0f ) someX = true;
-				}
-				float3 tr = f3( 1 );
-				// the shadow ray runs from the offset origin to y itself (mrt-94). Along wi
-				//  from leave()'s point (offsetRay moves it ~2.4e-4 at |x| = 8) with tmax from
-				//  p, it ended past y whenever the offset toward the emitter exceeded the 1e-4
-				//  margin, and hit the emitter's own surface: a lamp within a few units of a
-				//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
-				float3 o, ws;
-				float ds = 0.0f;
-				if( cosY > 1e-6f && ( sum3( f ) > 0.0f || someX ) ){
-					o = leave( p, gn, wi );
-					ws = y - o;
-					ds = length( ws );
-					ws = ws / ds;
-				}
-				if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
-					const float pe = pA * dist * dist / cosY;
-					const float w = pe / ( pe + bs.pdf( wi ) );
-					const float mt = shadowMedia( p, wi, dist, ps );
-					direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
-					for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
-				}
-			}
-		}
-		// one direction on the environment, MIS with the bounce
-		if( params.env.w > 0 ){
-			float u, v, pe;
-			ps.sample2D( depth, PSLOT_ENV, u, v );
-			float3 wi;
-			const float3 Le = envSample( params.env, u, v, wi, pe );
-			if( pe > 0.0f ){
-				float3 f = evalF( wi );
-				if( fl ) f += evalFl( wi ) * flRatio;		// the sky at lamS
-				const float hl = highlight( wi );
-				float3 fX[3], fflX[3];
-				lanesF( wi, f, hl, fX, fflX );
-				bool someX = false;
-				for( int j = 0; j < nS; j++ ){
-					if( fl ) fX[j] += fflX[j] * flRatioX[j];
-					if( sum3( fX[j] ) + hl > 0.0f ) someX = true;
-				}
-				float3 tr = f3( 1 );
-				if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
-					const float w = pe / ( pe + bs.pdf( wi ) );
-					const float mt = shadowMedia( p, wi, INF, ps );
-					direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
-					for( int j = 0; j < nS; j++ )
-						directX[j] += mul( mul( fX[j], Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
-				}
-			}
-		}
+		DirectOut dout;
+		optixContinuationCall<void, const DirectIn*, DirectOut*>( 1, &din, &dout );
+		float3 direct = dout.direct;
+		float3 directX[3] = { dout.directX[0], dout.directX[1], dout.directX[2] };		// the secondaries'
 		if( sssShare > 0.0f && !m.sssWalk ){
 			// mrt-102: lambda-free here (the RGB albedo), every lane's
 			const float3 Ess = calcSubsurface( m, surf, p, n, toLinear( color ), ps, ps.stratify && depth == 0, h, d );

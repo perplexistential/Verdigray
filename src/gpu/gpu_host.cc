@@ -1029,7 +1029,7 @@ struct PipeSet {
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[13] = {};
+	OptixProgramGroup groups[14] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1107,8 +1107,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	// 0 raygen, 1-2 miss, 3-4 triangle and sphere hits, 5 the photon raygen (group A),
 	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1), 12 the
-	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0)
-	OptixProgramGroupDesc desc[13] = {};
+	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0), 13 a surface
+	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1)
+	OptixProgramGroupDesc desc[14] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1144,8 +1145,10 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[11].hitgroup.moduleIS = P.curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
 	desc[12].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
 	desc[12].callables.moduleCC = P.module;  desc[12].callables.entryFunctionNameCC = "__continuation_callable__mnee";
+	desc[13].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+	desc[13].callables.moduleCC = P.module;  desc[13].callables.entryFunctionNameCC = "__continuation_callable__direct";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
-	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12 };
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13 };
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -1168,7 +1171,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		OptixStackSizes ss = {};
 		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, P.pipeline ) );
 		unsigned dcTrav, dcState, cont;
-		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee callable
+		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee or direct callable
 		OPTIX_CHECK( optixPipelineSetStackSize( P.pipeline, dcTrav, dcState, cont, 2 ) );
 	}
 	return true;
@@ -1628,19 +1631,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms3[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms3[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[8], &ms3[2] ) );
-	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 && g != 12 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
+	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 && g < 12 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
 	// by SBT offset: 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query
 	//  (without hair, 4-7 are unused triangle copies)
 	std::vector<SbtRecord<Empty>> hitRecords{ hg[3], hg[9], hg[4], hg[10] };
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	SbtRecord<Empty> cc;
-	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc ) );
+	SbtRecord<Empty> cc[2];		// by SBT index: 0 mnee, 1 direct
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
 	DevBuf dRg, dRgPhotons, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
-			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc } ) )
+			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc[0], cc[1] } ) )
 		return false;
 	stage( "pipeline linked" );
 	OptixShaderBindingTable sbt = {};
@@ -1653,7 +1657,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
 	sbt.callablesRecordBase = dCc.dptr();
 	sbt.callablesRecordStrideInBytes = sizeof( SbtRecord<Empty> );
-	sbt.callablesRecordCount = 1;
+	sbt.callablesRecordCount = 2;
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data (warm: WarmData, only what changed is sent) and outputs
