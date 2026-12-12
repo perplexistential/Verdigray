@@ -124,7 +124,10 @@ struct MneeTracer {
 	__device__ bool project( int i, const mn::D3& o, const mn::D3& target, mn::Vtx& vx ){
 		mn::D3 d = target - o;
 		const double l = mn::len( d );
-		if( !( l > 0.0 ) ) return false;
+		// mrt-119: path.cc Tracer::project's guard (libgm's zero, 1e-10): a target that
+		//  close to o is no direction, a degenerate chain (a point on a moving mirror's own
+		//  face, seeded at its base-pose centroid)
+		if( !( l >= 1e-10 ) ) return false;
 		d = d * ( 1.0 / l );
 		const float3 df = mnF( d );
 		const Hit h = mneeTrace( leave( mnF( o ), mnF( i ? gn[i - 1] : gn0 ), df ), df, time );

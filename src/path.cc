@@ -944,7 +944,13 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 		bool project( int i, const mn::D3& o, const mn::D3& target, mn::Vtx& vx ){
 			gmVector3 og = toG( o ), d = toG( target - o );
 			const double l = d.length();
-			if( !( l > 0.0 ) ) return false;
+			// mrt-119: a target within libgm's zero of o (gmIsZero: the divide below asserts
+			//  l >= gmEPSILON) is no direction: a degenerate chain, no contribution. It came
+			//  from a shading point on a moving flat mirror's own face: the seed aims at the
+			//  face's corner centroid, which is the base pose (plane::corner), off the face's
+			//  plane at the shutter time, so the ray grazed back into the face at t ~ 4e-10
+			//  and the mirrored target landed 1e-14 from x0
+			if( !( l >= gmEPSILON ) ) return false;
 			d = d / l;
 			hit_t hit;
 			gmVector3 q;
