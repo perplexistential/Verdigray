@@ -1331,6 +1331,7 @@ int main( int argc, char* argv[] )
 	acoustics::IROptions ir;
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
+	int cliLightSampler = -1;					// --light-sampler all|uniform|power|tree (mrt-124)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
@@ -1407,6 +1408,14 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliGuiding = 0;
 			else { cerr << "--guiding: on or off" << endl; return 1; }
 		}
+		else if( a == "--light-sampler" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "all" )			cliLightSampler = LIGHTSEL_ALL;
+			else if( m == "uniform" )	cliLightSampler = LIGHTSEL_UNIFORM;
+			else if( m == "power" )		cliLightSampler = LIGHTSEL_POWER;
+			else if( m == "tree" )		cliLightSampler = LIGHTSEL_TREE;
+			else { cerr << "--light-sampler: all, uniform, power or tree" << endl; return 1; }
+		}
 		else if( a == "--guiding-train" && i+1 < argc )	cliGuidingTrain = std::max( 0, atoi( argv[++i] ) );
 		else if( a == "--guiding-spatial" && i+1 < argc )	cliGuidingSpatial = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
@@ -1462,6 +1471,7 @@ int main( int argc, char* argv[] )
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
+				"            [--light-sampler all|uniform|power|tree]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--lens-model traced|thin]\n"
@@ -1539,6 +1549,7 @@ int main( int argc, char* argv[] )
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
+		if( cliLightSampler >= 0 )	rs.lightSampler = cliLightSampler;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;

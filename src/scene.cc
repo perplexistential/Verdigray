@@ -329,6 +329,36 @@ gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 	return position + a * ( r * cos( th ) ) + b * ( r * sin( th ) );
 }
 
+// mrt-124: the light sampler's bounds (light_tree.h). Traced: I = Le A = pi C Dref^2;
+//  a point light or an untraced area light has no falloff: F = pi C. A rectangle emits
+//  on its normal's side, a spot inside its outer cone (an area spot from each point,
+//  so the cone bounds it too); the rest every way
+LightBounds Light::selBounds( void ){
+	LightBounds b;
+	const double c = ( color[0] + color[1] + color[2] ) / 3.0;
+	if( traced ) b.I = M_PI * c * refD2;
+	else b.F = M_PI * c;
+	gmVector3 lo = position, hi = position;
+	if( shape == SPHERE ){
+		lo = position - gmVector3( radius, radius, radius );
+		hi = position + gmVector3( radius, radius, radius );
+	}
+	else if( shape == RECT ){
+		for( int i = 0; i < 4; i++ ){
+			gmVector3 q = position + rectU * ( ( i & 1 ? 0.5 : -0.5 ) * width ) + rectV * ( ( i & 2 ? 0.5 : -0.5 ) * height );
+			for( int k = 0; k < 3; k++ ){ lo[k] = std::min( lo[k], q[k] );  hi[k] = std::max( hi[k], q[k] ); }
+		}
+	}
+	for( int k = 0; k < 3; k++ ){ b.lo[k] = lo[k];  b.hi[k] = hi[k]; }
+	if( isSpot && !( shape == RECT && spotCosOuter <= 0.0 ) ){
+		b.w = spotDir;  b.cosO = 1.0;  b.cosE = spotCosOuter;
+	}
+	else if( shape == RECT ){
+		b.w = normal;  b.cosO = 1.0;  b.cosE = 0.0;
+	}
+	return b;
+}
+
 /////////////////////////////////////////////////
 
 
@@ -552,6 +582,14 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( v == "on" )			rs.envVisible = true;
 		else if( v == "off" )	rs.envVisible = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": environment_visible: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "light_sampler" ){
+		ins >> v;
+		if( v == "all" )			rs.lightSampler = LIGHTSEL_ALL;
+		else if( v == "uniform" )	rs.lightSampler = LIGHTSEL_UNIFORM;
+		else if( v == "power" )		rs.lightSampler = LIGHTSEL_POWER;
+		else if( v == "tree" )		rs.lightSampler = LIGHTSEL_TREE;
+		else cerr << "warning: scene line " << sceneInputLine() << ": light_sampler: all, uniform, power or tree, not '" << v << "'" << endl;
 	}
 	else if( cmd == "light_sampling" ){
 		ins >> v;

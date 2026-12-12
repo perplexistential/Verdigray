@@ -187,6 +187,7 @@ enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
 	PSLOT_MNEE_D = 12, PSLOT_MNEE_E = 13, PSLOT_MNEE_F = 14,		// E, F: rough glass (mrt-108)
+	PSLOT_PICK = 15,		// mrt-124: the light sampler's pick
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -368,6 +369,113 @@ void Scene::buildEmitters( void ){
 			" (bounce rays still see them)" << endl;
 	if( !emitters.empty() )
 		cerr << "path: " << emitters.size() << " emissive triangle(s)/sphere(s) sampled as lights" << endl;
+	buildLightSampler();
+}
+
+// mrt-124 (light_tree.h): the leaves for `light_sampler` uniform, power or tree: the
+//  non-directional lights next-event estimation samples, then every emitter
+void Scene::buildLightSampler( void ){
+	selLights.clear();  leafOfLight.clear();  emitterFaces.clear();  sphereEmitter.clear();
+	lightPick = settings.lightSampler != LIGHTSEL_ALL && settings.integrator == INTEGRATOR_PATH;
+	if( !lightPick ){ lightSel = LightSampler();  return; }
+	std::vector<LightBounds> leaves;
+	for( Light* l : lightsInScene ){
+		if( l->getIdentity() == DIR_LIGHT || ( l->isTraced() && !settings.lightSampling ) ) continue;
+		leafOfLight[l] = (int)selLights.size();
+		selLights.push_back( l );
+		leaves.push_back( l->selBounds() );
+	}
+	// the emitters: a polygon's are pushed face by face, its fan's triangles together
+	for( size_t i = 0; i < emitters.size(); i++ ){
+		const Emitter& e = emitters[i];
+		LightBounds b;
+		const double c = mean3( e.emission );
+		if( e.sphere ){
+			const double r = e.b[0];
+			for( int k = 0; k < 3; k++ ){ b.lo[k] = e.a[k] - r;  b.hi[k] = e.a[k] + r; }
+			b.I = c * M_PI * r * r;		// its cross-section
+			sphereEmitter[e.surface] = (int)i;
+		}
+		else{
+			for( int k = 0; k < 3; k++ ){
+				b.lo[k] = std::min( { e.a[k], e.b[k], e.c[k] } );
+				b.hi[k] = std::max( { e.a[k], e.b[k], e.c[k] } );
+			}
+			gmVector3 ny = cross( e.b - e.a, e.c - e.a );
+			ny.normalize();
+			b.w = ny;  b.cosO = 1.0;  b.cosE = 0.0;	// one-sided, as the NEE takes it
+			b.I = c * e.area;
+		}
+		leaves.push_back( b );
+	}
+	for( surface_t* s : surfacesInScene ){
+		if( strcmp( s->name(), "polygon" ) ) continue;
+		polygon* poly = (polygon*)s;
+		std::vector<std::pair<int,int>> faces;
+		bool any = false;
+		size_t i = 0;
+		while( i < emitters.size() && emitters[i].surface != s ) i++;
+		if( i == emitters.size() ) continue;
+		// replay buildEmitters' fan to find each face's run of emitters
+		for( int f = 0; f < poly->getNumFaces(); f++ ){
+			plane* face = poly->getFacePtr( f );
+			const int nv = face->getNumVertices();
+			const int begin = (int)i;
+			gmVector4 v0 = face->getVertex( 0 );
+			const gmVector3 a = FourToThree( &v0 );
+			for( int k = 1; k + 1 < nv; k++ ){
+				gmVector4 v1 = face->getVertex( k ), v2 = face->getVertex( k + 1 );
+				const gmVector3 b = FourToThree( &v1 ), c = FourToThree( &v2 );
+				if( 0.5 * cross( b - a, c - a ).length() > 1e-12 ) i++;
+			}
+			faces.push_back( { begin, (int)i } );
+			if( (int)i > begin ) any = true;
+		}
+		if( any ) emitterFaces[s] = faces;
+	}
+	lightSel.build( settings.lightSampler, leaves );
+	cerr << "path: light_sampler " << lightSamplerName( settings.lightSampler ) << ": " << selLights.size()
+		<< " light(s) and " << emitters.size() << " emitter(s), one picked per vertex";
+	if( settings.lightSampler == LIGHTSEL_TREE )
+		cerr << " (tree: " << lightSel.nodes() << " nodes, depth " << lightSel.depth() << ")";
+	cerr << endl;
+}
+
+int Scene::emitterAt( surface_t* s, int f, const gmVector3& y ){
+	if( s->movesWithTime() ) return -1;
+	auto sp = sphereEmitter.find( s );
+	if( sp != sphereEmitter.end() ) return sp->second;
+	auto it = emitterFaces.find( s );
+	if( it == emitterFaces.end() || f < 0 || f >= (int)it->second.size() ) return -1;
+	const int b = it->second[f].first, e = it->second[f].second;
+	if( e - b <= 1 ) return e > b ? b : -1;
+	// a fan: the triangle y is in (the largest smallest barycentric coordinate)
+	int best = b;
+	double bestMin = -INFINITY;
+	for( int i = b; i < e; i++ ){
+		const Emitter& t = emitters[i];
+		const gmVector3 n = cross( t.b - t.a, t.c - t.a );
+		const double nn = dot( n, n );
+		const double w0 = dot( cross( t.b - y, t.c - y ), n ) / nn, w1 = dot( cross( t.c - y, t.a - y ), n ) / nn;
+		const double m = std::min( { w0, w1, 1.0 - w0 - w1 } );
+		if( m > bestMin ){ bestMin = m;  best = i; }
+	}
+	return best;
+}
+
+void Scene::emitterPoint( int i, double u1, double u2, gmVector3& y, gmVector3& ny ){
+	const Emitter& e = emitters[i];
+	if( e.sphere ){
+		double z = 1.0 - 2.0 * u1, r = sqrt( std::max( 0.0, 1.0 - z * z ) ), phi = 2.0 * M_PI * u2;
+		ny = gmVector3( r * cos( phi ), r * sin( phi ), z );
+		y = e.a + ny * e.b[0];
+	}
+	else{
+		double su = sqrt( u1 );
+		y = e.a * ( 1.0 - su ) + e.b * ( su * ( 1.0 - u2 ) ) + e.c * ( su * u2 );
+		ny = cross( e.b - e.a, e.c - e.a );
+		ny.normalize();
+	}
 }
 
 // density (per unit area) of the point y on surface s under sampleEmitter
@@ -1358,6 +1466,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
 	gmVector3 pPrev = ray.get_origin();
+	gmVector3 nPrev( 0, 0, 0 );	// mrt-124: the normal the light sampler used at pPrev
 	// thin-walled sheets (thin_film.h): the distance crossed since pPrev through
 	//  them, and how many the path has crossed (each took a `depth`)
 	double tShell = 0.0;
@@ -1573,6 +1682,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
 					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
+					// mrt-124: x the probability the light sampler picked it there (a fog
+					//  vertex takes every light)
+					if( lightPick && !prevFog ){
+						auto it = leafOfLight.find( hl );
+						pl *= it == leafOfLight.end() ? 0.0 : lightSel.pmf( pPrev, nPrev, it->second );
+					}
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, rdepth );
@@ -1672,6 +1787,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			double w = 1.0;
 			if( !specular && rdepth > 0 ){
 				double pA = emitterPdfArea( s );
+				// mrt-124: the light sampler's density for this point: its triangle's pick
+				//  probability at the last vertex / its area (a fog vertex: as before)
+				if( lightPick && !prevFog ){
+					const int ei = emitterAt( s, hit.getHitFaceIndex(), p );
+					pA = ei < 0 ? 0.0 : lightSel.pmf( pPrev, nPrev, (int)selLights.size() + ei ) / emitters[ei].area;
+				}
 				if( pA > 0.0 ){
 					double cosY = std::max( fabs( dot( n, d ) ), 1e-9 );
 					double pe = pA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
@@ -2084,12 +2205,34 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
 		//  colours differ
+		// mrt-124: the receiver normal the light sampler weighs lights by (none on hair,
+		//  whose fibres take light from every side); nPrev keeps it for the bounce's MIS
+		const gmVector3 nPick = onHair ? gmVector3( 0, 0, 0 ) : ng;
 		gmVector3 directK[PathLanes::N];
 		ray_t shadowRay;
 		shadowRay.set_origin( p );
+		// mrt-124 `light_sampler` uniform|power|tree (light_tree.h): one light or emitter
+		//  for this vertex, picked with probability pickPmf at (p, nPick); the directional
+		//  lights are still all taken. all (default): every light, as before
+		Light* pickLight = NULL;
+		int pickEmit = -1;
+		double pickPmf = 1.0;
+		if( lightPick ){
+			double up, unused;
+			sample2D( depth, PSLOT_PICK, up, unused );
+			const int leaf = lightSel.sample( p, nPick, up, pickPmf );
+			if( leaf >= 0 && leaf < (int)selLights.size() ) pickLight = selLights[leaf];
+			else if( leaf >= 0 ) pickEmit = leaf - (int)selLights.size();
+		}
 		int li = -1;
 		for( Light* light : lightsInScene ){
 			li++;
+			double sel = 1.0;		// the probability this light is taken here
+			if( lightPick && light->getIdentity() != DIR_LIGHT ){
+				if( light != pickLight ) continue;
+				sel = pickPmf;
+			}
+			const int ls = lightPick ? 0 : li;		// its sample dimensions (one light: the first's)
 			gmVector3 C[PathLanes::N], Cs[PathLanes::N];
 			for( int k = 0; k < nA; k++ ) C[k] = lightAt( light, lam[k], lam[k] );
 			double sp = 1.0;
@@ -2106,6 +2249,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				for( int k = 0; k < nA; k++ ) Cs[k] = lightAt( light, lamSK[k], lam[k] ) * sp;
 			if( light->isTraced() && !settings.lightSampling )
 				continue;		// brute force: found by the bounces only
+			if( lightPick )		// its estimate / the probability it was picked
+				for( int k = 0; k < nA; k++ ){ C[k] = C[k] / sel;  Cs[k] = Cs[k] / sel; }
 			gmVector3 f[PathLanes::N], ffl[PathLanes::N];
 			// f and the dye's ffl toward wi for each lane; false: nothing reflected in any
 			auto evalLanes = [&]( const gmVector3& wi, double h ){
@@ -2149,9 +2294,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			for( int j = 0; j < nL; j++ ){
 				double u, v;
 				if( rdepth == 0 && pixSamp.stratify )
-					stratified2D( DIM_LIGHT + li, j, nL, u, v );
+					stratified2D( DIM_LIGHT + ls, j, nL, u, v );
 				else
-					sample2D( depth, PSLOT_LIGHT + li, u, v );
+					sample2D( depth, PSLOT_LIGHT + ls, u, v );
 				if( !light->emitsToward( p ) ) break;	// p is behind the rectangle
 				const gmVector3 y = light->pointAt( p, u, v );
 				gmVector3 wi = y - p;
@@ -2167,7 +2312,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );
 				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
-				double w = nL * pl / ( nL * pl + pdfL( wi ) );
+				const double plSel = lightPick ? pl * sel : pl;		// the light strategy's density
+				double w = nL * plSel / ( nL * plSel + pdfL( wi ) );
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
 				const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
@@ -2184,14 +2330,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			for( int k = 0; k < nA; k++ ) directK[k] += sum[k] / (double)nL;
 		}
-		// one point on the emissive surfaces
-		if( !emitters.empty() ){
+		// one point on the emissive surfaces (mrt-124: on the one picked, if the pick
+		//  was an emitter: its density pickPmf / area)
+		if( lightPick ? pickEmit >= 0 : !emitters.empty() ){
 			double u0, u1, u2, unused;
 			sample2D( depth, PSLOT_EMIT_A, u1, u2 );
-			sample2D( depth, PSLOT_EMIT_B, u0, unused );
 			gmVector3 y, ny;
 			double pA;
-			gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA );
+			gmVector3 E;
+			if( lightPick ){
+				emitterPoint( pickEmit, u1, u2, y, ny );
+				E = emitters[pickEmit].emission;
+				pA = pickPmf / emitters[pickEmit].area;
+			}
+			else{
+				sample2D( depth, PSLOT_EMIT_B, u0, unused );
+				E = sampleEmitter( p, u0, u1, u2, y, ny, pA );
+			}
 			gmVector3 wi = y - p;
 			double dist = wi.length();
 			if( dist > gmEPSILON ){
@@ -2532,6 +2687,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( thr > 0.0 ) gv.push_back( { p, wi, L, pdfPrev / ( 1.0 - pMirror ), thr } );
 		}
 		pPrev = p;
+		nPrev = nPick;
 		tShell = 0.0;
 		prevFog = false;
 		ray.set_origin( p );
