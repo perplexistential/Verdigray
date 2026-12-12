@@ -85,6 +85,7 @@ struct TracedLens {
 	double fNumber = 0;
 	double scale = 1;			// the prescription's scale (mrt-109 auto lens)
 	double fovX = 0;			// the traced horizontal field, degrees (the chief ray at the film's edge)
+	double focusShift = 0;		// mm the best focus moved the film from the paraxial focus (mrt-113)
 };
 
 // Builds the lens: prescription, aperture, film (at the view's aspect), focus at
