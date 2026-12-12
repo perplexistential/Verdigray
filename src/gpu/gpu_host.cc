@@ -43,12 +43,14 @@
 #include "texfilter.h"
 #include "procedural_texture.h"
 #include <array>
+#include <atomic>
 #include <deque>
 
 #include <algorithm>
 #include <chrono>
 #include <limits>
 #include <cstring>
+#include <strings.h>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -862,8 +864,19 @@ template<class T> struct SbtRecord {
 };
 struct Empty { int unused; };
 
+// mrt-116: OptiX's disk cache reports each module it looks up at level 4 ("Cache hit" /
+//  "Cache miss"); counted for the "pipeline" line, so a log says whether the JIT ran.
+//  MRT_GPU_TRACE=1 also prints OptiX's level 3-4 messages (the cache's file and sizes).
+static std::atomic<int> gCacheHits{ 0 }, gCacheMisses{ 0 };
+static bool hasNoCase( const char* s, const char* w ){
+	for( const size_t n = strlen( w ); *s; s++ ) if( !strncasecmp( s, w, n ) ) return true;
+	return false;
+}
 static void optixLog( unsigned level, const char* tag, const char* msg, void* ){
-	if( level <= 2 ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
+	if( level <= 2 ){ cerr << "gpu: optix [" << tag << "] " << msg << endl;  return; }
+	if( hasNoCase( msg, "cache hit" ) ) gCacheHits++;
+	else if( hasNoCase( msg, "cache miss" ) ) gCacheMisses++;
+	if( getenv( "MRT_GPU_TRACE" ) ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
 }
 
 // a GAS over one build input; out keeps its memory
@@ -1308,6 +1321,24 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		ctxOpt.logCallbackLevel = 4;
 		OPTIX_CHECK( optixDeviceContextCreate( 0, &ctxOpt, &ctx ) );
 		if( opt.warm ) warm.ctx = ctx;
+		// mrt-116: the disk cache holds one compiled module per build and pipeline variant,
+		//  ~160 MB each, and OptiX's default size kept only ~9 of them (1.4 GB), so a few
+		//  builds or variants evicted each other. Room for ~25; OPTIX_CACHE_MAXSIZE still rules
+		//  (OptiX ignores this call when it is set; 0 turns the cache off, for a cold JIT).
+		if( !getenv( "OPTIX_CACHE_MAXSIZE" ) ){
+			const OptixResult r = optixDeviceContextSetCacheDatabaseSizes( ctx, size_t( 4 ) << 30, size_t( 6 ) << 30 );
+			if( r != OPTIX_SUCCESS ) cerr << "gpu: optix disk cache size not set: " << optixGetErrorName( r ) << endl;
+		}
+		if( trace ){
+			char where[1024] = "";
+			size_t lo = 0, hi = 0;
+			int on = 0;
+			optixDeviceContextGetCacheEnabled( ctx, &on );
+			optixDeviceContextGetCacheLocation( ctx, where, sizeof( where ) );
+			optixDeviceContextGetCacheDatabaseSizes( ctx, &lo, &hi );
+			cerr << "gpu: [trace] optix disk cache " << ( on ? "on" : "off" ) << ", " << where << ", sizes "
+				<< ( lo >> 20 ) << " / " << ( hi >> 20 ) << " MiB" << endl;
+		}
 	}
 	// a single frame gives everything back at the end
 	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ if( c ) optixDeviceContextDestroy( c ); } } ctxGuard{ opt.warm ? nullptr : ctx };
@@ -1896,8 +1927,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return false;
 	stage( "caustics done" );
 
+	// mrt-116: whether the module came from OptiX's disk cache (a warm frame reuses its pipeline)
+	const int hits = gCacheHits.exchange( 0 ), misses = gCacheMisses.exchange( 0 );
+	const char* cached = misses ? " (JIT, cache miss)" : hits ? " (cache hit)" : "";
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
-		<< " ms, pipeline " << (int)tPipeline << " ms; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
+		<< " ms, pipeline " << (int)tPipeline << " ms" << cached << "; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
 		<< " samples per pixel (" << ( P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
 	if( opt.warm ){
 		char mib[64];
