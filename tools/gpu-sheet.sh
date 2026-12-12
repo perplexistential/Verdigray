@@ -66,7 +66,8 @@ for s in "$@"; do
 	if [ ! -s "$c" ] || [ ! -s "$g" ]; then echo "gpu-sheet: $name: missing $( [ -s "$c" ] || echo cpu ) $( [ -s "$g" ] || echo gpu ); not on the sheet" >&2; continue; fi
 	tc=$(awk '/^wall_seconds/{print $2}' "$out/${name}_cpu.log" 2>/dev/null | tail -1); tc=${tc:-?}
 	tg=$(awk '/^wall_seconds/{print $2}' "$out/${name}_gpu.log" 2>/dev/null | tail -1); tg=${tg:-?}
-	tr=$(grep -a -oE "traced in [0-9.]+ ms" "$out/${name}_gpu.log" 2>/dev/null | awk '{printf "%.2f", $3 / 1000}' | tail -1); tr=${tr:-?}
+	# (no such line when the "gpu" side ran on the CPU: do not let set -e end the sheet here)
+	tr=$(grep -a -oE "traced in [0-9.]+ ms" "$out/${name}_gpu.log" 2>/dev/null | awk '{printf "%.2f", $3 / 1000}' | tail -1) || true; tr=${tr:-?}
 	sp=$( [ "$tc" != "?" ] && [ "$tg" != "?" ] && echo "scale=1; $tc / $tg" | bc || echo "?" )
 	bias=$(magick "$c" "$g" -alpha off -resize 6.25% -compose difference -composite -format "%[fx:255*maxima]" info:)
 	mean=$(magick "$g" "$c" -alpha off -colorspace gray -format "%[fx:mean]\n" info: | paste -sd' ' | awk '{ printf "%.3f", ($2 > 0 ? $1 / $2 : 0) }')
