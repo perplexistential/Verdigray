@@ -17,9 +17,11 @@
 //  - a CPU quad is one mirror prim, here two triangles (the pick's K differs);
 //  - the cone frame of a glass seed (mn::frameOf here, frameAround there);
 //  - the glass objects are in surface order here, scene-file order there.
-//  Motion blur: a moving flat mirror triangle or mirror sphere is solved where it is at
-//  the sample's time (mrt-122; the CPU does so too). Gap: a moving glass object or
-//  smooth-normal mirror is skipped here (the CPU solves it at the sample's time).
+//  Motion blur: a moving sphere or flat triangle, mirror or glass, is solved where it is
+//  at the sample's time (mrt-122 mirrors, mrt-125 glass; the CPU does so too), its seed
+//  cone the glass object's bounds over all its shutter keys (gpu_host.cc, as the CPU's
+//  AccelPrim bounds). A moving smooth-normal triangle is still skipped: none exists
+//  (begin_mesh has no motion; a begin_poly has no corner normals).
 
 namespace mn = mrt::mnee;
 
@@ -64,16 +66,14 @@ static __device__ void mneeTriAt( const GpuTriangle& T, float time, mn::D3& v0, 
 }
 
 // the hit h of the ray o + t d (d unit), again in double: position, shading and
-//  geometric normal, the solver's Shape. false: not a sphere or scene triangle, or a
-//  moving one other than a flat mirror triangle or a mirror sphere (mrt-122: those at
-//  h.time)
+//  geometric normal, the solver's Shape, where the prim is at h.time (mrt-122 mirrors,
+//  mrt-125 glass). false: not a sphere or scene triangle, or a moving smooth triangle
+//  (unreachable: no moving surface has corner normals)
 static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 		mn::D3& p, mn::D3& n, mn::D3& gn, mn::Shape& sh ){
 	sh = mn::Shape();
 	if( h.kind == HIT_SPHERE ){
 		const GpuSphere& S = params.spheres[h.prim];
-		const GpuMaterial& sm = params.materials[S.surface];
-		if( sm.motion >= 0 && !sm.mneeMirror ) return false;
 		mn::D3 c;
 		double r;
 		mneeSphereAt( S, h.time, c, r );
@@ -91,7 +91,7 @@ static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 	if( h.kind != HIT_TRIANGLE || (int)h.prim >= params.shellBase ) return false;
 	const GpuTriangle& T = params.triangles[h.prim];
 	const GpuMaterial& tm = params.materials[T.surface];
-	if( tm.motion >= 0 && ( !tm.mneeMirror || T.smooth ) ) return false;
+	if( tm.motion >= 0 && T.smooth ) return false;
 	mn::D3 q0, q1, q2, tn;
 	mneeTriAt( T, h.time, q0, q1, q2, tn );
 	const mn::D3 e1 = q1 - q0, e2 = q2 - q0;
