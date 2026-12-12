@@ -74,7 +74,7 @@ wiki/2026/walker.mp4	640x360	movie_mp4	walker/scene.ray	-	-	walker	same frames a
 wiki/2007/hard_shadows.png	700x525	still	scenes/soft_shadows.ray	-	/begin_light/,/end_light/{/^\s*radius\b/d}	-	soft_shadows without the light radius
 wiki/2007/part1_flat.png	600x600	still	scenes/part1.ray	-	-	-	rerender list
 wiki/2007/refr_clear.png	500x500	still	scenes/ass3_original.ray	-	-	-	ass3_original has no blur line: as is
-wiki/2007/refr_frosted.png	500x500	still	scenes/ass3_original.ray	-	s/^(\s*)reflectivity\b.*$/&\n\1blur 0.8/	-	ass3_original plus blur 0.8 on each reflective material (placement inferred)
+wiki/2007/refr_frosted.png	500x500	still	scenes/ass3_original.ray	-	s/^(\s*)refract_index\s+1\.46\s*$/&\n\1blur 0.8/	-	ass3_original plus blur 0.8 on the red glass only
 wiki/new/ass4_refract.png	500x500	still	scenes/ass4_refract.ray	-	-	-	gallery-scenes.txt
 wiki/new/desert_1_1000px.png	1000x1000	still	scenes/desert_1_1000px.ray	-	-	-	gallery-scenes.txt
 wiki/new/engraved_city.png	1280x800	still	scenes/engraved_city.ray	-	-	-	gallery-scenes.txt
@@ -145,7 +145,7 @@ notes/subsurface.png	1200x324	sheet	-	-	tile=3x1;;subsurface::diffuse::::/^\s*su
 notes/surface-relief.png	1716x1264	tool	tools/surface_relief_sheet.sh	-	-	-	archive README
 notes/volumes.png	984x1104	tool	tools/volumes_sheet.sh	-	-	-	archive README
 wiki/2026/cel-gpu-sheet.jpg	924x990	gpu_sheet	scenes/cel_shading.ray scenes/cel_bust.ray	-	-	make fetch-models	tools/gpu-sheet.sh
-wiki/2026/subsurface.png	1200x324	sheet	-	-	tile=3x1;;subsurface::plain::::/^\s*subsurface/d;;subsurface::marble::::;;subsurface::jade::::s/^(\s*subsurface\s+)1 \.7 \.5\b/\1.5 1 .65/; /begin_material/,/end_material/{s/^(\s*color\s+).*/\1.45 .72 .52/}	-	jade material is inferred: no scene for it in the repo
+wiki/2026/subsurface.png	1200x324	sheet	-	-	tile=3x1;;subsurface::plain::::/^\s*subsurface/d;;subsurface::marble::::;;subsurface::jade::::s/^(\s*color\s+)\.92 \.9 \.86\s*$/\1.45 .8 .55/; s/^(\s*subsurface\s+)1 \.7 \.5\s+0\.2\s+0\.9\s*$/\1.5 1 .7  0.3  0.9/	-	jade values read off the wiki original
 wiki/2026/surface-relief-brick.png	1260x420	sheet	-	-	tile=3x1;;relief_brick_flat::colour map::::;;relief_brick_normal::+ normal map::::;;relief_brick_displace::displaced::::	make fetch-textures	-
 wiki/2026/surface-relief-copper.png	1120x560	sheet	-	-	tile=2x1;;relief_copper_plain::plain::::;;relief_copper_hammered::hammered::::	-	-
 wiki/2026/texture-filter-dolly.gif	800x225	texfilter_gif	scenes/texture_filter_dolly.ray	-	frames=24	make fetch-textures	off | default, side by side
@@ -153,11 +153,11 @@ wiki/2026/texture-filter-dolly.mp4	1280x360	texfilter_mp4	scenes/texture_filter_
 wiki/2026/texture-filter-spheres.png	1280x360	texfilter_still	scenes/texture_filter_spheres.ray	-	-	make fetch-textures	off | default
 wiki/2026/texture-filter-zoom.png	1200x330	texfilter_zoom	scenes/texture_filter_dolly.ray	-	-	make fetch-textures	one frame close-up; crop region is inferred
 wiki/2026/walker-contact.jpg	960x545	movie_contact	walker/scene.ray	-	n=9	walker	9 frames of the walker
-wiki/2026/walker-gpu-sheet.jpg	900x977	walker_gpu_sheet	walker/scene.ray	-	-	walker	tools/gpu-sheet.sh on walker frames; which frames is inferred
+wiki/2026/walker-gpu-sheet.jpg	900x977	walker_gpu_sheet	walker/scene.ray	-	frames=0,24,47	walker	tools/gpu-sheet.sh on walker frames 0, 24, 47
 wiki/2026/lens-bokeh-crop.png	954x716	crop	wiki/2026/lens-wine.png	-	160x120+240+20	-	crop geometry of tools/lens_sheet.sh
 wiki/2026/lens-fringe-crop.png	954x716	crop	wiki/2026/lens-wine.png	-	160x120+0+0	-	crop geometry of tools/lens_sheet.sh
-wiki/thumbs/copper.png	480x302	crop	wiki/copper/engraved_city_plate.png	-	fill	-	crop region inferred
-wiki/thumbs/features.png	480x300	collage	gallery-2026/marble_bust_hero.png notes/daves_eye.png wiki/2026/dispersion-gem.png wiki/2026/cel-spheres.png	-	-	-	which four feature images is inferred
-wiki/thumbs/leister.png	480x480	crop	wiki/leister/crosshatch-after.png	-	55%	-	crop region inferred
-wiki/thumbs/new.png	480x300	crop	wiki/new/engraved_city.png	-	fill	-	crop region inferred
+wiki/thumbs/copper.png	480x302	crop	wiki/copper/engraved_city_plate.png	-	fill	-	whole-frame resize
+wiki/thumbs/features.png	480x300	collage	wiki/historic/rerender/assignment_3_2026.png wiki/new/engraved_city.png gallery-2026/marble_bust_hero.png gallery-2026/marble_bust_stipple.png	-	-	-	four 120x300 strips: red glow (inferred source), engraved city, two bust faces
+wiki/thumbs/leister.png	480x480	crop	wiki/leister/crosshatch-after.png	-	sphere	-	the sphere on white from crosshatch-after
+wiki/thumbs/new.png	480x300	crop	wiki/new/engraved_city.png	-	fill	-	whole-frame resize
 wiki/thumbs/speed.png	480x480	crop	wiki/new/ass4_refract.png	-	fill	-	resize
