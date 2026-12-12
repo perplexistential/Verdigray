@@ -228,7 +228,7 @@ static void cameraInit( void ){
 				<< " mm, film " << 2.0 * L.filmHalfX << " x " << 2.0 * L.filmHalfY << " mm, field "
 				<< tracedLens.fovX << " deg (view " << 2.0 * atan( ts.fitTanX ) * 180.0 / M_PI << "), focus "
 				<< ( focusDist > 0.0 ? focusDist : INFINITY ) << " (" << ts.mmPerUnit
-				<< " mm per unit); set up in " << std::chrono::duration<double, std::milli>(
+				<< " mm per unit; best focus, the film " << tracedLens.focusShift << " mm from the paraxial); set up in " << std::chrono::duration<double, std::milli>(
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
 	}
