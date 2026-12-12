@@ -217,6 +217,8 @@ typedef list<surface_t*> surfaceList;
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
 //     light comes from; the frame's own bounces then aim there half the time
+//   guiding_spatial C   a spatial leaf splits after C sqrt(2^k) samples in pass k (0,
+//     the default: the paper's 12000)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect / --spectral-lanes /
 // --tonemap / --exposure / --bloom... / --glare... / --caustics
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -280,6 +282,8 @@ struct RenderSettings {
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
 	int        guidingTrain = 0;
+	// the S-tree's split constant C (0: the paper's 12000, guiding::SPATIAL_C)
+	double     guidingSpatial = 0.0;
 	// `relief bump`: a procedural texture's `bump` only tilts the shading normal, as
 	//  before mrt-98; displace (default): the surface is tessellated and moved by the
 	//  bump's height field at load, so silhouettes and shadows show it (displace.h)

@@ -41,6 +41,8 @@ namespace guiding {
 const double ALPHA = 0.5;		// the share of guided bounces (the paper's 0.5)
 const double RHO = 0.01;		// a quadtree node over this share of the energy splits
 const double SPATIAL_C = 12000.0;	// a leaf splits after C sqrt(2^k) samples in pass k
+//  (the paper's c; the scene's guiding_spatial overrides it. Scaling it down with the
+//  pixel count, 333 at 160 x 160, made gap_room's MSE worse: 0.036 vs 0.022, mrt-118)
 const int MAX_QDEPTH = 20;
 
 // quadrant i of a node: x in the upper half if i & 1, y if i & 2.
@@ -54,6 +56,9 @@ class SDTree {
 public:
 	// the box the points fall in (padded; points outside are clamped to it)
 	void init( const double lo[3], const double hi[3] );
+	// the S-tree's split constant (default SPATIAL_C)
+	void setSpatialC( double c ){ spatialC = c; }
+	double spatialCValue( void ) const { return spatialC; }
 
 	// a distribution to sample (after the first pass)
 	bool ready( void ) const { return iteration > 0; }
@@ -91,6 +96,7 @@ private:
 	std::vector<QNode> qs;					// every leaf's sampling tree
 	std::vector<std::unique_ptr<Building>> build;	// per leaf
 	int iteration = 0;
+	double spatialC = SPATIAL_C;
 };
 
 // the sphere <-> the square, area-preserving (z = cos theta)

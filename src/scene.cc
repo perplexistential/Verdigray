@@ -566,6 +566,7 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else cerr << "warning: scene line " << sceneInputLine() << ": guiding: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "guiding_train" ){ ins >> rs.guidingTrain;  rs.guidingTrain = std::max( 0, rs.guidingTrain ); }
+	else if( cmd == "guiding_spatial" ){ ins >> rs.guidingSpatial;  rs.guidingSpatial = std::max( 0.0, rs.guidingSpatial ); }
 	else
 		return false;
 	return true;

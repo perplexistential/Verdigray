@@ -186,7 +186,7 @@ void SDTree::refine( void ){
 	}
 	// 2. the S-tree: a leaf over C sqrt(2^k) samples splits (its halves take its tree
 	//  and half its count each, and split again while that is still over)
-	const double thr = SPATIAL_C * sqrt( pow( 2.0, iteration ) );
+	const double thr = spatialC * sqrt( pow( 2.0, iteration ) );
 	std::vector<std::pair<int, int>> oldLeaves;		// (S-node, old leaf)
 	for( size_t sn = 0; sn < snodes.size(); sn++ )
 		if( snodes[sn].leaf >= 0 ) oldLeaves.push_back( { (int)sn, snodes[sn].leaf } );
