@@ -232,6 +232,36 @@ static bool focusThickLens( LensSystem& L, double dist, double x, double& rear )
 	return true;
 }
 
+// mrt-113: the best focus. The paraxial focus (focusThickLens) is where the rays near
+//  the axis meet; with spherical aberration the outer zones of the pupil meet nearer
+//  the lens, and the least-RMS spot (the circle of least confusion the eye calls sharp)
+//  sits between. wide14 scaled x43 at f/2.8 had its least-RMS object plane at 9.28
+//  scene units when focused paraxially at 10.38. Returns the lens-space z (film at 0)
+//  of the least-RMS image plane of the axial point zObj (-inf: at infinity), over a
+//  meridional fan through the stop as it is set (L.stopRadius), each ray weighted by
+//  its ring's area: the spot of a symmetric bundle is centred on the axis, so its
+//  mean square radius at z is sum w (a + b z)^2 / sum w, least at -sum w a b / sum w b^2
+static bool leastRmsImage( const LensSystem& L, double zObj, double zPupil, double rPupil, double& zBest ){
+	const int N = 4000;
+	const double z0 = -L.frontZ - 1.0;
+	double sab = 0.0, sbb = 0.0;
+	int got = 0;
+	for( int i = 0; i < N; i++ ){
+		const double h = 1.5 * rPupil * ( i + 0.5 ) / N;	// at the entrance pupil (it is aberrated: slack)
+		D3 o, d;
+		if( std::isinf( zObj ) ){ o = v3<double>( h, 0, z0 );  d = v3<double>( 0, 0, 1 ); }
+		else{ o = v3<double>( 0, 0, zObj );  d = normalized( v3<double>( h, 0, zPupil - zObj ) ); }
+		D3 oo, dd;
+		double xs = 0.0;
+		if( !traceFromScene( L, o, d, oo, dd, &xs ) || fabs( xs ) > L.stopRadius || dd.z <= 0.0 ) continue;
+		const double b = dd.x / dd.z, a = oo.x - b * oo.z;
+		sab += h * a * b;  sbb += h * b * b;  got++;
+	}
+	if( got < 16 || !( sbb > 0.0 ) ) return false;
+	zBest = -sab / sbb;
+	return true;
+}
+
 // the entrance pupil: lens-space z where the chief ray (through the stop's centre),
 //  entering at a small angle, crosses the axis; and the pupil's magnification of the
 //  stop (entrance pupil radius / stop radius), from a paraxial ray parallel to the axis
@@ -418,6 +448,41 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	}
 	double zp, mag;
 	if( !entrancePupil( L, zp, mag ) ){ err = "lens: no chief ray through the stop"; return false; }
+
+	// the f-number: entrance pupil diameter = f / N (before the best focus, which
+	//  depends on how far the stop is open)
+	const double openN = out.focalLength / ( 2.0 * apStop * mag );
+	if( s.pupilMm > 0.0 ){
+		// mrt-109: the thin lens's pupil, kept exactly (the scale made it fit wide open;
+		//  float rounding of the scaled prescription aside)
+		const double N = out.focalLength / s.pupilMm;
+		if( N > openN * 1.000001 ) L.stopRadius = (float)( out.focalLength / ( 2.0 * N * mag ) );
+	}
+	else if( s.fstop > 0.0 ){
+		if( s.fstop < openN )
+			std::cerr << "lens_fstop " << s.fstop << ": this lens opens to f/" << openN << " only" << std::endl;
+		else L.stopRadius = (float)( out.focalLength / ( 2.0 * s.fstop * mag ) );
+	}
+	out.pupilDiameter = 2.0 * L.stopRadius * mag;
+	out.fNumber = out.focalLength / out.pupilDiameter;
+
+	// mrt-113: from the paraxial focus to the best focus (leastRmsImage): the film moves
+	//  to the least-RMS image plane of the axial point at the focus distance, as a camera
+	//  focusing on the image would; the pupil moves with the lens, so three times round
+	{
+		const double rear0 = L.e[L.count - 1].thickness;
+		for( int pass = 0; pass < 3; pass++ ){
+			double zb;
+			const double zObj = focusDist > 0.0 ? zp - focusMm : -INFINITY;
+			if( !leastRmsImage( L, zObj, zp, 0.5 * out.pupilDiameter, zb ) ) break;	// keep the paraxial focus
+			const double rear = L.e[L.count - 1].thickness + zb;
+			if( !( rear > 0.0 ) ) break;
+			L.e[L.count - 1].thickness = (float)rear;
+			setZ( L );
+			if( !entrancePupil( L, zp, mag ) ){ err = "lens: no chief ray through the stop"; return false; }
+		}
+		out.focusShift = L.e[L.count - 1].thickness - rear0;
+	}
 	L.pupilZ = (float)zp;
 
 	// mrt-109 (t-4258e5): no lens_film, the film's width is where the chief ray at the
@@ -443,22 +508,6 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		}
 		out.fovX = 2.0 * lo * 180.0 / M_PI;
 	}
-
-	// the f-number: entrance pupil diameter = f / N
-	const double openN = out.focalLength / ( 2.0 * apStop * mag );
-	if( s.pupilMm > 0.0 ){
-		// mrt-109: the thin lens's pupil, kept exactly (the scale made it fit wide open;
-		//  float rounding of the scaled prescription aside)
-		const double N = out.focalLength / s.pupilMm;
-		if( N > openN * 1.000001 ) L.stopRadius = (float)( out.focalLength / ( 2.0 * N * mag ) );
-	}
-	else if( s.fstop > 0.0 ){
-		if( s.fstop < openN )
-			std::cerr << "lens_fstop " << s.fstop << ": this lens opens to f/" << openN << " only" << std::endl;
-		else L.stopRadius = (float)( out.focalLength / ( 2.0 * s.fstop * mag ) );
-	}
-	out.pupilDiameter = 2.0 * L.stopRadius * mag;
-	out.fNumber = out.focalLength / out.pupilDiameter;
 
 	boundExitPupil( L );
 
