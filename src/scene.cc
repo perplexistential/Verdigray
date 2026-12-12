@@ -559,6 +559,14 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lightSampling = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": light_sampling: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "guiding" ){
+		ins >> v;
+		if( v == "on" )			rs.guiding = true;
+		else if( v == "off" )	rs.guiding = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": guiding: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "guiding_train" ){ ins >> rs.guidingTrain;  rs.guidingTrain = std::max( 0, rs.guidingTrain ); }
+	else if( cmd == "guiding_spatial" ){ ins >> rs.guidingSpatial;  rs.guidingSpatial = std::max( 0.0, rs.guidingSpatial ); }
 	else
 		return false;
 	return true;
