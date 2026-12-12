@@ -2498,7 +2498,7 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	const optics::PsfView psfView = { cam.psfRow, cam.psfCol, cam.psfN, cam.psfPerUnit };
 	if( cam.traced ){
 		float u, v;
-		if( ps.stratify ) ps.stratified2D( DIM_LENS, 0, 1, u, v );
+		if( ps.stratify ) ps.pupilStratified( u, v );
 		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
 		// the pixel on the film (mm; the film is the image turned over)
 		const double ur0 = cam.llu + (double)px * cam.ru, vr0 = cam.llv + (double)py * cam.rv;
