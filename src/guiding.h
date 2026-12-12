@@ -17,11 +17,13 @@
 //   took more than C sqrt(2^k) samples in pass k splits in two (the paper's c = 12000).
 //   A quadtree node whose share of its tree's energy is above RHO = 1% splits into
 //   four, and one under it collapses (max depth 20).
-//  Rendering: the last distribution is frozen; the training samples never reach the
-//   image (so it stays unbiased, as the adaptive pilot does: mrt-104). tracePath picks
+//  Rendering: the last distribution is frozen. With fixed sampling the training passes'
+//   samples are kept in the frame, weighted by their count (mrt-121: each pass is
+//   unbiased given the tree before it, so the sum is). tracePath picks
 //   a bounce from the guide with probability ALPHA = 0.5, else from the BSDF, and
 //   weighs it by f / (the mixture's pdf), the pdf exact (sample and pdf walk the same
-//   float sums).
+//   float sums). A guided bounce's Russian roulette is adjoint-driven (path.cc adrrs,
+//   mrt-121): radiance() and the training passes' pixel estimate decide its survival.
 //
 //  Layout: flat arrays (one S-tree node array; all leaves' sampling quadtrees in one
 //   QNode array, absolute child indices, floats), so a GPU can take them as they are.
@@ -71,6 +73,11 @@ public:
 	// a direction from the leaf's distribution; pdf per steradian
 	gmVector3 sample( int leaf, double u, double v, double& pdf ) const;
 	double pdf( int leaf, const gmVector3& w ) const;
+	// mrt-121: the incident radiance the leaf learnt from w (scalar: the mean of RGB), for
+	//  adjoint-driven roulette. The recorded Li / pdf summed over the leaf's N samples is
+	//  N times the integral of Li over the sphere, and the pdf spreads it by direction, so
+	//  Li(w) ~ pdf(w) x total / N. 0 where the guide saw no light
+	double radiance( int leaf, const gmVector3& w ) const { return pdf( leaf, w ) * radScale[leaf]; }
 
 	// training: one bounce's estimate Li / pdf toward w from p (value 0 still counts
 	//  as a sample for the S-tree). Thread-safe (atomic adds into a fixed structure)
@@ -93,6 +100,7 @@ private:
 	std::vector<SNode> snodes;
 	std::vector<int32_t> sampleRoot;		// per leaf: its sampling tree's root in qs
 	std::vector<float> total;				// per leaf: its sampling tree's energy
+	std::vector<double> radScale;			// per leaf: energy / samples recorded (mrt-121)
 	std::vector<QNode> qs;					// every leaf's sampling tree
 	std::vector<std::unique_ptr<Building>> build;	// per leaf
 	int iteration = 0;

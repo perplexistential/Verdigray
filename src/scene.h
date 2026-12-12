@@ -437,6 +437,12 @@ class Scene{
 		void sceneBox( double lo[3], double hi[3] );
 		guiding::SDTree* guide = nullptr;
 		bool guideRecord = false;
+		// mrt-121: each pixel's value as the training passes so far estimate it (the mean
+		//  of RGB, 3 x 3 box), indexed by pixSamp.pixel; null: none yet. With a guide,
+		//  tracePath's roulette at a guided vertex compares the path's expected
+		//  contribution (throughput x the guide's radiance) with it (ADRRS)
+		const float* guidePixel = nullptr;
+		size_t guidePixels = 0;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
 		//  the photons that met one (the path drops only that light)
