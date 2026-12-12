@@ -1,0 +1,163 @@
+# Re-render manifest for the 2026 set (mrt-117). Source list: folio topics/verdigray-rerender-list,
+# docs/archive-2026/README.md. Run with tools/rerender.sh (renders into renders/rerender/<out>).
+# Tab-separated; '-' = empty. Rows may use outputs of earlier or later rows (made on demand).
+# out	size	recipe	src	flags	param	prep	note
+gallery-2026/marble_bust_engraving.png	900x1125	still	scenes/marble_bust_engraving.ray	-	-	make fetch-models	archive README
+wiki/2026/marble_bust_engraving.png	900x1125	copy	gallery-2026/marble_bust_engraving.png	-	-	-	identical copy
+gallery-2026/marble_bust_hero.png	900x1125	still	scenes/marble_bust_hero.ray	-	-	make fetch-models	archive README
+wiki/2026/marble_bust_hero.png	900x1125	copy	gallery-2026/marble_bust_hero.png	-	-	-	identical copy
+gallery-2026/marble_bust_stipple.png	800x1000	still	scenes/marble_bust_stipple.ray	-	-	make fetch-models	archive README
+wiki/2026/marble_bust_stipple.png	800x1000	copy	gallery-2026/marble_bust_stipple.png	-	-	-	identical copy
+gallery-2026/movie_bust_engraving_loop.gif	360x450	movie_gif	scenes/movie_bust_engraving.ray	-	frames=120	make fetch-models	archive README
+gallery-2026/movie_bust_engraving_strip.png	1920x600	movie_strip	scenes/movie_bust_engraving.ray	-	n=4	make fetch-models	archive README
+gallery-2026/movie_bust_marble_strip.png	1920x600	movie_strip	scenes/movie_bust_marble.ray	-	n=4	make fetch-models	archive README
+notes/candle.gif	320x320	tool	tools/candle_gif.sh	-	-	-	archive README
+wiki/2026/fire-candle-loop.gif	320x320	copy	notes/candle.gif	-	-	-	identical copy
+notes/candle.png	960x960	still	scenes/fire_candle.ray	--sampling fixed	-	-	archive README
+wiki/2026/fire-candle.png	960x960	copy	notes/candle.png	-	-	-	identical copy
+notes/cheetah.png	1920x1115	tool	tools/cheetah_hero.sh	-	-	-	archive README
+wiki/2026/cheetah.png	1920x1080	copy	stage:out/cheetah-hero.png	-	-	-	raw render behind notes/cheetah.png
+notes/daves_eye.png	480x480	still	scenes/daves_eye.ray	-	-	-	archive README
+wiki/2026/daves_eye.png	480x480	copy	notes/daves_eye.png	-	-	-	identical copy
+notes/daves_eye_4k.png	3840x2160	movie_still	scenes/movie_daves_eye_showcase.ray	-	t=0.33333	make fetch-hdri; python3 scenes/make_daves_eye_showcase.py	orbit frame 8 = t 8/24 s of the orbit movie
+notes/fire.gif	320x320	tool	tools/fire_gif.sh	-	-	-	archive README
+wiki/2026/fire-campfire-loop.gif	320x320	copy	notes/fire.gif	-	-	-	identical copy
+notes/fur-creature.png	960x1053	captioned	wiki/2026/hair-fur-creature.png	-	The fur creature: path traced, strand hair	-	captioned copy of the fur_creature render
+wiki/2026/hair-fur-creature.png	960x960	still	scenes/fur_creature.ray	-	-	-	rerender list
+notes/metals.png	960x640	still	scenes/metals.ray	-	-	make fetch-hdri	archive README
+notes/procedural-textures.png	880x400	still	scenes/procedural_textures.ray	-	-	-	rerender list
+wiki/2026/cel-bust-2007.png	600x750	still	scenes/cel_bust.ray	-	/^\s*(tone_bands|edge_pixels)\b/d	make fetch-models	inferred: cel_bust without the mrt-72 words = smooth 2007 tone
+wiki/2026/cel-bust.png	600x750	still	scenes/cel_bust.ray	-	-	make fetch-models	rerender list
+wiki/2026/cel-spheres-2007.png	600x600	still	scenes/tone_shading.ray	-	-	-	rerender list (native xres 300)
+wiki/2026/cel-spheres.png	600x600	still	scenes/cel_shading.ray	-	-	-	rerender list
+wiki/2026/daves_eye_showcase_720p.webp	1280x720	showcase	scenes/movie_daves_eye_showcase.ray	-	webp	make fetch-hdri; python3 scenes/make_daves_eye_showcase.py	movie.py + tools/showcase_encode.sh
+wiki/video/daves_eye_showcase_1080p.mp4	1920x1080	showcase	scenes/movie_daves_eye_showcase.ray	-	mp4	make fetch-hdri; python3 scenes/make_daves_eye_showcase.py	movie.py + tools/showcase_encode.sh
+wiki/2026/daves_mirrors_2007.png	600x600	still	scenes/mirror.ray	-	-	-	rerender list
+wiki/2026/dispersion-gem.png	960x720	still	scenes/dispersion_gem.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/dispersion-prism.png	960x720	still	scenes/dispersion_prism.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/dispersion-wine.png	960x720	still	scenes/caustics_wine_dispersion.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/fire-campfire.png	480x480	still	scenes/fire_campfire.ray	-	-	-	rerender list
+wiki/2026/hair-furball.png	480x480	still	scenes/hair_furball.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/hair-rug.png	480x480	still	scenes/hair_rug.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/hair-swatches.png	480x480	still	scenes/hair_swatches.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/iridescence-bubbles.png	480x480	still	scenes/iridescence_bubbles.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/iridescence-coat.png	480x480	still	scenes/iridescence_coat.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/iridescence-oil.png	480x480	still	scenes/iridescence_oil.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/lens-wine-clean.png	960x720	still	scenes/lens_wine_clean.ray	-	-	python3 scenes/make_lens.py --clean lens_wine_clean.ray; mv lens_wine_clean.ray scenes/	make_lens.py --clean
+wiki/2026/lens-wine.png	960x720	still	scenes/lens_wine.ray	--sampling fixed	-	-	rerender list
+wiki/2026/movie_copper_orbit.gif	480x300	movie_gif	scenes/movie_copper_orbit.ray	-	frames=60	-	rerender list
+wiki/2026/movie_copper_orbit.mp4	640x400	movie_mp4	scenes/movie_copper_orbit.ray	-	-	-	rerender list
+wiki/2026/movie_copper_orbit_still.png	640x400	movie_frame	scenes/movie_copper_orbit.ray	-	frame=0	-	rerender list
+wiki/2026/movie_daves_eye.mp4	640x640	movie_mp4	scenes/movie_daves_eye.ray	-	-	-	rerender list
+wiki/2026/movie_daves_eye_loop.gif	480x480	movie_gif	scenes/movie_daves_eye.ray	-	frames=120	-	rerender list
+wiki/2026/spectral-didy-daylight.png	640x427	still	scenes/spectral_didy_daylight.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-didy-sodium.png	640x427	still	scenes/spectral_didy_sodium.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-didy-tungsten.png	640x427	still	scenes/spectral_didy_incandescent.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-fluor-day.png	640x427	still	scenes/spectral_fluor_day.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-fluor-uv.png	640x427	still	scenes/spectral_fluor_uv.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-lamp-candle.png	640x427	still	scenes/spectral_lamp_candle.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-lamp-daylight.png	640x427	still	scenes/spectral_lamp_daylight.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-lamp-fluorescent.png	640x427	still	scenes/spectral_lamp_fluorescent.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-lamp-sodium.png	640x427	still	scenes/spectral_lamp_sodium.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-meta-daylight.png	640x427	still	scenes/spectral_meta_daylight.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-meta-sodium.png	640x427	still	scenes/spectral_meta_sodium.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-meta-tungsten.png	640x427	still	scenes/spectral_meta_incandescent.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-paints.png	640x427	still	scenes/spectral_paints.ray	--sampling fixed	-	-	rerender list
+wiki/2026/spectral-water.png	640x427	still	scenes/spectral_water.ray	--sampling fixed	-	-	rerender list
+wiki/2026/surface-relief-bark.png	560x560	still	scenes/relief_bark.ray	-	-	make fetch-textures fetch-models	rerender list
+wiki/2026/volumes-cloud.png	480x480	still	scenes/volumes_cloud.ray	-	-	-	rerender list
+wiki/2026/volumes-shafts.png	480x480	still	scenes/volumes_shafts.ray	--sampling fixed	-	-	rerender list
+wiki/2026/volumes-spot.png	480x480	still	scenes/volumes_spot.ray	--sampling fixed	-	-	rerender list
+wiki/2026/volumes-steam.png	480x480	still	scenes/volumes_steam.ray	-	-	make fetch-hdri	rerender list
+wiki/2026/walker.gif	480x270	movie_gif	walker/scene.ray	-	frames=48	walker	tools/blender/make_walker.py + export_verdigray.py --animation
+wiki/2026/walker.mp4	640x360	movie_mp4	walker/scene.ray	-	-	walker	same frames as walker.gif
+wiki/2007/hard_shadows.png	700x525	still	scenes/soft_shadows.ray	-	/begin_light/,/end_light/{/^\s*radius\b/d}	-	soft_shadows without the light radius
+wiki/2007/part1_flat.png	600x600	still	scenes/part1.ray	-	-	-	rerender list
+wiki/2007/refr_clear.png	500x500	still	scenes/ass3_original.ray	-	-	-	ass3_original has no blur line: as is
+wiki/2007/refr_frosted.png	500x500	still	scenes/ass3_original.ray	-	s/^(\s*)refract_index\s+1\.46\s*$/&\n\1blur 0.8/	-	ass3_original plus blur 0.8 on the red glass only
+wiki/new/ass4_refract.png	500x500	still	scenes/ass4_refract.ray	-	-	-	gallery-scenes.txt
+wiki/new/desert_1_1000px.png	1000x1000	still	scenes/desert_1_1000px.ray	-	-	-	gallery-scenes.txt
+wiki/new/engraved_city.png	1280x800	still	scenes/engraved_city.ray	-	-	-	gallery-scenes.txt
+wiki/new/heavy_field_900px.png	900x900	still	scenes/heavy_field.ray	-	-	-	gallery-scenes.txt
+wiki/new/pyramid.png	500x500	still	scenes/pyramid.ray	-	-	-	gallery-scenes.txt
+wiki/new/triforce.png	600x600	still	scenes/triforce.ray	-	-	-	gallery-scenes.txt
+wiki/copper/ass4_refract_leister_copperink.png	800x800	still	scenes/copper/ass4_refract_leister_copperink.ray	-	-	-	rerender list
+wiki/copper/ass4_refract_leister_negative.png	800x800	still	scenes/copper/ass4_refract_leister_negative.ray	-	-	-	rerender list
+wiki/copper/ass4_refract_leister_plate.png	800x800	still	scenes/copper/ass4_refract_leister_plate.ray	-	-	-	rerender list
+wiki/copper/ass4_refract_leister_rosegilt.png	800x800	still	scenes/copper/ass4_refract_leister_rosegilt.ray	-	-	-	rerender list
+wiki/copper/ass4_refract_leister_sepia.png	800x800	still	scenes/copper/ass4_refract_leister_sepia.ray	-	-	-	rerender list
+wiki/copper/ass4_refract_leister_verdigris.png	800x800	still	scenes/copper/ass4_refract_leister_verdigris.ray	-	-	-	rerender list
+wiki/copper/engraved_city_copperink.png	1000x625	still	scenes/copper/engraved_city_copperink.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/engraved_city_negative.png	1000x625	still	scenes/copper/engraved_city_negative.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/engraved_city_plate.png	1000x625	still	scenes/copper/engraved_city_plate.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/engraved_city_rosegilt.png	1000x625	still	scenes/copper/engraved_city_rosegilt.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/engraved_city_sepia.png	1000x625	still	scenes/copper/engraved_city_sepia.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/engraved_city_verdigris.png	1000x625	still	scenes/copper/engraved_city_verdigris.ray	-	-	python3 scenes/make_copper_looks.py	generated by make_copper_looks.py
+wiki/copper/leister_crosshatch_copperink.png	800x800	still	scenes/copper/leister_crosshatch_copperink.ray	-	-	-	rerender list
+wiki/copper/leister_crosshatch_negative.png	800x800	still	scenes/copper/leister_crosshatch_negative.ray	-	-	-	rerender list
+wiki/copper/leister_crosshatch_plate.png	800x800	still	scenes/copper/leister_crosshatch_plate.ray	-	-	-	rerender list
+wiki/copper/leister_crosshatch_rosegilt.png	800x800	still	scenes/copper/leister_crosshatch_rosegilt.ray	-	-	-	rerender list
+wiki/copper/leister_crosshatch_sepia.png	800x800	still	scenes/copper/leister_crosshatch_sepia.ray	-	-	-	rerender list
+wiki/copper/leister_crosshatch_verdigris.png	800x800	still	scenes/copper/leister_crosshatch_verdigris.ray	-	-	-	rerender list
+wiki/leister/crosshatch-after.png	470x470	still	scenes/leister_crosshatch.ray	-	-	-	rerender list
+wiki/historic/rerender/a4_5_2026.png	600x600	still	scenes/block_corners.ray	-	-	-	rerender list
+wiki/historic/rerender/assignment_3_2026.png	600x600	still	scenes/ass3_original.ray	-	-	-	rerender list
+wiki/historic/rerender/daves_mirror_400x400_2026.png	800x800	still	scenes/mirror.ray	-	-	-	rerender list
+wiki/historic/rerender/sp_2026.png	600x600	still	scenes/sp.ray	-	-	-	rerender list
+notes/blender-bridge.png	1928x680	blender_bridge	tools/blender/test_room.blend	-	-	-	Cycles left, export_verdigray.py + mray right
+wiki/2026/blender-bridge.png	1928x680	copy	notes/blender-bridge.png	-	-	-	identical copy
+notes/bloom.png	1476x544	tool	tools/bloom_sheet.sh	-	-	-	archive README
+wiki/2026/bloom.png	1476x544	copy	notes/bloom.png	-	-	-	identical copy
+notes/caustics.png	960x1080	sheet	-	-	tile=2x;;caustics_wine::hero: caustic photon map::::;;caustics_wine::off: caustic_photons 0::::s/^(\s*caustic_photons\s+)\S+/\10/;;caustics_wine::on::::	-	layout inferred: three panels
+wiki/2026/caustics.png	960x1080	copy	notes/caustics.png	-	-	-	identical copy
+notes/cheetah-concepts.png	980x612	tool	tools/cheetah_sheet.sh	-	-	-	archive README
+wiki/2026/cheetah-concepts.png	980x612	copy	notes/cheetah-concepts.png	-	-	-	identical copy
+notes/classic-scenes-draft.png	1440x506	sheet	-	-	tile=3x1;;cornell_box::Cornell box::::;;whitted_checker::Whitted checker::::;;still_life::still life::::	-	-
+notes/copper-looks.png	2488x1477	sheet	-	-	tile=6x3;;copper/ass4_refract_leister_copperink::copperink::::;;copper/ass4_refract_leister_negative::negative::::;;copper/ass4_refract_leister_plate::plate::::;;copper/ass4_refract_leister_rosegilt::rosegilt::::;;copper/ass4_refract_leister_sepia::sepia::::;;copper/ass4_refract_leister_verdigris::verdigris::::;;copper/leister_crosshatch_copperink::copperink::::;;copper/leister_crosshatch_negative::negative::::;;copper/leister_crosshatch_plate::plate::::;;copper/leister_crosshatch_rosegilt::rosegilt::::;;copper/leister_crosshatch_sepia::sepia::::;;copper/leister_crosshatch_verdigris::verdigris::::;;copper/engraved_city_copperink::copperink::::;;copper/engraved_city_negative::negative::::;;copper/engraved_city_plate::plate::::;;copper/engraved_city_rosegilt::rosegilt::::;;copper/engraved_city_sepia::sepia::::;;copper/engraved_city_verdigris::verdigris::::	python3 scenes/make_copper_looks.py	-
+notes/depth-of-field.png	1280x960	sheet	-	-	tile=2x2;;depth_of_field::pinhole::::/^\s*aperture/d;;depth_of_field::aperture 0.22, 6 blades::::;;depth_of_field_copper::pinhole::::/^\s*aperture/d;;depth_of_field_copper::aperture 0.22, 6 blades::::	-	-
+wiki/2026/depth-of-field.png	1280x960	copy	notes/depth-of-field.png	-	-	-	identical copy
+notes/dispersion.png	2916x792	tool	tools/dispersion_sheet.sh	-	-	-	archive README
+notes/fire.png	984x552	tool	tools/fire_sheet.sh	-	-	-	archive README
+wiki/2026/fire.png	984x552	copy	notes/fire.png	-	-	-	identical copy
+notes/fog.png	1920x786	sheet	-	-	tile=2x1;;penumbra_wine::clear::::;;penumbra_wine::fog 0.015::::s/^(\s*)begin_scene\s*$/&\n\1fog density 0.015\n\1fog_color 1 0.85 0.6\n\1fog_g 0.5/	-	-
+wiki/2026/fog.png	1920x786	copy	notes/fog.png	-	-	-	identical copy
+notes/hair.png	1476x552	tool	tools/hair_sheet.sh	-	-	-	archive README
+notes/hdr-env.png	1920x1370	sheet	-	--spp-hint 36	tile=2x2;;metals_path::plain lights::::;;metals_studio::studio HDRI::::;;metals_sky::sky HDRI::::;;caustics_studio::caustics, studio::::	make fetch-hdri	metals_path as first panel is inferred
+wiki/2026/hdr-env.png	1920x1370	copy	notes/hdr-env.png	-	-	-	identical copy
+notes/iridescence.png	1476x573	tool	tools/iridescence_sheet.sh	-	-	-	archive README
+notes/layered-materials.png	2460x570	tool	tools/layered_sheet.sh	-	-	-	archive README
+wiki/2026/layered-materials.png	2460x570	copy	notes/layered-materials.png	-	-	-	identical copy
+notes/lens.png	1944x1524	tool	tools/lens_sheet.sh	-	-	-	archive README
+notes/marble-bust-first.png	1600x1000	sheet	-	-	tile=2x1;;marble_bust::marble::::;;marble_bust_copper::copper engraving::::	make fetch-models	second panel inferred from 1600x1000
+wiki/2026/marble-bust-first.png	1600x1000	copy	notes/marble-bust-first.png	-	-	-	identical copy
+notes/motion-blur.png	984x1629	tool	tools/motion_blur_sheet.sh	-	-	-	archive README; FAILS: mray asserts in mneeDirect when the shutter is open on movie_daves_eye (renderer bug, t-9a83fc)
+wiki/2026/motion-blur.png	984x1629	copy	notes/motion-blur.png	-	-	-	identical copy
+notes/path-tracing.png	1440x962	sheet	-	-	tile=3x2;;cornell_box::whitted::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator whitted\n\1tonemap none\n&/;;cornell_box::path, tonemap none::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap none\n&/;;cornell_box::path, AgX::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap agx\n&/;;still_life::whitted::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator whitted\n\1tonemap none\n&/;;still_life::path, tonemap none::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap none\n&/;;still_life::path, AgX::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap agx\n&/	-	-
+wiki/2026/path-tracing.png	1440x962	copy	notes/path-tracing.png	-	-	-	identical copy
+notes/penumbra.png	960x977	sheet	-	-	hero=penumbra_wine;;tile=4x1;;penumbra_wine::point::::/^\s*(size 2\.5 1\.5|normal \.91.*)\s*$/d;;penumbra_wine::0.4 x 0.25::::s/^(\s*size\s+)2\.5 1\.5\s*$/\10.4 0.25/;;penumbra_wine::1 x 0.6::::s/^(\s*size\s+)2\.5 1\.5\s*$/\11 0.6/;;penumbra_wine::2.5 x 1.5::::	-	-
+wiki/2026/penumbra.png	960x977	copy	notes/penumbra.png	-	-	-	identical copy
+notes/soft-shadows.png	976x1182	sheet	-	-	tile=2x3;;soft_shadows::hard::::/begin_light/,/end_light/{/^\s*radius\b/d};;soft_shadows::soft::::;;soft_shadows_copper::hard::::/begin_light/,/end_light/{/^\s*radius\b/d};;soft_shadows_copper::soft::::;;block_corners_soft::hard::::/begin_light/,/end_light/{/^\s*radius\b/d};;block_corners_soft::soft::::	-	block_corners_soft as third row is inferred
+wiki/2026/soft-shadows.png	976x1182	copy	notes/soft-shadows.png	-	-	-	identical copy
+notes/spectral.png	3240x2074	tool	tools/spectral_sheet.sh	-	-	-	archive README
+notes/stippling.png	1944x511	sheet	-	-	tile=3x1;;soft_shadows_copper::hatched::::;;stipple_copper::stippled::::;;stipple::stipple, black ink::::	-	-
+wiki/2026/stippling.png	1944x511	copy	notes/stippling.png	-	-	-	identical copy
+notes/subsurface.png	1200x324	sheet	-	-	tile=3x1;;subsurface::diffuse::::/^\s*subsurface/d;;subsurface::subsurface scattering::::;;subsurface_copper::engraved::::	-	-
+notes/surface-relief.png	1716x1264	tool	tools/surface_relief_sheet.sh	-	-	-	archive README
+notes/volumes.png	984x1104	tool	tools/volumes_sheet.sh	-	-	-	archive README
+wiki/2026/cel-gpu-sheet.jpg	924x990	gpu_sheet	scenes/cel_shading.ray scenes/cel_bust.ray	-	-	make fetch-models	tools/gpu-sheet.sh
+wiki/2026/subsurface.png	1200x324	sheet	-	-	tile=3x1;;subsurface::plain::::/^\s*subsurface/d;;subsurface::marble::::;;subsurface::jade::::s/^(\s*color\s+)\.92 \.9 \.86\s*$/\1.45 .8 .55/; s/^(\s*subsurface\s+)1 \.7 \.5\s+0\.2\s+0\.9\s*$/\1.5 1 .7  0.3  0.9/	-	jade values read off the wiki original
+wiki/2026/surface-relief-brick.png	1260x420	sheet	-	-	tile=3x1;;relief_brick_flat::colour map::::;;relief_brick_normal::+ normal map::::;;relief_brick_displace::displaced::::	make fetch-textures	-
+wiki/2026/surface-relief-copper.png	1120x560	sheet	-	-	tile=2x1;;relief_copper_plain::plain::::;;relief_copper_hammered::hammered::::	-	-
+wiki/2026/texture-filter-dolly.gif	800x225	texfilter_gif	scenes/texture_filter_dolly.ray	-	frames=24	make fetch-textures	off | default, side by side
+wiki/2026/texture-filter-dolly.mp4	1280x360	texfilter_mp4	scenes/texture_filter_dolly.ray	-	-	make fetch-textures	off | default, side by side
+wiki/2026/texture-filter-spheres.png	1280x360	texfilter_still	scenes/texture_filter_spheres.ray	-	-	make fetch-textures	off | default
+wiki/2026/texture-filter-zoom.png	1200x330	texfilter_zoom	scenes/texture_filter_dolly.ray	-	-	make fetch-textures	one frame close-up; crop region is inferred
+wiki/2026/walker-contact.jpg	960x545	movie_contact	walker/scene.ray	-	n=9	walker	9 frames of the walker
+wiki/2026/walker-gpu-sheet.jpg	900x977	walker_gpu_sheet	walker/scene.ray	-	frames=0,24,47	walker	tools/gpu-sheet.sh on walker frames 0, 24, 47
+wiki/2026/lens-bokeh-crop.png	954x716	crop	wiki/2026/lens-wine.png	-	160x120+240+20	-	crop geometry of tools/lens_sheet.sh
+wiki/2026/lens-fringe-crop.png	954x716	crop	wiki/2026/lens-wine.png	-	160x120+0+0	-	crop geometry of tools/lens_sheet.sh
+wiki/thumbs/copper.png	480x302	crop	wiki/copper/engraved_city_plate.png	-	fill	-	whole-frame resize
+wiki/thumbs/features.png	480x300	collage	wiki/historic/rerender/assignment_3_2026.png wiki/new/engraved_city.png gallery-2026/marble_bust_hero.png gallery-2026/marble_bust_stipple.png	-	-	-	four 120x300 strips: red glow (inferred source), engraved city, two bust faces
+wiki/thumbs/leister.png	480x480	crop	wiki/leister/crosshatch-after.png	-	sphere	-	the sphere on white from crosshatch-after
+wiki/thumbs/new.png	480x300	crop	wiki/new/engraved_city.png	-	fill	-	whole-frame resize
+wiki/thumbs/speed.png	480x480	crop	wiki/new/ass4_refract.png	-	fill	-	resize
