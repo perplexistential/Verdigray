@@ -1753,6 +1753,8 @@ int main( int argc, char* argv[] )
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
 			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
+			if( rs.lightSampler != LIGHTSEL_ALL )
+				cerr << "gpu: light_sampler " << lightSamplerName( rs.lightSampler ) << " is CPU only; the GPU takes every light" << endl;
 			GpuCameraIn gc;
 			gc.numX = cam.numX;  gc.numY = cam.numY;
 			gc.ru = cam.ru;  gc.rv = cam.rv;  gc.llu = cam.llu;  gc.llv = cam.llv;  gc.wr = cam.wr;
