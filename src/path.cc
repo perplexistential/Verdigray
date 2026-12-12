@@ -449,6 +449,17 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 }
 
 // the box the fog fills: around every surface the accelerator sees
+// mrt-118: the box around every surface (over the whole shutter), for the guiding SD-tree
+void Scene::sceneBox( double lo[3], double hi[3] ){
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( surfacesInScene, prims, shells );
+	for( int a = 0; a < 3; a++ ){ lo[a] = std::numeric_limits<double>::infinity();  hi[a] = -lo[a]; }
+	for( const AccelPrim& p : prims )
+		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] );  hi[a] = std::max( hi[a], p.hi[a] ); }
+	if( prims.empty() )
+		for( int a = 0; a < 3; a++ ){ lo[a] = -1.0;  hi[a] = 1.0; }
+}
+
 void Scene::buildFog( void ){
 	fogOn = false;
 	mediaOn = !volumes.empty();
@@ -1362,6 +1373,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( nA > 1 )
 			for( int k = 0; k < nA; k++ ) cw[k] = 1.0 / nA;
 	}
+	// mrt-118 path guiding (guiding.h): gSamp, the trained SD-tree a bounce may be aimed
+	//  by (null: guiding off, or no pass yet); gRec, a training pass: each non-specular
+	//  surface bounce is noted (where, which way, its pdf, the throughput after it, L so
+	//  far) and at the end gets the radiance that came back through it
+	const guiding::SDTree* gSamp = ( guide && guide->ready() ) ? guide : nullptr;
+	const bool gRec = guide && guideRecord;
+	struct GVert { gmVector3 p, w, L; double pdf, thr; };
+	static thread_local std::vector<GVert> gv;
+	if( gRec ) gv.clear();
+
 	// hair: rays leaving a strand skip the segment they left (hair.h)
 	hairSkip::clear();
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
@@ -2412,5 +2433,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			break;
 	}
 	if( camSplit && !splitDone ) *camSplit = L;
+	// mrt-118: each noted bounce's incident radiance, Li = (what came back after it) / (the
+	//  throughput after it), recorded as Li / pdf (Mueller et al. 2017). Scalar (the mean
+	//  of RGB): it only shapes the guide, whose pdf stays exact whatever it learns
+	if( gRec )
+		for( const GVert& g : gv ){
+			const double li = std::max( 0.0, mean3( L - g.L ) ) / g.thr;
+			guide->record( g.p, g.w, li / g.pdf );
+		}
 	return L;
 }
