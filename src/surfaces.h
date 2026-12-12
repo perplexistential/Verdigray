@@ -91,6 +91,8 @@ class plane{
 		double getTangentSign( void ) const { return tangentSign; }
 		// corner i (unmoved) and the face normal, for texture filtering (texfilter.cc)
 		gmVector3 corner( int i ) const { const gmVector4& v = *vertices[i]; return gmVector3( v[0], v[1], v[2] ); }
+		// corner i moved by T, the owner's matrixAtTime (intersect()'s vertex at that time)
+		gmVector3 cornerAt( int i, const gmMatrix4& T ) const { const gmVector4 v = T * ( *vertices[i] ); return gmVector3( v[0], v[1], v[2] ); }
 		gmVector3 faceNormal( void ) const { return normal; }
 	private:
 		const gmVector3* cornerNormals = NULL;	// 3 normals, or NULL = flat
