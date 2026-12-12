@@ -1138,10 +1138,17 @@ static void guideTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	// these samples are kept in the frame and there are fewer of them than strata, so
+	//  each takes a random one (the pixel's permutations, for the sub-pixel cell and the
+	//  shutter slice): cell k would cover only the pixel's left edge and bias the frame
+	uint16_t cell[MAX_N*MAX_N], slice[MAX_N*MAX_N], order[MAX_N*MAX_N];
 	for( unsigned py = y0; py < y1; py++ )
-		for( unsigned px = x0; px < x1; px++ )
+		for( unsigned px = x0; px < x1; px++ ){
+			pixelPlan( px, py, cell, order, guideSeed );
+			pixelPlan( px, py, slice, order, ~guideSeed );
 			for( int k = guideK0; k < guideK1; k++ )
-				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, k % nSqrd, k % nSqrd, k, guideSeed );
+				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, cell[k % nSqrd], slice[k % nSqrd], k, guideSeed );
+		}
 }
 static void guideEstimate( void ){
 	const int W = cam.numX, H = cam.numY;
