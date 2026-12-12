@@ -659,9 +659,24 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( wantTriTex ) triTex.swap( tt );
 
 	// traced caustics: the mirror prims (as Hit names them, after the sort) and the glass
-	//  objects' centres (path.cc buildMnee; still geometry, motion ignored)
+	//  objects' centres (path.cc buildMnee). mrt-125: a moving prim's box holds it at
+	//  every shutter key (as the CPU's AccelPrim bounds, accel.cc faceBounds), so a glass
+	//  object's seed cone (mnee.cuh) covers it at any sample's time; the base pose's box
+	//  alone could leave a moving object outside the cone, its chains never seeded
 	{
 		std::map<int, std::pair<float3, float3> > box;
+		// point q under motion key k (addMotion's 3 x 4 rows; a sphere's keys move its
+		//  centre to T c and scale its radius by key[0])
+		auto keyed = [&]( int mo, int k, float3 q ) -> float3 {
+			const float* M = &motionKeys[12 * ( motions[mo].first + k )];
+			return make_float3( M[0] * q.x + M[1] * q.y + M[2] * q.z + M[3],
+				M[4] * q.x + M[5] * q.y + M[6] * q.z + M[7],
+				M[8] * q.x + M[9] * q.y + M[10] * q.z + M[11] );
+		};
+		auto growBox = []( float3& lo, float3& hi, float3 q ){
+			lo = make_float3( std::min( lo.x, q.x ), std::min( lo.y, q.y ), std::min( lo.z, q.z ) );
+			hi = make_float3( std::max( hi.x, q.x ), std::max( hi.y, q.y ), std::max( hi.z, q.z ) );
+		};
 		auto grow = [&]( int surf, float3 lo, float3 hi ){
 			auto it = box.find( surf );
 			if( it == box.end() ){ box[surf] = std::make_pair( lo, hi );  return; }
@@ -673,8 +688,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 			const GpuTriangle& t = triangles[i];
 			const GpuMaterial& gm = materials[t.surface];
 			if( !gm.mneeGlass && !gm.mneeMirror ) continue;
-			const float3 lo = make_float3( std::min( { t.v0.x, t.v1.x, t.v2.x } ), std::min( { t.v0.y, t.v1.y, t.v2.y } ), std::min( { t.v0.z, t.v1.z, t.v2.z } ) );
-			const float3 hi = make_float3( std::max( { t.v0.x, t.v1.x, t.v2.x } ), std::max( { t.v0.y, t.v1.y, t.v2.y } ), std::max( { t.v0.z, t.v1.z, t.v2.z } ) );
+			float3 lo = make_float3( std::min( { t.v0.x, t.v1.x, t.v2.x } ), std::min( { t.v0.y, t.v1.y, t.v2.y } ), std::min( { t.v0.z, t.v1.z, t.v2.z } ) );
+			float3 hi = make_float3( std::max( { t.v0.x, t.v1.x, t.v2.x } ), std::max( { t.v0.y, t.v1.y, t.v2.y } ), std::max( { t.v0.z, t.v1.z, t.v2.z } ) );
+			if( gm.motion >= 0 )
+				for( int k = 0; k < motions[gm.motion].nKeys; k++ ){
+					growBox( lo, hi, keyed( gm.motion, k, t.v0 ) );
+					growBox( lo, hi, keyed( gm.motion, k, t.v1 ) );
+					growBox( lo, hi, keyed( gm.motion, k, t.v2 ) );
+				}
 			if( gm.mneeGlass ) grow( t.surface, lo, hi );
 			else{ GpuMneeMirror mm;  mm.kind = 0;	// programs.cu HIT_TRIANGLE
 			  mm.prim = (unsigned)i;  mm.lo = lo;  mm.hi = hi;  mneeMirrors.push_back( mm ); }
@@ -684,8 +705,15 @@ void GpuSceneBuilder::build( Scene& scene ){
 			const GpuMaterial& gm = materials[sp.surface];
 			if( !gm.mneeGlass && !gm.mneeMirror ) continue;
 			const float r = sp.radius;
-			const float3 lo = make_float3( sp.center.x - r, sp.center.y - r, sp.center.z - r );
-			const float3 hi = make_float3( sp.center.x + r, sp.center.y + r, sp.center.z + r );
+			float3 lo = make_float3( sp.center.x - r, sp.center.y - r, sp.center.z - r );
+			float3 hi = make_float3( sp.center.x + r, sp.center.y + r, sp.center.z + r );
+			if( gm.motion >= 0 )
+				for( int k = 0; k < motions[gm.motion].nKeys; k++ ){
+					const float3 c = keyed( gm.motion, k, sp.center );
+					const float rk = std::fabs( motionKeys[12 * ( motions[gm.motion].first + k )] ) * r;
+					growBox( lo, hi, make_float3( c.x - rk, c.y - rk, c.z - rk ) );
+					growBox( lo, hi, make_float3( c.x + rk, c.y + rk, c.z + rk ) );
+				}
 			if( gm.mneeGlass ) grow( sp.surface, lo, hi );
 			else{ GpuMneeMirror mm;  mm.kind = 1;	// programs.cu HIT_SPHERE
 			  mm.prim = (unsigned)i;  mm.lo = lo;  mm.hi = hi;  mneeMirrors.push_back( mm ); }
