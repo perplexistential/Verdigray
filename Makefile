@@ -54,7 +54,19 @@ ifeq ($(GPU),1)
   #  -rdc=true (as the OptiX SDK builds) keeps extern "C" callables that nothing references
   #  (__continuation_callable__mnee) in the IR; without it nvcc drops them and
   #  optixProgramGroupCreate cannot find them.
-  NVCCFLAGS ?= -optix-ir -rdc=true -arch=compute_75 -m64 --std=c++17 -use_fast_math -lineinfo -allow-unsupported-compiler
+  # mrt-116: no -lineinfo by default: it stores the build path in the IR, and OptiX's disk cache
+  #  is keyed on the IR's bytes, so every checkout paid a cold JIT (~14 min). GPU_LINEINFO=1 puts
+  #  it back (for Nsight; such a build hits the cache only from the same directory).
+  NVCCFLAGS ?= -optix-ir -rdc=true -arch=compute_75 -m64 --std=c++17 -use_fast_math -allow-unsupported-compiler
+  ifeq ($(GPU_LINEINFO),1)
+    override NVCCFLAGS += -lineinfo
+  endif
+  # mrt-116: nvcc names every internal symbol after a hash of the source's ABSOLUTE path
+  #  (_INTERNAL_<hash>_..., cicc --orig_src_path_name), so the same programs.cu built in two
+  #  checkouts gives two IRs and two cache misses. It compiles a one-line file at a fixed path
+  #  instead, which includes src/gpu/programs.cu (found by -Isrc/gpu): the same IR from any
+  #  checkout. Rewritten on each build (WSL empties /tmp when the distro stops).
+  NVCC_FIXED_DIR ?= /tmp/verdigray-nvcc-$(shell id -u)
   override CXXFLAGS += -DMRAY_HAVE_GPU -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include
   LDLIBS   += -L$(CUDA_DIR)/lib64 -L$(CUDA_DIR)/lib -lcudart_static -ldl -lrt
   SRCS     += src/gpu/gpu_host.cc
@@ -86,7 +98,9 @@ mray: $(OBJS)
 # GPU=1: programs.cu -> OptiX-IR -> a C array linked into mray (no file to ship beside it)
 build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h) src/camera_optics.h
 	@mkdir -p $(dir $@)
-	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $<
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
+		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs.cu
+	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_programs.cu
 build/gpu/programs_ir.c: build/gpu/programs.optixir
 	cd build/gpu && xxd -i -n mrt_programs_ir programs.optixir > programs_ir.c
 build/gpu/programs_ir.o: build/gpu/programs_ir.c
