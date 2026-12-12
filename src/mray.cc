@@ -1119,13 +1119,13 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 
 // mrt-118 path guiding (guiding.h): the training passes before the frame. Pass k takes
 //  2^k samples per pixel from its own seed (never the image's, nor the pilot's); tracePath
-//  records their bounces into the SD-tree and they are thrown away, so the frame's
-//  samples don't depend on themselves through the guide (unbiased, as the pilot is)
+//  records their bounces into the SD-tree.
 //
-// mrt-121: the passes' samples are no longer thrown away. guideSum keeps each pixel's sum
-//  (guideN samples), and with fixed sampling the frame is (its samples + these) / (nSqrd +
-//  guideN): every pass is an unbiased estimate of the pixel (pass k's samples given the
-//  tree the earlier passes built, whatever it is), so a sum with fixed weights is too.
+// mrt-121: guideSum keeps each pixel's sum of the passes' samples (guideN of them), and
+//  with fixed sampling the frame is (its samples + these) / (nSqrd + guideN): every pass
+//  is an unbiased estimate of the pixel (pass k's samples given the tree the earlier
+//  passes built, whatever it is), so a sum with fixed weights is too. Otherwise (adaptive,
+//  noise target, film grains) they are thrown away.
 //  The weights are the sample counts. Mueller et al. 2017 weigh the passes by their
 //  inverse variance, but a variance estimated from the same samples correlates the
 //  weights with the values (a small bias), and an unguided first pass is only 1 spp of
