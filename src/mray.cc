@@ -1135,6 +1135,7 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 	double lo[3], hi[3];
 	scene.sceneBox( lo, hi );
 	tree.init( lo, hi );
+	if( scene.settings.guidingSpatial > 0.0 ) tree.setSpatialC( scene.settings.guidingSpatial );
 	const int perPixel = noiseMode ? noiseMax : nSqrd;
 	const int T = scene.settings.guidingTrain > 0 ? scene.settings.guidingTrain : std::max( 3, perPixel / 4 );
 	scene.guide = &tree;
@@ -1151,7 +1152,7 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 	}
 	scene.guideRecord = false;
 	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel; "
-		<< tree.leaves() << " spatial leaves, " << tree.sampleNodes() << " directional nodes" << endl;
+		<< tree.leaves() << " spatial leaves (C " << tree.spatialCValue() << "), " << tree.sampleNodes() << " directional nodes" << endl;
 }
 
 static void renderNoiseTarget( int numThreads, int numTiles ){
@@ -1279,6 +1280,7 @@ int main( int argc, char* argv[] )
 	acoustics::IROptions ir;
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
+	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
@@ -1355,6 +1357,7 @@ int main( int argc, char* argv[] )
 			else { cerr << "--guiding: on or off" << endl; return 1; }
 		}
 		else if( a == "--guiding-train" && i+1 < argc )	cliGuidingTrain = std::max( 0, atoi( argv[++i] ) );
+		else if( a == "--guiding-spatial" && i+1 < argc )	cliGuidingSpatial = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
 		else if( a == "--tonemap" && i+1 < argc ){
 			string m = argv[++i];
@@ -1407,7 +1410,7 @@ int main( int argc, char* argv[] )
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
-				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T]\n"
+				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--lens-model traced|thin]\n"
@@ -1486,6 +1489,7 @@ int main( int argc, char* argv[] )
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
+		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
 		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
