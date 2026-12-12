@@ -1113,6 +1113,47 @@ static size_t noiseRound( double target ){
 
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) );
 
+// mrt-118 path guiding (guiding.h): the training passes before the frame. Pass k takes
+//  2^k samples per pixel from its own seed (never the image's, nor the pilot's); tracePath
+//  records their bounces into the SD-tree and they are thrown away, so the frame's
+//  samples don't depend on themselves through the guide (unbiased, as the pilot is)
+static int guideK0 = 0, guideK1 = 0;
+static uint64_t guideSeed = 0;
+static void guideTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	for( unsigned py = y0; py < y1; py++ )
+		for( unsigned px = x0; px < x1; px++ )
+			for( int k = guideK0; k < guideK1; k++ )
+				(void)samplePixel( px, py, k % nSqrd, k % nSqrd, k, guideSeed );
+}
+
+// train the scene's guide: passes of 1, 2, 4, ... samples per pixel, T in all (the
+//  scene's guiding_train, else a quarter of the frame's samples, at least 3)
+static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
+	double lo[3], hi[3];
+	scene.sceneBox( lo, hi );
+	tree.init( lo, hi );
+	const int perPixel = noiseMode ? noiseMax : nSqrd;
+	const int T = scene.settings.guidingTrain > 0 ? scene.settings.guidingTrain : std::max( 3, perPixel / 4 );
+	scene.guide = &tree;
+	scene.guideRecord = true;
+	int done = 0;
+	for( int k = 0; done + ( 1 << k ) <= T; k++ ){
+		guideK0 = done;  guideK1 = done + ( 1 << k );
+		guideSeed = seed ^ 0x6D72742D313138ULL ^ (uint64_t)k;
+		char what[64];
+		snprintf( what, sizeof( what ), "guiding pass %d (%d spp)", k + 1, 1 << k );
+		runTiles( numThreads, numTiles, what, guideTile );
+		tree.refine();
+		done = guideK1;
+	}
+	scene.guideRecord = false;
+	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel; "
+		<< tree.leaves() << " spatial leaves, " << tree.sampleNodes() << " directional nodes" << endl;
+}
+
 static void renderNoiseTarget( int numThreads, int numTiles ){
 	const size_t N = (size_t)cam.numX * cam.numY;
 	nzSum.assign( N, gmVector3() );   nzDec.assign( N, gmVector3() );   nzDecA.assign( N, gmVector3() );
@@ -1237,6 +1278,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1;
+	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
@@ -1306,6 +1348,13 @@ int main( int argc, char* argv[] )
 			else if( m == "photons" )	cliCaustics = CAUSTICS_PHOTONS;
 			else { cerr << "--caustics: traced or photons" << endl; return 1; }
 		}
+		else if( a == "--guiding" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGuiding = 1;
+			else if( m == "off" )	cliGuiding = 0;
+			else { cerr << "--guiding: on or off" << endl; return 1; }
+		}
+		else if( a == "--guiding-train" && i+1 < argc )	cliGuidingTrain = std::max( 0, atoi( argv[++i] ) );
 		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
 		else if( a == "--tonemap" && i+1 < argc ){
 			string m = argv[++i];
@@ -1358,7 +1407,7 @@ int main( int argc, char* argv[] )
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
-				"            [--spectral-lanes 1|4]\n"
+				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--lens-model traced|thin]\n"
@@ -1435,6 +1484,8 @@ int main( int argc, char* argv[] )
 		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
+		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
+		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
 		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
@@ -1664,6 +1715,15 @@ int main( int argc, char* argv[] )
 		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << ( noiseMode ? noiseMax : nSqrd )
 			<< " samples per pixel (" << ( noiseMode ? "noise target" : adaptive ? "adaptive" : "fixed" ) << ") on "
 			<< numThreads << " threads (" << numTiles << " tiles)." << endl;
+
+		// path guiding (mrt-118; CPU, path only): train the guide first. Off: no guide
+		static guiding::SDTree guideTree;
+		scene.guide = nullptr;
+		scene.guideRecord = false;
+		if( rs.guiding ){
+			if( rs.integrator == INTEGRATOR_PATH ) trainGuide( guideTree, numThreads, numTiles );
+			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
+		}
 
 		if( noiseMode )
 			renderNoiseTarget( numThreads, numTiles );
