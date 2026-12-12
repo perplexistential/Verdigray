@@ -19,6 +19,7 @@
 #include "volume.h"
 #include "spectral.h"
 #include "acoustics.h"
+#include "guiding.h"
 #include <memory>
 #include <functional>
 #include <cstdint>
@@ -212,6 +213,12 @@ typedef list<surface_t*> surfaceList;
 //     reference for checking the MIS estimator; slow and noisy). Compare on
 //     materials without a Phong highlight (`specular 0`) or subsurface: those
 //     terms exist only as light samples, so brute force has none of them
+//   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
+//     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
+//     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
+//     light comes from; the frame's own bounces then aim there half the time
+//   guiding_spatial C   a spatial leaf splits after C sqrt(2^k) samples in pass k (0,
+//     the default: the paper's 12000)
 // and overridden by mray's --integrator / --max-bounces / --clamp-indirect / --spectral-lanes /
 // --tonemap / --exposure / --bloom... / --glare... / --caustics
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
@@ -271,6 +278,12 @@ struct RenderSettings {
 	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
+	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
+	//  per pixel (0: a quarter of the frame's, at least 3)
+	bool       guiding = false;
+	int        guidingTrain = 0;
+	// the S-tree's split constant C (0: the paper's 12000, guiding::SPATIAL_C)
+	double     guidingSpatial = 0.0;
 	// `relief bump`: a procedural texture's `bump` only tilts the shading normal, as
 	//  before mrt-98; displace (default): the surface is tessellated and moved by the
 	//  bump's height field at load, so silhouettes and shadows show it (displace.h)
@@ -418,6 +431,12 @@ class Scene{
 		//  off and the glass objects, and decide mneeOn; after the accelerator is set
 		void buildMnee( void );
 		bool mneeActive( void ) const { return mneeOn; }
+		// mrt-118 path guiding (guiding.h): the scene's box for the SD-tree (after the
+		//  accelerator is set); guide: the tree tracePath samples once it has a pass
+		//  (null: off); guideRecord: a training pass, so tracePath records its bounces
+		void sceneBox( double lo[3], double hi[3] );
+		guiding::SDTree* guide = nullptr;
+		bool guideRecord = false;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
 		//  the photons that met one (the path drops only that light)

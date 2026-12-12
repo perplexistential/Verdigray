@@ -448,6 +448,17 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 	return a * ( sinT * cos( phi ) ) + b * ( sinT * sin( phi ) ) + d * cosT;
 }
 
+// mrt-118: the box around every surface (over the whole shutter), for the guiding SD-tree
+void Scene::sceneBox( double lo[3], double hi[3] ){
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( surfacesInScene, prims, shells );
+	for( int a = 0; a < 3; a++ ){ lo[a] = std::numeric_limits<double>::infinity();  hi[a] = -lo[a]; }
+	for( const AccelPrim& p : prims )
+		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] );  hi[a] = std::max( hi[a], p.hi[a] ); }
+	if( prims.empty() )
+		for( int a = 0; a < 3; a++ ){ lo[a] = -1.0;  hi[a] = 1.0; }
+}
+
 // the box the fog fills: around every surface the accelerator sees
 void Scene::buildFog( void ){
 	fogOn = false;
@@ -1362,6 +1373,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( nA > 1 )
 			for( int k = 0; k < nA; k++ ) cw[k] = 1.0 / nA;
 	}
+	// mrt-118 path guiding (guiding.h): gSamp, the trained SD-tree a bounce may be aimed
+	//  by (null: guiding off, or no pass yet); gRec, a training pass: each non-specular
+	//  surface bounce is noted (where, which way, its pdf, the throughput after it, L so
+	//  far) and at the end gets the radiance that came back through it
+	const guiding::SDTree* gSamp = ( guide && guide->ready() ) ? guide : nullptr;
+	const bool gRec = guide && guideRecord;
+	struct GVert { gmVector3 p, w, L; double pdf, thr; };
+	static thread_local std::vector<GVert> gv;
+	if( gRec ) gv.clear();
+
 	// hair: rays leaving a strand skip the segment they left (hair.h)
 	hairSkip::clear();
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
@@ -2001,6 +2022,25 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			return ks * pow( std::max( 0.0, dot( wo, r ) ), phongN );
 		};
 
+		// mrt-118 path guiding: a guided vertex aims its non-mirror bounce by the SD-tree's
+		//  leaf at p with probability ALPHA, else by the BSDF as below, so its bounce pdf
+		//  is the mixture pdfMix (the light samples' MIS takes it too: pdfL). Only where the
+		//  BSDF has an exact f and pdf and one bounce rule: not hair, the traced layers
+		//  (a stochastic pdf), a dye (its re-emission), the subsurface lobe, an invalid
+		//  weighted stack, or the photon map's vertex (its drop rule depends on the lobe)
+		const bool caustVertex = caustics && !causticLooked && !walkExit && !isMetal && !layered && aD > 0.0;
+		int gLeaf = -1;
+		if( gSamp && !hb && !tlay && !fl && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex ){
+			gLeaf = gSamp->leafAt( p );
+			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
+		}
+		const bool guided = gLeaf >= 0;
+		auto pdfMix = [&]( const gmVector3& wi ) -> double {
+			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
+				+ guiding::ALPHA * ( 1.0 - pMirror ) * gSamp->pdf( gLeaf, wi );
+		};
+		auto pdfL = [&]( const gmVector3& wi ) -> double { return guided ? pdfMix( wi ) : pdfB( wi ); };
+
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
 		//  colours differ
@@ -2087,7 +2127,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );
 				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
-				double w = nL * pl / ( nL * pl + pdfB( wi ) );
+				double w = nL * pl / ( nL * pl + pdfL( wi ) );
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
 				const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
@@ -2129,7 +2169,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					gmVector3 tr( 1, 1, 1 );
 					if( shadowThrough( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr ) ){
 						double pe = pA * dist * dist / cosY;
-						double w = pe / ( pe + pdfB( wi ) );
+						double w = pe / ( pe + pdfL( wi ) );
 						const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
 						for( int k = 0; k < nA; k++ ){
 							const gmVector3 ce = mul( f[k], E ) * ( w / pe * mt );
@@ -2159,7 +2199,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					shadowRay.set_dir( wi );
 					gmVector3 tr( 1, 1, 1 );
 					if( shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ){
-						double w = pe / ( pe + pdfB( wi ) );
+						double w = pe / ( pe + pdfL( wi ) );
 						const double mt = mediaOn ? mediaTr( p, wi, inf ) : 1.0;
 						for( int k = 0; k < nA; k++ ){
 							gmVector3 c = mul( f[k], Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
@@ -2203,7 +2243,50 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
 		gmVector3 wi;
-		if( hb ){
+		bool gBounce = false;		// mrt-118: a guided vertex's non-mirror bounce
+		if( guided && c >= pMirror ){
+			// the mirror keeps its pick (c < pMirror, below); the rest of the time a
+			//  direction from the guide (ALPHA) or from the BSDF's non-mirror lobes as the
+			//  branches below sample them, weighed by the whole f cos over the mixture's
+			//  pdf (one-sample MIS, balance heuristic; pdfMix carries the 1 - pMirror)
+			double cc = ( c - pMirror ) / ( 1.0 - pMirror );
+			if( cc < guiding::ALPHA ){
+				double pg;
+				wi = gSamp->sample( gLeaf, u, v, pg );
+			}
+			else{
+				cc = ( cc - guiding::ALPHA ) / ( 1.0 - guiding::ALPHA );
+				if( lay ){
+					gmVector3 wiL;
+					if( !lay->sample( u, v, cc, wiL ) ) break;
+					wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+				}
+				else if( isMetal || ( ggxSpec && cc < pS ) ){
+					const double ax = isMetal ? mp->ax : sA, ay = isMetal ? mp->ay : sA;
+					const gmVector3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
+					const gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
+					wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+				}
+				else{
+					double x, y;
+					concentricDisc( u, v, x, y );
+					const double z = sqrt( std::max( 0.0, 1.0 - x * x - y * y ) );
+					gmVector3 a, b;
+					frameAround( ns, a, b );
+					wi = a * x + b * y + ns * z;
+				}
+			}
+			if( dot( wi, ns ) <= 0.0 ) break;		// below the surface: nothing reflected
+			const double pdf = pdfMix( wi );
+			if( !( pdf > 0.0 ) ) break;
+			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / pdf;
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+			gBounce = true;
+		}
+		else if( hb ){
 			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
 			gmVector3 wiL;
 			if( !hb->sample( hwo, c, u, v, wiL ) ) break;
@@ -2394,13 +2477,20 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			mneeLen = 0;
 			mneeR = false;
 		}
-		if( relief ){
+		if( relief && !gBounce ){		// (a guided bounce's evalF has the terminator)
 			const double g = terminator( wi );
 			if( g <= 0.0 ) break;		// into the surface: lost
 			scaleAll( g );
 		}
 		if( deadAll() )
 			break;
+		// mrt-118, a training pass: note this bounce (its pdf given that the mirror wasn't
+		//  picked, and the lanes' throughput after it; before the roulette, whose 1 / (1 - q)
+		//  the radiance that comes back carries)
+		if( gRec && !specular && pdfPrev > 0.0 ){
+			const double thr = mean3( betaSum() );
+			if( thr > 0.0 ) gv.push_back( { p, wi, L, pdfPrev / ( 1.0 - pMirror ), thr } );
+		}
 		pPrev = p;
 		tShell = 0.0;
 		prevFog = false;
@@ -2412,5 +2502,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			break;
 	}
 	if( camSplit && !splitDone ) *camSplit = L;
+	// mrt-118: each noted bounce's incident radiance, Li = (what came back after it) / (the
+	//  throughput after it), recorded as Li / pdf (Mueller et al. 2017). Scalar (the mean
+	//  of RGB): it only shapes the guide, whose pdf stays exact whatever it learns
+	if( gRec )
+		for( const GVert& g : gv ){
+			const double li = std::max( 0.0, mean3( L - g.L ) ) / g.thr;
+			guide->record( g.p, g.w, li / g.pdf );
+		}
 	return L;
 }
