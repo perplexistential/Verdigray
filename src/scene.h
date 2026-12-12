@@ -12,12 +12,14 @@
 #include <list>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <gm.h>
 #include "surfaces.h"
 #include "accel.h"
 #include "bloom.h"
 #include "volume.h"
 #include "spectral.h"
+#include "light_tree.h"
 #include "acoustics.h"
 #include "guiding.h"
 #include <memory>
@@ -148,6 +150,9 @@ class Light{
 		//  (photon.cc samples it, mrt-96)
 		double spotToward( const gmVector3& d ){ return spot( position + d ); }
 		gmVector3 getSpotDir( void ){ return spotDir; }
+		// mrt-124 (light_tree.h): this light's box, emission cone and power for the
+		//  light sampler; after prepare()
+		LightBounds selBounds( void );
 		double getSpotCosOuter( void ){ return spotCosOuter; }
 
 		// `spectrum NAME [K]` (spectral.h): a lamp with a real spectrum. getColor()
@@ -208,6 +213,10 @@ typedef list<surface_t*> surfaceList;
 //   bloom S|eye   glare S   (mrt-92: traced in the camera, either integrator;
 //     bloom.h). bloom_image on / glare_image on: the image-space post-process
 //     instead, with bloom_radius R   bloom_threshold T   glare_streaks N
+//   light_sampler all|uniform|power|tree   (path only, CPU; mrt-124, light_tree.h)
+//     all (default): every light at every vertex, as before; the others pick one
+//     light (or emissive triangle) per vertex: uniformly, by power, or by a light
+//     tree's importance (many lamps: far fewer shadow rays)
 //   light_sampling on|off   (path only) off: traced lights are not sampled by
 //     next-event estimation, only found by BSDF bounces (a brute-force
 //     reference for checking the MIS estimator; slow and noisy). Compare on
@@ -278,6 +287,9 @@ struct RenderSettings {
 	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
+	// path (mrt-124, light_tree.h): which light each vertex samples; all (default):
+	//  every light, as before
+	int        lightSampler = LIGHTSEL_ALL;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -538,6 +550,20 @@ class Scene{
 				gmVector3& y, gmVector3& ny, double& pdfA );
 		double emitterPdfArea( surface_t* s );
 		std::vector<Emitter> emitters;
+		// mrt-124 `light_sampler` other than all (light_tree.h): the leaves are
+		//  selLights[0..] then the emitters; leafOfLight and the emitters' faces find
+		//  a leaf from what a bounce hits. buildLightSampler: at the end of buildEmitters
+		LightSampler lightSel;
+		bool lightPick = false;			// the mode picks one leaf per vertex
+		std::vector<Light*> selLights;
+		std::unordered_map<Light*, int> leafOfLight;
+		std::unordered_map<surface_t*, std::vector<std::pair<int,int>>> emitterFaces;	// per face: [begin, end) in emitters
+		std::unordered_map<surface_t*, int> sphereEmitter;
+		void buildLightSampler( void );
+		// the emitter the bounce hit at y on face f of s (-1: not sampled)
+		int emitterAt( surface_t* s, int f, const gmVector3& y );
+		// a point on emitter i, uniform by area
+		void emitterPoint( int i, double u1, double u2, gmVector3& y, gmVector3& ny );
 		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
 		//  through them, dimmed by 1 - R (shadowThrough); none: plain occluded()
 		bool   thinShells = false;
