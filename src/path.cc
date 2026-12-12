@@ -946,10 +946,10 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			const double l = d.length();
 			// mrt-119: a target within libgm's zero of o (gmIsZero: the divide below asserts
 			//  l >= gmEPSILON) is no direction: a degenerate chain, no contribution. It came
-			//  from a shading point on a moving flat mirror's own face: the seed aims at the
-			//  face's corner centroid, which is the base pose (plane::corner), off the face's
-			//  plane at the shutter time, so the ray grazed back into the face at t ~ 4e-10
-			//  and the mirrored target landed 1e-14 from x0
+			//  from a shading point on a moving flat mirror's own face: the seed aimed at the
+			//  face's corner centroid in the base pose (plane::corner; the time's pose since
+			//  mrt-122), off the face's plane at the shutter time, so the ray grazed back into
+			//  the face at t ~ 4e-10 and the mirrored target landed 1e-14 from x0
 			if( !( l >= gmEPSILON ) ) return false;
 			d = d / l;
 			hit_t hit;
@@ -1211,13 +1211,25 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			}
 			else{
 				// a flat face or a sphere: one chain, seeded at it (p = 1). The face's
-				//  corner centroid is on it (convex), the sphere's centre is behind it
+				//  corner centroid is on it (convex), the sphere's centre is behind it.
+				//  mrt-122: both where the prim is at the sample's time, as the intersectors
+				//  move it (matrixAtTime when time > 0). The base pose's centroid (and the
+				//  sphere's whole-shutter bounds' centre) was off a moving mirror, so the seed
+				//  ray missed it and the chain was lost: a translating quad lost 52% of its
+				//  caustic (the BSDF path drops what the chain should have found)
+				const bool moved = P.surf->movesWithTime() && time > 0.0;
+				const gmMatrix4 T = moved ? P.surf->matrixAtTime( time ) : gmMatrix4::identity();
 				gmVector3 c( 0.0, 0.0, 0.0 );
 				if( face ){
 					plane* fp = (plane*)face;
 					const int nv = fp->getNumVertices();
-					for( int i = 0; i < nv; i++ ) c += fp->corner( i );
+					for( int i = 0; i < nv; i++ ) c += moved ? fp->cornerAt( i, T ) : fp->corner( i );
 					c = c / std::max( 1, nv );
+				}
+				else if( moved ){
+					gmVector3 sc0 = ( (sphere*)P.surf )->getCenter();
+					const gmVector4 sc = T * ThreeToFour( &sc0 );
+					c = gmVector3( sc[0], sc[1], sc[2] );
 				}
 				else
 					c = gmVector3( 0.5 * ( P.lo[0] + P.hi[0] ), 0.5 * ( P.lo[1] + P.hi[1] ), 0.5 * ( P.lo[2] + P.hi[2] ) );
