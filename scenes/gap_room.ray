@@ -1,0 +1,155 @@
+# gap_room.ray (mrt-118 test scene): a closed room lit only through a slit in its +x wall.
+#  The lamp is outside, facing away from the room onto a white panel; the panel's light comes
+#  in through the slit, so no light sample ever reaches the room's lit patch directly.
+begin_frame
+  integrator path
+  max_bounces 8
+  begin_scene
+    background 0 0 0
+    begin_light
+      position 3.0 0 0
+      size 1.5 1.5
+      normal 1 0 0
+      shadow_samples 1
+      color 6 5.6 5
+    end_light
+    # floor (glossy)
+    begin_poly
+      vertex -2 -2 -2
+      vertex 2 -2 -2
+      vertex 2 -2 2
+      vertex -2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0.3
+      end_material
+    end_poly
+    # ceiling
+    begin_poly
+      vertex -2 2 2
+      vertex 2 2 2
+      vertex 2 2 -2
+      vertex -2 2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # back wall
+    begin_poly
+      vertex -2 -2 -2
+      vertex -2 2 -2
+      vertex 2 2 -2
+      vertex 2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # front wall (behind the camera)
+    begin_poly
+      vertex -2 -2 2
+      vertex 2 -2 2
+      vertex 2 2 2
+      vertex -2 2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # left wall (red)
+    begin_poly
+      vertex -2 -2 2
+      vertex -2 2 2
+      vertex -2 2 -2
+      vertex -2 -2 -2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .7 .25 .2
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # right wall, back of the slit
+    begin_poly
+      vertex 2 -2 -2
+      vertex 2 2 -2
+      vertex 2 2 -0.25
+      vertex 2 -2 -0.25
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # right wall, front of the slit
+    begin_poly
+      vertex 2 -2 0.25
+      vertex 2 2 0.25
+      vertex 2 2 2
+      vertex 2 -2 2
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .75 .75 .72
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    # outside panel the lamp lights
+    begin_poly
+      vertex 4.5 -3 -3
+      vertex 4.5 3 -3
+      vertex 4.5 3 3
+      vertex 4.5 -3 3
+      poly 3 2 1 0
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color .9 .9 .9
+        ambient 0 0 0
+        phong 20
+        specular 0
+      end_material
+    end_poly
+    begin_sphere
+      position -0.8 -1.4 -0.6
+      radius 0.6
+      begin_material
+        metal copper
+        roughness 0.25
+      end_material
+    end_sphere
+  end_scene
+  begin_view
+    coi -0.3 -0.6 -2
+    eye 0.2 0.2 1.9
+    vwidth 1
+    aspect 1
+    xres 160
+    focal 0.75
+    up 0 1 0
+    n 4
+  end_view
+end_frame
