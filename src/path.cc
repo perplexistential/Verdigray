@@ -2035,6 +2035,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
 		}
 		const bool guided = gLeaf >= 0;
+		auto pdfMix = [&]( const gmVector3& wi ) -> double {
 			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
 				+ guiding::ALPHA * ( 1.0 - pMirror ) * gSamp->pdf( gLeaf, wi );
 		};
