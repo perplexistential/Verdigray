@@ -322,11 +322,20 @@ static bool chiefOnFilm( const LensSystem& L, double theta, double zPupil, doubl
 	return true;
 }
 
-// pbrt-v4 BoundExitPupil, for each film radius bin, on threads
+// pbrt-v4 BoundExitPupil, for each film radius bin, on threads.
+//  mrt-115: (1) bounded with the stop's circumscribed circle, not its polygon: the
+//  bounds are found for film points on +x and turned to each film point's azimuth, but
+//  a bladed stop does not turn with it, so polygon-traced bounds missed rays (dof's
+//  hexagon: 0.0066% of the rays that get through, up to 1.2% of the box outside).
+//  (2) an ellipse about the bounds' centre, axes in the bounds' proportion, scaled to
+//  hold every ray that got through and grown as the bounds are: sampleExitPupil draws
+//  from it where it is the smaller (a round pupil: pi / 4 of the bounds).
 static void boundExitPupil( LensSystem& L ){
 	double rearR = L.e[L.count - 1].apRadius;
 	const int side = 256, N = side * side;
 	const double lo = -1.5 * rearR, hi = 1.5 * rearR;
+	const int blades = L.blades;
+	L.blades = 0;		// (1): the circle of radius stopRadius holds the polygon at any turn
 	auto bin = [&]( int b ){
 		const double x0 = L.filmHalfDiag * b / PUPIL_BINS, x1 = L.filmHalfDiag * ( b + 1 ) / PUPIL_BINS;
 		double bx0 = 1e30, by0 = 1e30, bx1 = -1e30, by1 = -1e30;
@@ -347,16 +356,39 @@ static void boundExitPupil( LensSystem& L ){
 			bx1 = std::max( bx1, px );  by1 = std::max( by1, py );
 		}
 		float* p = L.pupil[b];
+		L.pupilEll[b][0] = L.pupilEll[b][1] = 0.0f;
 		if( bx0 > bx1 ){ p[0] = p[1] = p[2] = p[3] = 0.0f;  return; }
 		const double grow = 2.0 * ( hi - lo ) * sqrt( 2.0 ) / side;
 		p[0] = (float)( bx0 - grow );  p[1] = (float)( by0 - grow );
 		p[2] = (float)( bx1 + grow );  p[3] = (float)( by1 + grow );
+		// (2): the same grid again, every point inside the bounds found (all the rays
+		//  that got through are) and further from the centre than the scale so far
+		//  (relative to the half widths) is traced. From 0.9: points inside that can't
+		//  raise it, and if none outside gets through, 0.9 holds them all anyway.
+		const double cx = 0.5 * ( bx0 + bx1 ), cy = 0.5 * ( by0 + by1 );
+		const double hx = std::max( 0.5 * ( bx1 - bx0 ), 1e-9 ), hy = std::max( 0.5 * ( by1 - by0 ), 1e-9 );
+		double s2 = 0.81;
+		for( int i = 0; i < N; i++ ){
+			const double u = ( ( i % side ) + 0.5 ) / side, v = ( ( i / side ) + 0.5 ) / side;
+			const double px = lo + u * ( hi - lo ), py = lo + v * ( hi - lo );
+			if( px < bx0 || px > bx1 || py < by0 || py > by1 ) continue;
+			const double ex = ( px - cx ) / hx, ey = ( py - cy ) / hy, e2 = ex * ex + ey * ey;
+			if( e2 <= s2 ) continue;
+			const double fx = x0 + ( x1 - x0 ) * ( i + 0.5 ) / N;
+			const D3 pf = v3<double>( fx, 0, 0 ), pr = v3<double>( px, py, -L.rearZ );
+			D3 o, d;
+			for( double lam : { 587.6, 486.1, 656.3, 400.0, 700.0 } )
+				if( traceFromFilm<double>( L, pf, normalized( pr - pf ), lam, o, d ) ){ s2 = e2;  break; }
+		}
+		const double sc = sqrt( s2 );
+		L.pupilEll[b][0] = (float)( sc * hx + grow );  L.pupilEll[b][1] = (float)( sc * hy + grow );
 	};
 	const int T = std::max( 1, std::min( (int)std::thread::hardware_concurrency(), 16 ) );
 	std::vector<std::thread> th;
 	for( int t = 0; t < T; t++ )
 		th.emplace_back( [&, t]{ for( int b = t; b < PUPIL_BINS; b += T ) bin( b ); } );
 	for( auto& t : th ) t.join();
+	L.blades = blades;
 }
 
 void autoTracedLens( double tanHalfX, double aspect, double apertureUnits, TracedCameraSettings& s ){
