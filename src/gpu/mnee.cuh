@@ -17,8 +17,9 @@
 //  - a CPU quad is one mirror prim, here two triangles (the pick's K differs);
 //  - the cone frame of a glass seed (mn::frameOf here, frameAround there);
 //  - the glass objects are in surface order here, scene-file order there.
-//  Gap: a moving caster (motion blur) is skipped here (the CPU solves it at the
-//  sample's time); its caustic is then only the BSDF path's.
+//  Motion blur: a moving flat mirror triangle or mirror sphere is solved where it is at
+//  the sample's time (mrt-122; the CPU does so too). Gap: a moving glass object or
+//  smooth-normal mirror is skipped here (the CPU solves it at the sample's time).
 
 namespace mn = mrt::mnee;
 
@@ -36,16 +37,48 @@ static __forceinline__ __device__ bool mneeVisible( float3 o, float3 d, float tm
 
 enum { SMS_MAX_TRIALS_GPU = 256 };		// path.cc SMS_MAX_TRIALS
 
+// mrt-122: surface surf's motion at time (decodeHit's: matrixAtTime when time > 0) in M.
+//  false: it is where it was at t = 0
+static __forceinline__ __device__ bool mneeMotion( int surf, float time, float M[12] ){
+	const int mo = params.materials[surf].motion;
+	if( mo < 0 || !( time > 0.0f ) ) return false;
+	motionAt( mo, time, M );
+	return true;
+}
+// a mirror sphere's centre and radius at time (sphere::intersect's radiusAtT); a mirror
+//  triangle's corners and geometric normal (decodeHit's: turned by motion_* keys, not by
+//  time_xform). The moved corners are float, as OptiX traces them; every double step of
+//  a chain takes them from here, so the solver sees one surface
+static __device__ void mneeSphereAt( const GpuSphere& S, float time, mn::D3& c, double& r ){
+	float M[12];
+	if( mneeMotion( S.surface, time, M ) ){ c = mnD( xformPoint( M, S.center ) );  r = (double)( M[0] * S.radius ); }
+	else{ c = mnD( S.center );  r = S.radius; }
+}
+static __device__ void mneeTriAt( const GpuTriangle& T, float time, mn::D3& v0, mn::D3& v1, mn::D3& v2, mn::D3& n ){
+	float M[12];
+	if( mneeMotion( T.surface, time, M ) ){
+		v0 = mnD( xformPoint( M, T.v0 ) );  v1 = mnD( xformPoint( M, T.v1 ) );  v2 = mnD( xformPoint( M, T.v2 ) );
+		n = mnD( params.motions[params.materials[T.surface].motion].turns ? normalize( cofactorTimes( M, T.n ) ) : T.n );
+	}
+	else{ v0 = mnD( T.v0 );  v1 = mnD( T.v1 );  v2 = mnD( T.v2 );  n = mnD( T.n ); }
+}
+
 // the hit h of the ray o + t d (d unit), again in double: position, shading and
-//  geometric normal, the solver's Shape. false: not a still sphere or scene triangle
+//  geometric normal, the solver's Shape. false: not a sphere or scene triangle, or a
+//  moving one other than a flat mirror triangle or a mirror sphere (mrt-122: those at
+//  h.time)
 static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 		mn::D3& p, mn::D3& n, mn::D3& gn, mn::Shape& sh ){
 	sh = mn::Shape();
 	if( h.kind == HIT_SPHERE ){
 		const GpuSphere& S = params.spheres[h.prim];
-		if( params.materials[S.surface].motion >= 0 ) return false;
-		const mn::D3 c = mnD( S.center ), oc = o - c;
-		const double r = S.radius, b = mn::dot( oc, d ), disc = b * b - ( mn::dot( oc, oc ) - r * r );
+		const GpuMaterial& sm = params.materials[S.surface];
+		if( sm.motion >= 0 && !sm.mneeMirror ) return false;
+		mn::D3 c;
+		double r;
+		mneeSphereAt( S, h.time, c, r );
+		const mn::D3 oc = o - c;
+		const double b = mn::dot( oc, d ), disc = b * b - ( mn::dot( oc, oc ) - r * r );
 		if( !( disc >= 0.0 ) ) return false;
 		const double s = sqrt( disc ), t0 = -b - s, t1 = -b + s;
 		const double t = fabs( t0 - (double)h.t ) <= fabs( t1 - (double)h.t ) ? t0 : t1;
@@ -57,15 +90,18 @@ static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 	}
 	if( h.kind != HIT_TRIANGLE || (int)h.prim >= params.shellBase ) return false;
 	const GpuTriangle& T = params.triangles[h.prim];
-	if( params.materials[T.surface].motion >= 0 ) return false;
-	const mn::D3 q0 = mnD( T.v0 ), e1 = mnD( T.v1 ) - q0, e2 = mnD( T.v2 ) - q0;
+	const GpuMaterial& tm = params.materials[T.surface];
+	if( tm.motion >= 0 && ( !tm.mneeMirror || T.smooth ) ) return false;
+	mn::D3 q0, q1, q2, tn;
+	mneeTriAt( T, h.time, q0, q1, q2, tn );
+	const mn::D3 e1 = q1 - q0, e2 = q2 - q0;
 	const mn::D3 fn = mn::cross( e1, e2 );
 	const double den = mn::dot( fn, d );
 	if( !( fabs( den ) > 0.0 ) ) return false;
 	const double t = mn::dot( q0 - o, fn ) / den;
 	if( !( t > 0.0 ) ) return false;
 	p = o + d * t;
-	gn = mn::unit( mnD( T.n ) );
+	gn = mn::unit( tn );
 	n = gn;
 	if( T.smooth ){		// decodeHit's interpolated normal, on the face's side
 		const double d11 = mn::dot( e1, e1 ), d12 = mn::dot( e1, e2 ), d22 = mn::dot( e2, e2 );
@@ -86,19 +122,23 @@ static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 	return true;
 }
 
-// the ray o + t d (d unit) on one mirror prim only (path.cc intersectPrim), in double
-static __device__ bool mneePrimT( const GpuMneeMirror& P, const mn::D3& o, const mn::D3& d, double& t ){
+// the ray o + t d (d unit) on one mirror prim only (path.cc intersectPrim), in double,
+//  where the prim is at time (mrt-122)
+static __device__ bool mneePrimT( const GpuMneeMirror& P, const mn::D3& o, const mn::D3& d, float time, double& t ){
 	if( P.kind == HIT_SPHERE ){
-		const GpuSphere& S = params.spheres[P.prim];
-		const mn::D3 oc = o - mnD( S.center );
-		const double r = S.radius, b = mn::dot( oc, d ), disc = b * b - ( mn::dot( oc, oc ) - r * r );
+		mn::D3 c;
+		double r;
+		mneeSphereAt( params.spheres[P.prim], time, c, r );
+		const mn::D3 oc = o - c;
+		const double b = mn::dot( oc, d ), disc = b * b - ( mn::dot( oc, oc ) - r * r );
 		if( !( disc >= 0.0 ) ) return false;
 		const double s = sqrt( disc );
 		t = -b - s > 1e-9 ? -b - s : -b + s;
 		return t > 1e-9;
 	}
-	const GpuTriangle& T = params.triangles[P.prim];		// Moller-Trumbore
-	const mn::D3 q0 = mnD( T.v0 ), e1 = mnD( T.v1 ) - q0, e2 = mnD( T.v2 ) - q0;
+	mn::D3 q0, q1, q2, tn;		// Moller-Trumbore
+	mneeTriAt( params.triangles[P.prim], time, q0, q1, q2, tn );
+	const mn::D3 e1 = q1 - q0, e2 = q2 - q0;
 	const mn::D3 pv = mn::cross( d, e2 );
 	const double det = mn::dot( e1, pv );
 	if( !( fabs( det ) > 1e-300 ) ) return false;
@@ -126,7 +166,7 @@ struct MneeTracer {
 		const double l = mn::len( d );
 		// mrt-119: path.cc Tracer::project's guard (libgm's zero, 1e-10): a target that
 		//  close to o is no direction, a degenerate chain (a point on a moving mirror's own
-		//  face, seeded at its base-pose centroid)
+		//  face, as seeded at its base-pose centroid before mrt-122)
 		if( !( l >= 1e-10 ) ) return false;
 		d = d * ( 1.0 / l );
 		const float3 df = mnF( d );
@@ -386,33 +426,35 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					const mn::D3 lo = mnD( P->lo ), hi = mnD( P->hi );
 					const mn::D3 d = mneeConeDir( x0, ( lo + hi ) * 0.5, mn::len( hi - lo ) * 0.5, a, b );
 					double tt;
-					ok = mneePrimT( *P, x0, d, tt );
+					ok = mneePrimT( *P, x0, d, t.time, tt );
 					target = x0 + d * tt;
 				}
 				else{
-					// the triangle's centroid is on it, the sphere's centre behind it
-					mn::D3 c;
+					// the triangle's centroid is on it, the sphere's centre behind it: where
+					//  they are at the sample's time (mrt-122, path.cc)
+					mn::D3 c, tn;
+					double sr = 0.0;
 					if( P->kind == HIT_TRIANGLE ){
-						const GpuTriangle& Tr = params.triangles[P->prim];
-						c = ( mnD( Tr.v0 ) + mnD( Tr.v1 ) + mnD( Tr.v2 ) ) * ( 1.0 / 3.0 );
+						mn::D3 q1, q2;
+						mneeTriAt( params.triangles[P->prim], t.time, c, q1, q2, tn );
+						c = ( c + q1 + q2 ) * ( 1.0 / 3.0 );
 					}
 					else
-						c = mnD( params.spheres[P->prim].center );
+						mneeSphereAt( params.spheres[P->prim], t.time, c, sr );
 					mn::D3 d = c - x0;
 					double tt;
 					ok = mn::len( d ) > 1e-9;
-					if( ok ){ d = mn::unit( d );  ok = mneePrimT( *P, x0, d, tt ); }
+					if( ok ){ d = mn::unit( d );  ok = mneePrimT( *P, x0, d, t.time, tt ); }
 					if( ok ){
 						const mn::D3 q = x0 + d * tt;
 						target = q;
 						if( P->kind == HIT_SPHERE ){
-							const GpuSphere& Sp = params.spheres[P->prim];
-							const mn::D3 sc = mnD( Sp.center );
+							const mn::D3 sc = c;
 							const mn::D3 h = mn::unit( x0 - sc ) + mn::unit( y - sc );
-							if( mn::len( h ) > 1e-9 ) target = sc + mn::unit( h ) * (double)Sp.radius;
+							if( mn::len( h ) > 1e-9 ) target = sc + mn::unit( h ) * sr;
 						}
 						else{
-							const mn::D3 n = mn::unit( mnD( params.triangles[P->prim].n ) );
+							const mn::D3 n = mn::unit( tn );
 							const mn::D3 yr = y - n * ( 2.0 * mn::dot( y - q, n ) );	// y mirrored in the face's plane
 							const mn::D3 e = yr - x0;
 							const double den = mn::dot( e, n );
