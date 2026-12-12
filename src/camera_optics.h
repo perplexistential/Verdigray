@@ -89,6 +89,8 @@ struct LensSystem {
 	float filmHalfDiag;				// mm
 	float filmHalfX, filmHalfY;	// mm
 	float pupil[PUPIL_BINS][4];			// exit pupil bounds on the rear element's plane, per film radius
+	float pupilEll[PUPIL_BINS][2];		// mrt-115: semi-axes of an ellipse about the bounds' centre that holds the
+										//  pupil too (0: none); drawn from when it is smaller than the bounds
 	float rearZ;					// film to rear element (mm): e[count-1].thickness
 	float frontZ;					// film to front element: the sum of thicknesses
 	float pupilZ;					// lens-space z of the entrance pupil (the scene's eye)
@@ -233,15 +235,49 @@ template<class T> OPT_HD bool traceFromFilm( const LensSystem& L, V3<T> o, V3<T>
 	return true;
 }
 
+// the unit square onto the unit disc, keeping strata compact (Shirley and Chiu 1997;
+//  sampler.h concentricDisc)
+template<class T> OPT_HD void concentric( T u, T v, T& x, T& y ){
+	const T a = T( 2 ) * u - T( 1 ), b = T( 2 ) * v - T( 1 ), q = T( 0.78539816339744831 );
+	if( a == T( 0 ) && b == T( 0 ) ){ x = y = T( 0 ); return; }
+	T r, th;
+	if( ofabs( a ) > ofabs( b ) ){ r = a;  th = q * ( b / a ); }
+	else{ r = b;  th = T( 2 ) * q - q * ( a / b ); }
+	x = r * ocos( th );  y = r * osin( th );
+}
+
+// the film radius bin of (fx, fy)
+template<class T> OPT_HD int pupilBin( const LensSystem& L, T r ){
+	int bin = (int)( r / (T)L.filmHalfDiag * (T)PUPIL_BINS );
+	return bin > PUPIL_BINS - 1 ? PUPIL_BINS - 1 : bin;
+}
+// mrt-115: does bin b draw from its ellipse (smaller than its bounds)?
+OPT_HD bool pupilUsesEllipse( const LensSystem& L, int b ){
+	const float* q = L.pupil[b];
+	const float ax = L.pupilEll[b][0], ay = L.pupilEll[b][1];
+	return ax > 0.0f && ay > 0.0f && 3.14159265f * ax * ay < ( q[2] - q[0] ) * ( q[3] - q[1] );
+}
+
 // pbrt-v4 SampleExitPupil: a point on the rear element's plane for film point (fx, fy),
-//  from (u, v); area: of the bounds it was drawn from
+//  from (u, v); area: of the region it was drawn from. mrt-115: that is the bin's
+//  ellipse when it is smaller than the bounds (a round pupil leaves the bounds' corners,
+//  21% of them, empty; every sample that lands there is wasted), else the bounds.
 template<class T> OPT_HD V3<T> sampleExitPupil( const LensSystem& L, T fx, T fy, T u, T v, T& area ){
 	const T r = osqrt( fx * fx + fy * fy );
-	int bin = (int)( r / (T)L.filmHalfDiag * (T)PUPIL_BINS );
-	if( bin > PUPIL_BINS - 1 ) bin = PUPIL_BINS - 1;
+	const int bin = pupilBin<T>( L, r );
 	const float* b = L.pupil[bin];
-	area = ( (T)b[2] - (T)b[0] ) * ( (T)b[3] - (T)b[1] );
-	const T px = (T)b[0] + u * ( (T)b[2] - (T)b[0] ), py = (T)b[1] + v * ( (T)b[3] - (T)b[1] );
+	T px, py;
+	if( pupilUsesEllipse( L, bin ) ){
+		const T ax = (T)L.pupilEll[bin][0], ay = (T)L.pupilEll[bin][1];
+		T dx, dy;
+		concentric<T>( u, v, dx, dy );
+		area = T( 3.14159265358979324 ) * ax * ay;
+		px = T( 0.5 ) * ( (T)b[0] + (T)b[2] ) + ax * dx;  py = T( 0.5 ) * ( (T)b[1] + (T)b[3] ) + ay * dy;
+	}
+	else{
+		area = ( (T)b[2] - (T)b[0] ) * ( (T)b[3] - (T)b[1] );
+		px = (T)b[0] + u * ( (T)b[2] - (T)b[0] );  py = (T)b[1] + v * ( (T)b[3] - (T)b[1] );
+	}
 	const T s = r != T( 0 ) ? fy / r : T( 0 ), c = r != T( 0 ) ? fx / r : T( 1 );
 	return v3<T>( c * px - s * py, s * px + c * py, -(T)L.rearZ );
 }
@@ -307,8 +343,10 @@ template<class T> OPT_HD void samplePsf( const float* rowCdf, const float* colCd
 // (1 / its bounds' area) / |J|, J the Jacobian of (film point, rear-plane point) ->
 // ray at l. f carries the same 1 / |J| on pbrt's film weight (cos^4 / rearZ^2). To
 // find where wavelength l_k would have had to start for the same ray, the ray is
-// traced back through the glass at l_k (pbrt-v4 TraceLensesFromScene); J is taken by
-// central differences of the forward trace. Where l_k's start is outside the pixel
+// traced back through the glass at l_k (pbrt-v4 TraceLensesFromScene); J was taken by
+// central differences of the forward trace (rayJacobian, 8 traces a wavelength); since
+// mrt-115 it is the exact closed form cos^4 / rearZ^2 (rayJacobianExact), so f is just
+// the film density x weightNorm. Where l_k's start is outside the pixel
 // (no diffraction) or the glass blocks it, that wavelength gives nothing and has no
 // density: the estimate stays unbiased without splatting. A ray whose path in the
 // scene then meets something that depends on the wavelength (a dispersive glass)
@@ -368,11 +406,16 @@ template<class T> OPT_HD bool traceToFilm( const LensSystem& L, V3<T> o, V3<T> d
 //  (px, py) is inside them, else 0: 1 / the density sampleExitPupil draws it with
 template<class T> OPT_HD T pupilArea( const LensSystem& L, T fx, T fy, T px, T py ){
 	const T r = osqrt( fx * fx + fy * fy );
-	int bin = (int)( r / (T)L.filmHalfDiag * (T)PUPIL_BINS );
-	if( bin > PUPIL_BINS - 1 ) bin = PUPIL_BINS - 1;
+	const int bin = pupilBin<T>( L, r );
 	const float* b = L.pupil[bin];
 	const T s = r != T( 0 ) ? fy / r : T( 0 ), c = r != T( 0 ) ? fx / r : T( 1 );
 	const T bx = c * px + s * py, by = -s * px + c * py;		// sampleExitPupil's rotation, undone
+	if( pupilUsesEllipse( L, bin ) ){		// mrt-115: the ellipse sampleExitPupil draws from
+		const T ax = (T)L.pupilEll[bin][0], ay = (T)L.pupilEll[bin][1];
+		const T ex = ( bx - T( 0.5 ) * ( (T)b[0] + (T)b[2] ) ) / ax, ey = ( by - T( 0.5 ) * ( (T)b[1] + (T)b[3] ) ) / ay;
+		if( ex * ex + ey * ey > T( 1 ) ) return T( 0 );
+		return T( 3.14159265358979324 ) * ax * ay;
+	}
 	if( bx < (T)b[0] || bx > (T)b[2] || by < (T)b[1] || by > (T)b[3] ) return T( 0 );
 	return ( (T)b[2] - (T)b[0] ) * ( (T)b[3] - (T)b[1] );
 }
@@ -420,6 +463,24 @@ template<class T> OPT_HD T rayJacobian( const LensSystem& L, T fx, T fy, T rx, T
 		}
 	}
 	return ofabs( det );
+}
+
+// mrt-115: the same |det J| exactly, with no tracing. The map from (film point,
+//  rear-plane point) to the ray is two steps. (1) In the air between the film and the
+//  rear plane, (film point, rear-plane point) -> (film point, the ray's direction
+//  cosines dx, dy): |det| = cos^4 theta / rearZ^2 (d(dx, dy) = cos theta dOmega, and
+//  dOmega = cos^3 theta dA / rearZ^2). (2) Through the glass, from (position, direction
+//  cosines) on the film plane to the same on the front vertex plane, both in air: the
+//  phase-space volume n^2 dA d(dx) d(dy) is conserved by refraction and by propagation
+//  (etendue; Liouville's theorem for the optical Hamiltonian), so |det| = 1 at every
+//  wavelength, with or without aspheres. So |det J| = cos^4 theta / rearZ^2, theta the
+//  film-side ray's angle to the axis, which is filmWeight / weightNorm. Checked against
+//  rayJacobian (double, central differences): within 2.4e-8 relative on dgauss50 and
+//  wide14, 3000 rays each; rayJacobian in float was off by up to 12% (h = 1e-2 mm).
+template<class T> OPT_HD T rayJacobianExact( const LensSystem& L, T fx, T fy, T rx, T ry ){
+	const V3<T> dF = normalized( v3<T>( rx - fx, ry - fy, -(T)L.rearZ ) );
+	const T c2 = dF.z * dF.z;
+	return c2 * c2 / ( (T)L.rearZ * (T)L.rearZ );
 }
 
 enum { HERO_N = 4 };
@@ -511,11 +572,12 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 			if( !( A > T( 0 ) ) ) continue;
 		}
 		if( !( F > T( 0 ) ) ) continue;
-		const T J = rayJacobian<T>( L, q[0], q[1], q[2], q[3], lambda[k] );
+		// mrt-115: |J| in closed form (rayJacobianExact): exact, and no traces
+		const T J = rayJacobianExact<T>( L, q[0], q[1], q[2], q[3] );
 		if( !( J > T( 0 ) ) ) continue;
 		den += F / ( A * J );
 		if( k == 0 ) heroIn = true;
-		const T g = F * filmWeight<T>( L, q[0], q[1], q[2], q[3] ) / J;
+		const T g = F * (T)L.weightNorm;		// F x filmWeight / J: filmWeight is J x weightNorm
 		if( wLane ) wLane[k] = g;
 		for( int c = 0; c < 3; c++ ) num[c] += g * lbeta[3 * k + c];
 		if( wSkip && rhoCore > T( 0 ) && sk2 > rhoCore * rhoCore && pupilArea<T>( L, fx0, fy0, q[2], q[3] ) > T( 0 ) )

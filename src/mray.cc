@@ -701,7 +701,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// the traced lens: from the film point through the glass (camera_optics.h heroLens)
 	if( cam.traced ){
 		double u, v;
-		if( stratify ) stratified2D( DIM_LENS, 0, 1, u, v );
+		if( stratify ) pupilStratified( u, v );
 		else{ u = randDouble();  v = randDouble(); }
 		// the pixel on the film (mm; the film is the image turned over)
 		const double ur0 = cam.llu + px * cam.ru, vr0 = cam.llv + py * cam.rv;

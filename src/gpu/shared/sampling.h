@@ -23,7 +23,7 @@ namespace mrt {
 enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
 	DIM_STAR_A = 7, DIM_STAR_B = 8,
 	// mrt-92: the veiling glare's draw and its next-event estimation
-	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11, DIM_LIGHT = 16 };
+	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11, DIM_PUPIL_INDEX = 12, DIM_LIGHT = 16 };
 // path.cc's: dimension PDIM_BASE + depth * PDIM_PER_DEPTH + slot
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
@@ -90,15 +90,29 @@ struct PixelSampler {
 	Rng      rng;
 	float    time = 0.0f;		// this camera sample's shutter time (every trace carries it)
 
+	// sampler.h owenIndex
+	static MRT_HD uint32_t owenIndex( uint32_t i, uint32_t sd, uint32_t P ){
+		uint32_t x = reverseBits32( i );
+		x += sd;               x ^= x * 0x6c50b47cu;
+		x ^= x * 0xb82f1e52u;  x ^= x * 0xc7afe638u;  x ^= x * 0x8d22f6e6u;
+		return reverseBits32( x ) & ( P - 1 );
+	}
+	// sampler.h pupilStratified (mrt-115): the traced lens's pupil point
+	MRT_HD void pupilStratified( float& u, float& v ) const {
+		const uint64_t h = hash( DIM_LENS );
+		const uint32_t P = nextPow2( (uint32_t)count );
+		uint32_t a, b;
+		sobol2D( owenIndex( (uint32_t)k, (uint32_t)hash( DIM_PUPIL_INDEX ), P ), a, b );
+		a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
+		u = unit32( a );
+		v = unit32( b );
+	}
 	// sampler.h shutterTimeStratified: the time stratum from the Owen-scrambled van der
 	//  Corput index, jitter r inside it
 	MRT_HD double shutterTimeStratified( double r ) const {
 		const uint64_t h = hash( DIM_TIME );
-		const uint32_t P = nextPow2( (uint32_t)count ), sd = (uint32_t)h;
-		uint32_t x = reverseBits32( (uint32_t)k );
-		x += sd;               x ^= x * 0x6c50b47cu;
-		x ^= x * 0xb82f1e52u;  x ^= x * 0xc7afe638u;  x ^= x * 0x8d22f6e6u;
-		const uint32_t kk = reverseBits32( x ) & ( P - 1 );
+		const uint32_t P = nextPow2( (uint32_t)count );
+		const uint32_t kk = owenIndex( (uint32_t)k, (uint32_t)h, P );
 		const uint32_t st = ( reverseBits32( kk ) ^ (uint32_t)( h >> 32 ) ) / ( (uint32_t)( 0x100000000ull / P ) );
 		return ( st + r ) / P;
 	}
