@@ -119,7 +119,7 @@ wiki/2026/depth-of-field.png	1280x960	copy	notes/depth-of-field.png	-	-	-	identi
 notes/dispersion.png	2916x792	tool	tools/dispersion_sheet.sh	-	-	-	archive README
 notes/fire.png	984x552	tool	tools/fire_sheet.sh	-	-	-	archive README
 wiki/2026/fire.png	984x552	copy	notes/fire.png	-	-	-	identical copy
-notes/fog.png	1920x786	sheet	-	-	tile=2x1;;penumbra_wine::clear::::;;penumbra_wine::fog 0.015::::s/^(\s*)begin_scene\s*$/&\n\1fog 0.015\n\1fog_color 1 0.85 0.6\n\1fog_g 0.5/	-	-
+notes/fog.png	1920x786	sheet	-	-	tile=2x1;;penumbra_wine::clear::::;;penumbra_wine::fog 0.015::::s/^(\s*)begin_scene\s*$/&\n\1fog density 0.015\n\1fog_color 1 0.85 0.6\n\1fog_g 0.5/	-	-
 wiki/2026/fog.png	1920x786	copy	notes/fog.png	-	-	-	identical copy
 notes/hair.png	1476x552	tool	tools/hair_sheet.sh	-	-	-	archive README
 notes/hdr-env.png	1920x1370	sheet	-	--spp-hint 36	tile=2x2;;metals_path::plain lights::::;;metals_studio::studio HDRI::::;;metals_sky::sky HDRI::::;;caustics_studio::caustics, studio::::	make fetch-hdri	metals_path as first panel is inferred
@@ -130,7 +130,7 @@ wiki/2026/layered-materials.png	2460x570	copy	notes/layered-materials.png	-	-	-	
 notes/lens.png	1944x1524	tool	tools/lens_sheet.sh	-	-	-	archive README
 notes/marble-bust-first.png	1600x1000	sheet	-	-	tile=2x1;;marble_bust::marble::::;;marble_bust_copper::copper engraving::::	make fetch-models	second panel inferred from 1600x1000
 wiki/2026/marble-bust-first.png	1600x1000	copy	notes/marble-bust-first.png	-	-	-	identical copy
-notes/motion-blur.png	984x1629	tool	tools/motion_blur_sheet.sh	-	-	-	archive README
+notes/motion-blur.png	984x1629	tool	tools/motion_blur_sheet.sh	-	-	-	archive README; FAILS: mray asserts in mneeDirect when the shutter is open on movie_daves_eye (renderer bug, t-9a83fc)
 wiki/2026/motion-blur.png	984x1629	copy	notes/motion-blur.png	-	-	-	identical copy
 notes/path-tracing.png	1440x962	sheet	-	-	tile=3x2;;cornell_box::whitted::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator whitted\n\1tonemap none\n&/;;cornell_box::path, tonemap none::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap none\n&/;;cornell_box::path, AgX::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap agx\n&/;;still_life::whitted::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator whitted\n\1tonemap none\n&/;;still_life::path, tonemap none::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap none\n&/;;still_life::path, AgX::::/^\s*(integrator|tonemap)\b/d; s/^(\s*)begin_scene\s*$/\1integrator path\n\1tonemap agx\n&/	-	-
 wiki/2026/path-tracing.png	1440x962	copy	notes/path-tracing.png	-	-	-	identical copy
