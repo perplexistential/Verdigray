@@ -48,7 +48,7 @@ void SDTree::init( const double l[3], const double h[3] ){
 		ext[a] = e + 2.0 * pad;
 	}
 	snodes.assign( 1, SNode{ { -1, -1 }, 0, 0 } );
-	sampleRoot.clear();  total.clear();  qs.clear();
+	sampleRoot.clear();  total.clear();  radScale.clear();  qs.clear();
 	build.clear();
 	build.emplace_back( new Building );
 	build[0]->reset( startTopo() );
@@ -191,6 +191,7 @@ void SDTree::refine( void ){
 	for( size_t sn = 0; sn < snodes.size(); sn++ )
 		if( snodes[sn].leaf >= 0 ) oldLeaves.push_back( { (int)sn, snodes[sn].leaf } );
 	std::vector<std::vector<QNode>> newTrees;
+	std::vector<double> newCounts;		// the old leaf's whole count (mrt-121: radScale)
 	newTrees.reserve( oldLeaves.size() );
 	struct Job { int sn; double count; };
 	for( const auto& ol : oldLeaves ){
@@ -210,6 +211,7 @@ void SDTree::refine( void ){
 			else{
 				snodes[j.sn].leaf = (int)newTrees.size();
 				newTrees.push_back( trees[ol.second] );
+				newCounts.push_back( counts[ol.second] );
 			}
 		}
 	}
@@ -218,6 +220,7 @@ void SDTree::refine( void ){
 	qs.clear();
 	sampleRoot.assign( nNew, 0 );
 	total.assign( nNew, 0.0f );
+	radScale.assign( nNew, 0.0 );
 	build.clear();
 	build.reserve( nNew );
 	for( size_t l = 0; l < nNew; l++ ){
@@ -230,6 +233,8 @@ void SDTree::refine( void ){
 		}
 		const double tot = (double)t[0].sum[0] + t[0].sum[1] + t[0].sum[2] + t[0].sum[3];
 		total[l] = (float)tot;
+		// a split leaf's halves both carry the whole tree, so the whole count divides it
+		radScale[l] = newCounts[l] > 0.0 ? tot / newCounts[l] : 0.0;
 		build.emplace_back( new Building );
 		if( tot > 0.0 ){
 			std::vector<QNode> shape;

@@ -869,6 +869,9 @@ static void initBaseCount( void ){
 // film_grains (mrt-96, film_grains.h): every camera sample is also kept by where it
 //  hit the film, for the grains it lands on
 static FilmSamples filmSamples;
+// mrt-121: the guiding passes' per-pixel sums and samples, kept in the frame (trainGuide)
+static std::vector<gmVector3> guideSum;
+static int guideN = 0;
 static gmVector3 filmSample( unsigned px, unsigned py, int cell, int slice, int k ){
 	const gmVector3 c = samplePixel( px, py, cell, slice, k );
 	if( filmSamples.on() )
@@ -944,7 +947,8 @@ static void renderTile( int tile ){
 				sum += filmSample( px, py, order[k], perm[k], k );
 				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 			}
-			finalImage[i] = sum / (double)nSqrd;
+			// mrt-121: with guiding, the training passes' samples too (see trainGuide)
+			finalImage[i] = guideN ? ( sum + guideSum[i] ) / (double)( nSqrd + guideN ) : sum / (double)nSqrd;
 			if( wantAov ){
 				aovAlbedo[i] = alb / (double)nSqrd;
 				aovNormal[i] = nor / (double)nSqrd;
@@ -1117,8 +1121,19 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //  2^k samples per pixel from its own seed (never the image's, nor the pilot's); tracePath
 //  records their bounces into the SD-tree and they are thrown away, so the frame's
 //  samples don't depend on themselves through the guide (unbiased, as the pilot is)
+//
+// mrt-121: the passes' samples are no longer thrown away. guideSum keeps each pixel's sum
+//  (guideN samples), and with fixed sampling the frame is (its samples + these) / (nSqrd +
+//  guideN): every pass is an unbiased estimate of the pixel (pass k's samples given the
+//  tree the earlier passes built, whatever it is), so a sum with fixed weights is too.
+//  The weights are the sample counts. Mueller et al. 2017 weigh the passes by their
+//  inverse variance, but a variance estimated from the same samples correlates the
+//  weights with the values (a small bias), and an unguided first pass is only 1 spp of
+//  T anyway. Between passes guidePixelEst (3 x 3 box of the mean, mean of RGB) becomes
+//  scene.guidePixel for the next pass's and the frame's adjoint-driven roulette.
 static int guideK0 = 0, guideK1 = 0;
 static uint64_t guideSeed = 0;
+static std::vector<float> guidePixelEst;
 static void guideTile( int tile ){
 	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
@@ -1126,7 +1141,28 @@ static void guideTile( int tile ){
 	for( unsigned py = y0; py < y1; py++ )
 		for( unsigned px = x0; px < x1; px++ )
 			for( int k = guideK0; k < guideK1; k++ )
-				(void)samplePixel( px, py, k % nSqrd, k % nSqrd, k, guideSeed );
+				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, k % nSqrd, k % nSqrd, k, guideSeed );
+}
+static void guideEstimate( void ){
+	const int W = cam.numX, H = cam.numY;
+	guidePixelEst.assign( (size_t)W * H, 0.0f );
+	for( int y = 0; y < H; y++ )
+		for( int x = 0; x < W; x++ ){
+			double s = 0.0;
+			int c = 0;
+			for( int dy = -1; dy <= 1; dy++ )
+				for( int dx = -1; dx <= 1; dx++ ){
+					const int qx = x + dx, qy = y + dy;
+					if( qx < 0 || qy < 0 || qx >= W || qy >= H ) continue;
+					const gmVector3& g = guideSum[qx + (size_t)qy*W];
+					const double m = ( g[0] + g[1] + g[2] ) / 3.0;
+					if( std::isfinite( m ) ) s += m;
+					c++;
+				}
+			guidePixelEst[x + (size_t)y*W] = (float)( s / ( (double)c * guideN ) );
+		}
+	scene.guidePixel = guidePixelEst.data();
+	scene.guidePixels = guidePixelEst.size();
 }
 
 // train the scene's guide: passes of 1, 2, 4, ... samples per pixel, T in all (the
@@ -1140,6 +1176,8 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 	const int T = scene.settings.guidingTrain > 0 ? scene.settings.guidingTrain : std::max( 3, perPixel / 4 );
 	scene.guide = &tree;
 	scene.guideRecord = true;
+	guideSum.assign( (size_t)cam.numX * cam.numY, gmVector3() );
+	guideN = 0;
 	int done = 0;
 	for( int k = 0; done + ( 1 << k ) <= T; k++ ){
 		guideK0 = done;  guideK1 = done + ( 1 << k );
@@ -1149,9 +1187,15 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 		runTiles( numThreads, numTiles, what, guideTile );
 		tree.refine();
 		done = guideK1;
+		guideN = done;
+		guideEstimate();
 	}
 	scene.guideRecord = false;
-	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel; "
+	// the frame takes the passes' samples with fixed sampling only (adaptive and the noise
+	//  target decide per pixel how many samples it takes; film grains keep each sample)
+	if( adaptive || noiseMode || filmSamples.on() ) guideN = 0;
+	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel"
+		<< ( guideN ? " (kept in the frame)" : "" ) << "; "
 		<< tree.leaves() << " spatial leaves (C " << tree.spatialCValue() << "), " << tree.sampleNodes() << " directional nodes" << endl;
 }
 
@@ -1724,6 +1768,9 @@ int main( int argc, char* argv[] )
 		static guiding::SDTree guideTree;
 		scene.guide = nullptr;
 		scene.guideRecord = false;
+		scene.guidePixel = nullptr;
+		scene.guidePixels = 0;
+		guideN = 0;
 		if( rs.guiding ){
 			if( rs.integrator == INTEGRATOR_PATH ) trainGuide( guideTree, numThreads, numTiles );
 			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;

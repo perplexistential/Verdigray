@@ -1319,6 +1319,40 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
 		return false;
 	};
+	// mrt-121: adjoint-driven Russian roulette (after Vorba and Krivanek, "Adjoint-Driven
+	//  Russian Roulette and Splitting in Light Transport Simulation", SIGGRAPH 2016) for a
+	//  guided bounce. The throughput roulette kills a guided bounce toward a bright light:
+	//  its f / pdf is small, so its throughput is. Here the path's expected contribution,
+	//  its mean throughput x li (the guide's radiance from the bounce's direction), is
+	//  compared with the pixel's estimate I: at or over the weight window's floor
+	//  2 / (1 + s) (s = 5, the paper's) it goes on, under it its survival is that ratio,
+	//  and never below the throughput roulette's (so no weight exceeds what that one
+	//  gives). Any survival > 0 with the 1 / survival weight is unbiased; the estimates
+	//  only decide which paths are worth their cost. Without a pixel estimate, the
+	//  throughput roulette. After bounce 3, as that one; true: the path ends.
+	//  The paper's pure form (survival = the ratio, floored at 0.05) made gap_room's MSE
+	//  5x to 45x worse: where the guide underestimates a direction, the 1 / survival
+	//  weights compound into fireflies (mrt-121). No splitting (tracePath carries one path)
+	auto adrrs = [&]( double c2, double li, int depth ){
+		if( depth < 3 ) return false;
+		const size_t px = (size_t)pixSamp.pixel;
+		const double I = px < guidePixels ? (double)guidePixel[px] : 0.0;
+		if( !( I > 0.0 ) ) return roulette( c2 );
+		double thr, mx;
+		if( nA == 1 ){ thr = mean3( beta );  mx = max3( beta ); }
+		else{
+			double w = 0.0;
+			for( int k = 0; k < nA; k++ ) w += cw[k];
+			const gmVector3 b = betaSum() / w;
+			thr = mean3( b );  mx = max3( b );
+		}
+		const double r = thr * li / I, S = 5.0;
+		if( r >= 2.0 / ( 1.0 + S ) ) return false;
+		const double surv = std::max( r, std::min( 0.95, mx ) );
+		if( c2 < 1.0 - surv ) return true;
+		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / surv;
+		return false;
+	};
 	ray_t ray = camRay;
 	int bounces = 0;			// diffuse and glossy bounces so far
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
@@ -2503,8 +2537,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray.set_origin( p );
 		ray.set_dir( wi );
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
-		// Russian roulette after bounce 3
-		if( depth >= 3 && roulette( c2 ) )
+		// Russian roulette after bounce 3; mrt-121: a guided vertex's non-mirror bounce
+		//  adjoint-driven once the training passes give a pixel estimate (adrrs)
+		if( gBounce ){
+			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2 ) )
+				break;
+		}
+		else if( depth >= 3 && roulette( c2 ) )
 			break;
 	}
 	if( camSplit && !splitDone ) *camSplit = L;
