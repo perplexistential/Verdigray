@@ -57,6 +57,8 @@ enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
 	// mrt-92: the veiling glare's draw (scatter or not, the angle, the azimuth), and its
 	//  next-event estimation (a point on an emitter)
 	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11,
+	// mrt-115: the hash behind the traced lens's pupil index scramble
+	DIM_PUPIL_INDEX = 12,
 	DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){
@@ -109,17 +111,39 @@ inline uint32_t reverseBits32( uint32_t x ){
 	return ( ( x & 0x55555555u ) << 1 ) | ( ( x & 0xaaaaaaaau ) >> 1 );
 }
 
-// This camera sample's shutter time in [0,1): its stratum from the van der Corput
-// sequence, jitter r in [0,1) inside it. The index is Owen-scrambled (hash-based,
-// Burley 2020, with the Laine-Karras permutation), not just XORed like shuffledK:
-// an XOR would tie the time stratum to the lens and light strata.
-inline double shutterTimeStratified( double r ){
-	uint64_t h = pixelHash( DIM_TIME );
-	uint32_t P = nextPow2( (uint32_t)pixSamp.count ), seed = (uint32_t)h;
-	uint32_t x = reverseBits32( (uint32_t)pixSamp.k );
+// sample index k Owen-scrambled within [0, P), P a power of two (hash-based, Burley
+//  2020, with the Laine-Karras permutation): aligned 2^m blocks stay blocks
+inline uint32_t owenIndex( uint32_t k, uint32_t seed, uint32_t P ){
+	uint32_t x = reverseBits32( k );
 	x += seed;           x ^= x * 0x6c50b47cu;
 	x ^= x * 0xb82f1e52u;  x ^= x * 0xc7afe638u;  x ^= x * 0x8d22f6e6u;
-	uint32_t k = reverseBits32( x ) & ( P - 1 );
+	return reverseBits32( x ) & ( P - 1 );
+}
+
+// mrt-115: the traced lens's pupil point: DIM_LENS's (0,2) points and digital shift,
+//  but the index Owen-scrambled. stratified2D's XOR of the index leaves every
+//  dimension a digital shift of every other (the sequence is linear over GF(2)), so
+//  the pupil point was the wavelength's point XOR a constant. On dof with the
+//  elliptical pupil bounds that lost most of the gain at 144 spp (MSE 1.86e-4, 1.11e-4
+//  with this). The thin lens keeps stratified2D, so its images don't change.
+inline void pupilStratified( double& u, double& v ){
+	const uint64_t h = pixelHash( DIM_LENS );
+	const uint32_t P = nextPow2( (uint32_t)pixSamp.count );
+	uint32_t a, b;
+	sobol2D( owenIndex( (uint32_t)pixSamp.k, (uint32_t)pixelHash( DIM_PUPIL_INDEX ), P ), a, b );
+	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
+	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
+	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );
+}
+
+// This camera sample's shutter time in [0,1): its stratum from the van der Corput
+// sequence, jitter r in [0,1) inside it. The index is Owen-scrambled (owenIndex), not
+// just XORed like shuffledK: an XOR would tie the time stratum to the lens and light
+// strata.
+inline double shutterTimeStratified( double r ){
+	uint64_t h = pixelHash( DIM_TIME );
+	uint32_t P = nextPow2( (uint32_t)pixSamp.count );
+	uint32_t k = owenIndex( (uint32_t)pixSamp.k, (uint32_t)h, P );
 	uint32_t s = ( reverseBits32( k ) ^ (uint32_t)( h >> 32 ) ) / ( (uint32_t)( 0x100000000ull / P ) );
 	return ( s + r ) / P;
 }
