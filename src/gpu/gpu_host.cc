@@ -43,12 +43,14 @@
 #include "texfilter.h"
 #include "procedural_texture.h"
 #include <array>
+#include <atomic>
 #include <deque>
 
 #include <algorithm>
 #include <chrono>
 #include <limits>
 #include <cstring>
+#include <strings.h>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -862,8 +864,19 @@ template<class T> struct SbtRecord {
 };
 struct Empty { int unused; };
 
+// mrt-116: OptiX's disk cache reports each module it looks up at level 4 ("Cache hit" /
+//  "Cache miss"); counted for the "pipeline" line, so a log says whether the JIT ran.
+//  MRT_GPU_TRACE=1 also prints OptiX's level 3-4 messages (the cache's file and sizes).
+static std::atomic<int> gCacheHits{ 0 }, gCacheMisses{ 0 };
+static bool hasNoCase( const char* s, const char* w ){
+	for( const size_t n = strlen( w ); *s; s++ ) if( !strncasecmp( s, w, n ) ) return true;
+	return false;
+}
 static void optixLog( unsigned level, const char* tag, const char* msg, void* ){
-	if( level <= 2 ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
+	if( level <= 2 ){ cerr << "gpu: optix [" << tag << "] " << msg << endl;  return; }
+	if( hasNoCase( msg, "cache hit" ) ) gCacheHits++;
+	else if( hasNoCase( msg, "cache miss" ) ) gCacheMisses++;
+	if( getenv( "MRT_GPU_TRACE" ) ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
 }
 
 // a GAS over one build input; out keeps its memory
@@ -1016,7 +1029,7 @@ struct PipeSet {
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[13] = {};
+	OptixProgramGroup groups[14] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1094,8 +1107,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	// 0 raygen, 1-2 miss, 3-4 triangle and sphere hits, 5 the photon raygen (group A),
 	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1), 12 the
-	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0)
-	OptixProgramGroupDesc desc[13] = {};
+	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0), 13 a surface
+	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1)
+	OptixProgramGroupDesc desc[14] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1131,8 +1145,10 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[11].hitgroup.moduleIS = P.curveModule;  desc[11].hitgroup.entryFunctionNameIS = nullptr;
 	desc[12].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
 	desc[12].callables.moduleCC = P.module;  desc[12].callables.entryFunctionNameCC = "__continuation_callable__mnee";
+	desc[13].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+	desc[13].callables.moduleCC = P.module;  desc[13].callables.entryFunctionNameCC = "__continuation_callable__direct";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
-	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12 };
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13 };
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -1155,7 +1171,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		OptixStackSizes ss = {};
 		for( OptixProgramGroup g : linked ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, P.pipeline ) );
 		unsigned dcTrav, dcState, cont;
-		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee callable
+		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee or direct callable
 		OPTIX_CHECK( optixPipelineSetStackSize( P.pipeline, dcTrav, dcState, cont, 2 ) );
 	}
 	return true;
@@ -1308,6 +1324,24 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		ctxOpt.logCallbackLevel = 4;
 		OPTIX_CHECK( optixDeviceContextCreate( 0, &ctxOpt, &ctx ) );
 		if( opt.warm ) warm.ctx = ctx;
+		// mrt-116: the disk cache holds one compiled module per build and pipeline variant,
+		//  ~160 MB each, and OptiX's default size kept only ~9 of them (1.4 GB), so a few
+		//  builds or variants evicted each other. Room for ~25; OPTIX_CACHE_MAXSIZE still rules
+		//  (OptiX ignores this call when it is set; 0 turns the cache off, for a cold JIT).
+		if( !getenv( "OPTIX_CACHE_MAXSIZE" ) ){
+			const OptixResult r = optixDeviceContextSetCacheDatabaseSizes( ctx, size_t( 4 ) << 30, size_t( 6 ) << 30 );
+			if( r != OPTIX_SUCCESS ) cerr << "gpu: optix disk cache size not set: " << optixGetErrorName( r ) << endl;
+		}
+		if( trace ){
+			char where[1024] = "";
+			size_t lo = 0, hi = 0;
+			int on = 0;
+			optixDeviceContextGetCacheEnabled( ctx, &on );
+			optixDeviceContextGetCacheLocation( ctx, where, sizeof( where ) );
+			optixDeviceContextGetCacheDatabaseSizes( ctx, &lo, &hi );
+			cerr << "gpu: [trace] optix disk cache " << ( on ? "on" : "off" ) << ", " << where << ", sizes "
+				<< ( lo >> 20 ) << " / " << ( hi >> 20 ) << " MiB" << endl;
+		}
 	}
 	// a single frame gives everything back at the end
 	struct CtxGuard{ OptixDeviceContext c; ~CtxGuard(){ if( c ) optixDeviceContextDestroy( c ); } } ctxGuard{ opt.warm ? nullptr : ctx };
@@ -1597,19 +1631,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms3[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms3[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[8], &ms3[2] ) );
-	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 && g != 12 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
+	for( unsigned g : used ) if( g >= 3 && g != 5 && g != 8 && g < 12 ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[g], &hg[g] ) );
 	// by SBT offset: 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query
 	//  (without hair, 4-7 are unused triangle copies)
 	std::vector<SbtRecord<Empty>> hitRecords{ hg[3], hg[9], hg[4], hg[10] };
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	SbtRecord<Empty> cc;
-	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc ) );
+	SbtRecord<Empty> cc[2];		// by SBT index: 0 mnee, 1 direct
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
 	DevBuf dRg, dRgPhotons, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
-			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc } ) )
+			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc[0], cc[1] } ) )
 		return false;
 	stage( "pipeline linked" );
 	OptixShaderBindingTable sbt = {};
@@ -1622,7 +1657,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
 	sbt.callablesRecordBase = dCc.dptr();
 	sbt.callablesRecordStrideInBytes = sizeof( SbtRecord<Empty> );
-	sbt.callablesRecordCount = 1;
+	sbt.callablesRecordCount = 2;
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data (warm: WarmData, only what changed is sent) and outputs
@@ -1896,8 +1931,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return false;
 	stage( "caustics done" );
 
+	// mrt-116: whether the module came from OptiX's disk cache (a warm frame reuses its pipeline)
+	const int hits = gCacheHits.exchange( 0 ), misses = gCacheMisses.exchange( 0 );
+	const char* cached = misses ? " (JIT, cache miss)" : hits ? " (cache hit)" : "";
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
-		<< " ms, pipeline " << (int)tPipeline << " ms; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
+		<< " ms, pipeline " << (int)tPipeline << " ms" << cached << "; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
 		<< " samples per pixel (" << ( P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
 	if( opt.warm ){
 		char mib[64];
