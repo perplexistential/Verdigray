@@ -74,7 +74,7 @@ ifeq ($(GPU),1)
 endif
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
-  OBJS += build/gpu/programs_ir.o
+  OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o
 endif
 
 # switching EMBREE on/off rebuilds everything; switching OIDN, just denoise.o
@@ -104,6 +104,16 @@ build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wild
 build/gpu/programs_ir.c: build/gpu/programs.optixir
 	cd build/gpu && xxd -i -n mrt_programs_ir programs.optixir > programs_ir.c
 build/gpu/programs_ir.o: build/gpu/programs_ir.c
+	$(CC) -c -o $@ $<
+# mrt-135: the motion pipeline's IR, programs.cu with MRT_MESH_KEYS (meshes with vertex keys);
+#  the static pipeline keeps the IR above, without that code (gpu_host.cc makePipeline)
+build/gpu/programs_motion.optixir: build/gpu/programs.optixir
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '#define MRT_MESH_KEYS 1\n#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
+		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs_motion.cu
+	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_programs_motion.cu
+build/gpu/programs_motion_ir.c: build/gpu/programs_motion.optixir
+	cd build/gpu && xxd -i -n mrt_programs_motion_ir programs_motion.optixir > programs_motion_ir.c
+build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 	$(CC) -c -o $@ $<
 
 build/%.o: %.cc

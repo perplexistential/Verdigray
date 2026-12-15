@@ -64,8 +64,14 @@ public:
   gmMatrix4* getTimeMatrix( void ){ return &timeTransform; }
   // get the time matrix for this object
 
-  bool movesWithTime( void ){ return changesWithTime; }
-  // true if the object has a time_xform (motion blur)
+  bool movesWithTime( void ){ return changesWithTime || vertexKeys > 1; }
+  // true if the object has a time_xform, motion_* keys, or (begin_mesh
+  //  motion_file) vertex keys: motion blur
+  // vertex keys (begin_mesh motion_file, mesh.h): the shape at K >= 2 equally
+  //  spaced times over the shutter, each vertex moving in straight lines between
+  //  them; 0 when the shape does not change in the shutter. No time matrices then
+  //  (matrixAtTime is the identity): the keys carry the motion
+  int numVertexKeys( void ) const { return vertexKeys; }
 
   gmVector3 objectPoint( gmVector3 p, double time );
   const gmMatrix4& getObjectFrame( void ) const { return objectFrame; }
@@ -93,6 +99,7 @@ protected:
   bool changesWithTime;
   std::vector<gmMatrix4> motion;	// time matrices of keys 1.. (see above)
   bool motionTurns = false;
+  int vertexKeys = 0;		// see numVertexKeys()
   // end of read(): turn time_xform, or the motion_* keys (which win), into `motion`
   void setMotion( const std::vector<gmMatrix4>& keys );
   gmMatrix4 objectFrame = gmMatrix4::identity();	// world -> object (world units)

@@ -392,8 +392,56 @@ static __forceinline__ __device__ float shadowToward( float3 o, float3 y, float3
 
 // a hit's true (geometric) normal gn, shading normal n (hair: the tube's; hairT its
 //  tangent along the strand) and surface (the index of its material)
+#ifdef MRT_MESH_KEYS
+// a keyed mesh's triangle (GpuDeform; mesh.h motion_file) where it is at the hit's time:
+//  its keys blended as polygon::faceAtTime, OptiX's motion GAS the same way. The face
+//  normal from the moved corners (polygon::read's (v2 - v1) x (v0 - v1)), the corner normals
+//  blended likewise, then at the barycentrics (plane::intersectAt)
+//  (corners p[3], if asked: the tangent frame's, keyedFrame)
+static __device__ void keyedNormals( const Hit& h, int dk, float3& gn, float3& n, float3* p = nullptr ){
+	const GpuDeform& D = params.deforms[dk];
+	const int seg = D.nKeys - 1;
+	const float sT = h.time * seg;
+	const int i = max( 0, min( (int)sT, seg - 1 ) );
+	const float f = sT - i;
+	const size_t a = (size_t)D.first + 3 * ( (size_t)i * D.triCount + ( (int)h.prim - D.triFirst ) ),
+	             b = a + 3 * (size_t)D.triCount;
+	const float3* V = params.deformVerts;
+	const float3 p0 = V[b] * f + V[a] * ( 1.0f - f ), p1 = V[b + 1] * f + V[a + 1] * ( 1.0f - f ),
+	             p2 = V[b + 2] * f + V[a + 2] * ( 1.0f - f );
+	if( p ){ p[0] = p0;  p[1] = p1;  p[2] = p2; }
+	gn = cross( p2 - p1, p0 - p1 );
+	const float gl = length( gn );
+	gn = gl > 0.0f ? gn / gl : params.triangles[h.prim].n;
+	n = gn;
+	if( D.smooth ){
+		const float3* N = params.deformNormals;
+		const float b0 = 1.0f - h.b1 - h.b2;
+		float3 sn = ( N[b] * f + N[a] * ( 1.0f - f ) ) * b0 + ( N[b + 1] * f + N[a + 1] * ( 1.0f - f ) ) * h.b1
+		          + ( N[b + 2] * f + N[a + 2] * ( 1.0f - f ) ) * h.b2;
+		if( length( sn ) > 1e-12f ){
+			sn = normalize( sn );
+			n = dot( sn, gn ) < 0.0f ? -sn : sn;	// keep the face's side
+		}
+	}
+}
+// the keyed mesh a triangle hit is on (-1: not one)
+static __forceinline__ __device__ int keyedOf( const Hit& h ){
+	return params.surfDeform && h.kind == HIT_TRIANGLE ? params.surfDeform[params.triangles[h.prim].surface] : -1;	// null: no keyed mesh
+}
+#endif
+
 static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float3 d, float3& gn, float3& n, float3& hairT ){
 	hairT = f3( 0 );
+#ifdef MRT_MESH_KEYS
+	{
+		const int dk = keyedOf( h );
+		if( dk >= 0 ){
+			keyedNormals( h, dk, gn, n );
+			return params.triangles[h.prim].surface;
+		}
+	}
+#endif
 	if( h.kind == HIT_CURVE ){
 		// the tube's normal from the centre line at u; x along the strand (hair.cc)
 		const GpuCurveSeg& S = params.curveSegs[h.prim];
@@ -473,6 +521,19 @@ static __forceinline__ __device__ void shadowAnyHit( int surf, float3 n ){
 }
 extern "C" __global__ void __anyhit__triangle(){
 	const GpuTriangle& T = params.triangles[primIndex()];
+#ifdef MRT_MESH_KEYS
+	const int dk = params.surfDeform ? params.surfDeform[T.surface] : -1;
+	if( dk >= 0 ){		// a keyed sheet: its face normal at the ray's time, as the CPU's
+		Hit h;
+		h.kind = HIT_TRIANGLE;  h.prim = primIndex();  h.time = optixGetRayTime();
+		const float2 bc = optixGetTriangleBarycentrics();
+		h.b1 = bc.x;  h.b2 = bc.y;
+		float3 gn, n;
+		keyedNormals( h, dk, gn, n );
+		shadowAnyHit( T.surface, gn );
+		return;
+	}
+#endif
 	shadowAnyHit( T.surface, T.n );
 }
 extern "C" __global__ void __anyhit__sphere(){
@@ -843,7 +904,60 @@ static __forceinline__ __device__ float3 unmovePoint( const float M[12], float3 
 	return ( c0 * q.x + c1 * q.y + c2 * q.z ) / det;
 }
 
+#ifdef MRT_MESH_KEYS
+// a keyed face's tangent frame (texture.h movedTangent): u0..u2 the inverse of the map that
+//  takes the face at rest (key 0: its edges and unit normal) to the face p[3] (surfaces.cc
+//  faceMap, which applies the map itself)
+static __device__ void keyedFrame( const Hit& h, int dk, const float3* p, TexHit& th ){
+	const GpuDeform& D = params.deforms[dk];
+	const size_t a = (size_t)D.first + 3 * (size_t)( (int)h.prim - D.triFirst );
+	const float3* V = params.deformVerts;
+	const float3 E1 = V[a + 1] - V[a], E2 = V[a + 2] - V[a], e1 = p[1] - p[0], e2 = p[2] - p[0];
+	float3 N0 = cross( E1, E2 ), n = cross( e1, e2 );
+	const float l0 = length( N0 ), l = length( n );
+	th.u0 = f3( 1, 0, 0 );  th.u1 = f3( 0, 1, 0 );  th.u2 = f3( 0, 0, 1 );
+	if( !( l0 > 0.0f && l > 0.0f ) ) return;
+	N0 = N0 / l0;  n = n / l;
+	// U = R W^-1, R = [E1 E2 N0], W = [e1 e2 n]: W^-1's rows are (e2 x n, n x e1, e1 x e2) / det
+	const float det = dot( e1, cross( e2, n ) );
+	if( !( fabsf( det ) > 0.0f ) ) return;
+	const float3 r0 = cross( e2, n ) / det, r1 = cross( n, e1 ) / det, r2 = cross( e1, e2 ) / det;
+	// column j of U = R (W^-1 e_j) = E1 r0_j + E2 r1_j + N0 r2_j
+	th.u0 = E1 * r0.x + E2 * r1.x + N0 * r2.x;
+	th.u1 = E1 * r0.y + E2 * r1.y + N0 * r2.y;
+	th.u2 = E1 * r0.z + E2 * r1.z + N0 * r2.z;
+}
+
+// decodeHit on a keyed mesh (keyedNormals): no time matrix; textures read the hit as it
+//  is (a deforming mesh's world point, as the CPU's objectPoint), with no UV derivatives
+//  (moved, as a moving face's on the CPU); tangents moved by keyedFrame
+static __device__ Shade decodeKeyedHit( const Hit& h, float3 o, float3 d, int dk ){
+	Shade s;
+	s.p = o + d * h.t;
+	s.hairT = f3( 0 );
+	float3 pk[3];
+	keyedNormals( h, dk, s.gn, s.n, pk );
+	s.surf = params.triangles[h.prim].surface;
+	s.th.p = s.p;  s.th.n = s.n;
+	s.th.sphere = false;  s.th.center = f3( 0 );  s.th.radius = 0.0f;
+	s.th.tri = params.triTex ? &params.triTex[h.prim] : nullptr;
+	s.th.b1 = h.b1;  s.th.b2 = h.b2;
+	s.th.T = &params.triangles[h.prim];
+	s.th.moved = true;
+	s.th.fc = f3( 0 );  s.th.fr = 0.0f;
+	keyedFrame( h, dk, pk, s.th );
+	s.th.fpValid = 0;
+	return s;
+}
+#endif
+
 static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float3 d ){
+#ifdef MRT_MESH_KEYS
+	{
+		const int dk = keyedOf( h );
+		if( dk >= 0 ) return decodeKeyedHit( h, o, d, dk );
+	}
+#endif
 	Shade s;
 	s.p = o + d * h.t;
 	s.th.sphere = false;  s.th.tri = nullptr;  s.th.b1 = h.b1;  s.th.b2 = h.b2;
