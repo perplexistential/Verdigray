@@ -240,6 +240,15 @@ struct GpuMotion {
 	int turns;		// motion_*: face normals turn with it (time_xform keeps the t = 0 normal)
 };
 
+// a begin_mesh with vertex keys (mesh.h motion_file): its triangles (triFirst.., one run,
+//  in a motion GAS of nKeys keys) at each key, key-major: key k's corners of triangle
+//  triFirst + i at LaunchParams::deformVerts[first + 3 (k triCount + i)], and its corner
+//  normals at the same place in deformNormals (if smooth). Blended linearly at the ray's
+//  time, as polygon::faceAtTime and OptiX's motion triangles do
+struct GpuDeform {
+	int first, nKeys, triFirst, triCount, smooth;
+};
+
 struct GpuSphere {
 	float3 center;
 	float  radius;
@@ -445,6 +454,12 @@ struct LaunchParams {
 	//  holds only photons whose chain met one, and the path drops only light reached
 	//  through such a chain
 	int                  causticFallback;
+	// mrt-135: begin_mesh vertex keys (mesh.h motion_file), read only by the motion IR
+	//  (MRT_MESH_KEYS, gpu_host.cc makePipeline). Last, so the static IR's layout is main's
+	const int*           surfDeform;	// per material (surface): index into deforms; -1: none
+	const GpuDeform*     deforms;
+	const float3*        deformVerts;
+	const float3*        deformNormals;
 };
 
 } // namespace mrt

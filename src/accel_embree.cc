@@ -13,7 +13,11 @@
 //      (intersectPrim);
 //    - for moving objects, a motion-blurred user geometry per key count, with
 //      that many Embree time steps (the bounds callback gives each step's
-//      box; Embree interpolates them at the ray's time).
+//      box; Embree interpolates them at the ray's time);
+//    - for moving mesh triangles (mesh.h: vertex keys or a rigid motion),
+//      Embree motion-blurred triangles, one per key count: each time step's
+//      vertex buffer holds the corners at that key, enlarged as the static
+//      ones (movingTriangleKeys), so a candidate is found at the ray's time.
 //      The scene files contain odd faces:
 //      `poly 4 3 2 1  # the bottom` parses the comment words as vertex 0.
 //
@@ -208,6 +212,37 @@ vector<gmVector3> triangulableFace( const AccelPrim& p ){
 	return v;
 }
 
+// A moving mesh triangle (begin_mesh with time_xform, motion_* or motion_file keys):
+//  its corners at each of the prim's time keys, each key enlarged as
+//  triangulableFace() does, for Embree's motion-blurred triangles (it blends the keys
+//  linearly at the ray's time, as polygon::faceAtTime does). Else empty.
+vector<gmVector3> movingTriangleKeys( const AccelPrim& p ){
+	vector<gmVector3> out;
+	if( p.face < 0 || p.keyBox.empty() ) return out;
+	polygon* poly = (polygon*)p.surf;
+	if( !poly->isMesh() || poly->getFacePtr( p.face )->getNumVertices() != 3 ) return out;
+	const int keys = (int)( p.keyBox.size() / 6 );
+	for( int k = 0; k < keys; k++ ){
+		gmVector3 v[3];
+		for( int i = 0; i < 3; i++ )
+			v[i] = poly->numVertexKeys() > 1 ? poly->keyCorner( p.face, i, k )
+				: poly->getFacePtr( p.face )->cornerAt( i, poly->timeKey( k ) );
+		double scale = 0;
+		for( auto& q : v )
+			for( int a=0; a < 3; a++ )
+				scale = max( scale, fabs(q[a]) );
+		const gmVector3 c = ( v[0] + v[1] + v[2] ) / 3.0;
+		const double pad = 1e-5 * ( 1.0 + scale );
+		for( auto& q : v ){
+			gmVector3 d = q - c;
+			double len = d.length();
+			if( len > 0 ) q += d * ( pad / len );
+			out.push_back( q );
+		}
+	}
+	return out;
+}
+
 ////////////////////////////////////////////////////////////////////////
 class EmbreeAccel : public PrimAccel{
 	public:
@@ -251,10 +286,23 @@ class EmbreeAccel : public PrimAccel{
 			tris->user = false;
 			users->user = true;
 			map<size_t, unique_ptr<Geom>> moving;	// by key count
+			// moving mesh triangles by key count: the geometry, its vertices (key-major
+			//  per triangle: key k's corners at [9 * (tri * keys + k)]) and nothing else
+			map<size_t, pair<unique_ptr<Geom>, vector<float>>> movingTris;
 			vector<float> verts;
 			vector<unsigned> index;
 			for( const AccelPrim& p : prims ){
 				vector<gmVector3> v;
+				if( !p.keyBox.empty() && !( v = movingTriangleKeys( p ) ).empty() ){
+					auto& mt = movingTris[ p.keyBox.size() / 6 ];
+					if( !mt.first ){ mt.first.reset( new Geom );  mt.first->user = false; }
+					mt.first->triPrim.push_back( (unsigned)mt.first->prims.size() );
+					mt.first->prims.push_back( p );
+					for( auto& q : v )
+						for( int a=0; a < 3; a++ )
+							mt.second.push_back( (float)q[a] );
+					continue;
+				}
 				if( !p.keyBox.empty() ){
 					unique_ptr<Geom>& g = moving[ p.keyBox.size() / 6 ];
 					if( !g ){ g.reset( new Geom );  g->user = true; }
@@ -284,6 +332,10 @@ class EmbreeAccel : public PrimAccel{
 			counts[2] += users->prims.size();
 			for( auto& m : moving )
 				counts[2] += m.second->prims.size();
+			for( auto& m : movingTris ){
+				counts[0] += m.second.first->prims.size();
+				counts[1] += m.second.first->prims.size();
+			}
 
 			if( !tris->triPrim.empty() ){
 				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_TRIANGLE );
@@ -302,6 +354,25 @@ class EmbreeAccel : public PrimAccel{
 				attachUser( scene, users, 1, geoms );
 			for( auto& m : moving )
 				attachUser( scene, m.second, m.first, geoms );
+			for( auto& m : movingTris ){
+				const unsigned keys = (unsigned)m.first, n = (unsigned)m.second.first->prims.size();
+				const vector<float>& src = m.second.second;
+				RTCGeometry g = rtcNewGeometry( device, RTC_GEOMETRY_TYPE_TRIANGLE );
+				rtcSetGeometryTimeStepCount( g, keys );
+				for( unsigned k = 0; k < keys; k++ ){
+					float* vb = (float*)rtcSetNewGeometryBuffer( g, RTC_BUFFER_TYPE_VERTEX, k,
+							RTC_FORMAT_FLOAT3, 3*sizeof(float), 3 * n );
+					for( unsigned t = 0; t < n; t++ )
+						copy( &src[ 9 * ( (size_t)t * keys + k ) ], &src[ 9 * ( (size_t)t * keys + k ) ] + 9, vb + 9 * (size_t)t );
+				}
+				unsigned* ib = (unsigned*)rtcSetNewGeometryBuffer( g, RTC_BUFFER_TYPE_INDEX, 0,
+						RTC_FORMAT_UINT3, 3*sizeof(unsigned), n );
+				for( unsigned i = 0; i < 3 * n; i++ ) ib[i] = i;
+				rtcSetGeometryUserData( g, m.second.first.get() );
+				rtcSetGeometryIntersectFilterFunction( g, triFilter );
+				rtcSetGeometryOccludedFilterFunction( g, triFilter );
+				attach( scene, g, m.second.first, geoms );
+			}
 			rtcCommitScene( scene );
 			return scene;
 		}

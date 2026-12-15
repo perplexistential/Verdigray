@@ -25,9 +25,20 @@ changes is written once, what does is written per frame.
     and the line reads it: `eye {eye_14}`. Keys sit exactly on the frame times, so each
     frame gets Blender's value for that frame.
   - Frame i of the movie is Blender frame FIRST + i, at FPS = render fps / fps_base.
-Not exported: motion blur (movie.py's shutter does not blur meshes), animated world or
-environment maps (frame FIRST's), and objects that appear or vanish mid-shot (an error:
-hide them with a material instead).
+Motion blur (`--animation --shutter S [--shutter-keys K]`): the shutter is open for the fraction
+S of a frame, centred on the frame (Blender's "Center on Frame"; 0.5 = a 180 degree shutter).
+Each frame is also evaluated at K sub-frame times spread evenly over that interval (default 3:
+two straight segments, so a flapping or turning part follows its arc, not one chord), and a
+mesh that changes is written at each of them as meshes/NAME_<frame>.obj with the frame
+number to 4 decimals (meshes/NAME_12.0000.obj, NAME_11.7500.obj ...), named in the scene as
+`file meshes/NAME_{frame:.4f}.obj`. The animation block gets `shutter S`, `shutter_steps K-1`
+and `shutter_position center`, so movie.py expands each frame at exactly those times and
+gives the mesh its keys as `motion_file` lines (mesh.h): mray then intersects every ray of a
+camera sample with the mesh where it is at that sample's time. Static meshes are unchanged.
+movie.py --shutter 0 renders the same export unblurred (the on-frame files).
+Not exported: motion blur of the camera, lights and materials, animated world or environment
+maps (frame FIRST's), and objects that appear or vanish mid-shot (an error: hide them with a
+material instead).
 
 A material with a custom property `verdigray` (a string) is written as those lines
 instead of being converted: one material word per line (or separated by `;`), e.g. the
@@ -704,8 +715,9 @@ class Exporter:
         print("exported %d triangles, %d scene blocks, n %d, %d warning(s) -> %s" %
               (triangles, len(self.blocks), n, len(warnings), os.path.join(self.out, "scene.ray")))
 
-    def run_animation(self, samples, width, first, last):
-        """--animation: every frame evaluated, what changes written per frame (module docstring)."""
+    def run_animation(self, samples, width, first, last, shutter=0.0, keys=3):
+        """--animation: every frame evaluated, what changes written per frame (module docstring).
+        shutter > 0: each frame also at `keys` sub-frame times across the shutter."""
         scene = bpy.context.scene
         if scene.camera is None:
             raise SystemExit("the scene has no active camera")
@@ -715,6 +727,10 @@ class Exporter:
         fps = scene.render.fps / scene.render.fps_base
         n, settings = self.settings(scene, samples)
         self.anim = Animation(self.out)
+        # the sub-frame offsets, in frames: movie.py's shutter_offset with shutter_position center
+        #  (the same arithmetic, so the file names it expands match the ones written here)
+        offsets = [shutter * (j / (keys - 1) - 0.5) for j in range(keys)] if shutter > 0 else []
+        self.anim.offsets = offsets
         frames, triangles = [], 0
         world_lines, bg = None, None
         for k, f in enumerate(range(first, last + 1)):
@@ -729,8 +745,19 @@ class Exporter:
                 if scene.render.film_transparent:
                     world_lines.append("  environment_visible off")
             frames.append(self.frame_lines(settings, world_lines, self.camera(scene, cam, width, n), bg))
+            blocks = len(self.blocks)
+            for j, o in enumerate(offsets):        # the meshes at the sub-frame times
+                at = f + o
+                scene.frame_set(math.floor(at), subframe=at - math.floor(at))
+                deps = bpy.context.evaluated_depsgraph_get()
+                self.blocks, self.names = [], set(self.anim.texture_names(self.images))
+                self.anim.sub = (k, j)
+                self.objects(scene, deps, scene.camera)
+                self.anim.sub = None
             print("frame %d (%d of %d): %d triangles, %d blocks" % (f, k + 1, last - first + 1, triangles,
-                                                                    len(self.blocks)), flush=True)
+                                                                    blocks), flush=True)
+        if offsets:
+            scene.frame_set(last)              # back on a whole frame
         body, tracks = self.anim.merge(frames, fps)
         header = ["# exported from %s by tools/blender/export_verdigray.py --animation (Blender frames %d-%d)" %
                   (os.path.basename(bpy.data.filepath), first, last),
@@ -740,6 +767,8 @@ class Exporter:
                   "  duration %r" % ((last - first + 1) / fps),
                   "  fps %r" % fps,
                   "  seed 1"]
+        if offsets:
+            header += ["  shutter %r" % shutter, "  shutter_steps %d" % (keys - 1), "  shutter_position center"]
         for name, keys in tracks:
             header.append("  track " + name)
             header += ["    key %r %s" % (k / fps, vals) for k, vals in keys]
@@ -761,6 +790,9 @@ class Animation:
         self.out = out
         self.frame = 0
         self.files = {}         # mesh name -> [content hash per frame]
+        self.sub = None         # (frame, key) while a sub-frame time is evaluated (--shutter)
+        self.subs = {}          # mesh name -> {(frame, key): content hash}
+        self.offsets = []       # the sub-frame times, in frames after the frame's
         self.shapes = {}        # (object, instance id) -> (first frame's signature, names, [(file, material, thickness)], triangles)
 
     @staticmethod
@@ -771,6 +803,11 @@ class Animation:
         got = self.shapes.get(key)
         if got is None or got[0] != sig:
             return None
+        if self.sub is not None:               # a sub-frame time: the first frame's content again
+            for name in got[1]:
+                if name in self.files:
+                    self.subs.setdefault(name, {})[self.sub] = self.files[name][0]
+            return got[1], got[2], got[3]
         for name in got[1]:                    # its files: the first frame's content again
             hashes = self.files.get(name)
             if hashes is not None and len(hashes) == self.frame:
@@ -778,7 +815,7 @@ class Animation:
         return got[1], got[2], got[3]
 
     def remember_mesh(self, key, sig, names, parts, triangles):
-        if key not in self.shapes:
+        if key not in self.shapes and self.sub is None:
             self.shapes[key] = (sig, set(names), list(parts), triangles)
 
     def obj(self, name, text):
@@ -788,6 +825,9 @@ class Animation:
         if not os.path.exists(path):
             with open(path, "w") as f:
                 f.write(text)
+        if self.sub is not None:
+            self.subs.setdefault(name, {})[self.sub] = h
+            return "@MESH:%s@" % name
         hashes = self.files.setdefault(name, [])
         if len(hashes) != self.frame:
             raise SystemExit("mesh '%s' is not in every frame (frame %d); objects that appear or vanish "
@@ -795,9 +835,16 @@ class Animation:
         hashes.append(h)
         return "@MESH:%s@" % name
 
+    def keyed(self, name):
+        """With --shutter: the mesh changes inside some frame's shutter."""
+        hs, sub = self.files[name], self.subs.get(name, {})
+        return bool(self.offsets) and any(sub.get((k, j), hs[k]) != hs[k]
+                                          for k in range(len(hs)) for j in range(len(self.offsets)))
+
     def counts(self):
-        deforming = sum(1 for hs in self.files.values() if len(set(hs)) > 1)
-        files = sum(len(hs) if len(set(hs)) > 1 else 1 for hs in self.files.values())
+        deforming = sum(1 for n, hs in self.files.items() if len(set(hs)) > 1 or self.keyed(n))
+        files = sum(len(set(hs) | set(self.subs.get(n, {}).values())) if len(set(hs)) > 1 or self.keyed(n) else 1
+                    for n, hs in self.files.items())
         return len(self.files), deforming, files
 
     def mesh_files(self, frames):
@@ -808,6 +855,31 @@ class Animation:
                 raise SystemExit("mesh '%s' is not in every frame; objects that appear or vanish mid-shot "
                                  "are not supported" % name)
             src = lambda h: os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+            sub = self.subs.get(name, {})
+            if self.keyed(name) or (self.offsets and len(set(hashes)) > 1):
+                # --shutter: a file per frame and per sub-frame time, named by the frame number
+                #  (movie.py's {frame:.4f}); the times with the same content share one file
+                named = {}
+                for k, h in enumerate(hashes):
+                    named[format(k, ".4f")] = h
+                    for j, o in enumerate(self.offsets):
+                        named[format(k + o, ".4f")] = sub.get((k, j), h)
+                for tag, h in named.items():
+                    dst = os.path.join(self.out, "meshes", "%s_%s.obj" % (name, tag))
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                    try:
+                        os.link(src(h), dst)
+                    except OSError:
+                        shutil.copyfile(src(h), dst)
+                for h in set(named.values()) | set(sub.values()):
+                    if os.path.exists(src(h)):
+                        os.remove(src(h))
+                lines[name] = ["file meshes/%s_{frame:.4f}.obj" % name, "deforming"]
+                continue
+            for h in set(sub.values()) - set(hashes):     # sub-frame contents of a mesh not kept keyed
+                if os.path.exists(src(h)):
+                    os.remove(src(h))
             if len(set(hashes)) == 1:
                 os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + ".obj"))
                 lines[name] = ["file meshes/%s.obj" % name]
@@ -900,6 +972,11 @@ def main():
                    help="export the animation for movie.py: static meshes once, deforming ones per frame")
     p.add_argument("--frames", metavar="FIRST:LAST",
                    help="with --animation: the Blender frames (default: the scene's frame range)")
+    p.add_argument("--shutter", type=float, default=0.0,
+                   help="with --animation: motion blur, the shutter open this fraction of a frame, centred on it "
+                        "(0.5 = 180 degrees); deforming meshes get sub-frame keys (module docstring)")
+    p.add_argument("--shutter-keys", type=int, default=3,
+                   help="with --shutter: the sub-frame times per frame (default 3, 2..129)")
     a = p.parse_args(argv)
     ex = Exporter(os.path.abspath(a.out_dir))
     if a.animation:
@@ -907,10 +984,15 @@ def main():
         first, last = scene.frame_start, scene.frame_end
         if a.frames:
             first, last = (int(x) for x in a.frames.split(":"))
-        ex.run_animation(a.samples, a.width, first, last)
+        if a.shutter < 0 or a.shutter > 1 or not 2 <= a.shutter_keys <= 129:
+            raise SystemExit("--shutter must be 0..1 and --shutter-keys 2..129")
+        if a.shutter and a.shutter / (a.shutter_keys - 1) < 2e-4:
+            # the key files are named by the frame to 4 decimals: keys closer than that share a name
+            raise SystemExit("--shutter / (--shutter-keys - 1) must be at least 0.0002 (the key files' names)")
+        ex.run_animation(a.samples, a.width, first, last, a.shutter, a.shutter_keys)
     else:
-        if a.frames:
-            raise SystemExit("--frames needs --animation")
+        if a.frames or a.shutter:
+            raise SystemExit("--frames and --shutter need --animation")
         ex.run(a.samples, a.width)
 
 

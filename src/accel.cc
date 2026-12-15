@@ -160,6 +160,19 @@ static void faceBounds( polygon* poly, int f, AccelPrim& p ){
 	p.keyBox.clear();
 	plane* face = poly->getFacePtr( f );
 
+	// a mesh's vertex keys (motion_file): its triangle at each key; the points between
+	//  keys move in straight lines, so they stay in the blend of two keys' boxes
+	if( poly->numVertexKeys() > 1 && face->getNumVertices() == 3 ){
+		for( int k = 0; k < poly->numVertexKeys(); k++ ){
+			AccelPrim box;
+			initBox( box );
+			for( int i = 0; i < 3; i++ ) growBox( box, poly->keyCorner( f, i, k ) );
+			addKeyBox( p, box );
+		}
+		padBox( p );
+		return;
+	}
+
 	const int keys = poly->numTimeKeys();
 	for( int k=0; k < keys; k++ ){
 		gmMatrix4 M = poly->timeKey( k );

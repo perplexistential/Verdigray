@@ -92,6 +92,9 @@ static __device__ bool mneeHitD( const Hit& h, const mn::D3& o, const mn::D3& d,
 	const GpuTriangle& T = params.triangles[h.prim];
 	const GpuMaterial& tm = params.materials[T.surface];
 	if( tm.motion >= 0 && ( !tm.mneeMirror || T.smooth ) ) return false;
+#ifdef MRT_MESH_KEYS
+	if( params.surfDeform && params.surfDeform[T.surface] >= 0 ) return false;	// a keyed mesh is no caster (material::isMovingMesh)
+#endif
 	mn::D3 q0, q1, q2, tn;
 	mneeTriAt( T, h.time, q0, q1, q2, tn );
 	const mn::D3 e1 = q1 - q0, e2 = q2 - q0;
