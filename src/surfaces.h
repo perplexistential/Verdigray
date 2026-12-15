@@ -69,6 +69,14 @@ class plane{
 		void addIndex( int newIndex ){ vertexIndices.push_back(newIndex); }
 		bool intersect( ray_t& ray, double t0, double t1, hit_t& hit, bool doTransform, const gmMatrix4& T,
 				bool turnNormal = false );
+		// a moving mesh triangle (polygon::intersectFace): the same test with the corners
+		//  where they are at the ray's time, P[3], and its corner normals there, N[3] (NULL:
+		//  flat). The face normal is P's, (P2-P1) x (P0-P1); UVs as intersect's. Tangents
+		//  (normal_map) move with the face: by T's 3 x 3 part (a rigid motion), else by the
+		//  map that takes the face at rest, P0[3] (key 0), to P (its edges and unit normal)
+		bool intersectAt( ray_t& ray, double t0, double t1, hit_t& hit, const gmVector3* P,
+				const gmVector3* N, const gmVector3* P0, const gmMatrix4* T );
+		int vertexIndex( int i ) const { return vertexIndices[i]; }
 		gmVector3 normalAt( const gmMatrix4& T );
 
 		gmVector4 getVertex(int index){ return *(vertices[index]); }
@@ -145,9 +153,28 @@ class polygon : public surface_t{
 
 		// begin_mesh `deforming` (mesh.h): its shape changes from frame to frame of a movie
 		bool isDeforming( void ) const { return deforming; }
+		// a begin_mesh (mesh.h): its motion (time_xform, motion_transform, motion_file) is
+		//  intersected by plane::intersectAt, smooth normals and UVs included
+		bool isMesh( void ) const { return mesh; }
+		// face f's corner i at vertex key k (numVertexKeys() > 1), and its corner normal there
+		//  (smooth faces only)
+		gmVector3 keyCorner( int f, int i, int k ) const {
+			return keyPos[ (size_t)k * keyStride + polyList[f].vertexIndex( i ) ]; }
+		gmVector3 keyCornerNormal( int f, int i, int k ) const {
+			return keyNormals[ (size_t)k * normalStride + ( polyList[f].getCornerNormals() - normalBase ) + i ]; }
+		// face f where it is at time (the vertex keys blended, or the time matrix applied):
+		//  corners P, and corner normals N if the face is smooth (else false)
+		bool faceAtTime( int f, double time, gmVector3* P, gmVector3* N, gmVector3* P0, gmMatrix4* T );
 
 	protected:
 		bool deforming = false;
+		bool mesh = false;
+		// vertex keys (surface_t::numVertexKeys, mesh.h motion_file): key k's positions
+		//  from keyPos[k * keyStride] (key 0 = vertices); a smooth face's corner normals at
+		//  key k from keyNormals[k * normalStride + (its getCornerNormals() - normalBase)]
+		std::vector<gmVector3> keyPos, keyNormals;
+		size_t keyStride = 0, normalStride = 0;
+		const gmVector3* normalBase = NULL;
 		vertexPtrList vertices;		// type vector< gmVector4 * >
 		planeList polyList;			// list of faces
 		gmMatrix4 transformMatrix;	// the transformation matrix

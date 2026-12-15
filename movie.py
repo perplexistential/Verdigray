@@ -4,7 +4,8 @@
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
                [--noise-target T] [--max-samples M] [--denoise]
-               [--shutter S] [--shutter-steps K] [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
+               [--shutter S] [--shutter-steps K] [--shutter-position start|center|end]
+               [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -27,8 +28,10 @@ The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray
    `frame`, and math (sin, cos, rad, pi, sqrt, ...). E.g. `position {6*sin(rad(angle))} 4 {6*cos(rad(angle))}`.
    `{expression:spec}` formats the value with a Python format spec instead, so a file can be
    named per frame: `file meshes/walker_{frame:04d}.obj` (an integer spec takes the frame a
-   sub-frame shutter time belongs to). That is how a deforming mesh plays: one OBJ per frame,
-   as tools/blender/export_verdigray.py --animation writes them (mark it `deforming`, mesh.h).
+   sub-frame shutter time belongs to: the frame's own, never the next). That is how a
+   deforming mesh plays: one OBJ per frame, as tools/blender/export_verdigray.py --animation
+   writes them (mark it `deforming`, mesh.h). A float spec names sub-frames:
+   `file meshes/walker_{frame:.4f}.obj`, as the exporter's --shutter writes them (below).
 
 Paths in the scene are relative to scenes/ (mray runs from there); --cwd DIR runs it from DIR
 instead, as an exported animation's own directory.
@@ -36,13 +39,20 @@ instead, as an exported animation's own directory.
 Each frame is expanded to a plain .ray, rendered by ./mray (from scenes/, so textures
 resolve; see --cwd) to frames/frame_NNNN.png, then ffmpeg joins the frames into an H.264 mp4.
 Motion blur: `shutter S` in the animation block (or --shutter S) keeps the shutter open for the
-fraction S of the frame interval, from the frame's time on (0.5 = a "180 degree" film shutter;
-default 0 = off, and then the frames are exactly what they were). The scene is expanded at K + 1
-times across the shutter (`shutter_steps K` / --shutter-steps, default 4), and every sphere whose
-position or radius moves, and every polygon whose transform moves, gets those later states as
-`motion_sphere x y z r` / `motion_transform <4x4>` lines. mray moves them in straight lines
-between the states (so a turning blade follows its arc in K chords). NOT blurred: the camera,
-lights, meshes, volumes, materials and vertex lists; the script names any of those that move.
+fraction S of the frame interval (0.5 = a "180 degree" film shutter; default 0 = off, and then
+the frames are exactly what they were). `shutter_position start|center|end` (--shutter-position,
+Blender's names) puts the frame's time at its opening (the default), middle or close. The scene
+is expanded at K + 1 times across the shutter (`shutter_steps K` / --shutter-steps, default 4),
+and every sphere whose position or radius moves, every polygon whose transform moves, and every
+mesh whose file or placement moves gets those later states as motion lines: `motion_sphere x y z
+r`, `motion_transform <4x4>`, and for a mesh `motion_file PATH` (its file changes: a deforming
+mesh, mesh.h) or `motion_transform <4x4>` (its translate / rotate / scale change; with `recenter`
+only a translate). mray moves them in straight lines between the states (so a turning blade
+follows its arc in K chords); every ray of a camera sample sees them at that sample's time. A
+mesh whose key files are missing (the export's shutter differs) is shown unblurred, with a
+warning. The moving blocks take their first state, everything else (the camera, lights) the
+frame's time. NOT blurred: the camera, lights, volumes, materials and vertex lists; the script
+names any of those that move.
 Frames are finals: not denoised. Each pixel is sampled until its noise is under a target
 (mray --noise-target, default 0.02, up to --max-samples 512 per pixel); --noise-target 0
 samples as the scene's n says instead. --denoise runs Open Image Denoise on the frames (a
@@ -100,6 +110,8 @@ def parse_animation(text):
             cur.append((time_, vals, ease))
         elif w[0] in ("duration", "fps", "seed", "shutter", "shutter_steps"):
             settings[w[0]] = float(w[1])
+        elif w[0] == "shutter_position":
+            settings[w[0]] = w[1]
         else:
             die(f"animation line {n}: unknown word '{w[0]}'")
     for name, keys in tracks.items():
@@ -127,9 +139,16 @@ def sample(keys, t):
 SPEC = re.compile(r"[<>=^]?[+\- ]?#?0?\d*[,_]?(?:\.\d+)?[bcdeEfFgGnosxX%]?")
 
 
-def expand(scene, tracks, t, u, frame):
-    env = dict(MATH, t=t, u=u, frame=frame)
-    env.update({name: sample(keys, t) for name, keys in tracks.items()})
+def expand(scene, tracks, t, u, frame, base=None):
+    """The scene at time t. base: (t, u, frame) of the frame a sub-frame shutter time belongs
+    to; integer-spec values ({frame:04d}, a per-frame file) are taken there (t-0ab499: a sub-time
+    past the next frame's time no longer names the next frame's file)."""
+    def environment(t, u, frame):
+        env = dict(MATH, t=t, u=u, frame=frame)
+        env.update({name: sample(keys, t) for name, keys in tracks.items()})
+        return env
+    env = environment(t, u, frame)
+    env_int = environment(*base) if base is not None else env
 
     def sub(m):
         code, spec = m.group(1), None
@@ -137,7 +156,8 @@ def expand(scene, tracks, t, u, frame):
         if colon and head.strip() and SPEC.fullmatch(tail):     # {expression:spec}
             code, spec = head, tail
         try:
-            v = eval(code, {"__builtins__": {}}, env)
+            integer = spec is not None and spec[-1:] in tuple("bcdoxXn")
+            v = eval(code, {"__builtins__": {}}, env_int if integer else env)
             if spec is not None:
                 if spec[-1:] in tuple("bcdoxXn") and isinstance(v, float):
                     v = int(math.floor(v + 1e-9))     # a shutter time's frame
@@ -148,6 +168,15 @@ def expand(scene, tracks, t, u, frame):
     # comment lines ("# ...") are left alone, so braces in prose don't need to be valid
     return "".join(l if l.lstrip().startswith("#") else re.sub(r"\{([^{}]+)\}", sub, l)
                    for l in scene.splitlines(keepends=True))
+
+
+SHUTTER_OPEN = {"start": 0.0, "center": 0.5, "end": 1.0}    # the shutter opens this much of it before the frame
+
+
+def shutter_offset(shutter, j, steps, opens):
+    """State j's time after the frame's, in frames (tools/blender/export_verdigray.py's
+    --shutter names its key files by frame + this, so keep the arithmetic the same)."""
+    return shutter * (j / steps - opens)
 
 
 def numbers(code, keyword, count):
@@ -164,7 +193,7 @@ def numbers(code, keyword, count):
     return None
 
 
-BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
+BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly|mesh)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
 
 
 def motion_lines(kind, code):
@@ -175,40 +204,124 @@ def motion_lines(kind, code):
     return numbers(code, "transform", 16)
 
 
-def add_motion(states):
-    """states: the expanded scene at equally spaced times across the shutter. Returns the first,
-    with the later positions of every moving sphere and polygon added as motion_* lines, and the
-    names of the blocks that also change but are not blurred."""
+def mesh_state(code):
+    """A begin_mesh block's file and placement (mesh.cc: scale, then rotate x y z in degrees,
+    recenter, translate), or None if unreadable."""
+    plain = re.sub(r"^[ \t]*#.*$|[ \t]#[ \t].*$", "", code, flags=re.M)
+    plain = re.sub(r"\bbegin_material\b.*?\bend_material\b", " ", plain, flags=re.S)
+    f = re.findall(r"^[ \t]*file[ \t]+(\S+)", plain, flags=re.M)
+    if not f:
+        return None
+    scale = numbers(code, "scale", 1) or [1.0]
+    return {"file": f[-1].strip('"'), "scale": scale[0], "rotate": numbers(code, "rotate", 3) or [0.0] * 3,
+            "translate": numbers(code, "translate", 3) or [0.0] * 3,
+            "recenter": re.search(r"^[ \t]*recenter\b", plain, flags=re.M) is not None}
+
+
+def matmul(a, b):
+    return [[sum(a[r][k] * b[k][c] for k in range(4)) for c in range(4)] for r in range(4)]
+
+
+def placement(st):
+    """mesh.cc's xform as a matrix: translate * Rz * Ry * Rx * scale (without recenter)."""
+    rx, ry, rz = (math.radians(x) for x in st["rotate"])
+    cx, sx, cy, sy, cz, sz = math.cos(rx), math.sin(rx), math.cos(ry), math.sin(ry), math.cos(rz), math.sin(rz)
+    Rx = [[1, 0, 0, 0], [0, cx, -sx, 0], [0, sx, cx, 0], [0, 0, 0, 1]]
+    Ry = [[cy, 0, sy, 0], [0, 1, 0, 0], [-sy, 0, cy, 0], [0, 0, 0, 1]]
+    Rz = [[cz, -sz, 0, 0], [sz, cz, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    k = st["scale"]
+    S = [[k, 0, 0, 0], [0, k, 0, 0], [0, 0, k, 0], [0, 0, 0, 1]]
+    T = [[1, 0, 0, st["translate"][0]], [0, 1, 0, st["translate"][1]], [0, 0, 1, st["translate"][2]], [0, 0, 0, 1]]
+    return matmul(T, matmul(Rz, matmul(Ry, matmul(Rx, S))))
+
+
+def placement_inverse(st):
+    """The inverse of placement(st): scale^-1 * Rx^T * Ry^T * Rz^T * translate^-1."""
+    M = placement(dict(st, translate=[0.0] * 3))
+    k = st["scale"]
+    R = [[M[c][r] / (k * k) for c in range(3)] + [0.0] for r in range(3)] + [[0, 0, 0, 1]]  # (R S)^-1 = S^-1 R^T
+    t = st["translate"]
+    return matmul(R, [[1, 0, 0, -t[0]], [0, 1, 0, -t[1]], [0, 0, 1, -t[2]], [0, 0, 0, 1]])
+
+
+def mesh_motion(states, cwd):
+    """A mesh block's states -> (motion lines for keys 1.., the words they cover, why not blurred)."""
+    if None in states:
+        return [], set(), None
+    files = [s["file"] for s in states]
+    place = [(s["scale"], tuple(s["rotate"]), tuple(s["translate"]), s["recenter"]) for s in states]
+    lines, covered, why = [], set(), None
+    if any(f != files[0] for f in files):
+        missing = [f for f in files if not os.path.exists(os.path.join(cwd, f))]
+        if missing:
+            return [], set(), f"its key file {missing[0]} is missing (exported with another shutter?)"
+        lines += [f"      motion_file {f}\n" for f in files[1:]]
+        covered.add("file")
+        if any(p != place[0] for p in place):
+            why = "its file and its placement both change (the placement is not blurred)"
+    elif any(p != place[0] for p in place):
+        turned = any(p[:2] != place[0][:2] for p in place)
+        if place[0][3] and turned:
+            return [], set(), "it turns or scales with `recenter` (not blurred)"
+        inv = placement_inverse(states[0])
+        for s in states[1:]:
+            M = matmul(placement(s), inv)
+            lines.append("      motion_transform " + " ".join(f"{M[r][c]:.9g}" for r in range(4) for c in range(4)) + "\n")
+        covered |= {"scale", "rotate", "translate"}
+    return lines, covered, why
+
+
+def add_motion(states, base=None, cwd="."):
+    """states: the expanded scene at equally spaced times across the shutter; base: the scene at
+    the frame's time (default: the first state). Returns base, each moving block replaced by its
+    first state plus its later ones as motion_* lines, and the names of the blocks that also
+    change but are not blurred."""
+    base = states[0] if base is None else base
     blocks = [list(BLOCK.finditer(s)) for s in states]
-    base, out, last = states[0], [], 0
-    for n, m in enumerate(blocks[0]):
+    bb = list(BLOCK.finditer(base))
+    out, last, cover, notes = [], 0, {}, []   # cover: block start line -> words its motion lines cover
+    for n, m in enumerate(bb):
         kind = m.group(1)
-        keys = [motion_lines(kind, b[n].group(0)) for b in blocks]
-        if None in keys or all(k == keys[0] for k in keys):
-            continue
-        word = "motion_sphere" if kind == "sphere" else "motion_transform"
-        out.append(base[last:m.end()])
-        out.extend(f"      {word} " + " ".join(f"{x:.9g}" for x in k) + "\n" for k in keys[1:])
+        if kind == "mesh":
+            add, words, why = mesh_motion([mesh_state(b[n].group(0)) for b in blocks], cwd)
+            if why:
+                notes.append(f"mesh {mesh_state(m.group(0))['file'] if mesh_state(m.group(0)) else '?'}: {why}")
+            if not add:
+                continue
+        else:
+            keys = [motion_lines(kind, b[n].group(0)) for b in blocks]
+            if None in keys or all(k == keys[0] for k in keys):
+                continue
+            word = "motion_sphere" if kind == "sphere" else "motion_transform"
+            add = [f"      {word} " + " ".join(f"{x:.9g}" for x in k) + "\n" for k in keys[1:]]
+            words = {"position", "radius"} if kind == "sphere" else {"transform"}
+        out.append(base[last:m.start()])
+        out.append(blocks[0][n].group(0))
+        out.extend(add)
         last = m.end()
+        cover[base.count("\n", 0, m.start())] = words
     out.append(base[last:])
 
     still, stack = set(), []            # changed lines that motion_* lines do not cover
-    others = [s.splitlines() for s in states[1:]]
-    word, inside = None, 0
+    others = [s.splitlines() for s in states]
+    word, words = None, set()
     for i, line in enumerate(base.splitlines()):
         w = line.split()
         if w and w[0].startswith("begin_"):
             stack.append(w[0][6:])
+            if len(stack) == 1 or stack[-1] in ("sphere", "poly", "mesh"):
+                words = cover.get(i, set())
         if w and not w[0].startswith("#"):
             if w[0][0].isalpha():
                 word = w[0]
-            if any(o[i] != line for o in others):
+            if any(i < len(o) and o[i] != line for o in others):
                 top = stack[-1] if stack else "frame"
-                if not (top == "sphere" and word in ("position", "radius") or top == "poly" and word == "transform"):
+                if word not in words:
                     still.add(f"{top} {word}")
         if w and w[0].startswith("end_") and stack:
-            stack.pop()
-    return "".join(out), sorted(still)
+            if stack.pop() in ("sphere", "poly", "mesh") or not stack:
+                words = set()               # past the block: its motion lines cover nothing
+    return "".join(out), sorted(still | set(notes))
 
 
 def main():
@@ -223,6 +336,8 @@ def main():
     ap.add_argument("--keep-ray", action="store_true", help="also keep each frame's expanded .ray")
     ap.add_argument("--shutter", type=float, help="motion blur: shutter open for this fraction of a frame (default 0 = off)")
     ap.add_argument("--shutter-steps", type=int, help="straight segments per shutter (default 4, at most 128)")
+    ap.add_argument("--shutter-position", choices=["start", "center", "end"],
+                    help="where the frame's time is in the open shutter (default start)")
     ap.add_argument("--denoise", action="store_true",
                     help="preview: denoise the frames with Open Image Denoise (finals are not denoised)")
     ap.add_argument("--no-denoise", action="store_true", help="(the default now; kept so old commands still run)")
@@ -246,8 +361,11 @@ def main():
     seed = a.seed if a.seed is not None else int(st.get("seed", 1))
     shutter = a.shutter if a.shutter is not None else st.get("shutter", 0.0)
     steps = a.shutter_steps if a.shutter_steps is not None else int(st.get("shutter_steps", 4))
+    position = a.shutter_position or st.get("shutter_position", "start")
     if shutter < 0 or not 1 <= steps <= 128:
         die("shutter must be >= 0 and shutter_steps 1..128")
+    if position not in SHUTTER_OPEN:
+        die("shutter_position must be start, center or end")
     out = os.path.abspath(a.out or os.path.join(ROOT, "renders", "movies", name + ".mp4"))
     fdir = os.path.splitext(out)[0] + "_frames"
 
@@ -267,12 +385,13 @@ def main():
     def frame_ray(i, t):
         ray = expand(scene, tracks, t, min(1.0, t / span), i)
         if shutter > 0:
-            states = [ray]
-            for j in range(1, steps + 1):
-                dt = shutter * j / steps            # in frames
+            opens = SHUTTER_OPEN[position]
+            states = [ray] if opens == 0 else []
+            for j in range(len(states), steps + 1):
+                dt = shutter_offset(shutter, j, steps, opens)    # in frames
                 tj = t + dt / fps
-                states.append(expand(scene, tracks, tj, min(1.0, tj / span), i + dt))
-            ray, still = add_motion(states)
+                states.append(expand(scene, tracks, tj, min(1.0, tj / span), i + dt, (t, min(1.0, t / span), i)))
+            ray, still = add_motion(states, ray, cwd)
             if still and not warned_still:
                 warned_still.append(1)
                 print(f"movie: shutter: these move but are not blurred (frame {i}, shown once): "

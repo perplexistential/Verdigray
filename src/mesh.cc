@@ -178,6 +178,8 @@ static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& c
 void meshSurface::read( std::istream& ins ){
 	string cmd, path;
 	string dispPath;
+	vector<string> keyFiles;		// motion_file: the shape at shutter keys 1..
+	vector<gmMatrix4> keyMats;		// motion_transform: time matrices at keys 1..
 	bool seen_end_tag = false, seen_mat = false, recenter = false, smooth = true;
 	double scale = 1, dispAmount = 0;
 	int subdivide = 6;
@@ -190,6 +192,12 @@ void meshSurface::read( std::istream& ins ){
 	changesWithTime = false;
 	motion.clear();
 	motionTurns = false;
+	vertexKeys = 0;
+	keyPos.clear();
+	keyNormals.clear();
+	keyStride = normalStride = 0;
+	normalBase = NULL;
+	mesh = true;
 
 	while( !ins.eof() && !seen_end_tag ){
 		ins >> cmd;
@@ -207,6 +215,22 @@ void meshSurface::read( std::istream& ins ){
 		else if( cmd == "translate" ) ins >> trans[0] >> trans[1] >> trans[2];
 		else if( cmd == "recenter" )  recenter = true;
 		else if( cmd == "deforming" ) deforming = true;
+		else if( cmd == "motion_file" ){
+			string k;
+			ins >> k;
+			if( k.size() >= 2 && k.front() == '"' && k.back() == '"' )
+				k = k.substr( 1, k.size() - 2 );
+			if( !k.empty() ) keyFiles.push_back( k );
+		}
+		else if( cmd == "time_xform" ){
+			ins >> timeTransform;
+			changesWithTime = true;
+		}
+		else if( cmd == "motion_transform" ){
+			gmMatrix4 M;
+			ins >> M;
+			if( ins ) keyMats.push_back( M );
+		}
 		else if( cmd == "smooth" ){ int s; ins >> s; smooth = ( s != 0 ); }
 		else if( cmd == "displace" ){
 			ins >> dispPath >> dispAmount;
@@ -234,6 +258,16 @@ void meshSurface::read( std::istream& ins ){
 	}
 	if( mat.hasEdges() )
 		cerr << "warning: begin_mesh does not support edge lines; ignored" << endl;
+	const size_t MAX_KEYS = 128;	// Embree takes at most 129 time steps (surface_t::setMotion)
+	if( keyFiles.size() > MAX_KEYS ){
+		cerr << "begin_mesh: more than " << MAX_KEYS << " motion_file keys: the rest are ignored" << endl;
+		keyFiles.resize( MAX_KEYS );
+	}
+	if( !keyFiles.empty() && ( changesWithTime || !keyMats.empty() ) ){
+		cerr << "begin_mesh: motion_file given: time_xform / motion_transform ignored" << endl;
+		changesWithTime = false;
+		keyMats.clear();
+	}
 
 	auto t0 = chrono::steady_clock::now();
 
@@ -261,6 +295,49 @@ void meshSurface::read( std::istream& ins ){
 	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : obj->shapes;
 	const size_t nV = at.vertices.size() / 3;
 
+	// motion_file: the same mesh (vertex count and faces) at the later shutter keys,
+	//  displaced as key 0 is; any key that does not match drops them all
+	//  Faces are matched by count, the corners by key 0's vertex indices: tinyobjloader splits a
+	//  quad on its shorter diagonal, so a key's own split may differ (then its normals are
+	//  computed, as its normal indices follow its own split; displaced, it is dropped: the
+	//  subdivision's new vertices follow the split)
+	struct Key { shared_ptr<const ObjFile> obj; tinyobj::attrib_t dispAt; vector<tinyobj::shape_t> dispShapes;
+		bool sameCorners = true; };
+	vector<Key> keys( keyFiles.size() );
+	auto keyAttrib = [&]( const Key& k ) -> const tinyobj::attrib_t& { return displaced ? k.dispAt : k.obj->attrib; };
+	auto keyShapes = [&]( const Key& k ) -> const vector<tinyobj::shape_t>& { return displaced ? k.dispShapes : k.obj->shapes; };
+	for( size_t k = 0; k < keyFiles.size(); k++ ){
+		bool kc = false;
+		keys[k].obj = readObj( keyFiles[k], cacheFiles && !deforming, kc );
+		string why;
+		if( !keys[k].obj ) why = "not read";
+		else if( displaced ){
+			auto dmap = image_texture::load( dispPath );
+			if( !dmap || !displaceMesh( keys[k].obj->attrib, keys[k].obj->shapes, *dmap, dispAmount / scale, subdivide,
+					mat.getUScale(), mat.getVScale(), keys[k].dispAt, keys[k].dispShapes ) )
+				why = "not displaced";
+		}
+		if( why.empty() ){
+			const tinyobj::attrib_t& ka = keyAttrib( keys[k] );
+			const vector<tinyobj::shape_t>& ks = keyShapes( keys[k] );
+			bool same = ka.vertices.size() == at.vertices.size() && ks.size() == shapes.size();
+			for( size_t i = 0; same && i < ks.size(); i++ ){
+				same = ks[i].mesh.indices.size() == shapes[i].mesh.indices.size();
+				for( size_t j = 0; same && keys[k].sameCorners && j < ks[i].mesh.indices.size(); j++ )
+					keys[k].sameCorners = ks[i].mesh.indices[j].vertex_index == shapes[i].mesh.indices[j].vertex_index;
+			}
+			if( !same ) why = "has other vertices or faces than the file";
+			else if( !keys[k].sameCorners && displaced )
+				why = "splits its quads on other diagonals than the file (displaced: its subdivision differs)";
+		}
+		if( !why.empty() ){
+			cerr << "begin_mesh: motion_file '" << keyFiles[k] << "' " << why
+				 << "; the mesh is not motion blurred" << endl;
+			keys.clear();
+			break;
+		}
+	}
+
 	// world-space positions: scale, rotate x then y then z, (recenter), translate
 	double rx = rot[0] * M_PI / 180, ry = rot[1] * M_PI / 180, rz = rot[2] * M_PI / 180;
 	auto xform = [&]( double x, double y, double z ){
@@ -287,6 +364,15 @@ void meshSurface::read( std::istream& ins ){
 	for( size_t i = 0; i < nV; i++ ) pos[i] += shift;
 	lo += shift;
 	hi += shift;
+	// the keys placed as key 0 is (its recenter shift, so they move relative to it)
+	const size_t K = keys.empty() ? 0 : keys.size() + 1;
+	vector< vector<gmVector3> > kpos( K );
+	for( size_t k = 1; k < K; k++ ){
+		const tinyobj::attrib_t& ka = keyAttrib( keys[k-1] );
+		kpos[k].resize( nV );
+		for( size_t i = 0; i < nV; i++ )
+			kpos[k][i] = xform( ka.vertices[3*i], ka.vertices[3*i+1], ka.vertices[3*i+2] ) + shift;
+	}
 
 	// object frame (stippling): world -> the file's orientation, in world
 	//  units (rotation and shift undone, scale kept): row i = the rotated
@@ -319,6 +405,40 @@ void meshSurface::read( std::istream& ins ){
 		gmVector3 n = xform( at.normals[3*ni], at.normals[3*ni+1], at.normals[3*ni+2] );
 		double len = n.length();
 		return len > 0 ? n * ( 1.0 / len ) : n;		// xform scaled it; renormalise
+	};
+	// the keys' corner normals as key 0's: the key file's own normals, else computed
+	//  from its positions (also when the file has none: then all keys compute them)
+	vector< vector<gmVector3> > kvn( K );
+	if( smooth )
+		for( size_t k = 1; k < K; k++ ){
+			if( fileNormals && !keyAttrib( keys[k-1] ).normals.empty() && keys[k-1].sameCorners ) continue;
+			kvn[k].assign( nV, gmVector3( 0, 0, 0 ) );
+			for( const auto& sh : shapes )
+				for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
+					int a = sh.mesh.indices[i].vertex_index, b = sh.mesh.indices[i+1].vertex_index,
+						c = sh.mesh.indices[i+2].vertex_index;
+					gmVector3 n = cross( kpos[k][b] - kpos[k][a], kpos[k][c] - kpos[k][a] );
+					kvn[k][a] += n; kvn[k][b] += n; kvn[k][c] += n;
+				}
+		}
+	vector< vector<gmVector3> > kcn( K );		// corner normals per key (key 0: cornerNormals)
+	auto keyCornerNormal = [&]( size_t k, size_t shape, size_t corner, const gmVector3& n ){
+		const tinyobj::attrib_t& ka = keyAttrib( keys[k-1] );
+		const tinyobj::index_t& ix = ( keys[k-1].sameCorners ? keyShapes( keys[k-1] ) : shapes )[shape].mesh.indices[corner];
+		gmVector3 c;
+		if( kvn[k].empty() && ix.normal_index >= 0 && 3 * (size_t)ix.normal_index + 2 < ka.normals.size() ){
+			c = xform( ka.normals[3*ix.normal_index], ka.normals[3*ix.normal_index+1], ka.normals[3*ix.normal_index+2] );
+			double cl = c.length();
+			c = cl > 0 ? c * ( 1.0 / cl ) : n;
+		}
+		else if( !kvn[k].empty() ){
+			c = kvn[k][ix.vertex_index];
+			double cl = c.length();
+			c = cl > 0 ? c * ( 1.0 / cl ) : n;
+		}
+		else
+			c = n;
+		return c;
 	};
 
 	size_t nTris = 0;
@@ -364,7 +484,8 @@ void meshSurface::read( std::istream& ins ){
 		vertices.push_back( new gmVector4( pos[i][0], pos[i][1], pos[i][2], 1.0 ) );
 
 	size_t degenerate = 0;
-	for( const auto& sh : shapes ){
+	for( size_t si = 0; si < shapes.size(); si++ ){
+		const auto& sh = shapes[si];
 		for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
 			const tinyobj::index_t* ix = &sh.mesh.indices[i];
 			gmVector3 p0 = pos[ix[0].vertex_index], p1 = pos[ix[1].vertex_index], p2 = pos[ix[2].vertex_index];
@@ -396,6 +517,13 @@ void meshSurface::read( std::istream& ins ){
 					cornerNormals.push_back( c );
 				}
 				face.setCornerNormals( &cornerNormals[base] );
+				for( size_t k = 1; k < K; k++ ){
+					const gmVector3* q = kpos[k].data();
+					gmVector3 nk = cross( q[ix[2].vertex_index] - q[ix[1].vertex_index], q[ix[0].vertex_index] - q[ix[1].vertex_index] );
+					double nl = nk.length();
+					nk = nl > 1e-300 ? nk * ( 1.0 / nl ) : n;
+					for( int c = 0; c < 3; c++ ) kcn[k].push_back( keyCornerNormal( k, si, i + c, nk ) );
+				}
 			}
 			if( wantUV && ix[0].texcoord_index >= 0 && ix[1].texcoord_index >= 0 && ix[2].texcoord_index >= 0 ){
 				size_t ub = cornerUVs.size();
@@ -423,9 +551,32 @@ void meshSurface::read( std::istream& ins ){
 		}
 	}
 
+	if( K > 1 ){
+		vertexKeys = (int)K;
+		keyStride = nV;
+		keyPos.reserve( K * nV );
+		keyPos.insert( keyPos.end(), pos.begin(), pos.end() );
+		for( size_t k = 1; k < K; k++ ) keyPos.insert( keyPos.end(), kpos[k].begin(), kpos[k].end() );
+		if( smooth ){
+			normalStride = cornerNormals.size();
+			normalBase = cornerNormals.data();
+			keyNormals.reserve( K * normalStride );
+			keyNormals.insert( keyNormals.end(), cornerNormals.begin(), cornerNormals.end() );
+			for( size_t k = 1; k < K; k++ ) keyNormals.insert( keyNormals.end(), kcn[k].begin(), kcn[k].end() );
+		}
+	}
+	// time_xform / motion_transform: time matrices over the placed mesh (a mesh has no
+	//  `transform`: motion_transform M is the matrix that moves it at that key). Its face
+	//  and corner normals turn with it either way (plane::intersectAt)
+	setMotion( keyMats );
+	if( changesWithTime ) motionTurns = true;
+	if( movesWithTime() ) mat.setMovingMesh( true );
+
 	double secs = chrono::duration<double>( chrono::steady_clock::now() - t0 ).count();
 	cerr << "mesh '" << path << "': " << polyList.size() << " triangles";
 	if( deforming ) cerr << " (deforming)";
+	if( vertexKeys > 1 ) cerr << " (" << vertexKeys << " shutter keys)";
+	else if( changesWithTime ) cerr << " (moving: " << numTimeKeys() << " shutter keys)";
 	if( cached ) cerr << " (file parsed before)";
 	if( degenerate ) cerr << " (" << degenerate << " degenerate dropped)";
 	if( displaced ) cerr << ", displaced (subdivide " << subdivide << ", amount " << dispAmount << ")";
