@@ -138,6 +138,11 @@ class material{
 		bool hasNprEdges( void ){ return bHasEdges || inkFrom2007; }
 		bool hasHatches( void ){ return bHasHatches; }		// has hatching lines
 		bool hasStipple( void ){ return bHasStipple; }		// drawn in stipple dots
+		// a moving begin_mesh's (mesh.cc): not a caustic caster (photon.h isCausticCaster),
+		//  so no traced chain or photon is solved on it, CPU or GPU; the path's own
+		//  bounces carry the light it focuses
+		void setMovingMesh( bool b ){ movingMesh = b; }
+		bool isMovingMesh( void ){ return movingMesh; }
 		bool hasProcTexture( void ){ return bHasProcTex; }	// solid procedural colour
 		bool hasSubsurface( void ){ return bHasSubsurface; }	// light bleeds through it
 
@@ -194,6 +199,7 @@ class material{
 		acoustics::Absorption* getAcoustic( void ){ return &acoustic; }
 	
 	private:
+		bool movingMesh = false;
 		// the color vector
 		gmVector3 color;		// the color of some surface
 		gmVector3 ambient;  	// ambient light component

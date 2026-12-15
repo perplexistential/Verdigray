@@ -28,8 +28,35 @@
 //                                      #   its own acceleration structure, rebuilt each
 //                                      #   frame, while everything else stays built; on the
 //                                      #   CPU it only keeps the file out of the cache below
+//     motion_file FILE                 # optional, repeatable: motion blur of a bending mesh.
+//                                      #   The same mesh (vertex count and faces; only the
+//                                      #   positions and normals differ) at the next shutter
+//                                      #   key: `file` is the shape at the shutter's opening
+//                                      #   (time 0), K - 1 motion_file lines the shapes at
+//                                      #   times 1/(K-1), ..., 1, placed by the same scale,
+//                                      #   rotate and translate (and key 0's recenter shift).
+//                                      #   Each vertex and corner normal moves in a straight
+//                                      #   line between keys. Up to 128. A key that does not
+//                                      #   match the file drops them all (with a warning)
+//     time_xform <4x4>                 # optional: rigid motion blur, the matrix that moves the
+//     motion_transform <4x4>           #   placed mesh by the shutter's close (time_xform), or
+//                                      #   at the next key (motion_transform, repeatable), as
+//                                      #   on spheres and polygons (surface.h); a mesh has no
+//                                      #   `transform`, so the matrix applies to the mesh as
+//                                      #   placed. Its normals turn with it either way.
+//                                      #   Ignored with motion_file
 //     begin_material ... end_material  # required, as in begin_poly
 //   end_mesh
+//
+// Motion blur (any of the three): each camera sample has one time in the shutter, and
+// every ray of its path (camera, shadow, reflection, refraction, subsurface) meets the mesh
+// where it is at that time: plane::intersectAt on the CPU (Embree's motion-blurred
+// triangles find the candidates, accel_embree.cc), an OptiX motion GAS (keys) or motion
+// transform (matrices) on the GPU. Smooth normals, UVs and tangents follow the triangle; no
+// texture-filtering footprint is taken on a moving mesh (as on any moving face). A moving
+// mesh is not a caustic caster (material::isMovingMesh: no traced chain or photon on it,
+// CPU and GPU alike; the path's own bounces carry its caustics), and, as other moving
+// surfaces, not sampled as a light. `displace` is applied to every key.
 //
 // mray --sequence sets meshSurface::cacheFiles: an OBJ file is then parsed once per
 // process (its parse kept, by path, while the file's size and time stay the same), so
@@ -46,8 +73,8 @@
 // low-poly mesh can show small seams here.
 //
 // Prints the triangle count, the world bounding box and the load time to stderr.
-// A mesh does not support the 2007 edge lines (edge_width) or time_xform (motion
-// blur); ink lines (`edge_pixels`, mray.cc inkSample) work on meshes.
+// A mesh does not support the 2007 edge lines (edge_width); ink lines (`edge_pixels`,
+// mray.cc inkSample) work on meshes.
 // *************************************************************************
 
 #ifndef MESH_H

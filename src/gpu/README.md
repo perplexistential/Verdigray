@@ -155,7 +155,21 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (jitter + slice) / n^2 for Whitted). `time_xform` keeps t = 0 normals, `motion_*` turns
   them (the cofactor: rows c0, c1, c2 of r1 x r2, r2 x r0, r0 x r1; the inverse has them as
   columns over det; both were transposed until mrt-65, so a spinning propeller's blades were
-  lit as if turned the other way), as the CPU. Meshes and hair never move, as on the CPU.
+  lit as if turned the other way), as the CPU. Hair never moves, as on the CPU.
+- **Mesh motion blur (mrt-135):** a `begin_mesh` with `time_xform` / `motion_transform` is a
+  moving run like a polygon's (its normals and normal-map tangents turn with the matrix). One
+  with vertex keys (`motion_file`, mesh.h) is its own GAS built with `motionOptions` (OptiX
+  motion triangles, one vertex buffer per key); `LaunchParams::deforms` / `deformVerts` /
+  `deformNormals` hold its corners and corner normals per key, and decodeKeyedHit blends them
+  at the hit's time as polygon::faceAtTime does (face normal, smooth normal, the tangent
+  frame's map from key 0, shadowAnyHit's sheet normal). Its walk-SSS GAS is a motion GAS
+  too. A moving mesh is not a caustic caster on either side (material::isMovingMesh).
+  **Two IRs:** the static pipeline compiles programs.cu as it was; the motion pipeline
+  (`PipeSet::motion`) compiles it with `MRT_MESH_KEYS` (Makefile programs_motion.optixir),
+  which adds the keyed-mesh code and the moving tangent (texture.h). A scene without motion
+  therefore runs the same code as before, byte for byte: one inserted early-return in
+  decodeHit had moved OIDN's guide buffers by a level on relief_bark
+  (topics/gpu-byte-identity-merged-branch-codegen). New fields go at the end of LaunchParams.
 - **Camera:** the thin lens (`aperture`, `focus_distance`), polygonal apertures
   (`aperture_blades`, `aperture_rotation`) and the cat's-eye bokeh (rejection, 32 tries),
   stratified (DIM_LENS) or from the random stream exactly as mray.cc lensPoint. The lens maths

@@ -515,6 +515,16 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 			float3 nn = n;
 			const float nl = length( nn );
 			float3 tg = t.t0 * b0 + t.t1 * h.b1 + t.t2 * h.b2;
+#ifdef MRT_MESH_KEYS
+			// mrt-135: a moved face's tangent moves with it: u0..u2 map world -> rest, so the
+			//  inverse (cofactors / det) takes the rest tangent to where the face is
+			//  (surfaces.cc intersectAt: a motion's 3 x 3 part, or faceMap for keys)
+			if( h.moved ){
+				const float3 c0 = cross( h.u1, h.u2 ), c1 = cross( h.u2, h.u0 ), c2 = cross( h.u0, h.u1 );
+				const float det = dot( h.u0, c0 );
+				if( fabsf( det ) > 0.0f ) tg = f3( dot( c0, tg ), dot( c1, tg ), dot( c2, tg ) ) / det;
+			}
+#endif
 			if( nl > 1e-12f ){
 				nn = nn / nl;
 				tg = tg - nn * dot( tg, nn );

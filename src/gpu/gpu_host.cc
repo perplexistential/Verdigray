@@ -65,6 +65,8 @@ using namespace mrt;
 // programs.cu as OptiX-IR, embedded by the Makefile (xxd -i)
 extern "C" unsigned char mrt_programs_ir[];
 extern "C" unsigned int mrt_programs_ir_len;
+extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
+extern "C" unsigned int mrt_programs_motion_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -192,7 +194,13 @@ class GpuSceneBuilder {
 		std::vector<GpuMotion>           motions;
 		std::vector<float>               motionKeys;
 		// per surface: a `deforming` mesh (mesh.h), its triangles a run (and a GAS) of their own
+		//  (also a mesh with vertex keys, whose run is a motion GAS)
 		std::vector<char>                surfDeforming;
+		// meshes with vertex keys (motion_file; GpuDeform, GpuMaterial::deform)
+		std::vector<GpuDeform>           deforms;
+		std::vector<float3>              deformVerts, deformNormals;
+		std::vector<int>                 surfDeform;	// per material: index into deforms, -1 (all -1: none)
+		int deformOf( int surf ) const { return surf < (int)surfDeform.size() ? surfDeform[surf] : -1; }
 		// mrt-100 traced caustics (path.cc buildMnee): the caustic mirror prims and the
 		//  glass objects' bbox centres, in surface order
 		std::vector<GpuMneeMirror>       mneeMirrors;
@@ -493,13 +501,18 @@ void GpuSceneBuilder::build( Scene& scene ){
 		casterHi[a] = sceneHi[a] = -casterLo[a];
 	}
 	std::vector<GpuTriTex> tt;		// per triangle, kept if any material wants it
+	// a keyed mesh's triangle: its corners and corner normals at every key (key-major, 6
+	//  float3 per key), by triangle until the sort (keyOf[i] indexes keyData; -1: none)
+	std::vector<int> keyOf;
+	std::vector<std::vector<float3>> keyData;
 	int index = 0, strandBase = 0;
 	for( surface_t* s : *scene.getSurfaceList() ){
 		const int surf = index++;
 		materials.push_back( exportMaterial( s, scene ) );
 		const char* kind = s->name();
-		surfDeforming.push_back( !strcmp( kind, "polygon" ) && ( (polygon*)s )->isDeforming() );
-		if( s->movesWithTime() ){
+		const int vkeys = s->numVertexKeys();
+		surfDeforming.push_back( !strcmp( kind, "polygon" ) && ( ( (polygon*)s )->isDeforming() || vkeys > 1 ) );
+		if( s->movesWithTime() && vkeys <= 1 ){
 			gmVector3 c;
 			if( !strcmp( kind, "sphere" ) ) c = ( (sphere*)s )->getCenter();
 			materials.back().motion = addMotion( s, !strcmp( kind, "sphere" ) ? &c : nullptr );
@@ -562,6 +575,19 @@ void GpuSceneBuilder::build( Scene& scene ){
 					t.surface = surf;
 					triangles.push_back( t );
 					tt.push_back( x );
+					keyOf.push_back( -1 );
+					if( vkeys > 1 && nv == 3 ){		// a mesh triangle: tri is { 0, 1, 2 }
+						std::vector<float3> kd;
+						kd.reserve( (size_t)vkeys * 6 );
+						for( int k = 0; k < vkeys; k++ ){
+							for( int c = 0; c < 3; c++ ) kd.push_back( F3( poly->keyCorner( f, tri[c], k ) ) );
+							for( int c = 0; c < 3; c++ ) kd.push_back( cn ? F3( poly->keyCornerNormal( f, tri[c], k ) ) : make_float3( 0, 0, 0 ) );
+						}
+						keyOf.back() = (int)keyData.size();
+						keyData.push_back( std::move( kd ) );
+						for( int k = 1; k < vkeys; k++ )		// the scene's bounds over the shutter
+							for( int c = 0; c < 3; c++ ) bound( sceneLo, sceneHi, keyData.back()[6 * k + c], 0.0f );
+					}
 					const bool caster = materials.back().causticCaster;
 					for( const float3& v : { t.v0, t.v1, t.v2 } ){
 						bound( sceneLo, sceneHi, v, 0.0f );
@@ -623,6 +649,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 				GpuTriTex x;
 				memset( &x, 0, sizeof( x ) );
 				tt.push_back( x );
+				keyOf.push_back( -1 );
 				for( const float3& v : { t.v0, t.v1, t.v2 } ) bound( sceneLo, sceneHi, v, 0.0f );
 			}
 		}
@@ -638,9 +665,10 @@ void GpuSceneBuilder::build( Scene& scene ){
 		std::stable_sort( order.begin(), order.end(), [&]( size_t a, size_t b ){ return key( a ) < key( b ); } );
 		std::vector<GpuTriangle> t2;
 		std::vector<GpuTriTex> tt2;
-		t2.reserve( triangles.size() );  tt2.reserve( tt.size() );
-		for( size_t i : order ){ t2.push_back( triangles[i] );  tt2.push_back( tt[i] ); }
-		triangles.swap( t2 );  tt.swap( tt2 );
+		std::vector<int> k2;
+		t2.reserve( triangles.size() );  tt2.reserve( tt.size() );  k2.reserve( keyOf.size() );
+		for( size_t i : order ){ t2.push_back( triangles[i] );  tt2.push_back( tt[i] );  k2.push_back( keyOf[i] ); }
+		triangles.swap( t2 );  tt.swap( tt2 );  keyOf.swap( k2 );
 		std::stable_sort( spheres.begin(), spheres.end(), [&]( const GpuSphere& a, const GpuSphere& b ){
 			return materials[a.surface].motion < materials[b.surface].motion;
 		} );
@@ -657,6 +685,26 @@ void GpuSceneBuilder::build( Scene& scene ){
 	}
 
 	if( wantTriTex ) triTex.swap( tt );
+
+	// keyed meshes: their triangles are one run (still surfaces keep their order), so a
+	//  surface's keys are its run's triangles at each key
+	for( size_t si = 0; si < materials.size(); si++ ){
+		GpuMaterial& m = materials[si];
+		if( m.w.triCount <= 0 || m.w.shellOwner >= 0 || keyOf[m.w.triFirst] < 0 ) continue;
+		GpuDeform d;
+		d.first = (int)deformVerts.size();
+		d.nKeys = (int)( keyData[keyOf[m.w.triFirst]].size() / 6 );
+		d.triFirst = m.w.triFirst;  d.triCount = m.w.triCount;
+		d.smooth = triangles[m.w.triFirst].smooth;
+		for( int k = 0; k < d.nKeys; k++ )
+			for( int i = d.triFirst; i < d.triFirst + d.triCount; i++ ){
+				const std::vector<float3>& kd = keyData[keyOf[i]];
+				for( int c = 0; c < 3; c++ ){ deformVerts.push_back( kd[6 * k + c] );  deformNormals.push_back( kd[6 * k + 3 + c] ); }
+			}
+		surfDeform.resize( materials.size(), -1 );
+		surfDeform[si] = (int)deforms.size();
+		deforms.push_back( d );
+	}
 
 	// traced caustics: the mirror prims (as Hit names them, after the sort) and the glass
 	//  objects' centres (path.cc buildMnee; still geometry, motion ignored)
@@ -879,11 +927,20 @@ static void optixLog( unsigned level, const char* tag, const char* msg, void* ){
 	if( getenv( "MRT_GPU_TRACE" ) ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
 }
 
-// a GAS over one build input; out keeps its memory
-static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf& out, OptixTraversableHandle& handle ){
+// a GAS over one build input; out keeps its memory. keys > 1: a motion GAS (a keyed
+//  mesh's triangles, GpuDeform: the build input has a vertex buffer per key, spread
+//  evenly over the shutter, time 0..1)
+static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf& out, OptixTraversableHandle& handle,
+		unsigned keys = 1 ){
 	OptixAccelBuildOptions opt = {};
 	opt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
 	opt.operation = OPTIX_BUILD_OPERATION_BUILD;
+	if( keys > 1 ){
+		opt.motionOptions.numKeys = (unsigned short)keys;
+		opt.motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+		opt.motionOptions.timeBegin = 0.0f;
+		opt.motionOptions.timeEnd = 1.0f;
+	}
 	OptixAccelBufferSizes sizes;
 	OPTIX_CHECK( optixAccelComputeMemoryUsage( ctx, &opt, &in, 1, &sizes ) );
 	DevBuf temp;
@@ -893,6 +950,9 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 	}
 	OPTIX_CHECK( optixAccelBuild( ctx, 0, &opt, &in, 1, temp.dptr(), temp.bytes, out.dptr(), out.bytes, &handle, nullptr, 0 ) );
 	CUDA_CHECK( cudaDeviceSynchronize() );
+	if( getenv( "MRT_GPU_TRACE" ) )
+		cerr << "gpu: [trace] GAS " << sizes.outputSizeInBytes << " bytes (temp " << sizes.tempSizeInBytes
+		     << "), " << keys << " motion key(s)" << endl;
 	return true;
 }
 
@@ -1091,9 +1151,15 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	// spheres are custom primitives (__intersection__sphere), as is the hair's inside query
 	pipeOpt.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM
 		| ( P.curves ? OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE : 0 );
+	// mrt-135: the motion pipeline compiles the motion IR (programs.cu with MRT_MESH_KEYS:
+	//  meshes with vertex keys, mesh.h motion_file, and tangents that move); the static one
+	//  the IR without that code, so a scene without motion runs exactly the code it ran
+	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
+	const unsigned char* ir = P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
+	const size_t irLen = P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
 	char log[4096];
 	size_t logSize = sizeof( log );
-	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)mrt_programs_ir, mrt_programs_ir_len,
+	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
 		log, &logSize, &P.module ) );
 	stage( "module compiled" );
 	if( P.curves ){
@@ -1361,7 +1427,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	                                        : OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 	// triangles and spheres in runs of the same (shell, motion): a GAS each, a moving
 	//  run under an OptixMatrixMotionTransform of its surface's keys (time 0..1)
-	struct Run { size_t first, count; int motion; bool shell, sphere; OptixTraversableHandle h; };
+	struct Run { size_t first, count; int motion; bool shell, sphere; OptixTraversableHandle h; int deform; };
 	std::vector<Run> runs;
 	// a deforming mesh's triangles are a run of their own (WarmGas)
 	auto ownRun = [&]( size_t j ){
@@ -1374,18 +1440,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		size_t j = i + 1;
 		while( j < B.triangles.size() && ( (int)j >= B.shellBase ) == shell && B.materials[B.triangles[j].surface].motion == mo
 				&& !ownRun( j ) ) j++;
-		runs.push_back( Run{ i, j - i, mo, shell, false, 0 } );
+		runs.push_back( Run{ i, j - i, mo, shell, false, 0, B.deformOf( B.triangles[i].surface ) } );
 		i = j;
 	}
 	for( size_t i = 0; i < B.spheres.size(); ){
 		const int mo = B.materials[B.spheres[i].surface].motion;
 		size_t j = i + 1;
 		while( j < B.spheres.size() && B.materials[B.spheres[j].surface].motion == mo ) j++;
-		runs.push_back( Run{ i, j - i, mo, false, true, 0 } );
+		runs.push_back( Run{ i, j - i, mo, false, true, 0, -1 } );
 		i = j;
 	}
 	stage( "OptiX up" );
-	const bool hasMotion = !B.motions.empty();
+	const bool hasMotion = !B.motions.empty() || !B.deforms.empty();
 	std::deque<DevBuf> runBufs;		// motion transforms
 	std::vector<WarmGas> gasNow;	// this frame's runs (warm: kept for the next)
 	gasNow.reserve( runs.size() );
@@ -1403,7 +1469,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		bool kept = false;
 		auto keyOf = [&]( const void* p, size_t bytes ){
 			if( !opt.warm ) return;
-			const unsigned char head[3] = { (unsigned char)R.sphere, (unsigned char)R.shell, (unsigned char)B.thinShells };
+			const unsigned char head[3] = { (unsigned char)( R.sphere ? 1 : R.deform >= 0 ? 2 : 0 ), (unsigned char)R.shell, (unsigned char)B.thinShells };
 			if( at < warm.gas.size() ){
 				const std::vector<unsigned char>& k = warm.gas[at].key;
 				kept = k.size() == 3 + bytes && !memcmp( k.data(), head, 3 ) && ( !bytes || !memcmp( k.data() + 3, p, bytes ) );
@@ -1414,21 +1480,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		};
 		auto reuse = [&]( void ){ return kept; };
 		CUdeviceptr vb;
+		std::vector<CUdeviceptr> vbKeys;		// a keyed mesh's run: a vertex buffer per key
+		unsigned gasKeys = 1;
 		if( !R.sphere ){
 			v.reserve( R.count * 3 );
 			for( size_t i = R.first; i < R.first + R.count; i++ ){
 				const GpuTriangle& t = B.triangles[i];
 				v.push_back( t.v0 );  v.push_back( t.v1 );  v.push_back( t.v2 );
 			}
+			if( R.deform >= 0 ){		// keys 1..: the run's triangles there, after key 0's
+				const GpuDeform& d = B.deforms[R.deform];
+				gasKeys = (unsigned)d.nKeys;
+				v.insert( v.end(), B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount,
+					B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount * d.nKeys );
+			}
 			keyOf( v.data(), v.size() * sizeof( float3 ) );
 			if( reuse() ){ W = std::move( warm.gas[at] );  R.h = W.h;  gasKept++; }	// (a moved-from entry never matches: no key)
 			else if( !W.input->upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
 			vb = W.input->dptr();
+			for( unsigned k = 0; k < gasKeys; k++ ) vbKeys.push_back( vb + k * R.count * 3 * sizeof( float3 ) );
 			in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
 			in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
 			in.triangleArray.vertexStrideInBytes = sizeof( float3 );
-			in.triangleArray.numVertices = (unsigned)v.size();
-			in.triangleArray.vertexBuffers = &vb;
+			in.triangleArray.numVertices = (unsigned)( R.count * 3 );
+			in.triangleArray.vertexBuffers = gasKeys > 1 ? vbKeys.data() : &vb;
 			in.triangleArray.flags = R.shell ? &shellFlags : &geomFlags;
 			in.triangleArray.numSbtRecords = 1;
 		}
@@ -1451,7 +1526,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			in.customPrimitiveArray.numSbtRecords = 1;
 		}
 		if( !R.h ){
-			if( !buildGas( ctx, in, *W.gas, R.h ) ) return false;
+			if( !buildGas( ctx, in, *W.gas, R.h, gasKeys ) ) return false;
 			W.h = R.h;
 		}
 		if( R.motion >= 0 ){
@@ -1551,20 +1626,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			const GpuTriangle& t = B.triangles[i];
 			v.push_back( t.v0 );  v.push_back( t.v1 );  v.push_back( t.v2 );
 		}
+		unsigned walkKeys = 1;		// a keyed mesh: a motion GAS, as its scene run
+		const int dk = B.deformOf( (int)( &m - B.materials.data() ) );
+		if( dk >= 0 ){
+			const GpuDeform& d = B.deforms[dk];
+			walkKeys = (unsigned)d.nKeys;
+			v.insert( v.end(), B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount,
+				B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount * d.nKeys );
+		}
 		DevBuf& vin = walkBufs.emplace_back();
 		if( !vin.upload( v ) ){ cerr << "gpu: out of device memory (subsurface walk)" << endl;  return false; }
 		CUdeviceptr vb = vin.dptr();
+		std::vector<CUdeviceptr> vbKeys;
+		for( unsigned k = 0; k < walkKeys; k++ ) vbKeys.push_back( vb + k * (size_t)m.w.triCount * 3 * sizeof( float3 ) );
 		const unsigned walkFlags = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
 		in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
 		in.triangleArray.vertexStrideInBytes = sizeof( float3 );
-		in.triangleArray.numVertices = (unsigned)v.size();
-		in.triangleArray.vertexBuffers = &vb;
+		in.triangleArray.numVertices = (unsigned)m.w.triCount * 3;
+		in.triangleArray.vertexBuffers = walkKeys > 1 ? vbKeys.data() : &vb;
 		in.triangleArray.flags = &walkFlags;
 		in.triangleArray.numSbtRecords = 1;
 		OptixTraversableHandle h = 0;
-		if( !buildGas( ctx, in, walkBufs.emplace_back(), h ) ) return false;
+		if( !buildGas( ctx, in, walkBufs.emplace_back(), h, walkKeys ) ) return false;
 		walkInst.push_back( std::make_pair( h, m.w.triFirst ) );
 		m.sssInst = 1;
 	}
@@ -1922,6 +2007,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	P.motions = dMotions.as<GpuMotion>();
 	P.motionKeys = dMotionKeys.as<float>();
+	SceneBuf dDeforms, dDeformVerts, dDeformNormals, dSurfDeform;
+	if( !put( dDeforms, "Deforms", B.deforms ) || !put( dDeformVerts, "DeformVerts", B.deformVerts )
+			|| !put( dDeformNormals, "DeformNormals", B.deformNormals ) || !put( dSurfDeform, "SurfDeform", B.surfDeform ) ){
+		cerr << "gpu: out of device memory (mesh motion keys)" << endl;
+		return false;
+	}
+	P.deforms = dDeforms.as<GpuDeform>();
+	P.deformVerts = dDeformVerts.as<float3>();
+	P.deformNormals = dDeformNormals.as<float3>();
+	P.surfDeform = dSurfDeform.as<int>();
 	P.instBase = dInstBase.as<int>();
 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)

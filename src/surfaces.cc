@@ -10,6 +10,7 @@
 #include <gm.h>
 #include <math.h>
 #include <string.h>
+#include <algorithm>
 #include "functions.h"
 #include "input_line.h"
 
@@ -405,6 +406,75 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 }
 
 
+// A moving mesh triangle at the ray's time (polygon::faceAtTime gave P and N): the
+//  plane through P, then the barycentric weights of the hit point, which also blend the
+//  corner normals, UVs and tangents. A hair of slack at the edges (-1e-12) so a ray down
+//  an edge two triangles share hits one of them despite round-off.
+// a tangent moved with its face: the map taking the face at rest (P0's edges e1, e2 and unit
+//  normal) to the face at P, applied to t (programs.cu keyedFrame computes its inverse)
+static gmVector3 faceMap( const gmVector3* P0, const gmVector3* P, const gmVector3& t ){
+	const gmVector3 E1 = P0[1] - P0[0], E2 = P0[2] - P0[0], e1 = P[1] - P[0], e2 = P[2] - P[0];
+	gmVector3 N0 = cross( E1, E2 ), n = cross( e1, e2 );
+	const double l0 = N0.length(), l = n.length();
+	if( !( l0 > 1e-300 && l > 1e-300 ) ) return t;
+	N0 = N0 * ( 1.0 / l0 );  n = n * ( 1.0 / l );
+	const double det = dot( E1, cross( E2, N0 ) );		// = |E1 x E2|
+	const double a = dot( cross( E2, N0 ), t ) / det, b = dot( cross( N0, E1 ), t ) / det, c = dot( N0, t );
+	return a * e1 + b * e2 + c * n;
+}
+
+bool plane::intersectAt( ray_t& ray, double t0, double t1, hit_t& hit, const gmVector3* P,
+		const gmVector3* N, const gmVector3* P0, const gmMatrix4* T ){
+	const gmVector3 dirNorm = ray.get_dir_norm(), origin = ray.get_origin();
+	gmVector3 n = cross( P[2] - P[1], P[0] - P[1] );		// polygon::read's convention
+	const double nl = n.length();
+	if( !( nl > 1e-300 ) ) return false;
+	n = n * ( 1.0 / nl );
+	const double denom = dot( dirNorm, n );
+	if( gmFuzEQ( denom, 0 ) ) return false;
+	const double t = dot( P[0] - origin, n ) / denom;
+	if( !( t >= t0 && t < t1 ) ) return false;
+	const gmVector3 p = origin + t * dirNorm;
+	const gmVector3 e1 = P[1] - P[0], e2 = P[2] - P[0], ep = p - P[0];
+	const double d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 ),
+		dp1 = dot( ep, e1 ), dp2 = dot( ep, e2 ), den = d11 * d22 - d12 * d12;
+	if( !( fabs( den ) > 1e-300 ) ) return false;
+	const double w1 = ( d22 * dp1 - d12 * dp2 ) / den, w2 = ( d11 * dp2 - d12 * dp1 ) / den,
+		w0 = 1.0 - w1 - w2;
+	const double slack = -1e-12;
+	if( !( w0 >= slack && w1 >= slack && w2 >= slack ) ) return false;
+	ray.set_p( t );
+	hit.setT( t );
+	hit.clearUV();
+	// no hit.setFace: texture filtering takes no footprint on a moving face (as the
+	//  2007 motion's doTransform; the GPU's TexHit::moved)
+	if( cornerUVs ){
+		hit.setUV( w0*cornerUVs[0] + w1*cornerUVs[2] + w2*cornerUVs[4],
+				   w0*cornerUVs[1] + w1*cornerUVs[3] + w2*cornerUVs[5] );
+		if( cornerTangents ){
+			gmVector3 tg = w0*cornerTangents[0] + w1*cornerTangents[1] + w2*cornerTangents[2];
+			if( T )
+				tg = gmVector3( (*T)[0][0]*tg[0] + (*T)[0][1]*tg[1] + (*T)[0][2]*tg[2],
+				                (*T)[1][0]*tg[0] + (*T)[1][1]*tg[1] + (*T)[1][2]*tg[2],
+				                (*T)[2][0]*tg[0] + (*T)[2][1]*tg[1] + (*T)[2][2]*tg[2] );
+			else if( P0 )
+				tg = faceMap( P0, P, tg );
+			hit.setTangent( tg, tangentSign );
+		}
+	}
+	if( N ){
+		gmVector3 sn = w0*N[0] + w1*N[1] + w2*N[2];
+		const double len = sn.length();
+		if( len > 1e-12 ){
+			sn = sn * ( 1.0 / len );
+			hit.setNormal( dot( sn, n ) < 0 ? -sn : sn );		// keep the face's side
+			return true;
+		}
+	}
+	hit.setNormal( n );
+	return true;
+}
+
 ///////////// class polygon :: surface_t ////////////////////////////////////
 ////
 ///
@@ -671,11 +741,54 @@ void polygon::read( std::istream& ins ){
 	}	
 }
 
+// the 3 x 3 part's cofactor matrix times n (programs.cu cofactorTimes): a normal moved by
+//  T, as the cross product of T's moved edges, unnormalised
+static gmVector3 cofactorTimes( const gmMatrix4& T, const gmVector3& n ){
+	const gmVector3 r0( T[0][0], T[0][1], T[0][2] ), r1( T[1][0], T[1][1], T[1][2] ), r2( T[2][0], T[2][1], T[2][2] );
+	return gmVector3( dot( cross( r1, r2 ), n ), dot( cross( r2, r0 ), n ), dot( cross( r0, r1 ), n ) );
+}
+
+bool polygon::faceAtTime( int f, double time, gmVector3* P, gmVector3* N, gmVector3* P0, gmMatrix4* T ){
+	const plane& face = polyList[f];
+	const gmVector3* cn = face.getCornerNormals();
+	if( vertexKeys > 1 ){
+		// surface_t::matrixAtTime's blend, per vertex
+		const int segments = vertexKeys - 1;
+		const double s = time * segments;
+		const int i = std::max( 0, std::min( (int)s, segments - 1 ) );
+		const double fr = s - i;
+		for( int c = 0; c < 3; c++ ){
+			const size_t v = face.vertexIndex( c );
+			P[c] = fr * keyPos[ (i + 1) * keyStride + v ] + ( 1.0 - fr ) * keyPos[ i * keyStride + v ];
+			P0[c] = keyPos[v];
+		}
+		if( !cn ) return false;
+		const size_t o = cn - normalBase;
+		for( int c = 0; c < 3; c++ )
+			N[c] = fr * keyNormals[ (i + 1) * normalStride + o + c ] + ( 1.0 - fr ) * keyNormals[ i * normalStride + o + c ];
+		return true;
+	}
+	*T = matrixAtTime( time );
+	for( int c = 0; c < 3; c++ ) P[c] = face.cornerAt( c, *T );
+	if( !cn ) return false;
+	for( int c = 0; c < 3; c++ ) N[c] = cofactorTimes( *T, cn[c] );
+	return true;
+}
+
 surface_t* polygon::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time){
 
 	bool intersected = false,
 		 doTransform = false;
 	gmMatrix4 transAtTime;
+
+	if( mesh && movesWithTime() ){		// a moving mesh: its faces at this time (no edge shell)
+		for( unsigned f = 0; f < polyList.size(); f++ )
+			if( intersectFace( (int)f, ray, t0, t1, hit, time ) ){
+				intersected = true;
+				t1 = hit.getT();
+			}
+		return intersected ? (surface_t*)this : NULL;
+	}
 
 	if( changesWithTime && time > 0 ){
 		// Calculate the time_xform at time
@@ -722,6 +835,17 @@ bool polygon::intersectFace( int f, ray_t& ray, double t0, double t1, hit_t& hit
 
 	bool doTransform = false;
 	gmMatrix4 transAtTime;
+
+	if( mesh && movesWithTime() ){
+		gmVector3 P[3], N[3], P0[3];
+		gmMatrix4 T;
+		const bool smooth = faceAtTime( f, time, P, N, P0, &T );
+		const bool keyed = vertexKeys > 1;
+		if( !polyList[f].intersectAt( ray, t0, t1, hit, P, smooth ? N : NULL, keyed ? P0 : NULL, keyed ? NULL : &T ) )
+			return false;
+		hit.setHitFaceIndex( f );
+		return true;
+	}
 
 	// the same time_xform as intersect()
 	if( changesWithTime && time > 0 ){
