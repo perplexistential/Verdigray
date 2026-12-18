@@ -10,11 +10,17 @@
 // height map is used as stored. UV (0,0) is the image's bottom-left corner,
 // as in OBJ files (stb's row 0 is the top, so v is flipped on lookup).
 // The same file is loaded once and shared by every material that names it.
+//
+// Memory: the image itself (level 0) is kept as the file's own 8 or 16 bits a
+// channel and converted on lookup (the same floats as converting it at load);
+// the mip levels, a third as many texels, are floats. So a texel of the image
+// costs 3 bytes (8-bit file) or 6 (16-bit), plus 4 for the pyramid when used.
 // *************************************************************************
 
 #ifndef IMAGE_TEXTURE_H
 #define IMAGE_TEXTURE_H
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,19 +49,23 @@ class image_texture{
 		int levels( void ) const { buildPyramid(); return 1 + (int)mips.size(); }
 		int levelWidth( int l ) const { return l == 0 ? w : mips[l - 1].w; }
 		int levelHeight( int l ) const { return l == 0 ? h : mips[l - 1].h; }
-		const float* levelData( int l ) const { return l == 0 ? rgb.data() : mips[l - 1].rgb.data(); }
+		// n channel values of level l from value `first` on (3 a texel, row 0 at v = 1),
+		//  as 0..1 floats (mray --gpu uploads the levels with it, a piece at a time)
+		void copyLevel( int l, size_t first, size_t n, float* out ) const;
 		// the first channel only (height maps)
 		double height( double u, double v ) const { return sample( u, v )[0]; }
 
 		int width( void ) const { return w; }
 		int heightPx( void ) const { return h; }
 		const std::string& path( void ) const { return file; }
-		// w * h * 3 floats, row 0 at v = 1 (mray --gpu copies them)
-		const float* data( void ) const { return rgb.data(); }
 
 	private:
 		int w = 0, h = 0;
-		std::vector<float> rgb;		// w * h * 3, row 0 at v = 1
+		// level 0, w * h * 3 values, row 0 at v = 1: stb's own buffer (freed with
+		//  stbi_image_free, image_texture.cc), one of the two set
+		struct StbFree{ void operator()( void* p ) const; };
+		std::unique_ptr<uint8_t[], StbFree>  px8;
+		std::unique_ptr<uint16_t[], StbFree> px16;
 		std::string file;
 		gmVector3 texel( int x, int y ) const;
 
