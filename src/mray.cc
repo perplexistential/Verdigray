@@ -102,6 +102,9 @@ static bool                stratify = true;
 // --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
+static const char* const   DENOISE_BUILD_HELP =
+	"To build it in: install Open Image Denoise 2 (Fedora: sudo dnf install oidn-devel; elsewhere a release from"
+	" openimagedenoise.org, its include/ on CPATH and lib/ on LIBRARY_PATH and LD_LIBRARY_PATH), then run make again.";
 static bool                printMean = false;	// --print-mean
 static std::string         linearOut;			// --linear-out F.pfm: the linear image before denoise (mrt-102)
 static std::vector<int>    meanRects;			// --mean-rect X0 Y0 X1 Y1 (repeatable)
@@ -1283,7 +1286,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //   --stratify     on (default): lens, area-light and SSS samples stratified over
 //                  each pixel's samples; off: independent samples, as before
 //   --denoise      Open Image Denoise the image (also `denoise on` in the scene);
-//                  --no-denoise overrides the scene
+//                  --no-denoise overrides the scene. If mray was built without it,
+//                  --denoise is an error, and a scene's `denoise on` a warning (the
+//                  image is written as rendered)
 //   --integrator   whitted (default) or path: path tracing (path.cc); overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
 //                  --clamp-indirect X: its `clamp_indirect` (0 = off);
@@ -1474,6 +1479,14 @@ int main( int argc, char* argv[] )
 			return 1;
 		}
 	}
+
+	// asked for on the command line and not there: stop before rendering anything
+	if( denoiseOpt == 1 && !denoiseAvailable() ){
+		cerr << "error: --denoise: this mray was built without Open Image Denoise. " << DENOISE_BUILD_HELP
+			<< " Or leave out --denoise (--no-denoise renders any scene without it)." << endl;
+		return 1;
+	}
+	int undenoised = 0;		// images whose scene says `denoise on`, written without it
 
 	// one frame from stdin to stdout, or with --sequence each frame its LIST names
 	std::ifstream seqList;
@@ -1711,9 +1724,11 @@ int main( int argc, char* argv[] )
 		}
 		finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 		const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
-		if( denoise && !denoiseAvailable() )
-			cerr << "denoise: mray was built without Open Image Denoise (Fedora: sudo dnf install oidn-devel,"
-				" then make); writing the image without denoising" << endl;
+		if( denoise && !denoiseAvailable() ){
+			cerr << "warning: the scene says `denoise on`, but this mray was built without Open Image Denoise:"
+				" the image will not be denoised. " << DENOISE_BUILD_HELP << endl;
+			undenoised++;
+		}
 		wantAov = denoise && denoiseAvailable();
 		if( wantAov ){
 			aovAlbedo.assign( finalImage.size(), gmVector3() );
@@ -1916,5 +1931,9 @@ int main( int argc, char* argv[] )
 		if( frameOut != stdout ) fclose( frameOut );
 		if( !seqList.is_open() ) break;
 	}
+	// again as the last line, where it is seen after a long render
+	if( undenoised )
+		cerr << "warning: " << undenoised << " image(s) NOT denoised, though the scene says `denoise on`:"
+			" this mray was built without Open Image Denoise" << endl;
 	return( 0 );
 }
