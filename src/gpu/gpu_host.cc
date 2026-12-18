@@ -162,9 +162,12 @@ class GpuSceneBuilder {
 		// the environment's arrays (pointers into them go to the device)
 		GpuEnv                   env{};
 		std::vector<float>       envRgb, envFunc, envCond, envMarg;
-		// group A: images (host copies; gpuRender puts them on the device), solid
-		//  textures, the triangles' texture data, the casters' bounds for photons
+		// group A: images (gpuRender puts them on the device), solid textures, the
+		//  triangles' texture data, the casters' bounds for photons. An image's texels:
+		//  the image_texture itself (imageTex, no copy here), or for a legacy PPM
+		//  (imageTex NULL) its floats in imageData
 		std::vector<GpuImage>            images;
+		std::vector<const image_texture*> imageTex;
 		std::vector<std::vector<float>>  imageData;
 		std::vector<GpuProcTex>          procs;
 		std::vector<GpuTriTex>           triTex;		// empty: no triangle needs one
@@ -216,7 +219,8 @@ class GpuSceneBuilder {
 		std::map<std::string, std::string> missing;
 		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
 		std::vector<std::pair<polygon*, int>> shells;	// edge shell, its polygon's surface
-		int addImage( const void* key, int w, int h, const float* rgb, const image_texture* mips = nullptr );
+		int addImage( const image_texture* t );
+		int addImageEntry( const void* key, const GpuImage& g, const image_texture* t, std::vector<float> rgb );
 		int addLegacyImage( ::material* m );
 		int addProc( const procedural_texture& t );
 		void bound( double* lo, double* hi, const float3& a, float r );
@@ -227,31 +231,32 @@ class GpuSceneBuilder {
 		void report( void );
 };
 
-int GpuSceneBuilder::addImage( const void* key, int w, int h, const float* rgb, const image_texture* mips ){
-	auto it = imageIndex.find( key );
+int GpuSceneBuilder::addImageEntry( const void* key, const GpuImage& g, const image_texture* t, std::vector<float> rgb ){
+	images.push_back( g );
+	imageTex.push_back( t );
+	imageData.push_back( std::move( rgb ) );
+	return imageIndex[key] = (int)images.size() - 1;
+}
+int GpuSceneBuilder::addImage( const image_texture* t ){
+	auto it = imageIndex.find( t );
 	if( it != imageIndex.end() ) return it->second;
 	GpuImage g;
 	memset( &g, 0, sizeof( g ) );
-	g.w = w;  g.h = h;  g.rgb = nullptr;
-	g.levels = 1;  g.lw[0] = w;  g.lh[0] = h;  g.off[0] = 0;
-	imageData.emplace_back( rgb, rgb + (size_t)w * h * 3 );
+	g.w = t->width();  g.h = t->heightPx();  g.rgb = nullptr;
+	g.levels = 1;  g.lw[0] = g.w;  g.lh[0] = g.h;  g.off[0] = 0;
 	// texture filtering: the mip pyramid (image_texture::buildPyramid) after level 0
-	if( mips && texfilter::enabled ){
-		const int L = std::min( (int)MIP_MAX, mips->levels() );
-		if( mips->levels() > MIP_MAX )
-			cerr << "gpu: image '" << mips->path() << "' has " << mips->levels() << " mip levels; the GPU keeps "
+	if( texfilter::enabled ){
+		const int L = std::min( (int)MIP_MAX, t->levels() );
+		if( t->levels() > MIP_MAX )
+			cerr << "gpu: image '" << t->path() << "' has " << t->levels() << " mip levels; the GPU keeps "
 				<< MIP_MAX << " (the coarsest are dropped)" << endl;
-		std::vector<float>& d = imageData.back();
 		for( int l = 1; l < L; l++ ){
-			g.lw[l] = mips->levelWidth( l );  g.lh[l] = mips->levelHeight( l );
-			g.off[l] = d.size();
-			const float* src = mips->levelData( l );
-			d.insert( d.end(), src, src + (size_t)g.lw[l] * g.lh[l] * 3 );
+			g.lw[l] = t->levelWidth( l );  g.lh[l] = t->levelHeight( l );
+			g.off[l] = g.off[l - 1] + (size_t)g.lw[l - 1] * g.lh[l - 1] * 3;
 		}
 		g.levels = L;
 	}
-	images.push_back( g );
-	return imageIndex[key] = (int)images.size() - 1;
+	return addImageEntry( t, g, t, {} );
 }
 int GpuSceneBuilder::addLegacyImage( ::material* m ){
 	const gmVector3* t = m->getTexMap();
@@ -262,7 +267,11 @@ int GpuSceneBuilder::addLegacyImage( ::material* m ){
 	std::vector<float> rgb( (size_t)w * h * 3 );
 	for( size_t i = 0; i < (size_t)w * h; i++ )
 		for( int c = 0; c < 3; c++ ) rgb[3 * i + c] = (float)t[i][c];
-	return addImage( t, w, h, rgb.data() );
+	GpuImage g;
+	memset( &g, 0, sizeof( g ) );
+	g.w = w;  g.h = h;
+	g.levels = 1;  g.lw[0] = w;  g.lh[0] = h;
+	return addImageEntry( t, g, nullptr, std::move( rgb ) );
 }
 int GpuSceneBuilder::addProc( const procedural_texture& t ){
 	GpuProcTex g;
@@ -443,8 +452,8 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 		if( T.legacy >= 0 && strcmp( s->name(), "sphere" ) ) wantTriTex = true;
 	}
 	if( m->usesUVs() ){
-		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t, t->width(), t->heightPx(), t->data(), t );
-		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t, t->width(), t->heightPx(), t->data(), t );
+		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t );
+		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t );
 		T.normalStrength = (float)m->getNormalStrength();
 		T.uScale = (float)m->getUScale();  T.vScale = (float)m->getVScale();
 		wantTriTex = true;
@@ -1113,7 +1122,8 @@ struct WarmGas {
 //  The scene's data arrays (triangles, materials, images, ...) are kept by name with a host
 //  copy of what was sent: the same bytes again send nothing, the same size sends only the
 //  MiB that differ (a deforming mesh's triangles in the middle of the scene's), anything else
-//  goes up anew.
+//  goes up anew. An image_texture never changes once loaded (its cache keeps it for the whole
+//  process), so it is kept by its address and level count instead, with no host copy.
 struct WarmData {
 	std::vector<unsigned char> host;
 	std::shared_ptr<DevBuf> dev;
@@ -1131,6 +1141,7 @@ struct WarmGpu {
 	std::deque<PipeSet> pipes;		// a deque: pointers to its entries stay valid
 	std::vector<WarmGas> gas;		// the last frame's triangle and sphere runs, in order
 	std::map<std::string, WarmData> data;
+	std::map<std::pair<const image_texture*, int>, std::shared_ptr<DevBuf>> images;	// (image, levels)
 };
 
 static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
@@ -1794,8 +1805,47 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// group A: images, solid textures, the triangles' texture data, spectrum.h's table
 	std::vector<SceneBuf> dImageData( B.images.size() );
+	// an image_texture's levels, as floats in one buffer (GpuImage::off), converted and sent
+	//  a piece at a time
+	std::vector<float> piece;
+	auto putImage = [&]( SceneBuf& out, const GpuImage& g, const image_texture* t ) -> bool {
+		const int last = g.levels - 1;
+		const size_t bytes = ( g.off[last] + (size_t)g.lw[last] * g.lh[last] * 3 ) * sizeof( float );
+		sceneBytes += bytes;
+		const auto key = std::make_pair( t, g.levels );
+		if( opt.warm ){
+			auto it = warm.images.find( key );
+			if( it != warm.images.end() ){ out.d = it->second;  return true; }
+		}
+		auto d = std::make_shared<DevBuf>();
+		if( !d->alloc( bytes ) ) return false;
+		piece.resize( (size_t)1 << 20 );
+		for( int l = 0; l < g.levels; l++ ){
+			const size_t n = (size_t)g.lw[l] * g.lh[l] * 3;
+			for( size_t o = 0; o < n; o += piece.size() ){
+				const size_t m = std::min( piece.size(), n - o );
+				t->copyLevel( l, o, m, piece.data() );
+				if( cudaMemcpy( d->as<float>() + g.off[l] + o, piece.data(), m * sizeof( float ),
+						cudaMemcpyHostToDevice ) != cudaSuccess ) return false;
+			}
+		}
+		sentBytes += bytes;
+		if( opt.warm ) warm.images[key] = d;
+		out.d = d;
+		return true;
+	};
+	// images the last frame used and this one does not: freed before the new ones go up
+	for( auto it = warm.images.begin(); it != warm.images.end(); ){
+		bool used = false;
+		for( size_t i = 0; i < B.images.size(); i++ )
+			if( B.imageTex[i] == it->first.first && B.images[i].levels == it->first.second ) used = true;
+		it = used ? std::next( it ) : warm.images.erase( it );
+	}
 	for( size_t i = 0; i < B.images.size(); i++ ){
-		if( !put( dImageData[i], "image " + std::to_string( i ), B.imageData[i] ) ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
+		if( B.imageTex[i] ) warm.data.erase( "image " + std::to_string( i ) );	// a PPM had this place last frame
+		const bool sent = B.imageTex[i] ? putImage( dImageData[i], B.images[i], B.imageTex[i] )
+			: put( dImageData[i], "image " + std::to_string( i ), B.imageData[i] );
+		if( !sent ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
 		B.images[i].rgb = dImageData[i].as<float>();
 	}
 	std::vector<float> lambdaW( spectrum::BINS * 3 ), lambdaCdf( spectrum::BINS + 1 );

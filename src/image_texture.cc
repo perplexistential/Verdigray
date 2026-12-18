@@ -11,6 +11,13 @@
 #include <mutex>
 #include "stb_image.h"		// the implementation is compiled in env.cc
 
+// a stored channel value as 0..1. An 8-bit v is v * 257 / 65535 widened to 16 bits,
+//  which is v / 255: one correctly rounded division of the same number either way
+static inline float unit( uint8_t v ){ return v / 255.0f; }
+static inline float unit( uint16_t v ){ return v / 65535.0f; }
+
+void image_texture::StbFree::operator()( void* p ) const { stbi_image_free( p ); }
+
 std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	static std::map<std::string, std::shared_ptr<image_texture>> cache;
 	static std::mutex lock;
@@ -20,23 +27,22 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 		return it->second;
 
 	int w = 0, h = 0, comp = 0;
-	// 16 bits per channel when the file has them (displacement maps do), else 8 widened
-	stbi_us* px = stbi_load_16( path.c_str(), &w, &h, &comp, 3 );
-	if( !px ){
+	auto t = std::make_shared<image_texture>();
+	// 16 bits per channel when the file has them (displacement maps do), else 8
+	if( stbi_is_16_bit( path.c_str() ) )
+		t->px16.reset( stbi_load_16( path.c_str(), &w, &h, &comp, 3 ) );
+	else
+		t->px8.reset( stbi_load( path.c_str(), &w, &h, &comp, 3 ) );
+	if( !t->px8 && !t->px16 ){
 		std::cerr << "image texture '" << path << "': " << stbi_failure_reason()
 				  << "; not used" << std::endl;
 		return nullptr;
 	}
-	auto t = std::make_shared<image_texture>();
 	t->w = w;
 	t->h = h;
 	t->file = path;
-	t->rgb.resize( (size_t)w * h * 3 );
-	for( size_t i = 0; i < t->rgb.size(); i++ )
-		t->rgb[i] = px[i] / 65535.0f;
-	stbi_image_free( px );
 	std::cerr << "image texture '" << path << "': " << w << " x " << h << ", "
-			  << comp << " channel(s) in the file" << std::endl;
+			  << comp << " channel(s) in the file, " << ( t->px16 ? 16 : 8 ) << " bits" << std::endl;
 	cache[path] = t;
 	return t;
 }
@@ -44,8 +50,24 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 gmVector3 image_texture::texel( int x, int y ) const {
 	x %= w; if( x < 0 ) x += w;
 	y %= h; if( y < 0 ) y += h;
-	const float* p = &rgb[( (size_t)y * w + x ) * 3];
-	return gmVector3( p[0], p[1], p[2] );
+	const size_t i = ( (size_t)y * w + x ) * 3;
+	if( px8 ){
+		const uint8_t* p = &px8[i];
+		return gmVector3( unit( p[0] ), unit( p[1] ), unit( p[2] ) );
+	}
+	const uint16_t* p = &px16[i];
+	return gmVector3( unit( p[0] ), unit( p[1] ), unit( p[2] ) );
+}
+
+void image_texture::copyLevel( int l, size_t first, size_t n, float* out ) const {
+	if( l > 0 ){
+		const float* p = mips[l - 1].rgb.data() + first;
+		std::copy( p, p + n, out );
+	}
+	else if( px8 )
+		for( size_t i = 0; i < n; i++ ) out[i] = unit( px8[first + i] );
+	else
+		for( size_t i = 0; i < n; i++ ) out[i] = unit( px16[first + i] );
 }
 
 gmVector3 image_texture::sample( double u, double v ) const {
@@ -87,38 +109,47 @@ static std::vector<BoxTap> boxTaps( int n, int m ){
 void image_texture::buildPyramid( void ) const {
 	std::call_once( mipsOnce, [this]{
 		int sw = w, sh = h;
-		const float* src = rgb.data();
 		while( sw > 1 || sh > 1 ){
 			const int dw = std::max( 1, sw / 2 ), dh = std::max( 1, sh / 2 );
 			const std::vector<BoxTap> tx = boxTaps( sw, dw ), ty = boxTaps( sh, dh );
-			// x, then y, in double
-			std::vector<double> tmp( (size_t)dw * sh * 3 );
-			for( int y = 0; y < sh; y++ )
+			// x, then y, in double. Output row y needs only source rows ty[y]: the rows
+			//  resampled in x are kept in a window that slides down the image, not all at once
+			//  (a 4K image's would be 200 MB, for each thread building one)
+			size_t window = 1;
+			for( const BoxTap& t : ty ) window = std::max( window, t.wts.size() );
+			std::vector<double> tmp( window * dw * 3 );		// source row j at j % window
+			std::vector<float> row( (size_t)sw * 3 );		// the source level's row
+			auto resampleRow = [&]( int j ){
+				copyLevel( (int)mips.size(), (size_t)j * sw * 3, row.size(), row.data() );
+				double* out = &tmp[( j % window ) * dw * 3];
 				for( int x = 0; x < dw; x++ ){
 					double c[3] = { 0, 0, 0 };
 					const BoxTap& t = tx[x];
 					for( size_t k = 0; k < t.wts.size(); k++ ){
-						const float* p = &src[( (size_t)y * sw + t.first + k ) * 3];
+						const float* p = &row[( t.first + k ) * 3];
 						for( int ch = 0; ch < 3; ch++ ) c[ch] += t.wts[k] * p[ch];
 					}
-					for( int ch = 0; ch < 3; ch++ ) tmp[( (size_t)y * dw + x ) * 3 + ch] = c[ch];
+					for( int ch = 0; ch < 3; ch++ ) out[x * 3 + ch] = c[ch];
 				}
+			};
 			Level L;
 			L.w = dw;  L.h = dh;
 			L.rgb.resize( (size_t)dw * dh * 3 );
-			for( int y = 0; y < dh; y++ )
+			int done = 0;		// source rows resampled so far
+			for( int y = 0; y < dh; y++ ){
+				const BoxTap& t = ty[y];
+				for( const int end = t.first + (int)t.wts.size(); done < end; done++ ) resampleRow( done );
 				for( int x = 0; x < dw; x++ ){
 					double c[3] = { 0, 0, 0 };
-					const BoxTap& t = ty[y];
 					for( size_t k = 0; k < t.wts.size(); k++ ){
-						const double* p = &tmp[( (size_t)( t.first + k ) * dw + x ) * 3];
+						const double* p = &tmp[( ( t.first + k ) % window * dw + x ) * 3];
 						for( int ch = 0; ch < 3; ch++ ) c[ch] += t.wts[k] * p[ch];
 					}
 					for( int ch = 0; ch < 3; ch++ ) L.rgb[( (size_t)y * dw + x ) * 3 + ch] = (float)c[ch];
 				}
+			}
 			mips.push_back( std::move( L ) );
 			sw = dw;  sh = dh;
-			src = mips.back().rgb.data();
 		}
 	} );
 }
