@@ -57,7 +57,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--threshold T` | adaptive sampling: the colour difference (0 to 1, default 0.06) that triggers full sampling |
 | `--stratify on\|off` | stratify lens, area-light and subsurface samples over each pixel's samples (default `on`) |
 | `--accel brute\|bvh\|embree` | how rays find what they hit (also written `--accel=NAME`). `embree` is the default, `bvh` (mine) when built without Embree, `brute` tests every object. All three give the same image |
-| `--denoise` | run Open Image Denoise on the image (a scene can ask with `denoise on`) |
+| `--denoise` | run Open Image Denoise on the image (a scene can ask with `denoise on`). In a build without it, `--denoise` stops with an error; `denoise on` renders undenoised, with a warning |
 | `--no-denoise` | don't denoise, whatever the scene says |
 | `--integrator whitted\|path` | `whitted` (default) is the original ray tracer; `path` is the path tracer. Overrides the scene |
 | `--max-bounces N` | path: diffuse and glossy bounces, 0 to 64 (default 4). Overrides the scene |
