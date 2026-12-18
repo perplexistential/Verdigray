@@ -30,7 +30,7 @@ else
 endif
 
 # Open Image Denoise 2 (Fedora: oidn-devel), for --denoise. Found -> built in;
-# not found -> --denoise says so and writes the image as rendered.
+# not found -> --denoise is an error, and a scene's `denoise on` a warning (written as rendered).
 OIDN ?= $(shell printf '\043include <OpenImageDenoise/oidn.hpp>\n' | $(CXX) -x c++ -E - >/dev/null 2>&1 && echo 1 || echo 0)
 ifeq ($(OIDN),1)
   override CXXFLAGS += -DMRAY_HAVE_OIDN
