@@ -1842,6 +1842,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		it = used ? std::next( it ) : warm.images.erase( it );
 	}
 	for( size_t i = 0; i < B.images.size(); i++ ){
+		if( B.imageTex[i] ) warm.data.erase( "image " + std::to_string( i ) );	// a PPM had this place last frame
 		const bool sent = B.imageTex[i] ? putImage( dImageData[i], B.images[i], B.imageTex[i] )
 			: put( dImageData[i], "image " + std::to_string( i ), B.imageData[i] );
 		if( !sent ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
