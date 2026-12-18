@@ -46,10 +46,18 @@ die(){ echo "rerender: $*" >&2; exit 1; }
 # ---- build and stage -----------------------------------------------------------------
 if [ $GPU = 1 ]; then
 	[ ! -f /opt/mrt-gpu/env.sh ] || . /opt/mrt-gpu/env.sh
+	# nellie: Open Image Denoise is an unpacked release there (src/gpu/README.md), not a package
+	for d in /opt/mrt-gpu/oidn-*/; do
+		[ -d "$d/include" ] || continue
+		export CPATH=${d}include${CPATH:+:$CPATH} LIBRARY_PATH=${d}lib${LIBRARY_PATH:+:$LIBRARY_PATH}
+	done
 	make -C "$ROOT" -j"$(nproc)" GPU=1 mray >/dev/null || die "make GPU=1 failed (GPU=0 renders on the CPU)"
 else
 	make -C "$ROOT" -j"$(nproc)" mray >/dev/null || die "make failed"
 fi
+# many scenes say `denoise on`: without the denoiser mray would only warn, in a log
+#  (grep -c, not -q: under pipefail -q can end ldd early and fail a good build)
+[ "$(ldd "$ROOT/mray" | grep -c 'libOpenImageDenoise.*=> /')" -gt 0 ] || die "mray was built without Open Image Denoise (or cannot load it): install it (README.md, Build), then run this again"
 mkdir -p "$STAGE"/{scenes,tools,out,docs/notes,movies,bin,.prep} "$OUT/logs" "$OUT/.tmp"
 cp -a "$ROOT/scenes/." "$STAGE/scenes/"
 cp -a "$ROOT/tools/." "$STAGE/tools/"
