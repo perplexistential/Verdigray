@@ -1,0 +1,204 @@
+# The Cornell box: measured geometry and reflectances, one open ceiling light, a glass ball.
+# Written by make_cornell.py; edit that, not this.
+# Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed --linear-out p.pfm < cornell.ray > /dev/null
+# then  python3 merge.py srgb 2.2 out.ppm p.pfm && magick out.ppm -flip out.png  (plain sRGB, as Cornell's picture
+# reads; the tonemap agx line below is only for looking at mray's own output).
+begin_frame
+
+  integrator path
+  max_bounces 12
+  clamp_indirect 0
+  tonemap agx
+  exposure 2.3
+
+  begin_scene
+    background 0 0 0
+
+    begin_poly
+      vertex 2.78 0 -2.796
+      vertex -2.78 0 -2.796
+      vertex -2.78 0 2.796
+      vertex 2.78 0 2.796
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.74 0.73 0.7
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex 2.78 5.488 2.796
+      vertex -2.78 5.488 2.796
+      vertex -2.78 5.488 -2.796
+      vertex 2.78 5.488 -2.796
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.74 0.73 0.7
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex 2.78 5.488 -2.796
+      vertex -2.78 5.488 -2.796
+      vertex -2.78 0 -2.796
+      vertex 2.78 0 -2.796
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.74 0.73 0.7
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -2.78 0 2.796
+      vertex -2.78 0 -2.796
+      vertex -2.78 5.488 -2.796
+      vertex -2.78 5.488 2.796
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.5 0.046 0.038
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex 2.78 5.488 2.796
+      vertex 2.78 5.488 -2.796
+      vertex 2.78 0 -2.796
+      vertex 2.78 0 2.796
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.11 0.36 0.073
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -0.65 5.486 0.526
+      vertex -0.65 5.486 -0.524
+      vertex 0.65 5.486 -0.524
+      vertex 0.65 5.486 0.526
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.78 0.76 0.72
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 18.4 13 4.7
+      end_material
+    end_poly
+
+    begin_poly
+      vertex 1.48 1.65 2.146
+      vertex 1.96 1.65 0.546
+      vertex 0.38 1.65 0.076
+      vertex -0.12 1.65 1.656
+      vertex 1.48 0 2.146
+      vertex 1.96 0 0.546
+      vertex 1.96 1.65 0.546
+      vertex 1.48 1.65 2.146
+      vertex 1.96 0 0.546
+      vertex 0.38 0 0.076
+      vertex 0.38 1.65 0.076
+      vertex 1.96 1.65 0.546
+      vertex 0.38 0 0.076
+      vertex -0.12 0 1.656
+      vertex -0.12 1.65 1.656
+      vertex 0.38 1.65 0.076
+      vertex -0.12 0 1.656
+      vertex 1.48 0 2.146
+      vertex 1.48 1.65 2.146
+      vertex -0.12 1.65 1.656
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.74 0.73 0.7
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -1.45 3.3 0.326
+      vertex 0.13 3.3 -0.164
+      vertex -0.36 3.3 -1.764
+      vertex -1.94 3.3 -1.264
+      vertex -1.45 0 0.326
+      vertex 0.13 0 -0.164
+      vertex 0.13 3.3 -0.164
+      vertex -1.45 3.3 0.326
+      vertex 0.13 0 -0.164
+      vertex -0.36 0 -1.764
+      vertex -0.36 3.3 -1.764
+      vertex 0.13 3.3 -0.164
+      vertex -0.36 0 -1.764
+      vertex -1.94 0 -1.264
+      vertex -1.94 3.3 -1.264
+      vertex -0.36 3.3 -1.764
+      vertex -1.94 0 -1.264
+      vertex -1.45 0 0.326
+      vertex -1.45 3.3 0.326
+      vertex -1.94 3.3 -1.264
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.74 0.73 0.7
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_sphere
+      position -1.54 0.762 1.676
+      radius 0.76
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        refract_index 1.5
+        refract_extinct .992 .995 .993
+      end_material
+    end_sphere
+
+  end_scene
+
+  begin_view
+    coi 0 2.73 -0.004
+    eye 0 2.73 10.796
+    vwidth 1
+    aspect 1
+    xres 1600
+    focal 1.44
+    up 0 1 0
+    n 48
+  end_view
+
+end_frame
