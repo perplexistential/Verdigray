@@ -13,9 +13,11 @@
 //
 // Each pixel and each "dimension" (lens, light 0, light 1, SSS, ...) gets its own
 // random digital shift (XOR of the point's bits: keeps the strata, adds the
-// jitter) and its own XOR of the sample index (so lens point k and light point k
-// are not the same point), both hashed from --seed and the pixel. Nothing is
-// drawn from the per-sample random stream, and the same seed gives the same image.
+// jitter) and its own Owen scramble of the sample index (owenIndex), both hashed from
+// --seed and the pixel. Nothing is drawn from the per-sample random stream, and the same
+// seed gives the same image. Until mrt-156 the index was only XORed: the sequence is
+// linear over GF(2), so every dimension was every other XOR a constant, a path's bounces
+// were not independent, and in a Cornell box the noise stopped falling after 256 samples.
 //
 // Only the camera ray's first hit is stratified; reflection and refraction rays,
 // and everything with --stratify off, sample as before.
@@ -75,34 +77,6 @@ inline uint64_t pixelHash( int dim ){
 	return splitmix64( x );
 }
 
-// this camera sample's stratum in dim: k with its low bits XORed per pixel and dim,
-// in [0, nextPow2(count))
-inline uint32_t shuffledK( int dim ){
-	uint32_t P = nextPow2( (uint32_t)pixSamp.count );
-	return (uint32_t)pixSamp.k ^ ( (uint32_t)( pixelHash( dim ) >> 40 ) & ( P - 1 ) );
-}
-
-// point i of the 2D Sobol (0,2)-sequence (van der Corput, and Sobol's second dimension)
-inline void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
-	a = 0;  b = 0;
-	for( uint32_t v = 1u << 31, w = 1u << 31; i; i >>= 1, v >>= 1, w ^= w >> 1 )
-		if( i & 1 ){ a ^= v;  b ^= w; }
-}
-
-// Point j (of m) for this camera sample in dimension dim, in [0,1)^2. The pixel's
-// count x m points are one stretch of the sequence: sample k's m points start at
-// k' * nextPow2(m) (k' = the shuffled k).
-inline void stratified2D( int dim, int j, int m, double& u, double& v ){
-	uint64_t h = pixelHash( dim );
-	uint32_t P = nextPow2( (uint32_t)pixSamp.count ), M = nextPow2( (uint32_t)m );
-	uint32_t kk = (uint32_t)pixSamp.k ^ ( (uint32_t)( h >> 40 ) & ( P - 1 ) );
-	uint32_t a, b;
-	sobol2D( kk * M + (uint32_t)j, a, b );
-	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
-	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
-	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );
-}
-
 inline uint32_t reverseBits32( uint32_t x ){
 	x = ( x << 16 ) | ( x >> 16 );
 	x = ( ( x & 0x00ff00ffu ) << 8 ) | ( ( x & 0xff00ff00u ) >> 8 );
@@ -120,12 +94,37 @@ inline uint32_t owenIndex( uint32_t k, uint32_t seed, uint32_t P ){
 	return reverseBits32( x ) & ( P - 1 );
 }
 
+// this camera sample's stratum in the dimension whose pixelHash is h: k Owen-scrambled
+// per pixel and dim, in [0, nextPow2(count)). The digital shift takes h's bits, so the
+// scramble's are hashed again
+inline uint32_t shuffledK( uint64_t h ){
+	return owenIndex( (uint32_t)pixSamp.k, (uint32_t)splitmix64( h ), nextPow2( (uint32_t)pixSamp.count ) );
+}
+
+// point i of the 2D Sobol (0,2)-sequence (van der Corput, and Sobol's second dimension)
+inline void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
+	a = 0;  b = 0;
+	for( uint32_t v = 1u << 31, w = 1u << 31; i; i >>= 1, v >>= 1, w ^= w >> 1 )
+		if( i & 1 ){ a ^= v;  b ^= w; }
+}
+
+// Point j (of m) for this camera sample in dimension dim, in [0,1)^2. The pixel's
+// count x m points are one stretch of the sequence: sample k's m points start at
+// k' * nextPow2(m) (k' = the shuffled k).
+inline void stratified2D( int dim, int j, int m, double& u, double& v ){
+	const uint64_t h = pixelHash( dim );
+	const uint32_t M = nextPow2( (uint32_t)m );
+	uint32_t a, b;
+	sobol2D( shuffledK( h ) * M + (uint32_t)j, a, b );
+	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
+	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
+	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );
+}
+
 // mrt-115: the traced lens's pupil point: DIM_LENS's (0,2) points and digital shift,
-//  but the index Owen-scrambled. stratified2D's XOR of the index leaves every
-//  dimension a digital shift of every other (the sequence is linear over GF(2)), so
-//  the pupil point was the wavelength's point XOR a constant. On dof with the
-//  elliptical pupil bounds that lost most of the gain at 144 spp (MSE 1.86e-4, 1.11e-4
-//  with this). The thin lens keeps stratified2D, so its images don't change.
+//  with an Owen scramble of the index of its own (before mrt-156 stratified2D had none:
+//  the pupil point was the wavelength's XOR a constant, MSE 1.86e-4 on dof at 144 spp,
+//  1.11e-4 with this).
 inline void pupilStratified( double& u, double& v ){
 	const uint64_t h = pixelHash( DIM_LENS );
 	const uint32_t P = nextPow2( (uint32_t)pixSamp.count );
@@ -137,9 +136,8 @@ inline void pupilStratified( double& u, double& v ){
 }
 
 // This camera sample's shutter time in [0,1): its stratum from the van der Corput
-// sequence, jitter r in [0,1) inside it. The index is Owen-scrambled (owenIndex), not
-// just XORed like shuffledK: an XOR would tie the time stratum to the lens and light
-// strata.
+// sequence, jitter r in [0,1) inside it. The index is Owen-scrambled (owenIndex), so the
+// time stratum is not tied to the lens and light strata.
 inline double shutterTimeStratified( double r ){
 	uint64_t h = pixelHash( DIM_TIME );
 	uint32_t P = nextPow2( (uint32_t)pixSamp.count );

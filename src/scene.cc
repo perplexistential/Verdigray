@@ -1272,7 +1272,7 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 	if( pixSamp.strata() ){
 		uint64_t h = pixelHash( DIM_SSS );
 		S = (int)nextPow2( (uint32_t)pixSamp.count );
-		s = (int)shuffledK( DIM_SSS );
+		s = (int)shuffledK( h );
 		axisOff = (int)( ( h & 3 ) + s ) % 4;
 		chOff = (int)( ( ( h >> 2 ) % 3 ) + s ) % 3;
 		rOff = ( ( h >> 8 ) & 0xffffff ) / 16777216.0;
