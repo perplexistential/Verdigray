@@ -1,0 +1,342 @@
+# A slice of orange lit from behind.
+# Written by make_sss.py citrus (which also writes its meshes); edit that, not this.
+# Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < citrus.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 0
+  tonemap agx
+  exposure 0
+  texture_filter off
+
+  begin_scene
+    background 0.004 0.005 0.006
+
+    begin_mesh
+      file "orange_seg0.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall0.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg1.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall1.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg2.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall2.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg3.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall3.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg4.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall4.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg5.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall5.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg6.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall6.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg7.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall7.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg8.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall8.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_seg9.obj"
+      smooth 1
+      begin_material
+        color 0.98 0.3 0.012
+        ambient 0 0 0
+        phong 200
+        specular 0.45
+        subsurface 1 .55 .2  .040  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_wall9.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_core.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_pith.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.6
+        ambient 0 0 0
+        phong 40
+        specular 0.15
+        subsurface 1 .85 .6  .050  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "orange_peel.obj"
+      smooth 1
+      begin_material
+        color 0.95 0.36 0.01
+        ambient 0 0 0
+        phong 90
+        specular 0.3
+        subsurface 1 .5 .15  .020  1.0
+      end_material
+    end_mesh
+
+    begin_poly
+      vertex -0.82 0.4 -0.2
+      vertex 0.82 0.4 -0.2
+      vertex 0.82 2.04 -0.2
+      vertex -0.82 2.04 -0.2
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 2.8 2.5 2.1
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -30 -0.001 30
+      vertex 30 -0.001 30
+      vertex 30 -0.001 -30
+      vertex -30 -0.001 -30
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.035 0.037 0.042
+        ambient 0 0 0
+        phong 150
+        specular 0.4
+      end_material
+    end_poly
+
+    begin_light
+      position -3.5 4 4
+      radius 1.2
+      color .42 .44 .50
+    end_light
+
+  end_scene
+
+  begin_view
+    coi 0 1.17 0
+    eye 0.9 1.75 5.4
+    vwidth 1
+    aspect 1.25
+    xres 1600
+    focal 1.65
+    up 0 1 0
+    n 24
+  end_view
+
+end_frame

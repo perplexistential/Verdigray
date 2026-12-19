@@ -1,0 +1,99 @@
+# Glycerin soap with the light behind it.
+# Written by make_sss.py soap (which also writes its meshes); edit that, not this.
+# Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < soap.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 0
+  tonemap agx
+  exposure 0
+  texture_filter off
+
+  begin_scene
+    background 0.006 0.006 0.007
+
+    begin_mesh
+      file "soap.obj"
+      smooth 1
+      rotate 0 9.1673 0
+      translate -0.05 0.27 0
+      begin_material
+        color 0.96 0.46 0.05
+        ambient 0 0 0
+        phong 250
+        specular 0.5
+        subsurface 1 .9 .8  0.22  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "soap.obj"
+      smooth 1
+      rotate 0 -17.189 0
+      translate 0.1 0.81 -0.04
+      begin_material
+        color 0.92 0.14 0.2
+        ambient 0 0 0
+        phong 250
+        specular 0.5
+        subsurface 1 .9 .8  0.24  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "soap.obj"
+      smooth 1
+      rotate 0 24.064 0
+      translate -0.02 1.35 0.02
+      begin_material
+        color 0.12 0.72 0.48
+        ambient 0 0 0
+        phong 250
+        specular 0.5
+        subsurface 1 .9 .8  0.24  1.0
+      end_material
+    end_mesh
+
+    begin_poly
+      vertex -30 -0.001 30
+      vertex 30 -0.001 30
+      vertex 30 -0.001 -30
+      vertex -30 -0.001 -30
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.1 0.095 0.09
+        ambient 0 0 0
+        phong 40
+        specular 0.12
+      end_material
+    end_poly
+
+    begin_light
+      position 3.2 2.2 -4.5
+      radius 1.4
+      geometry off
+      color 4.2 3.9 3.4
+    end_light
+
+    begin_light
+      position -4 3.5 3.5
+      radius 1.5
+      color .32 .34 .40
+    end_light
+
+  end_scene
+
+  begin_view
+    coi 0 0.72 0
+    eye 0.7 2.3 5.4
+    vwidth 1
+    aspect 1.25
+    xres 1600
+    focal 1.9
+    up 0 1 0
+    n 24
+  end_view
+
+end_frame

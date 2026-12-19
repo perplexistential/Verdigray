@@ -1,0 +1,238 @@
+# A porcelain lithophane lit from behind: the picture is only the porcelain's thickness.
+# Written by make_sss.py lithophane (which also writes its meshes); edit that, not this.
+# Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < lithophane.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 0
+  tonemap agx
+  exposure 0
+  texture_filter off
+
+  begin_scene
+    background 0 0 0
+
+    begin_mesh
+      file "lithophane.obj"
+      smooth 1
+      begin_material
+        color 0.93 0.89 0.82
+        ambient 0 0 0
+        phong 60
+        specular 0.15
+        subsurface 1 .82 .62  .022  1.0
+      end_material
+    end_mesh
+
+    begin_poly
+      vertex -1.58 2.08 -0.11
+      vertex -1.44 2.08 -0.11
+      vertex -1.44 -0.001 -0.11
+      vertex -1.58 -0.001 -0.11
+      vertex -1.58 -0.001 0.24
+      vertex -1.44 -0.001 0.24
+      vertex -1.44 2.08 0.24
+      vertex -1.58 2.08 0.24
+      vertex -1.58 -0.001 -0.11
+      vertex -1.44 -0.001 -0.11
+      vertex -1.44 -0.001 0.24
+      vertex -1.58 -0.001 0.24
+      vertex -1.58 2.08 0.24
+      vertex -1.44 2.08 0.24
+      vertex -1.44 2.08 -0.11
+      vertex -1.58 2.08 -0.11
+      vertex -1.58 -0.001 0.24
+      vertex -1.58 2.08 0.24
+      vertex -1.58 2.08 -0.11
+      vertex -1.58 -0.001 -0.11
+      vertex -1.44 -0.001 -0.11
+      vertex -1.44 2.08 -0.11
+      vertex -1.44 2.08 0.24
+      vertex -1.44 -0.001 0.24
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.055 0.03 0.018
+        ambient 0 0 0
+        phong 60
+        specular 0.2
+      end_material
+    end_poly
+
+    begin_poly
+      vertex 1.44 2.08 -0.11
+      vertex 1.58 2.08 -0.11
+      vertex 1.58 -0.001 -0.11
+      vertex 1.44 -0.001 -0.11
+      vertex 1.44 -0.001 0.24
+      vertex 1.58 -0.001 0.24
+      vertex 1.58 2.08 0.24
+      vertex 1.44 2.08 0.24
+      vertex 1.44 -0.001 -0.11
+      vertex 1.58 -0.001 -0.11
+      vertex 1.58 -0.001 0.24
+      vertex 1.44 -0.001 0.24
+      vertex 1.44 2.08 0.24
+      vertex 1.58 2.08 0.24
+      vertex 1.58 2.08 -0.11
+      vertex 1.44 2.08 -0.11
+      vertex 1.44 -0.001 0.24
+      vertex 1.44 2.08 0.24
+      vertex 1.44 2.08 -0.11
+      vertex 1.44 -0.001 -0.11
+      vertex 1.58 -0.001 -0.11
+      vertex 1.58 2.08 -0.11
+      vertex 1.58 2.08 0.24
+      vertex 1.58 -0.001 0.24
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.055 0.03 0.018
+        ambient 0 0 0
+        phong 60
+        specular 0.2
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -1.44 0.09 -0.11
+      vertex 1.44 0.09 -0.11
+      vertex 1.44 -0.001 -0.11
+      vertex -1.44 -0.001 -0.11
+      vertex -1.44 -0.001 0.24
+      vertex 1.44 -0.001 0.24
+      vertex 1.44 0.09 0.24
+      vertex -1.44 0.09 0.24
+      vertex -1.44 -0.001 -0.11
+      vertex 1.44 -0.001 -0.11
+      vertex 1.44 -0.001 0.24
+      vertex -1.44 -0.001 0.24
+      vertex -1.44 0.09 0.24
+      vertex 1.44 0.09 0.24
+      vertex 1.44 0.09 -0.11
+      vertex -1.44 0.09 -0.11
+      vertex -1.44 -0.001 0.24
+      vertex -1.44 0.09 0.24
+      vertex -1.44 0.09 -0.11
+      vertex -1.44 -0.001 -0.11
+      vertex 1.44 -0.001 -0.11
+      vertex 1.44 0.09 -0.11
+      vertex 1.44 0.09 0.24
+      vertex 1.44 -0.001 0.24
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.055 0.03 0.018
+        ambient 0 0 0
+        phong 60
+        specular 0.2
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -1.44 2.08 -0.11
+      vertex 1.44 2.08 -0.11
+      vertex 1.44 1.91 -0.11
+      vertex -1.44 1.91 -0.11
+      vertex -1.44 1.91 0.24
+      vertex 1.44 1.91 0.24
+      vertex 1.44 2.08 0.24
+      vertex -1.44 2.08 0.24
+      vertex -1.44 1.91 -0.11
+      vertex 1.44 1.91 -0.11
+      vertex 1.44 1.91 0.24
+      vertex -1.44 1.91 0.24
+      vertex -1.44 2.08 0.24
+      vertex 1.44 2.08 0.24
+      vertex 1.44 2.08 -0.11
+      vertex -1.44 2.08 -0.11
+      vertex -1.44 1.91 0.24
+      vertex -1.44 2.08 0.24
+      vertex -1.44 2.08 -0.11
+      vertex -1.44 1.91 -0.11
+      vertex 1.44 1.91 -0.11
+      vertex 1.44 2.08 -0.11
+      vertex 1.44 2.08 0.24
+      vertex 1.44 1.91 0.24
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.055 0.03 0.018
+        ambient 0 0 0
+        phong 60
+        specular 0.2
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -1.45 0.05 -0.08
+      vertex 1.45 0.05 -0.08
+      vertex 1.45 1.95 -0.08
+      vertex -1.45 1.95 -0.08
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 2.6 1.75 0.95
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -30 -0.001 30
+      vertex 30 -0.001 30
+      vertex 30 -0.001 -30
+      vertex -30 -0.001 -30
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.1 0.065 0.045
+        ambient 0 0 0
+        phong 80
+        specular 0.3
+      end_material
+    end_poly
+
+    begin_light
+      position -4 4 5
+      radius 1
+      color .10 .12 .17
+    end_light
+
+  end_scene
+
+  begin_view
+    coi 0 0.92 0
+    eye 0.35 1.45 7.2
+    vwidth 1
+    aspect 1.5
+    xres 1600
+    focal 1.95
+    up 0 1 0
+    n 24
+  end_view
+
+end_frame

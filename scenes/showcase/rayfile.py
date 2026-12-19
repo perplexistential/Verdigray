@@ -39,16 +39,29 @@ def quad(pts, facing, mat):
     return poly([(pts, facing)], mat)
 
 
+def box(lo, hi, mat):
+    x0, y0, z0 = lo
+    x1, y1, z1 = hi
+    c = lambda i: (x1 if i & 1 else x0, y1 if i & 2 else y0, z1 if i & 4 else z0)
+    return poly([([c(0), c(1), c(3), c(2)], (0, 0, -1)), ([c(4), c(5), c(7), c(6)], (0, 0, 1)),
+                 ([c(0), c(1), c(5), c(4)], (0, -1, 0)), ([c(2), c(3), c(7), c(6)], (0, 1, 0)),
+                 ([c(0), c(2), c(6), c(4)], (-1, 0, 0)), ([c(1), c(3), c(7), c(5)], (1, 0, 0))], mat)
+
+
 def sphere(center, radius, mat):
     return "    begin_sphere\n      position %s\n      radius %g\n%s    end_sphere\n\n" % (v(center), radius, mat)
 
 
-def mesh(path, mat, transform=None, smooth=True):
+def mesh(path, mat, scale=None, rotate=None, translate=None, smooth=True):
     s = '    begin_mesh\n      file "%s"\n' % path
     if smooth:
         s += "      smooth 1\n"
-    if transform:
-        s += "      transform %s\n" % " ".join("%.6g" % c for c in transform)
+    if scale:
+        s += "      scale %g\n" % scale
+    if rotate:
+        s += "      rotate %s\n" % v(rotate)
+    if translate:
+        s += "      translate %s\n" % v(translate)
     return s + mat + "    end_mesh\n\n"
 
 

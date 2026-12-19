@@ -1,0 +1,92 @@
+# A lit candle: the flame's light travels down inside the wax.
+# Written by make_sss.py candle (which also writes its meshes); edit that, not this.
+# Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < candle.ray | magick - -flip out.png
+begin_frame
+
+  integrator path
+  max_bounces 8
+  clamp_indirect 0
+  tonemap agx
+  exposure 0
+  texture_filter off
+
+  begin_scene
+    background 0.004 0.005 0.008
+
+    begin_mesh
+      file "candle.obj"
+      smooth 1
+      begin_material
+        color 0.96 0.86 0.66
+        ambient 0 0 0
+        phong 60
+        specular 0.25
+        subsurface 1 .60 .30  .18  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "flame.obj"
+      smooth 1
+      begin_material
+        color 0 0 0
+        ambient 0 0 0
+        phong 1
+        specular 0
+        emission 46 26 9
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "wick.obj"
+      smooth 1
+      begin_material
+        color 0.015 0.012 0.01
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_mesh
+
+    begin_poly
+      vertex -30 -0.001 30
+      vertex 30 -0.001 30
+      vertex 30 -0.001 -30
+      vertex -30 -0.001 -30
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.25 0.12 0.055
+        ambient 0 0 0
+        phong 200
+        specular 0.3
+        begin_texture wood
+          scale 1
+          rings 5
+          axis x
+          color_a .30 .16 .075
+          color_b .17 .08 .036
+        end_texture
+      end_material
+    end_poly
+
+    begin_light
+      position -4 3 3
+      radius 1.2
+      color .11 .12 .16
+    end_light
+
+  end_scene
+
+  begin_view
+    coi 0 0.98 0
+    eye 0.6 3 5.6
+    vwidth 1
+    aspect 1.25
+    xres 1600
+    focal 1.75
+    up 0 1 0
+    n 24
+  end_view
+
+end_frame
