@@ -83,7 +83,10 @@ static uint64_t            seed = 1;		// --seed: same seed, same image, any thre
 // BASE_SAMPLES samples spread over each pixel's cell grid decides; the pixel then takes
 // the full n x n where those, or the neighbouring pixels' pilots, disagree, and
 // BASE_SAMPLES where they do not. The pilot never enters the image (unbiased, mrt-104).
-static bool                adaptive = true;		// --sampling fixed turns it off
+// Off by default since mrt-156: a pixel whose few pilot samples agree by luck keeps 4
+// samples whatever n is, which left black specks in the shade (1158 pure black pixels in a
+// 960 px film frame at n 16, none with fixed) and 3.3x the variance per sample traced.
+static bool                adaptive = false;		// --sampling adaptive turns it on
 static double              thrSample = 0.06;	// samples of one pixel differ by more than this
 static double              thrNeighbour = 0.06;	// pixel differs from a neighbour by more than this
 static const int           BASE_SAMPLES = 4;
@@ -1278,8 +1281,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //              [--accel brute|bvh|embree] < scene.ray > image.ppm
 //   --threads N    worker threads (default: one per hardware thread)
 //   --seed S       random seed; the same seed gives the same image for any N
-//   --sampling     adaptive (default): n x n samples only where the image needs them;
-//                  fixed: n x n samples in every pixel, as the original did
+//   --sampling     fixed (default): n x n samples in every pixel;
+//                  adaptive: n x n only where 4 pilot samples disagree, 4 elsewhere: quicker
+//                  on flat pictures, but it can leave dark specks where light is rare
 //   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
 //   --accel A      ray queries: brute (every object), bvh (ours), embree
 //                  (default: embree, or bvh when built without Embree)

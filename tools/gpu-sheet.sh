@@ -19,7 +19,7 @@
 #                     to just compose the sheet)
 #   MRAY=path         the mray to run (default: ./mray of this checkout)
 #   MRAY_FLAGS=...    extra flags for both sides (default: --seed 1 --sampling fixed;
-#                     both sides also take --sampling adaptive, mray's own default)
+#                     both sides also take --sampling adaptive)
 #   CPU_FLAGS=...     extra CPU-only flags (default: none)
 #   FORCE=1           re-render images that exist
 #
