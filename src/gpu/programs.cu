@@ -744,7 +744,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	if( strata ){
 		const int S = (int)nextPow2( (uint32_t)ps.count );
 		const uint64_t h = ps.hash( DIM_SSS );
-		const int s = (int)( (uint32_t)ps.k ^ ( (uint32_t)( h >> 40 ) & (uint32_t)( S - 1 ) ) );	// shuffledK
+		const int s = (int)ps.shuffledK( h );
 		st.fromHash( h, s, S );
 	}
 	else if( m.sssWalk ){
