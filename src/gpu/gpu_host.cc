@@ -208,6 +208,12 @@ class GpuSceneBuilder {
 		//  glass objects' bbox centres, in surface order
 		std::vector<GpuMneeMirror>       mneeMirrors;
 		std::vector<GpuMneeGlass>        mneeGlass;
+		// mrt-160: the paths from the lamps (Scene::buildLampPaths); lamps.on == 0: none
+		GpuLamps                         lamps;
+		std::vector<GpuLampSurf>         lampSurf;
+		std::vector<float>               lampLightPA;
+		std::vector<GpuLampLight>        lampLights;
+		std::vector<GpuLampTarget>       lampTargets;
 
 		void build( Scene& scene );
 
@@ -777,6 +783,38 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lights.push_back( g );
 	}
 
+	memset( &lamps, 0, sizeof( lamps ) );
+	if( scene.lamp.on ){
+		const LampTracer& T = scene.lamp;
+		lamps.on = 1;
+		lamps.allGlass = T.allGlass;
+		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
+		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
+			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h };
+		lamps.emitShare = (float)( T.emitPower / T.total );
+		lamps.unit = (float)T.unit;
+		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
+		int li = 0;
+		for( Light* l : *scene.getLightList() ){
+			lampLightPA.push_back( (float)scene.lampDensity( l ) );
+			for( size_t i = 0; i < T.lights.size(); i++ )
+				if( T.lights[i] == l ) lampLights.push_back( { li, (float)( T.lightPower[i] / T.total ), lampLightPA.back() } );
+			li++;
+		}
+		std::sort( lampLights.begin(), lampLights.end(), []( const GpuLampLight& a, const GpuLampLight& b ){ return a.upTo < b.upTo; } );
+		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f } );		// (an edge shell: none)
+		size_t i = 0;
+		for( surface_t* s : *scene.getSurfaceList() ){
+			::material* m = s->getMaterial();
+			const GpuMaterial& g = materials[i];
+			GpuLampSurf& o = lampSurf[i++];
+			o.pA = (float)scene.lampDensity( s );
+			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
+			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
+				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT : 0 );
+		}
+	}
+
 	// the emitters exactly as Scene::buildEmitters chose them
 	for( const Emitter& e : scene.emitters ){
 		GpuEmitter g;
@@ -1204,8 +1242,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  6-7 the hair's curve hits and its inside query (group B), 8 Whitted's miss and
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1), 12 the
 	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0), 13 a surface
-	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1)
-	OptixProgramGroupDesc desc[14] = {};
+	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1),
+	//  14 the raygen of the paths from the lamps (mrt-160)
+	OptixProgramGroupDesc desc[15] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1243,8 +1282,10 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[12].callables.moduleCC = P.module;  desc[12].callables.entryFunctionNameCC = "__continuation_callable__mnee";
 	desc[13].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
 	desc[13].callables.moduleCC = P.module;  desc[13].callables.entryFunctionNameCC = "__continuation_callable__direct";
+	desc[14].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+	desc[14].raygen.module = P.module;  desc[14].raygen.entryFunctionName = "__raygen__lamps";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
-	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13 };
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14 };
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -1723,9 +1764,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// the shader binding table: no per-record data (everything is in LaunchParams).
 	//  Hit records in pairs per instance: ray type 0, ray type 1 (Whitted)
-	SbtRecord<Empty> rg, rgPhotons, ms3[3], hg[12];
+	SbtRecord<Empty> rg, rgPhotons, rgLamps, ms3[3], hg[12];
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[0], &rg ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &rgPhotons ) );
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[14], &rgLamps ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[1], &ms3[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[2], &ms3[1] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[8], &ms3[2] ) );
@@ -1739,8 +1781,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SbtRecord<Empty> cc[2];		// by SBT index: 0 mnee, 1 direct
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
-	DevBuf dRg, dRgPhotons, dMs, dHg, dCc;
+	DevBuf dRg, dRgPhotons, dRgLamps, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
+			|| !dRgLamps.upload( std::vector<SbtRecord<Empty>>{ rgLamps } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
 			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc[0], cc[1] } ) )
 		return false;
@@ -2033,6 +2076,22 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.mneeDisp = scene.mneeDispersive() ? 1 : 0;
 		P.mneeRough = scene.mneeRoughGlass() ? 1 : 0;
 	}
+	// paths from the lamps (mrt-160, programs.cu __raygen__lamps): on as the CPU decided
+	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets;
+	DevBuf dLampOut;
+	P.lamp = B.lamps;
+	if( P.lamp.on ){
+		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
+				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
+			cerr << "gpu: out of device memory (lamp paths)" << endl;
+			return false;
+		}
+		P.lamp.surf = dLampSurf.as<GpuLampSurf>();
+		P.lamp.lightPA = dLampPA.as<float>();
+		P.lamp.lights = dLampLights.as<GpuLampLight>();  P.lamp.numLights = (int)B.lampLights.size();
+		P.lamp.targets = dLampTargets.as<GpuLampTarget>();  P.lamp.numTargets = (int)B.lampTargets.size();
+		P.lamp.out = dLampOut.as<long long>();
+	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
@@ -2095,6 +2154,32 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return true;
 	};
 	double sampled = (double)numPix * ( P.adaptive ? 0 : P.sampleCount );
+	// lamp paths `first` a pixel on, `count` a pixel (mray.cc traceLampPaths): their picture
+	std::vector<gmVector3> lampPic;
+	size_t lampStretch = 1 << 18;		// paths a launch, as `band`
+	auto traceLamps = [&]( unsigned long long first, unsigned long long count ) -> bool {
+		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
+		const unsigned long long total = count * numPix;
+		sbt.raygenRecord = dRgLamps.dptr();
+		for( unsigned long long at = 0; at < total; ){
+			LaunchParams L = P;
+			L.lamp.first = first * numPix + at;
+			const unsigned long long w = std::min<unsigned long long>( lampStretch, total - at );
+			float launchMs = 0.0f;
+			if( !launch( L, (unsigned)w, 1, launchMs ) ) return false;
+			at += w;
+			if( launchMs > 1000.0 * BAND_SECONDS && lampStretch > 1024 ) lampStretch /= 2;
+			else if( launchMs < 250.0 * BAND_SECONDS && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
+		}
+		sbt.raygenRecord = dRg.dptr();
+		std::vector<long long> sums( numPix * 3 );
+		CUDA_CHECK( cudaMemcpy( sums.data(), dLampOut.p, dLampOut.bytes, cudaMemcpyDeviceToHost ) );
+		lampPic.resize( numPix );
+		const double scale = scene.lampUnit() / (double)total;
+		for( size_t i = 0; i < numPix; i++ )
+			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
+		return true;
+	};
 	// a quality (mray.cc renderQuality): stop_rule.h lists the pixels, a launch takes one
 	//  sample of each batch. When few pixels are left each has many batches side by side:
 	//  a launch costs about 1 ms, however small
@@ -2106,7 +2191,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		std::vector<float4> acc, alb, nor;
 		std::vector<float> ink;
 		image.assign( numPix, gmVector3() );		// sums, until the end
-		while( rule.plan() )
+		std::vector<gmVector3> lampSum;
+		if( P.lamp.on ){ rule.useLamp();  lampSum.assign( numPix, gmVector3() ); }
+		while( rule.plan() ){
+			while( rule.lampPass() ){
+				if( !traceLamps( (unsigned long long)rule.lampBatches() * StopRule::BATCH, StopRule::BATCH ) ) return false;
+				for( size_t i = 0; i < numPix; i++ ){ lampSum[i] += lampPic[i];  rule.addLamp( i, lampPic[i] ); }
+				rule.lampDone();
+			}
 			while( const size_t count = rule.pass() ){
 				const std::vector<uint32_t>& list = rule.list();
 				entries.clear();
@@ -2155,9 +2247,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				}
 				rule.passDone( count );
 			}
+		}
 		for( size_t i = 0; i < numPix; i++ ){
 			const double n = rule.batches( i ) * StopRule::BATCH;
 			image[i] = image[i] / n;
+			if( P.lamp.on ) image[i] += lampSum[i] / (double)rule.lampBatches();
 			if( opt.wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
 		}
 		sampled = rule.samples();
@@ -2195,6 +2289,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }
 	}
+	P.seed = seed;
+	if( P.lamp.on && !P.quality && !traceLamps( 0, P.sampleCount ) ) return false;
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
 	if( P.adaptive )
@@ -2221,6 +2317,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	for( size_t i = 0; i < numPix; i++ ){
 		const double n = acc[i].w > 0.0f ? acc[i].w : 1.0;
 		image[i] = gmVector3( acc[i].x / n, acc[i].y / n, acc[i].z / n );
+		if( P.lamp.on ) image[i] += lampPic[i];
 		if( opt.wantAov ){
 			aovAlbedo[i] = gmVector3( alb[i].x / n, alb[i].y / n, alb[i].z / n );
 			aovNormal[i] = gmVector3( nor[i].x / n, nor[i].y / n, nor[i].z / n );
