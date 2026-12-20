@@ -27,6 +27,7 @@
 #ifndef LAMP_PATHS_H
 #define LAMP_PATHS_H
 
+#include <cmath>
 #include <cstdint>
 #include <vector>
 #include "gpu/shared/mnee.h"
@@ -49,7 +50,11 @@ struct LampTracer {
 	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
-	double unit = 1.0;					// one step of the integer picture
+	double top = 0.0;					// the brightest lamp's radiance
+	double unit = 1.0;					// one step of the integer picture: start()
+	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
+	//  radiance before its 63 bits are full (light through glass never exceeds the lamp's)
+	void start( double paths ){ unit = top * paths * std::ldexp( 1.0, -53 ); }
 	double pixels( void ) const { return (double)cam.w * cam.h; }
 	bool aimsAt( const surface_t* s ) const {
 		for( const surface_t* o : objects ) if( o == s ) return true;
@@ -67,8 +72,8 @@ public:
 	void add( size_t pixel, const double c[3], double unit ){		// any thread
 		for( int k = 0; k < 3; k++ ){
 			const double v = c[k] / unit;
-			// (2^55 of 2^63: a guard against overflow, 2^19 times the brightest lamp's radiance)
-			if( v > 0.0 ) __atomic_fetch_add( &sum[pixel * 3 + k], (int64_t)( v < 3.6e16 ? v + 0.5 : 3.6e16 ), __ATOMIC_RELAXED );
+			// (2^62: only so that the cast is defined; one path brings at most about 2^53 / samples a pixel)
+			if( v > 0.0 ) __atomic_fetch_add( &sum[pixel * 3 + k], (int64_t)( v < 4.6e18 ? v + 0.5 : 4.6e18 ), __ATOMIC_RELAXED );
 		}
 	}
 	double at( size_t pixel, int k ) const { return (double)sum[pixel * 3 + k]; }

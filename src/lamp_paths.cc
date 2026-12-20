@@ -135,7 +135,7 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.aimsAt( s ); } );
 	lamp.cam = cam;
-	lamp.unit = top * std::ldexp( 1.0, -36 );
+	lamp.top = top;
 	lamp.on = true;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)" << endl;
@@ -180,6 +180,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	ray.set_origin( y );
 	ray.set_dir( d );
 	int matt = 0;			// matt vertices the path has bounced off
+	int most = settings.maxBounces;		// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
 		hit_t hit;
@@ -219,8 +220,13 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				const double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT ), rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
 				F = 0.5 * ( rs * rs + rp * rp );
 			}
-			// (no eta^2: the path tracer carries radiance without it, and all light ends outside the glass)
-			d = randDouble() < F ? d + nn * ( 2.0 * cosI ) : d * eta + nn * ( eta * cosI - cosT );
+			if( randDouble() < F ) d = d + nn * ( 2.0 * cosI );
+			else{
+				d = d * eta + nn * ( eta * cosI - cosT );
+				// the path tracer carries radiance through glass without its eta^2; the same here,
+				//  or a lamp or a camera inside the glass would be off by it
+				beta = beta * ( eta * eta );
+			}
 			d.normalize();
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const double so = fabs( dot( d, n ) );
@@ -248,7 +254,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( isMatt && matt < settings.maxBounces ){
+		if( isMatt && matt < most ){
 			gmVector3 c = toG( lamp.cam.eye ) - p;
 			const double dist = c.length();
 			c = c / dist;
@@ -260,7 +266,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					sr.set_origin( p );
 					sr.set_dir( c );
 					if( !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
-						const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc * ( 1.0 - pMirror ) );
+						const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
 						const gmVector3 e = mul( beta, kd ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
 						const double rgb[3] = { e[0], e[1], e[2] };
 						out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
@@ -271,14 +277,15 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 
 		// on
 		if( randDouble() < pMirror ){
-			if( m->getGloss() > 0.0 ) return;
+			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
+			if( matt == 0 ) most = settings.maxBounces - 1;
 			d = d - N * ( 2.0 * dot( d, N ) );
 			d.normalize();
 			if( dot( d, G ) <= 0.0 ) return;
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-			if( !isMatt || ++matt >= settings.maxBounces ) return;
+			if( !isMatt || ++matt >= most ) return;
 			const double live = std::min( 1.0, max3( kd ) );
 			if( randDouble() >= live ) return;
 			double x, z;

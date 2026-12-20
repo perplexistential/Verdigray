@@ -467,7 +467,8 @@ class Scene{
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
 		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
 		bool lampPathsOn( void ) const { return lamp.on; }
-		double lampUnit( void ) const { return lamp.unit; }
+		// one step of the integer picture of that many lamp paths (LampTracer::start)
+		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );

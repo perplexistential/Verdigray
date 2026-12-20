@@ -104,8 +104,9 @@ MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
 }
 
 // lamp paths expected over camera paths expected (see the top). pA: y's density per unit
-//  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1 x the chance that x1
-//  scatters as matt (not as a mirror)
+//  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1. (Where x1 is partly a
+//  mirror its matt pick is left out: any weight both sides compute alike is right, and the pick
+//  differs between them by the texture's filter.)
 template<class R>
 MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 	if( !( seen > R( 0 ) && cosL > R( 0 ) ) ) return R( 0 );
