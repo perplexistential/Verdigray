@@ -60,7 +60,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--denoise` | run Open Image Denoise on the image (a scene can ask with `denoise on`). In a build without it, `--denoise` stops with an error; `denoise on` renders undenoised, with a warning |
 | `--no-denoise` | don't denoise, whatever the scene says |
 | `--integrator whitted\|path` | `whitted` (default) is the original ray tracer; `path` is the path tracer. Overrides the scene |
-| `--max-bounces N` | path: diffuse and glossy bounces, 0 to 64 (default 4). Overrides the scene |
+| `--max-bounces N` | path: cut paths after N diffuse and glossy bounces, which loses light (default -1: no limit, paths end by Russian roulette). Overrides the scene |
 | `--clamp-indirect X` | path: cap on light found after the first hit (default 0 = off; a cap removes light). Overrides the scene |
 | `--tonemap none\|aces\|agx` | tone curve (default `none`). Overrides the scene |
 | `--exposure EV` | exposure in stops. Overrides the scene |
