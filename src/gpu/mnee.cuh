@@ -19,7 +19,9 @@
 //  - the glass objects are in surface order here, scene-file order there.
 //  Motion blur: a moving flat mirror triangle or mirror sphere is solved where it is at
 //  the sample's time (mrt-122; the CPU does so too). Gap: a moving glass object or
-//  smooth-normal mirror is skipped here (the CPU solves it at the sample's time).
+//  smooth-normal mirror is skipped here (the CPU solves it at the sample's time). Chains
+//  that start on moving glass are left to the bounces (mneeTakes); one that starts on
+//  still glass and goes on through moving glass, or off such a mirror, is lost.
 
 namespace mn = mrt::mnee;
 
@@ -294,6 +296,18 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	return isfinite( c.x + c.y + c.z ) ? c : zero;
 }
 
+// mrt-156: path.cc MneeFrom and mneeTakes: glass object j's chains from there to y on the
+//  light are the solver's; else the bounce's. Moving glass: never the solver's (mneeHitD)
+struct MneeFrom { float3 p, ns; bool all; int rdepth; };
+static __forceinline__ __device__ bool mneeTakes( const GpuLight& Lt, const MneeFrom& from, float3 y, int j ){
+	const GpuMneeGlass& G = params.mneeGlass[j];
+	if( params.materials[G.surf].motion >= 0 ) return false;
+	if( from.all ) return true;
+	const float clamp = from.rdepth > 0 ? params.clampIndirect : 0.0f;
+	const bool sizeTest = clamp <= 0.0f || max3( Lt.color ) * PI <= clamp * lightSolidAngle( Lt, from.p );
+	return mn::solverTakes( from.p, from.ns, y, G.c, G.r, params.numMneeGlass, Lt.traced ? lightSampleArea( Lt ) : 0.0f, sizeTest );
+}
+
 // the callable's arguments: the diffuse vertex x0 (geometric normal gn), one light,
 //  the path's decisions for it (tracePath draws them, PSLOT_MNEE*)
 struct MneeIn {
@@ -310,6 +324,7 @@ struct MneeIn {
 	float u, v;		// the light point
 	float um, ug;	// mirror pick, glass-object pick
 	float ua, ub;	// the first seed's direction
+	int glass;		// mrt-156: the solver takes the picked glass object (mneeTakes)
 };
 // what it found: up to one chain per kind (glass, mirror), each as its direction at x0
 //  and f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed) without the f
@@ -356,7 +371,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 	//  seeded at it (p = 1)
 	for( int pass = 0; pass < 2; pass++ ){
 		const int K = pass ? params.numMneeMirrors : params.numMneeGlass;
-		if( K <= 0 ) continue;
+		if( K <= 0 || ( !pass && !in->glass ) ) continue;
 		const int pick = min( K - 1, (int)( ( pass ? in->um : in->ug ) * K ) );
 		const GpuMneeGlass* G = pass ? nullptr : &params.mneeGlass[pick];
 		const GpuMneeMirror* P = pass ? &params.mneeMirrors[pick] : nullptr;

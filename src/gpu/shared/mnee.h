@@ -61,6 +61,12 @@ namespace mnee {
 
 enum { MAXV = 2 };		// specular vertices in a chain
 
+// solverTakes: the lamp's solid angle at the glass above which a bounce finds it at less
+//  cost than the solver, and the most (radians) light turns in two refractions at n 1.5.
+//  Measured (mrt-156), the solver's variance x time over the bounce's: Cornell box 12 at
+//  0.049 sr, 3.7 at 0.012, 1.1 at 0.003; a ball over a floor 12 at 0.002
+const float LAMP_SR = 0.003f, MAX_TURN = 1.68f;
+
 struct D3 { double x, y, z; };
 MRT_MN D3 d3( double x, double y, double z ){ D3 r; r.x = x; r.y = y; r.z = z; return r; }
 MRT_MN D3 operator+( const D3& a, const D3& b ){ return d3( a.x + b.x, a.y + b.y, a.z + b.z ); }
@@ -343,6 +349,34 @@ MRT_MN_CALL bool measure( const Vtx* v, int k, const D3& x0, const D3& y, const 
 	const double cos1 = fabs( dot( v[0].n, w ) ) / sqrt( d2 );
 	dwdA = cos1 / d2 * fabs( det );
 	return dwdA > 0.0 && dwdA < 1e300;
+}
+
+// mrt-156: does the solver look for chains from x0 (normal ns) to the light point y that
+//  start on the glass object in the sphere (c, r), one of K? From geometry alone, and the
+//  same question is asked twice: by the solver before it seeds, and when a bounce from x0
+//  reaches y through that object. What one does not take the other keeps, so each chain is
+//  counted once, provided the bounce can keep it: the callers (mneeTakes) give the solver
+//  everything where no bounce follows. area: the lamp's; 0: no bounce gives this light
+//  exactly (a point light; `geometry off`, a disc to a bounce and a sphere to the solver),
+//  so only the test that loses nothing is made. sizeTest: whether a large lamp may go to
+//  the bounce (not where clamp_indirect would cut what the bounce brings)
+template<class V>
+MRT_MN bool solverTakes( const V& x0, const V& ns, const V& y, const V& c, float r, int K, float area, bool sizeTest ){
+	const float ax = (float)( c.x - x0.x ), ay = (float)( c.y - x0.y ), az = (float)( c.z - x0.z );
+	if( ax * (float)ns.x + ay * (float)ns.y + az * (float)ns.z < -r ) return false;		// all of it below x0's horizon
+	if( !( area > 0.0f ) ) return true;
+	const float bx = (float)( y.x - c.x ), by = (float)( y.y - c.y ), bz = (float)( y.z - c.z );
+	const float a2 = ax * ax + ay * ay + az * az, b2 = bx * bx + by * by + bz * bz, r2 = r * r;
+	// a lamp that is large from the glass: a bounce hits it often enough. The solver's
+	//  variance grows with K (it picks one object), the bounce's with 1 / solid angle
+	const float bm2 = b2 > r2 ? b2 : r2;
+	if( sizeTest && area * (float)K > LAMP_SR * bm2 ) return false;
+	if( a2 <= r2 || b2 <= r2 ) return true;
+	// how far the light must turn at the object at least: the angle at c, less what the
+	//  sphere's size gives. Two refractions at n 1.5 turn it by 96 degrees at most
+	const float cosT = ( ax * bx + ay * by + az * bz ) / sqrtf( a2 * b2 );
+	const float turn = acosf( cosT < -1.0f ? -1.0f : cosT > 1.0f ? 1.0f : cosT ) - asinf( r / sqrtf( a2 ) ) - asinf( r / sqrtf( b2 ) );
+	return turn < MAX_TURN;
 }
 
 }	// namespace mnee

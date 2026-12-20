@@ -767,8 +767,8 @@ bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda
 // so all count. A flat mirror face or a mirror sphere has one chain per y, its
 // exact seed is solved directly (p = 1); a mirror triangle with interpolated
 // normals is sampled like glass. The BSDF path drops the light it reaches by
-// exactly such a chain from such a vertex (tracePath's mneeTrack), so nothing is
-// counted twice.
+// exactly such a chain from such a vertex (tracePath's mneeTrack) if the solver
+// looked for it (mneeTakes, mrt-156), so nothing is counted twice.
 
 namespace mn = mrt::mnee;
 static inline mn::D3 toD( const gmVector3& v ){ return mn::d3( v[0], v[1], v[2] ); }
@@ -894,8 +894,17 @@ void Scene::mneeReport( void ){
 		<< "%) stopped at the cap of " << SMS_MAX_TRIALS << " (counted short: the only bias)" << endl;
 }
 
-gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, double time,
+bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
+	if( from.all ) return true;
+	const double clamp = from.rdepth > 0 ? settings.clampIndirect : 0.0;
+	const bool sizeTest = clamp <= 0.0 || max3( light->getColor() ) * M_PI <= clamp * light->solidAngle( from.p );
+	return mn::solverTakes( toD( from.p ), toD( from.ns ), toD( y ), toD( mneeGlassCentres[j] ), (float)mneeGlassRadii[j],
+		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f, sizeTest );
+}
+
+gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
 		const std::function<gmVector3( const gmVector3& )>& evalF ){
+	const gmVector3& p = from.p;
 	const double inf = std::numeric_limits<double>::infinity();
 	gmVector3 sum;
 	double u, v, um, ug, ua, ub;
@@ -1180,7 +1189,8 @@ gmVector3 Scene::mneeDirect( const gmVector3& p, int depth, double lambda, doubl
 			Tracer t = tr0;
 			// the solution must start on object j: the trials (object j's seeds) then
 			//  see all the seeds that can find it
-			if( seedGlass( j, ua, ub, vx, k, t ) && mn::solve( vx, k, x0, y, scale, t ) && t.surf[0] == mneeGlassObjs[j] ){
+			if( mneeTakes( light, from, yG, j ) && seedGlass( j, ua, ub, vx, k, t ) && mn::solve( vx, k, x0, y, scale, t )
+					&& t.surf[0] == mneeGlassObjs[j] ){
 				const gmVector3 c = contrib( vx, k, t );
 				if( c[0] + c[1] + c[2] > 0.0 ){
 					const long L = trials( vx, k, [&]( mn::Vtx* w, int& kk, Tracer& tt ){
@@ -1391,9 +1401,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	auto causticDrop = [&](){ return causticCovered && specular && ( !causticFallback || causticFb ); };
 	// traced caustics (MNEE): from a diffuse bounce at a vertex that solved the
 	//  chains (mneeHere), the light reached through exactly such a chain is theirs:
-	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror)
+	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror).
+	//  mrt-156: if the solver took it (mneeTakes), from where it began (mneeFrom) through
+	//  the glass it met first; else it stays the bounce's, clamped as the solver's would be
 	bool mneeTrack = false, mneeR = false;
 	int mneeLen = 0;
+	MneeFrom mneeFrom;
+	surface_t* mneeSurf = NULL;
+	auto mneeTook = [&]( Light* l, const gmVector3& y ){
+		if( mneeR ) return true;
+		for( size_t j = 0; j < mneeGlassObjs.size(); j++ )
+			if( mneeGlassObjs[j] == mneeSurf ) return mneeTakes( l, mneeFrom, y, (int)j );
+		return false;
+	};
 	// dispersion: the path's wavelength (nm), picked at its first dispersive surface; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda). lambda is lam[0] (above)
@@ -1561,7 +1581,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					break;		// a traced light's back: opaque and black
 				if( causticDrop() )
 					break;		// in the caustic map already
-				if( mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling ) )
+				const bool chain = mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling );
+				if( chain && mneeTook( hl, pPrev + d * ( tShell + tl ) ) )
 					break;		// the manifold chain's (mneeDirect) already
 				gmVector3 LeK[PathLanes::N];
 				for( int k = 0; k < nA; k++ ){
@@ -1587,7 +1608,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
-				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, rdepth );
+				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 				break;
 			}
 		}
@@ -1779,7 +1800,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			gmVector3 wi;
 			const bool reflected = c < F;
 			if( mneeTrack ){
-				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
+					if( mneeLen++ == 0 ) mneeSurf = s;
+				}
 				else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }	// mrt-108
 				else mneeTrack = false;
 			}
@@ -2280,7 +2303,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
 		if( mneeHere ){
-			const gmVector3 E = mneeDirect( p, depth, lambda, time,
+			mneeFrom.p = p;  mneeFrom.ns = ns;  mneeFrom.rdepth = rdepth;
+			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
+			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
+			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
+			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
 				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
 			if( E[0] + E[1] + E[2] > 0.0 )
 				addRadiance( L, mul( beta, E ), rdepth, clampMax );
