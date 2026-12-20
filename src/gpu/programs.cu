@@ -570,7 +570,7 @@ static __forceinline__ __device__ float3 directIrradiance( float3 p, float3 n, i
 			const float dist = length( l );
 			if( dist <= 1e-10f ) continue;
 			l = l / dist;
-			if( lightIsArea( Lt ) ) tMax = dist * ( 1.0f - 1e-4f );
+			if( lightIsArea( Lt ) || !params.whitted ) tMax = dist * ( 1.0f - 1e-4f );		// to the lamp (scene.cc)
 			if( Lt.traced && !params.whitted ){		// path: falls off (scene.cc directIrradiance)
 				if( !lightEmitsToward( Lt, p ) ) continue;
 				scale = lightColorScale( Lt, p, l, dist );
@@ -1375,10 +1375,12 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			float3 fX[3], fflX[3];
 			const bool offX = lanesF( wi, f, hl, fX, fflX );
 			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
-			// path.cc tests the whole ray (t up to inf) for a point light too: what
-			//  stands beyond the light also shadows it. Kept, so the images match
+			// to the lamp, not past it
+			const float3 o = leave( p, gn, wi );
+			float3 ws = wi;
+			const float ts = Lt.directional ? INF : shadowToward( o, Lt.position, ws );
 			float3 tr = f3( 1 );		// through thin-walled sheets
-			if( !shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ) continue;
+			if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
 			// through the fog and volumes to the light (or the fog's side)
 			const float mt = shadowMedia( p, wi, Lt.directional ? INF : len, ps );
 			direct += mul( mul( f, C ) * PI + C * hl + mul( ffl, Cs ) * PI, tr )

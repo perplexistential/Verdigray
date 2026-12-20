@@ -2157,7 +2157,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( !evalLanes( wi, h ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
-				if( !shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ) continue;
+				if( !shadowThrough( shadowRay, gmEPSILON, lightDist - gmEPSILON, time, tr ) ) continue;	// to the lamp, not past it
 				// through the fog and volumes to the light (or the fog's side)
 				const double mt = mediaOn ? mediaTr( p, wi, lightDist ) : 1.0;
 				for( int k = 0; k < nA; k++ ){
