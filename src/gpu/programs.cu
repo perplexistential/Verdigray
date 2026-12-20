@@ -1681,9 +1681,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float g = med < 0 ? M.fogG : M.volumes[med].g;
 				const float3 albRGB = toLinear( med < 0 ? M.fogColor : M.volumes[med].albedo );
 				const float3 alb = ( S.on && lambda > 0.0f ) ? f3( specReflectance( S, albRGB, lambda ) ) : albRGB;
-				// a glowing volume: the collision estimator of its emission (per unit sigma_t);
-				//  with a light_proxy only where its light cannot stand in (volume.h)
-				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
+				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
+				if( med >= 0 && M.volumes[med].emits ){
 					if( nS == 0 ) addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 					else addRadiance( L, mul( betaSum(), volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 				}

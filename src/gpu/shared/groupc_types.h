@@ -64,7 +64,7 @@ struct GpuVolume {
 	float3 albedo;				// as written (sRGB when tone mapped; decoded on the device)
 	float  g;
 	float3 emission;
-	int    emits, lightProxy;
+	int    emits;
 	float  tBase, tTop, tNoise;	// fire (tBase 0 = none)
 	int    noise, octaves;
 	float  noiseScale, turbulence, threshold;
@@ -87,7 +87,7 @@ struct GpuMedia {
 	float3           fogLo, fogHi;
 	const GpuVolume* volumes;
 	int              numVolumes;
-	const float*     blackbody;		// BLACKBODY_N x 3 (spectrum.h blackbodyRGB)
+	const float*     blackbody;		// BLACKBODY_N x 4 (spectrum.h BlackbodyTable): rgb, lnPeak
 };
 
 } // namespace mrt

@@ -468,7 +468,7 @@ void Scene::buildFog( void ){
 			<< "), density " << v.density << ", albedo " << v.albedo << ", g " << v.g
 			<< ( v.noise ? ", noise" : ", uniform" ) << ( v.emits ? ", glowing" : "" );
 		if( v.tBase > 0.0 )
-			cerr << ", fire " << v.tBase << " K to " << v.tTop << " K" << ( v.lightProxy ? ", light_proxy" : "" );
+			cerr << ", fire " << v.tBase << " K to " << v.tTop << " K";
 		cerr << endl;
 	}
 	if( settings.fogDensity <= 0.0 )
@@ -1552,8 +1552,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const double g = med < 0 ? settings.fogG : volumes[med].g;
 				const gmVector3 medAlbedoRGB = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
-				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
-				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
+				if( med >= 0 && volumes[med].emits )
 					addRadiance( L, mul( betaSum(), volumes[med].emissionAt( pm ) ), depth, clampMax );
 				for( int k = 0; k < nA; k++ ){
 					const gmVector3 medAlbedo = ( spectralOn && lam[k] > 0.0 )
