@@ -325,6 +325,8 @@ struct MneeIn {
 	float um, ug;	// mirror pick, glass-object pick
 	float ua, ub;	// the first seed's direction
 	int glass;		// mrt-156: the solver takes the picked glass object (mneeTakes)
+	float3 lampG;	// mrt-160 (path.cc MneeFrom::lampG): chains the lamp paths share are not its; zero: none
+	int lampK;		// and of them those of at most this many glass vertices
 };
 // what it found: up to one chain per kind (glass, mirror), each as its direction at x0
 //  and f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed) without the f
@@ -500,6 +502,9 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 			if( !ok || ( !pass && t.surf[0] != G->surf ) ) break;
 			w = mneeContrib( Lt, in->li, lambda, S, x0, y, ny, area, lightArea, scale, wx, kk, t, in->lamFac, wi );
 			if( !( sum3( w ) > 0.0f ) ) break;
+			// mrt-160: shared by the path tracer and the lamp paths (tracePath's lampQ)
+			if( dot( in->lampG, in->lampG ) > 0.0f && dot( wi, in->lampG ) > 0.0f && kk <= in->lampK && ( params.lamp.surf[t.surf[kk - 1]].bits & LAMP_AIMED )
+					&& ( kk < 2 || ( params.lamp.surf[t.surf[0]].bits & LAMP_GLASS ) ) ) break;
 			have = true;
 			for( int i = 0; i < kk; i++ ) vx[i] = wx[i];
 			k = kk;

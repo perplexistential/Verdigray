@@ -27,6 +27,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/groupc_types.h` | group C: the flat structs for spectra (`GpuSpectral`: one float pool holding every curve) and media (`GpuVolume`, `GpuMedia`), kept out of types.h so that file changes by one include and two `LaunchParams` fields |
 | `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
 | `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
+| `shared/lamp.h` | lamp paths (mrt-160): the aim into a glass object's sphere and its pdf, the camera's pixel density at a point, and the balance heuristic's ratio; one copy for CPU and GPU |
 | `whitted.cuh` | group D: the Whitted integrator (scene.cc castRay / calcPointColor) as OptiX ray type 1, recursing from `__closesthit__whitted`: Phong, metal, reflection with gloss, refraction, shadows through `occluded()`, and the NPR materials (tone shading, edges, hatching with its ink AOV, copper ink, stippling). Included by programs.cu |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
@@ -190,6 +191,11 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   The flags are computed on the host between the passes; the refined-pixel counts equal the
   CPU's (part2 5579, depth_of_field 54430; part3 12593 vs 12559, float vs double at the
   threshold).
+- **Lamp paths** (`lamp_paths`, ../lamp_paths.h): `__raygen__lamps`, launched after the camera samples,
+  one path a camera sample, sized so that a launch stays under the watchdog. Their picture is summed in
+  64-bit integers (24 bytes a pixel), so the order the threads finish in does not change it, and the host
+  adds it at readback. The host decides on or off for both renderers (Scene::buildLampPaths); off, the
+  raygen never runs.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
