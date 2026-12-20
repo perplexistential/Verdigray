@@ -40,7 +40,17 @@ template<class V, class R> struct Cam {
 	V eye, U, Vv, W;
 	R llu, llv, ru, rv, wr;
 	int w, h;
+	R ds;			// its texture filter's width in pixels (mray.cc: max(1/8, 1/n))
 };
+// the directions ds pixels over in x and in y from film point (fx, fy): the camera ray's
+//  differentials, so that a texture is filtered here as the path tracer sees it
+template<class V, class R>
+MRT_LP void pixelRays( const Cam<V, R>& c, R fx, R fy, V& dx, V& dy ){
+	const R u = c.llu + fx * c.ru, v = c.llv + fy * c.rv;
+	const V a = c.W * c.wr;
+	dx = c.U * ( u + c.ds * c.ru ) + c.Vv * v + a;
+	dy = c.U * u + c.Vv * ( v + c.ds * c.rv ) + a;
+}
 // a glass object's bounding sphere
 template<class V, class R> struct Target { V c;  R r; };
 

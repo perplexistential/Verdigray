@@ -1792,12 +1792,6 @@ int main( int argc, char* argv[] )
 		}
 		else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
 			cerr << "caustics: ignored (they need `integrator path`)" << endl;
-		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
-		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
-			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY };
-		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
-			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
-			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
 		if( numThreads < 1 )
 			numThreads = 1;
@@ -1817,6 +1811,14 @@ int main( int argc, char* argv[] )
 		}
 		nSqrd = n*n;
 		sampling_size = 1.0/n;
+
+		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
+		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
+			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY,
+			std::max( 0.125, sampling_size ) };
+		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
+			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle

@@ -7,6 +7,7 @@
 #include "rng.h"
 #include "sampler.h"
 #include "accel.h"
+#include "texfilter.h"
 #include "tonemap.h"
 #include <algorithm>
 #include <cmath>
@@ -239,22 +240,27 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		if( v == 1 || m->isMetal() || m->isLayered() ) return;
 
 		// matt and mirror, as tracePath picks between them
-		const gmVector3 albedoRGB = surfaceAlbedo( s, ray, hit, time );	// may tilt the normal
-		gmVector3 nb = hit.getNormal();
-		nb.normalize();
-		if( nb[0] != n[0] || nb[1] != n[1] || nb[2] != n[2] ) return;		// relief
-		const gmVector3 albedo = linear ? tonemap::srgbDecode( albedoRGB ) : albedoRGB;
+		hit_t seen = hit;
+		auto look = [&]( ray_t& from, hit_t& at, gmVector3& albedo ) -> bool {		// false: relief
+			albedo = surfaceAlbedo( s, from, at, time );		// may tilt the normal
+			if( linear ) albedo = tonemap::srgbDecode( albedo );
+			gmVector3 nb = at.getNormal();
+			nb.normalize();
+			return nb[0] == n[0] && nb[1] == n[1] && nb[2] == n[2];
+		};
+		gmVector3 albedo;
+		const bool even = look( ray, hit, albedo );
 		gmVector3 R = m->isReflective() ? m->getReflect() : gmVector3();
 		for( int c = 0; c < 3; c++ ) R[c] = std::min( 1.0, std::max( 0.0, R[c] ) );
 		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aD = mean3( kd ), aR = mean3( R );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
-		const bool isMatt = aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
+		const bool matte = m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( isMatt && matt < most ){
+		if( matte && matt < most ){
 			gmVector3 c = toG( lamp.cam.eye ) - p;
 			const double dist = c.length();
 			c = c / dist;
@@ -265,9 +271,27 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					ray_t sr;
 					sr.set_origin( p );
 					sr.set_dir( c );
-					if( !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
+					// the colour as the camera's path sees it: filtered over its pixel, and so the relief
+					gmVector3 kdSeen = kd;
+					bool flat = even;
+					if( texfilter::enabled ){
+						ray_t cr;
+						cr.set_origin( toG( lamp.cam.eye ) );
+						cr.set_dir( -c );
+						cr.set_p( dist );
+						mrt::mnee::D3 dx, dy;
+						mrt::lamp::pixelRays( lamp.cam, fx, fy, dx, dy );
+						cr.diff.ox = cr.diff.oy = cr.get_origin();
+						cr.diff.dx = toG( dx );
+						cr.diff.dy = toG( dy );
+						cr.diff.valid = true;
+						gmVector3 al;
+						flat = look( cr, seen, al );
+						kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+					}
+					if( flat && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
 						const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
-						const gmVector3 e = mul( beta, kd ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
+						const gmVector3 e = mul( beta, kdSeen ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
 						const double rgb[3] = { e[0], e[1], e[2] };
 						out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
 					}
@@ -276,6 +300,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		}
 
 		// on
+		if( !even ) return;
 		if( randDouble() < pMirror ){
 			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
 			if( matt == 0 ) most = settings.maxBounces - 1;
@@ -285,7 +310,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-			if( !isMatt || ++matt >= most ) return;
+			if( !matte || !( aD > 0.0 ) || ++matt >= most ) return;
 			const double live = std::min( 1.0, max3( kd ) );
 			if( randDouble() >= live ) return;
 			double x, z;

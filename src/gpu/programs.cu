@@ -3285,16 +3285,15 @@ extern "C" __global__ void __raygen__lamps(){
 		// matt and mirror, as tracePath picks between them
 		float3 nb = n;
 		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, nb ) : m.color;
-		if( nb.x != n.x || nb.y != n.y || nb.z != n.z ) return;		// relief
+		const bool even = nb.x == n.x && nb.y == n.y && nb.z == n.z;		// no relief
 		const float3 R = clamp01( m.reflect ), kd = mul( toLinear( color ), f3( 1 ) - R );
 		const float aD = mean3( kd ), aR = mean3( R );
 		const float pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
-		const bool isMatt = ( bits & LAMP_MATT ) && aD > 0.0f;
 		const float3 N = dot( d, n ) < 0.0f ? n : -n, G = dot( d, face ) < 0.0f ? face : -face;
 		if( dot( N, G ) <= 0.0f ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( isMatt && matt < most ){
+		if( ( bits & LAMP_MATT ) && matt < most ){
 			const float3 c = normalize( P.cam.eye - p );
 			float fx, fy;
 			if( dot( c, G ) > 0.0f && dot( c, N ) > 0.0f ){
@@ -3303,16 +3302,31 @@ extern "C" __global__ void __raygen__lamps(){
 					const float3 from = leave( p, face, c );
 					float3 ws;
 					const float far = shadowToward( from, P.cam.eye, ws );
-					if( far > 0.0f && mneeVisible( from, ws, far, time ) ){
+					// the colour as the camera's path sees it: filtered over its pixel, and so the relief
+					float3 kdSeen = kd;
+					bool flat = even;
+					if( params.texFilter && hasTexture( m ) ){
+						RayDiffG rd;
+						rd.valid = 1;
+						rd.ox = rd.oy = P.cam.eye;
+						lamp::pixelRays( P.cam, fx, fy, rd.dx, rd.dy );
+						TexHit th = sh.th;
+						tfFootprint( th, rd, p );
+						float3 ns = n;
+						kdSeen = mul( toLinear( surfaceAlbedo( m, params.images, params.procTex, th, ns ) ), f3( 1 ) - R );
+						flat = ns.x == n.x && ns.y == n.y && ns.z == n.z;
+					}
+					if( flat && far > 0.0f && mneeVisible( from, ws, far, time ) ){
 						const float r = lamp::ratio( pixels, pA, pw, cosL, Pc );
 						lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
-							mul( beta, kd ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
+							mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
 					}
 				}
 			}
 		}
 
 		// on
+		if( !even ) return;
 		if( rng.uniform() < pMirror ){
 			if( m.gloss > 0.0f || m.photonFallback ) return;
 			if( matt == 0 ) most = maxBounces - 1;
@@ -3321,7 +3335,7 @@ extern "C" __global__ void __raygen__lamps(){
 			beta = mul( beta, R ) * ( fabsf( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-			if( !isMatt || ++matt >= most ) return;
+			if( !( bits & LAMP_MATT ) || !( aD > 0.0f ) || ++matt >= most ) return;
 			const float live = fminf_( 1.0f, max3( kd ) );
 			if( rng.uniform() >= live ) return;
 			const float u = rng.uniform(), q = 2.0f * PI * rng.uniform(), s = sqrtf( u );
