@@ -543,7 +543,54 @@ def berry_skin(name, base, seed, width=256, height=192):
     write_png(name, width, height, bytes(rows))
 
 
-def bunch(skin, stalk):
+def round_limbs(name, limbs, sides=24, steps=14):
+    """Twigs as one smooth mesh: each a curve through its points (Catmull-Rom), swollen a little at every point
+    where it joins something, and rounded off at both ends."""
+    verts, tris = [], []
+    for points, radii in limbs:
+        ends = [points[0]] + list(points) + [points[-1]]
+        path, thick = [points[0]], [radii[0] * 1.3]
+        for i, (a, b, c, d) in enumerate(zip(ends, ends[1:], ends[2:], ends[3:])):
+            for n in range(1, steps + 1):
+                t = n / steps
+                path.append(tuple(.5 * (2 * b[k] + (c[k] - a[k]) * t + (2 * a[k] - 5 * b[k] + 4 * c[k] - d[k]) * t * t
+                                        + (3 * b[k] - a[k] - 3 * c[k] + d[k]) * t ** 3) for k in range(3)))
+                knot = math.exp(-(min(t, 1 - t) / .16) ** 2)
+                thick.append((radii[i] + (radii[i + 1] - radii[i]) * t) * (1 + .30 * knot))
+        for end, step in ((0, 1), (-1, -1)):                                 # domed ends
+            away = unit([path[end][k] - path[end + step if end == 0 else -2][k] for k in range(3)])
+            tip, r = path[end], thick[end]
+            dome = [(tuple(tip[k] + away[k] * r * math.sin(q * math.pi / 10) for k in range(3)),
+                     r * max(.06, math.cos(q * math.pi / 10))) for q in range(1, 6)]
+            for p, w in dome:
+                path.insert(0, p) if end == 0 else path.append(p)
+                thick.insert(0, w) if end == 0 else thick.append(w)
+        base, e = len(verts), None
+        for i, p in enumerate(path):
+            a, b = path[max(i - 1, 0)], path[min(i + 1, len(path) - 1)]
+            d = unit([b[k] - a[k] for k in range(3)])
+            if e is None:
+                e = unit(cross(d, (0, 0, 1) if abs(d[2]) < .9 else (1, 0, 0)))
+            e = unit([e[k] - d[k] * sum(e[m] * d[m] for m in range(3)) for k in range(3)])      # no twisting
+            f = cross(d, e)
+            verts += [tuple(p[k] + thick[i] * (math.cos(j / sides * 2 * math.pi) * e[k]
+                                              + math.sin(j / sides * 2 * math.pi) * f[k]) for k in range(3))
+                      for j in range(sides)]
+        for i in range(len(path) - 1):
+            for j in range(sides):
+                q = [base + i * sides + j, base + i * sides + (j + 1) % sides,
+                     base + (i + 1) * sides + (j + 1) % sides, base + (i + 1) * sides + j]
+                tris += [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
+        for ring, flip in ((0, True), (len(path) - 1, False)):               # close the last small ring
+            centre = len(verts)
+            verts.append(path[ring])
+            for j in range(sides):
+                a, b = base + ring * sides + j, base + ring * sides + (j + 1) % sides
+                tris.append((centre, b, a) if flip else (centre, a, b))
+    write_obj(name, verts, tris)
+
+
+def bunch(skin, stalk, limb=tube):
     """A loose bunch laid on a table, stalk to the right, the stems showing between the berries.
     skin(ripeness 0..3, i), stalk: materials; returns the scene body."""
     rng = random.Random(21)
@@ -562,11 +609,11 @@ def bunch(skin, stalk):
         body += mesh("grape.obj", skin(ripe, k), scale=r,
                      rotate=(rng.uniform(-24, 24), 0, rng.uniform(64, 116)), translate=p)
         hub = (p[0] * .8 + .14, p[1] * .45 + .10, -.28)
-        body += tube([hub, ((hub[0] + p[0]) / 2, (hub[1] + p[1]) / 2 + .05, (hub[2] + p[2]) / 2),
+        body += limb([hub, ((hub[0] + p[0]) / 2, (hub[1] + p[1]) / 2 + .05, (hub[2] + p[2]) / 2),
                       (p[0] + r * .8, p[1] + .02, p[2])], [.030, .022, .019], stalk, 8)
-    body += tube([(-1.0, .15, -.28), (-.35, .24, -.28), (.3, .34, -.29), (.95, .46, -.30), (1.22, .66, -.28),
+    body += limb([(-1.0, .15, -.28), (-.35, .24, -.28), (.3, .34, -.29), (.95, .46, -.30), (1.22, .66, -.28),
                   (1.38, .92, -.22), (1.55, 1.02, -.16)], [.030, .048, .062, .068, .058, .050, .047], stalk)
-    body += tube([(.95, .46, -.30), (1.20, .40, -.05), (1.42, .24, .12), (1.62, .07, .10)],
+    body += limb([(.95, .46, -.30), (1.20, .40, -.05), (1.42, .24, .12), (1.62, .07, .10)],
                  [.030, .024, .017, .008], stalk, 8)
     return body
 
@@ -581,8 +628,17 @@ def grapes():
         return material((1, 1, 1), phong=70, specular=.12, extra=[
             'texture_map "grape_skin%d%d.png"' % (ripe, k % 2), "subsurface .9 1 .55  .055  1.0"])
 
-    body = bunch(skin, material((.28, .34, .055), phong=30, specular=.12,
-                                extra=texture("noise", (.32, .38, .06), (.18, .15, .03), 9)))
+    limbs = []
+
+    def limb(points, radii, mat, sides=0):
+        limbs.append((points, radii))
+        return ""
+
+    wood = material((.17, .15, .040), phong=18, specular=.05,
+                    extra=texture("noise", (.21, .22, .045), (.13, .075, .028), 7, "octaves 5"))
+    body = bunch(skin, wood, limb)
+    round_limbs("grape_stems.obj", limbs)
+    body += mesh("grape_stems.obj", wood)
     body += table(0, (.16, .075, .032), (.075, .034, .015), .18) + wall(-4.5, (.13, .135, .12))
     body += lamp((-2.6, 2.6, -3.2), 1.2, (5.2, 4.65, 3.4))      # the window, behind and to the left
     body += lamp((5.0, 2.6, 1.2), .9, (.95, 1.0, 1.15))
