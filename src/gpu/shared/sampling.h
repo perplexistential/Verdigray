@@ -6,10 +6,8 @@
 //          pixel p draws the same Sobol point in every path dimension (path.cc's
 //          PDIM_*) as the CPU's sample k, so the noise has the same structure.
 //
-// One difference: the CPU picks each sample's sub-pixel cell from a per-pixel
-// Fisher-Yates order (mray.cc pixelPlan) and jitters it with the random stream.
-// The GPU takes the sub-pixel point from its own Sobol dimension (DIM_PIXEL), which
-// is as well stratified and needs no per-pixel table.
+// The sub-pixel cell and shutter slice come from pixel_plan.h on both, jittered with the
+// random stream; noise-target sampling takes the point from its own dimension (DIM_PIXEL).
 // *****************************************************************************
 
 #ifndef MRT_GPU_SAMPLING_H
@@ -129,13 +127,16 @@ struct PixelSampler {
 		for( uint32_t v = 1u << 31, w = 1u << 31; i; i >>= 1, v >>= 1, w ^= w >> 1 )
 			if( i & 1 ){ a ^= v;  b ^= w; }
 	}
+	// sampler.h shuffledK, from the dimension's hash h: the sample index, Owen-scrambled
+	MRT_HD uint32_t shuffledK( uint64_t h ) const {
+		return owenIndex( (uint32_t)k, (uint32_t)splitmix64( h ), nextPow2( (uint32_t)count ) );
+	}
 	// point j (of m) for this camera sample in dimension dim (sampler.h stratified2D)
 	MRT_HD void stratified2D( int dim, int j, int m, float& u, float& v ) const {
-		uint64_t h = hash( dim );
-		uint32_t P = nextPow2( (uint32_t)count ), M = nextPow2( (uint32_t)m );
-		uint32_t kk = (uint32_t)k ^ ( (uint32_t)( h >> 40 ) & ( P - 1 ) );
+		const uint64_t h = hash( dim );
+		const uint32_t M = nextPow2( (uint32_t)m );
 		uint32_t a, b;
-		sobol2D( kk * M + (uint32_t)j, a, b );
+		sobol2D( shuffledK( h ) * M + (uint32_t)j, a, b );
 		a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
 		u = unit32( a );
 		v = unit32( b );

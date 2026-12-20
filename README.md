@@ -53,7 +53,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 |---|---|
 | `--threads N` | worker threads (default: one per hardware thread). A bare number as the first argument means the same |
 | `--seed S` | random seed (default 1). The same seed gives the same image for any thread count |
-| `--sampling fixed\|adaptive` | `adaptive` (default) takes the full `n` x `n` samples only where the image needs them; `fixed` takes them in every pixel |
+| `--sampling fixed\|adaptive` | `fixed` (default) takes the full `n` x `n` samples in every pixel; `adaptive` takes them only where 4 trial samples disagree and 4 elsewhere, which is quicker on flat pictures but can leave dark specks in shade |
 | `--threshold T` | adaptive sampling: the colour difference (0 to 1, default 0.06) that triggers full sampling |
 | `--stratify on\|off` | stratify lens, area-light and subsurface samples over each pixel's samples (default `on`) |
 | `--accel brute\|bvh\|embree` | how rays find what they hit (also written `--accel=NAME`). `embree` is the default, `bvh` (mine) when built without Embree, `brute` tests every object. All three give the same image |
