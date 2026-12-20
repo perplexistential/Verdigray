@@ -129,7 +129,7 @@ line round the rim on the GPU; make_fire.py now spaces the rings up to the rim).
 glass mesh resting exactly on another surface is worth avoiding in new scenes.
 
 Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, movies.
-- **Whitted** (`integrator whitted`, mray's default): whitted.cuh, ray type 1. castRay /
+- **Whitted** (`integrator whitted`): whitted.cuh, ray type 1. castRay /
   calcPointColor recurse in closest-hit (maxTraceDepth 13: recursion depth 10, then a shadow
   ray or probe), as NVIDIA's optixWhitted sample. The CPU's quirks are kept so the images
   match: hit distances clamped as castRay, the reflection average leaving out exact

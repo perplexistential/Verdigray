@@ -3,6 +3,7 @@
 # on a plinth, loaded with begin_mesh. Plain Phong; subsurface scattering comes later.
 # Render (from scenes/, so the model path resolves):  ../mray < marble_bust.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.96 0.9 0.8

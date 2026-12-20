@@ -5,6 +5,7 @@
 # mray --relief bump) keeps the old shading-only tilt, a straight edge.
 # The geometric check:  ./mray --relief-check < scenes/relief_displaced_plane.ray
 begin_frame
+  integrator whitted
 
   begin_scene
     background .55 .6 .7

@@ -8,6 +8,7 @@
 # reflects a little, blurred (gloss). No caustics: the bright red patch light would focus through the wine needs
 # path tracing, which mray doesn't do. Render (from scenes/):  ../mray < still_life.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.1 0.09 0.09

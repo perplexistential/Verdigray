@@ -236,7 +236,7 @@ struct PathLanes {
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
 enum CausticsMode { CAUSTICS_TRACED = 0, CAUSTICS_PHOTONS = 1 };
 struct RenderSettings {
-	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
+	Integrator integrator = INTEGRATOR_PATH;		// default; `integrator whitted`: the original renderer
 	int        maxBounces = -1;					// path: diffuse/glossy bounces; -1: no limit, the roulette ends paths
 	// without max_bounces, a guard against an endless loop and not a setting. The roulette
 	//  ends at least 5% of the paths at every vertex after the third, so none gets here;

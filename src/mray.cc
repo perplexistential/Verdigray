@@ -1313,7 +1313,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --no-denoise overrides the scene. If mray was built without it,
 //                  --denoise is an error, and a scene's `denoise on` a warning (the
 //                  image is written as rendered)
-//   --integrator   whitted (default) or path: path tracing (path.cc); overrides
+//   --integrator   path (default): path tracing (path.cc), or whitted; overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
 //                  --clamp-indirect X: its `clamp_indirect` (0 = off, the default);
 //                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)

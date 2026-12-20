@@ -2,6 +2,7 @@
 # Three spheres and a box on a floor. The same scene engraved: soft_shadows_copper.ray.
 # For the hard-shadow version delete the `radius` line (a point light again).
 begin_frame
+  integrator whitted
 
   begin_scene
     background .55 .6 .7
