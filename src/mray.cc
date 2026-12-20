@@ -1783,7 +1783,7 @@ int main( int argc, char* argv[] )
 		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
 		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
 			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY };
-		scene.buildLampPaths( lampCam, gpuImage ? "--gpu" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
+		scene.buildLampPaths( lampCam, cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
@@ -1916,7 +1916,7 @@ int main( int argc, char* argv[] )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
 		}
-		if( scene.lampPathsOn() && !quality ){
+		if( scene.lampPathsOn() && !quality && !gpuImage ){
 			traceLampPaths( 0, nSqrd, numThreads, "lamp paths" );
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
