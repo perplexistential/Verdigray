@@ -2,8 +2,7 @@
 # Render the scenes listed in gallery-scenes.txt with default
 # settings, write PNGs + index.html contact sheet to renders/<date>/ (on disk, in the repo).
 #   ./gallery-render.sh            (or: make gallery-render)
-# Env: SCENE_TIMEOUT=seconds per scene (default 600; mray stops its samples at two thirds of it and
-#   writes what it has, and the list says which are NOT CLEAN); MRAY_FLAGS=extra mray flags.
+# Env: SCENE_TIMEOUT=seconds per scene (default 600); MRAY_FLAGS=extra mray flags.
 cd "$(dirname "$0")" || exit 1
 root=$PWD
 [ -x ./mray ] || make || exit 1
@@ -11,8 +10,6 @@ date=$(date +%F)
 out="$root/renders/$date"
 mkdir -p "$out" || exit 1
 timeout_s=${SCENE_TIMEOUT:-600}
-case $timeout_s in *[!0-9]*|'') echo "SCENE_TIMEOUT: whole seconds, not '$timeout_s'" >&2; exit 1;; esac
-limit_s=$(( timeout_s * 2 / 3 > 0 ? timeout_s * 2 / 3 : 1 ))
 
 # the curated list: gallery-scenes.txt (one path per line, '#' comments)
 mapfile -t scenes < <(sed 's/[[:space:]]*#.*//; /^[[:space:]]*$/d' gallery-scenes.txt)
@@ -26,7 +23,7 @@ for s in "${scenes[@]}"; do
   png="$out/$name.png"; log="$out/$name.log"
   t0=$(date +%s.%N)
   # run from the scene's own directory so relative texture paths resolve
-  ( cd "$dir" && timeout "$timeout_s" "$root/mray" --time-limit $limit_s $MRAY_FLAGS < "$(basename "$s")" 2>"$log" | magick - -flip "$png" ) 2>>"$log"
+  ( cd "$dir" && timeout "$timeout_s" "$root/mray" $MRAY_FLAGS < "$(basename "$s")" 2>"$log" | magick - -flip "$png" ) 2>>"$log"
   rc=${PIPESTATUS[0]}
   t1=$(date +%s.%N)
   secs=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.1f", b-a}')
@@ -42,7 +39,6 @@ for s in "${scenes[@]}"; do
     fails+="<li><b>$name</b> ($s): $reason</li>"
   else
     n_ok=$((n_ok+1)); size=$(magick identify -format '%wx%h' "$png")
-    grep -q "^NOT CLEAN" "$log" && size+=", NOT CLEAN"
     printf 'ok    %-28s %7ss  %s\n' "$name" "$secs" "$size"
     rows+="<figure><a href=\"$name.png\"><img src=\"$name.png\" loading=\"lazy\"></a><figcaption><b>$name</b><br>$size &middot; ${secs}s</figcaption></figure>"
   fi
