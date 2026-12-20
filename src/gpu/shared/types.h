@@ -15,6 +15,7 @@
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
+#include "lamp.h"			// mrt-160: paths from the lamps
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -297,6 +298,30 @@ struct GpuMneeGlass {
 	int    surf;
 };
 
+// mrt-160: paths from the lamps (lamp_paths.h; programs.cu __raygen__lamps), as
+//  Scene::buildLampPaths set them up
+enum { LAMP_GLASS = 1,		// lampGlass()
+	LAMP_AIMED = 2,			// one of the glass objects they aim at (and LAMP_GLASS)
+	LAMP_BASE = 4,			// a still Lambertian surface and / or mirror: a path goes on there
+	LAMP_MATT = 8 };		// and nothing more (no highlight, no subsurface): its matt share may be shared
+struct GpuLampSurf { int bits;  float pA; };		// pA: Scene::lampDensity( surface )
+struct GpuLampLight { int light;  float upTo, pA; };	// LampTracer::lightPower, over its total
+typedef lamp::Target<float3, float> GpuLampTarget;
+struct GpuLamps {
+	int   on;
+	int   allGlass;				// LampTracer::allGlass
+	lamp::Cam<float3, float> cam;
+	const GpuLampSurf*   surf;		// per surface
+	const float*         lightPA;	// per light: Scene::lampDensity( light )
+	const GpuLampLight*  lights;	// those they start from
+	const GpuLampTarget* targets;
+	int   numLights, numTargets;
+	float emitShare;			// the emitters' part of all the lamps' power
+	float unit;					// one step of the integer picture
+	long long* out;				// the picture: 3 sums a pixel
+	unsigned long long first;	// this launch: paths first .. first + launch size
+};
+
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
 struct GpuEmitter {
 	int    sphere;
@@ -463,6 +488,7 @@ struct LaunchParams {
 	const GpuDeform*     deforms;
 	const float3*        deformVerts;
 	const float3*        deformNormals;
+	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
 };
 
 } // namespace mrt
