@@ -1238,6 +1238,7 @@ static inline mrt::mnee::D3 toLampD( const gmVector3& v ){ return mrt::mnee::d3(
 static LampPicture lampPicture;
 static const uint64_t LAMP_CHUNK = 4096;
 static uint64_t lampCount = 0;		// its paths
+static double lampUnit = 0.0;
 static void lampChunk( int chunk ){
 	const uint64_t from = chunk * LAMP_CHUNK;
 	for( uint64_t i = from; i < std::min( lampCount, from + LAMP_CHUNK ); i++ ) scene.lampPath( seed, i, lampPicture );
@@ -1247,12 +1248,13 @@ static void traceLampPaths( int count, int numThreads ){
 	const uint64_t size = finalImage.size();
 	lampPicture.reset( size );
 	lampCount = count * size;
+	lampUnit = scene.lampUnit( (double)lampCount );
 	const int chunks = (int)( ( lampCount + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
 	runTiles( std::min( numThreads, chunks ), chunks, "lamp paths", lampChunk );
 }
 static gmVector3 lampPixel( size_t i ){
 	return gmVector3( lampPicture.at( i, 0 ), lampPicture.at( i, 1 ), lampPicture.at( i, 2 ) )
-		* ( scene.lampUnit() / (double)lampCount );
+		* ( lampUnit / (double)lampCount );
 }
 
 static void renderNoiseTarget( int numThreads, int numTiles ){

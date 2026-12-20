@@ -1075,6 +1075,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		if( !( scale > gmEPSILON ) ) continue;
 		const double same = 1e-5 * scale;
 		const bool lampShares = dot( from.lampG, from.lampG ) > 0.0 && lampDensity( light ) > 0.0;
+		const int lampK = settings.maxBounces + 8 - depth - 2;	// glass vertices both still have room for
 
 		// a solved chain's contribution, without the seed's 1/p
 		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
@@ -1154,7 +1155,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			gmVector3 w0 = toG( vx[0].p ) - p;
 			w0.normalize();
 			// mrt-160: shared by the path tracer and the lamp paths (tracePath's LampTrack)
-			if( lampShares && dot( w0, from.lampG ) > 0.0 && lamp.aimsAt( tr.surf[k - 1] ) && ( k < 2 || lampGlass( tr.surf[0] ) ) )
+			if( lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && lamp.aimsAt( tr.surf[k - 1] ) && ( k < 2 || lampGlass( tr.surf[0] ) ) )
 				return zero;
 			const gmVector3 f = evalF( w0 );
 			if( f[0] + f[1] + f[2] <= 0.0 ) return zero;
@@ -1188,7 +1189,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 
 		// glass: one object picked (x K), one random seed into it
 		//  (mrt-160: all its chains are shared with the lamp paths where the surface is flat)
-		const bool lampTakesAll = lampShares && lamp.allGlass && dot( from.lampG, from.ns ) > 1.0 - 1e-12;
+		const bool lampTakesAll = lampShares && lampK >= 2 && lamp.allGlass && dot( from.lampG, from.ns ) > 1.0 - 1e-12;
 		if( !mneeGlassObjs.empty() && !lampTakesAll ){
 			const int K = (int)mneeGlassObjs.size(), j = std::min( K - 1, (int)( ug * K ) );
 			mn::Vtx vx[mn::MAXV];
@@ -1412,7 +1413,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  mrt-156: if the solver took it (mneeTakes), from where it began (mneeFrom) through
 	//  the glass it met first; else it stays the bounce's, clamped as the solver's would be
 	// mrt-160, paths from the lamps (lamp_paths.h): may one make this path too, so far?
-	//  q > 0: yes: the density of its first vertex, seen directly, x its chance to scatter
+	//  q > 0: yes: the density of its first vertex, seen directly, which scattered
 	//  as matt; glass: the last vertex is glass they aim at. first: no vertex yet
 	struct LampTrack { bool first = true, glass = false;  double q = 0.0; } lt;
 	lt.first = lamp.on;
@@ -2345,7 +2346,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		double lampQ = 0.0;
 		if( lampOk && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
 			double fx, fy;
-			lampQ = lt.first ? ( 1.0 - pMirror ) * mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
+			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -2601,7 +2602,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
-			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 : !( lampQ > 0.0 ) ) lt.q = 0.0;
+			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 ) ) lt.q = 0.0;
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
 			lt.first = lt.glass = false;

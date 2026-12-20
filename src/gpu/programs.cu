@@ -2212,7 +2212,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			lampOk = ( bits & LAMP_BASE ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
 			float fx, fy;
 			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
-				lampOn = lampFirst ? ( 1.0f - bs.pMirror ) * lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy ) : lampQ;
+				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy ) : lampQ;
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -2248,7 +2248,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				// mrt-160: what the lamp paths share is not the solver's: on a flat surface, all of it
 				const bool lampShares = lampOn > 0.0f && bounces < maxBounces && params.lamp.lightPA[li] > 0.0f;
 				in.lampG = lampShares ? lampG : f3( 0 );
-				if( params.numMneeGlass > 0 && !( lampShares && params.lamp.allGlass && dot( lampG, bs.ns ) > 0.999999f ) ){		// mrt-156: the callable's light point and glass pick
+				in.lampK = maxVertices - depth - 2;		// glass vertices both still have room for
+				if( params.numMneeGlass > 0 && !( lampShares && in.lampK >= 2 && params.lamp.allGlass && dot( lampG, bs.ns ) > 0.999999f ) ){		// mrt-156: the callable's light point and glass pick
 					float3 y = Lt.position, ny;
 					float area;
 					if( lightIsArea( Lt ) ) y = lightSurfacePoint( Lt, in.u, in.v, ny, area );
@@ -2363,7 +2364,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( b.countsBounce ) bounces++;
 		if( lampFirst || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			if( !b.specular ) lampQ = lampOn;
-			else if( lampFirst || !lampOk || m.gloss > 0.0f ) lampQ = 0.0f;
+			else if( lampFirst || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
 			lampFirst = lampGl = false;
 		}
@@ -3199,7 +3200,7 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 	long long* at = params.lamp.out + 3 * pixel;
 	for( int k = 0; k < 3; k++ ){
 		const float v = comp( c, k ) / params.lamp.unit;
-		if( v > 0.0f ) atomicAdd( (unsigned long long*)at + k, (unsigned long long)( v < 3.6e16f ? v + 0.5f : 3.6e16f ) );
+		if( v > 0.0f ) atomicAdd( (unsigned long long*)at + k, (unsigned long long)( v < 4.6e18f ? v + 0.5f : 4.6e18f ) );
 	}
 }
 
@@ -3242,6 +3243,7 @@ extern "C" __global__ void __raygen__lamps(){
 	float3 beta = Le * ( cosL / ( pA * pw ) );
 	float3 o = offsetRay( y, ny );
 	int matt = 0;			// matt vertices the path has bounced off
+	int most = maxBounces;	// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
 		const Hit h = traceClosest( o, d, 0.0f, INF, -1, time );
@@ -3266,8 +3268,11 @@ extern "C" __global__ void __raygen__lamps(){
 			if( dot( d, n ) >= 0.0f ) beta = mul( beta, beer( m.glass.ext, h.t ) );
 			float3 wi;
 			bool reflected;
-			// (no eta^2: the path tracer carries radiance without it, and all light ends outside the glass)
 			if( !glassScatter( d, n, m.glass.ior, 0.0f, 0.0f, 0.0f, rng.uniform(), wi, reflected ) ) return;
+			if( !reflected ){		// no eta^2, as the path tracer (Scene::lampPath)
+				const float eta = dot( d, n ) < 0.0f ? 1.0f / m.glass.ior : m.glass.ior;
+				beta = beta * ( eta * eta );
+			}
 			d = normalize( wi );
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const float so = fabsf( dot( d, n ) );
@@ -3289,7 +3294,7 @@ extern "C" __global__ void __raygen__lamps(){
 		if( dot( N, G ) <= 0.0f ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( isMatt && matt < maxBounces ){
+		if( isMatt && matt < most ){
 			const float3 c = normalize( P.cam.eye - p );
 			float fx, fy;
 			if( dot( c, G ) > 0.0f && dot( c, N ) > 0.0f ){
@@ -3299,7 +3304,7 @@ extern "C" __global__ void __raygen__lamps(){
 					float3 ws;
 					const float far = shadowToward( from, P.cam.eye, ws );
 					if( far > 0.0f && mneeVisible( from, ws, far, time ) ){
-						const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * ( 1.0f - pMirror ) );
+						const float r = lamp::ratio( pixels, pA, pw, cosL, Pc );
 						lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
 							mul( beta, kd ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
 					}
@@ -3309,13 +3314,14 @@ extern "C" __global__ void __raygen__lamps(){
 
 		// on
 		if( rng.uniform() < pMirror ){
-			if( m.gloss > 0.0f ) return;
+			if( m.gloss > 0.0f || m.photonFallback ) return;
+			if( matt == 0 ) most = maxBounces - 1;
 			d = normalize( d - N * ( 2.0f * dot( d, N ) ) );
 			if( dot( d, G ) <= 0.0f ) return;
 			beta = mul( beta, R ) * ( fabsf( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-			if( !isMatt || ++matt >= maxBounces ) return;
+			if( !isMatt || ++matt >= most ) return;
 			const float live = fminf_( 1.0f, max3( kd ) );
 			if( rng.uniform() >= live ) return;
 			const float u = rng.uniform(), q = 2.0f * PI * rng.uniform(), s = sqrtf( u );

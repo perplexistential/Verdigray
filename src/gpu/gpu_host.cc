@@ -792,7 +792,6 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h };
 		lamps.emitShare = (float)( T.emitPower / T.total );
-		lamps.unit = (float)T.unit;
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		int li = 0;
 		for( Light* l : *scene.getLightList() ){
@@ -2203,6 +2202,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	auto traceLamps = [&]( unsigned long long count ) -> bool {
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
 		const unsigned long long total = count * numPix;
+		P.lamp.unit = (float)scene.lampUnit( (double)total );
 		sbt.raygenRecord = dRgLamps.dptr();
 		for( unsigned long long at = 0; at < total; ){
 			LaunchParams L = P;
@@ -2223,7 +2223,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		std::vector<long long> sums( numPix * 3 );
 		CUDA_CHECK( cudaMemcpy( sums.data(), dLampOut.p, dLampOut.bytes, cudaMemcpyDeviceToHost ) );
 		lampPic.resize( numPix );
-		const double scale = scene.lampUnit() / (double)total;
+		const double scale = (double)P.lamp.unit / (double)total;
 		for( size_t i = 0; i < numPix; i++ )
 			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
 		return true;
