@@ -64,7 +64,7 @@ struct GpuVolume {
 	float3 albedo;				// as written (sRGB when tone mapped; decoded on the device)
 	float  g;
 	float3 emission;
-	int    emits, lightProxy;
+	int    emits;
 	float  tBase, tTop, tNoise;	// fire (tBase 0 = none)
 	int    noise, octaves;
 	float  noiseScale, turbulence, threshold;

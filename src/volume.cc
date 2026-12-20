@@ -76,7 +76,8 @@ bool Volume::read( std::istream& ins ){
 			tBase = std::max( 0.0, tBase );  tTop = std::max( 0.0, tTop );
 		}
 		else if( cmd == "temperature_noise" ){ ins >> tNoise;  tNoise = std::max( 0.0, tNoise ); }
-		else if( cmd == "light_proxy" )		lightProxy = true;
+		else if( cmd == "light_proxy" )
+			warnVolume( "light_proxy is no longer used: the volume's own glow lights the scene. A light that stood in for it now adds to it" );
 		else if( cmd == "density_noise" ){
 			ins >> noiseScale >> octaves >> turbulence;
 			noiseScale = std::max( 1e-6, noiseScale );
@@ -123,8 +124,6 @@ bool Volume::read( std::istream& ins ){
 		if( !haveEmission ){ emission = gmVector3( 1, 1, 1 );  emits = true; }
 		if( tBase < 1000.0 ) warnVolume( "temperature: a base under 1000 K hardly glows" );
 	}
-	else if( lightProxy && !emits )
-		warnVolume( "light_proxy without temperature or emission does nothing" );
 	if( tBase > 0.0 && !glowStops.empty() )
 		warnVolume( "glow and rim are ignored with temperature (it sets the colour)" );
 	if( shape != TEARDROP && ( !glowStops.empty() || shell > 0.0 || coneDim > 0.0 ) )

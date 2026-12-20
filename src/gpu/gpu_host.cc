@@ -873,7 +873,7 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 		g.lo = F3( v.lo );  g.hi = F3( v.hi );  g.centre = F3( v.centre );
 		g.radius = (float)v.radius;  g.density = (float)v.density;
 		g.albedo = F3( v.albedo );  g.g = (float)v.g;
-		g.emission = F3( v.emission );  g.emits = v.emits;  g.lightProxy = v.lightProxy;
+		g.emission = F3( v.emission );  g.emits = v.emits;
 		g.tBase = (float)v.tBase;  g.tTop = (float)v.tTop;  g.tNoise = (float)v.tNoise;
 		g.noise = v.noise;  g.octaves = v.octaves;
 		g.noiseScale = (float)v.noiseScale;  g.turbulence = (float)v.turbulence;  g.threshold = (float)v.threshold;
