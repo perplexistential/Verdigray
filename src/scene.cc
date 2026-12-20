@@ -1275,13 +1275,12 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 	//  of the pixel's S samples takes its own sub-stratum s of every stratum, so
 	//  the pixel's S x N probes together are one stratified set (sampler.h);
 	//  their light points cycle through the light's grid cells the same way.
-	int axisOff, chOff, s = 0, sCut = 0, S = 1, lightOff = -1;
+	int axisOff, chOff, s = 0, S = 1, lightOff = -1;
 	double rOff, phiOff;
 	if( pixSamp.strata() ){
 		uint64_t h = pixelHash( DIM_SSS );
 		S = (int)nextPow2( (uint32_t)pixSamp.count );
 		s = (int)shuffledK( h );
-		sCut = openStratum( s, S );		// the slice of radius and angle
 		axisOff = (int)( ( h & 3 ) + s ) % 4;
 		chOff = (int)( ( ( h >> 2 ) % 3 ) + s ) % 3;
 		rOff = ( ( h >> 8 ) & 0xffffff ) / 16777216.0;
@@ -1324,7 +1323,7 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		else{ vx = ns; vy = ss; vz = ts; }
 
 		int ch = ( k + chOff ) % 3;
-		double ur = fmod( ( k + ( sCut + randDouble() ) / S ) / N + rOff, 1.0 );
+		double ur = fmod( ( k + ( s + randDouble() ) / S ) / N + rOff, 1.0 );
 		double r = cbSampleR( d[ch], ur ), rMax = cbRMax( d[ch] );
 		if( r >= rMax )
 			continue;
@@ -1333,7 +1332,7 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 		//  sequence over k*S+s: one sample's angles would then step 4*0.618 = 0.47,
 		//  nearly half a turn, bunching into two directions; 25% more noise, measured)
 		double phi = 2.0 * M_PI * fmod( phiOff + k * 0.6180339887498949
-				+ ( sCut + randDouble() ) / ( N * S ), 1.0 );
+				+ ( s + randDouble() ) / ( N * S ), 1.0 );
 		double l = 2.0 * sqrt( rMax * rMax - r * r );
 		gmVector3 base = po + ( vx * cos( phi ) + vy * sin( phi ) ) * r - vz * ( 0.5 * l );
 

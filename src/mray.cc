@@ -44,7 +44,6 @@ using namespace std;
 #include "sampler.h"
 #include "denoise.h"
 #include "texfilter.h"
-#include "stop_rule.h"
 #include "tonemap.h"
 #include "bloom.h"
 #include "lens.h"
@@ -159,13 +158,13 @@ static int        psfBlades = -1;	// the table's blades and rotation, kept from 
 static double     psfRot = 0;
 static GlareTable glareTable;	// cam.glareF > 0, built once
 
+// mrt-76 noise-target sampling (see renderNoiseTarget): `noise_target T` in the frame
+//  or --noise-target T; up to `max_samples` / --max-samples (default 1024)
 // mrt-109: --lens-model thin|traced (-1: as the view says, `lens_model`)
 static int        cliLensModel = -1;
-// mrt-159, the default: every pixel takes samples until it is clean (stop_rule.h):
-//  `quality good|fine|finest` in the frame, or --quality. --sampling and --preview take
-//  a set number instead
-static const StopQuality* quality = nullptr;	// nullptr: a set number of samples
-static int        qualityMax = StopRule::DEFAULT_MAX;	// --max-samples: the safety limit
+static double     noiseTarget = 0.0;
+static int        noiseMax = 1024;
+static bool       noiseMode = false;
 
 static void cameraInit( void ){
 	cam.numX = view.getNumXPixels();   cam.numY = view.getNumYPixels();
@@ -441,7 +440,8 @@ static void lensPointStratified( double& lx, double& ly ){
 		concentricDisc( u, v, lx, ly );
 }
 
-static const StopQuality* sceneQuality = nullptr;	// the frame's `quality`
+static double sceneNoiseTarget = 0.0;	// the frame's `noise_target`
+static int    sceneNoiseMax = 0;		// the frame's `max_samples`
 
 /*****************************************************************************/
 /*****************************************************************************/
@@ -468,16 +468,9 @@ static void frame_read( istream& ins )
 			else if( v == "off" || v == "0" )	sceneDenoise = false;
 			else cerr << "denoise: on or off, not '" << v << "'" << endl;
 		}
-		// `quality good|fine|finest` (mrt-159): how clean the picture is to be
-		else if( cmd == "quality" ) {
-			string v;  ins >> v;
-			sceneQuality = StopQuality::find( v );
-			if( !sceneQuality ){ cerr << "quality: good, fine or finest, not '" << v << "'" << endl;  exit( 1 ); }
-		}
-		else if( cmd == "noise_target" || cmd == "max_samples" ) {
-			cerr << cmd << ": gone; say `quality good`, `quality fine` (the default) or `quality finest`" << endl;
-			exit( 1 );
-		}
+		// `noise_target T` and `max_samples M` (mrt-76): sample each pixel until its noise is under T
+		else if( cmd == "noise_target" ) { ins >> sceneNoiseTarget; }
+		else if( cmd == "max_samples" )  { ins >> sceneNoiseMax; }
 		// integrator / max_bounces / tonemap / exposure, also allowed in the frame
 		else if( readRenderSetting( cmd, ins, scene.settings ) ) {}
 		// Read in the thread options
@@ -645,12 +638,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	pixSamp.stratify = stratify;
 	pixSamp.primary = true;
 	pixSamp.seed = sd;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
-	pixSamp.k = k;   pixSamp.count = quality ? qualityMax : nSqrd;   pixSamp.open = quality != nullptr;
+	pixSamp.k = k;   pixSamp.count = noiseMode ? noiseMax : nSqrd;
 	pixSamp.hit = false;   pixSamp.ink = false;
 	pixSamp.albedo = scene.getBGColor();   pixSamp.normal = gmVector3();
 
 	double x, y;
-	if( quality ){		// no set number, so no grid: the sub-pixel point from its own Sobol dimension
+	if( noiseMode ){		// noise-target sampling: the sub-pixel point from its own Sobol dimension
 		double u, v;
 		if( stratify ) stratified2D( DIM_PIXEL, 0, 1, u, v );
 		else{ u = randDouble();  v = randDouble(); }
@@ -684,7 +677,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// multiple of 2^m (the adaptive pass's first 4 too) cover the whole shutter
 	if( stratify && scene.settings.integrator == INTEGRATOR_PATH && nSqrd > 1 )
 		time = shutterTimeStratified( jitter );
-	if( quality ) time = stratify ? shutterTimeStratified( jitter ) : jitter;
+	if( noiseMode ) time = stratify ? shutterTimeStratified( jitter ) : jitter;
 
 	// mrt-76: the camera picks the ray's wavelength (traced lens, diffraction).
 	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
@@ -1002,7 +995,7 @@ static void renderTile( int tile ){
 // variances, not the spread of the means, so an edge a few pixels away does not
 // count (only its own pixels' variance does, a 1/9 share). Estimating the error over
 // a block of pixels rather than per pixel is Dammertz et al.'s (WSCG 2010, see
-// stop_rule.h). It reads only the pilot, so the image stays unbiased
+// renderNoiseTarget). It reads only the pilot, so the image stays unbiased
 // (renderTile's header). (For an odd n the quadrant weights make the true noise a
 // little larger; the test ignores that.)
 static const int WINDOW_R = 4;
@@ -1068,6 +1061,86 @@ static void refineTile( int tile ){
 	refinedPixels += refined;
 }
 
+// ---------------------------------------------------------------------------
+// Noise-target sampling (mrt-76): `noise_target T` / --noise-target T. Every pixel
+// takes samples in rounds (16, then doubling: 32, 64, ... up to max_samples) until
+// its noise estimate is under T; then it stops. The estimate is Cycles' (Blender),
+// after Dammertz, Hanika, Keller and Lensch, "A Hierarchical Automatic Stopping
+// Condition for Monte Carlo Global Illumination" (WSCG 2010): with I the mean of
+// all the pixel's samples and A the mean of its even-numbered half,
+//     error = ( |I_r - A_r| + |I_g - A_g| + |I_b - A_b| ) / ( 0.0001 + sqrt( I_r + I_g + I_b ) )
+// (|I - A| is half the difference of the two halves' means: a noise estimate; the
+// square root makes it relative, as the eye sees noise). A pixel goes on while it,
+// or any of its 8 neighbours, is over T (Cycles too widens the unconverged region
+// by a pixel), so a lone pixel that converged by luck on a noisy edge does not stop.
+// The sub-pixel point and the shutter time come from their own Sobol dimensions, so
+// any round's samples, and their halves, are evenly spread.
+//
+// The test reads a second, independent buffer, never the image's samples (mrt-106,
+// t-132199; the rule as for adaptive sampling, renderTile's header: Kirk and Arvo
+// 1991). Each round every active pixel takes as many decision samples, numbers
+// k0 .. k1-1 from pilotSeed's stream, as image samples; I and A above are the
+// decision buffer's. Before, the image's own samples decided: a rare-light pixel
+// whose first 16 all missed the light had error 0 and stopped dark (spectral
+// metamers read 3-7% low at --noise-target 0.5). The stop is now independent of
+// the image's samples, so every pixel's mean is unbiased. The cost: twice the samples.
+// ---------------------------------------------------------------------------
+static std::vector<gmVector3> nzSum, nzDec, nzDecA;
+static std::vector<int>       nzCount;
+static std::vector<uint8_t>   nzActive;
+static int nzK0 = 0, nzK1 = 0;
+
+static void noiseTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	for( unsigned py = y0; py < y1; py++ )
+		for( unsigned px = x0; px < x1; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+			if( !nzActive[i] ) continue;
+			for( int k = nzK0; k < nzK1; k++ ){
+				nzSum[i] += filmSample( px, py, 0, 0, k );
+				if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
+			}
+			// the decision buffer: its own stream, never in the image (nor its AOVs or film)
+			for( int k = nzK0; k < nzK1; k++ ){
+				const gmVector3 c = samplePixel( px, py, 0, 0, k, pilotSeed() );
+				nzDec[i] += c;
+				if( !( k & 1 ) ) nzDecA[i] += c;
+			}
+			nzCount[i] += nzK1 - nzK0;
+		}
+}
+
+// the error test between rounds, on the decision buffer; returns how many pixels go on
+static size_t noiseRound( double target ){
+	const size_t N = (size_t)cam.numX * cam.numY;
+	std::vector<uint8_t> over( N, 0 );
+	for( size_t i = 0; i < N; i++ ){
+		if( !nzActive[i] ) continue;
+		const double n = nzCount[i], nA = ( n + 1 ) / 2;		// even-numbered samples of 0 .. n-1
+		const gmVector3 I = nzDec[i] / n, A = nzDecA[i] / std::floor( nA );
+		const double err = ( fabs( I[0] - A[0] ) + fabs( I[1] - A[1] ) + fabs( I[2] - A[2] ) )
+			/ ( 0.0001 + sqrt( std::max( 0.0, I[0] + I[1] + I[2] ) ) );
+		over[i] = err > target;
+	}
+	size_t active = 0;
+	for( unsigned py = 0; py < cam.numY; py++ )
+		for( unsigned px = 0; px < cam.numX; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+			bool on = false;
+			for( int dy = -1; dy <= 1 && !on; dy++ )
+				for( int dx = -1; dx <= 1 && !on; dx++ ){
+					const int qx = (int)px + dx, qy = (int)py + dy;
+					if( qx < 0 || qy < 0 || qx >= (int)cam.numX || qy >= (int)cam.numY ) continue;
+					on = over[qx + (size_t)qy*cam.numX];
+				}
+			nzActive[i] = nzActive[i] && on;
+			active += nzActive[i];
+		}
+	return active;
+}
+
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) );
 
 // mrt-118 path guiding (guiding.h): the training passes before the frame. Pass k takes
@@ -1078,7 +1151,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //  with fixed sampling the frame is (its samples + these) / (nSqrd + guideN): every pass
 //  is an unbiased estimate of the pixel (pass k's samples given the tree the earlier
 //  passes built, whatever it is), so a sum with fixed weights is too. Otherwise (adaptive,
-//  a quality, film grains) they are thrown away.
+//  noise target, film grains) they are thrown away.
 //  The weights are the sample counts. Mueller et al. 2017 weigh the passes by their
 //  inverse variance, but a variance estimated from the same samples correlates the
 //  weights with the values (a small bias), and an unguided first pass is only 1 spp of
@@ -1132,8 +1205,7 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 	scene.sceneBox( lo, hi );
 	tree.init( lo, hi );
 	if( scene.settings.guidingSpatial > 0.0 ) tree.setSpatialC( scene.settings.guidingSpatial );
-	// with a quality the number of samples is not known yet: as for 256 of them
-	const int perPixel = quality ? 256 : nSqrd;
+	const int perPixel = noiseMode ? noiseMax : nSqrd;
 	const int T = scene.settings.guidingTrain > 0 ? scene.settings.guidingTrain : std::max( 3, perPixel / 4 );
 	scene.guide = &tree;
 	scene.guideRecord = true;
@@ -1152,93 +1224,66 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 		guideEstimate();
 	}
 	scene.guideRecord = false;
-	// the frame takes the passes' samples with fixed sampling only (adaptive and a
-	//  quality decide per pixel how many samples it takes; film grains keep each sample)
-	if( adaptive || quality || filmSamples.on() ) guideN = 0;
+	// the frame takes the passes' samples with fixed sampling only (adaptive and the noise
+	//  target decide per pixel how many samples it takes; film grains keep each sample)
+	if( adaptive || noiseMode || filmSamples.on() ) guideN = 0;
 	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel"
 		<< ( guideN ? " (kept in the frame)" : "" ) << "; "
 		<< tree.leaves() << " spatial leaves (C " << tree.spatialCValue() << "), " << tree.sampleNodes() << " directional nodes" << endl;
 }
 
-// The default (mrt-159): stop_rule.h says which pixels take another batch of samples, this
-//  traces them, until every pixel is clean or a limit ends it. Returns whether it is clean
-static StopRule* rule = nullptr;
-static size_t ruleCount = 0;
-static size_t ruleChunk = 64;			// pixels a thread takes at a time
-static std::vector<gmVector3> qualitySum;
-static void qualityChunk( int chunk ){
-	const std::vector<uint32_t>& list = rule->list();
-	for( size_t j = chunk * ruleChunk; j < std::min( ruleCount, ( chunk + 1 ) * ruleChunk ); j++ )
-	for( int b = 0; b < rule->passBatches(); b++ ){
-		const size_t i = list[j];
-		const int k0 = rule->batches( i ) * StopRule::BATCH;
-		gmVector3 sum;
-		for( int k = k0; k < k0 + StopRule::BATCH; k++ ){
-			sum += filmSample( i % cam.numX, i / cam.numX, 0, 0, k );
-			if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
-		}
-		qualitySum[i] += sum;
-		rule->add( i, sum / (double)StopRule::BATCH );
-	}
-}
 // The lamp paths' picture (mrt-160, lamp_paths.h): as many paths as the picture has camera
 //  samples, added to it
 static inline mrt::mnee::D3 toLampD( const gmVector3& v ){ return mrt::mnee::d3( v[0], v[1], v[2] ); }
 static LampPicture lampPicture;
 static const uint64_t LAMP_CHUNK = 4096;
-static uint64_t lampFrom = 0, lampTo = 0;		// this picture's paths
+static uint64_t lampCount = 0;		// its paths
 static void lampChunk( int chunk ){
-	const uint64_t from = lampFrom + chunk * LAMP_CHUNK;
-	for( uint64_t i = from; i < std::min( lampTo, from + LAMP_CHUNK ); i++ ) scene.lampPath( seed, i, lampPicture );
+	const uint64_t from = chunk * LAMP_CHUNK;
+	for( uint64_t i = from; i < std::min( lampCount, from + LAMP_CHUNK ); i++ ) scene.lampPath( seed, i, lampPicture );
 }
-// paths `first` a pixel on, `count` a pixel, into lampPicture
-static void traceLampPaths( int first, int count, int numThreads, const char* what ){
+// `count` paths a pixel, into lampPicture
+static void traceLampPaths( int count, int numThreads ){
 	const uint64_t size = finalImage.size();
 	lampPicture.reset( size );
-	lampFrom = first * size;
-	lampTo = lampFrom + count * size;
-	const int chunks = (int)( ( count * size + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
-	runTiles( std::min( numThreads, chunks ), chunks, what, lampChunk );
+	lampCount = count * size;
+	const int chunks = (int)( ( lampCount + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
+	runTiles( std::min( numThreads, chunks ), chunks, "lamp paths", lampChunk );
 }
 static gmVector3 lampPixel( size_t i ){
 	return gmVector3( lampPicture.at( i, 0 ), lampPicture.at( i, 1 ), lampPicture.at( i, 2 ) )
-		* ( scene.lampUnit() / (double)( lampTo - lampFrom ) );
+		* ( scene.lampUnit() / (double)lampCount );
 }
 
-static bool renderQuality( StopRule& r, int numThreads ){
-	rule = &r;
-	qualitySum.assign( finalImage.size(), gmVector3() );
-	std::vector<gmVector3> lampSum;
-	if( scene.lampPathsOn() ){ r.useLamp();  lampSum.assign( finalImage.size(), gmVector3() ); }
-	while( r.plan() ){
-		while( r.lampPass() ){
-			traceLampPaths( r.lampBatches() * StopRule::BATCH, StopRule::BATCH, numThreads, nullptr );
-			for( size_t i = 0; i < finalImage.size(); i++ ){
-				const gmVector3 c = lampPixel( i );
-				lampSum[i] += c;
-				r.addLamp( i, c );
-			}
-			r.lampDone();
-		}
-		while( ( ruleCount = r.pass() ) > 0 ){
-			ruleChunk = std::max<size_t>( 1, std::min<size_t>( 64, ruleCount / ( 4 * numThreads ) ) );
-			const int chunks = (int)( ( ruleCount + ruleChunk - 1 ) / ruleChunk );
-			runTiles( std::min( numThreads, chunks ), chunks, r.samples() > 0 ? nullptr : "first samples", qualityChunk );
-			r.passDone( ruleCount );
-		}
+static void renderNoiseTarget( int numThreads, int numTiles ){
+	const size_t N = (size_t)cam.numX * cam.numY;
+	nzSum.assign( N, gmVector3() );   nzDec.assign( N, gmVector3() );   nzDecA.assign( N, gmVector3() );
+	nzCount.assign( N, 0 );   nzActive.assign( N, 1 );
+	size_t active = N;
+	nzK0 = 0;
+	double total = 0.0;
+	while( active > 0 && nzK0 < noiseMax ){
+		nzK1 = std::min( noiseMax, nzK0 == 0 ? 16 : 2 * nzK0 );
+		char what[64];
+		snprintf( what, sizeof( what ), "samples %d-%d (%zu pixels)", nzK0, nzK1 - 1, active );
+		runTiles( numThreads, numTiles, what, noiseTile );
+		total += (double)active * ( nzK1 - nzK0 );
+		nzK0 = nzK1;
+		if( nzK0 < noiseMax ) active = noiseRound( noiseTarget );
 	}
-	for( size_t i = 0; i < finalImage.size(); i++ ){
-		const double n = r.batches( i ) * StopRule::BATCH;
-		finalImage[i] = qualitySum[i] / n;
-		if( !lampSum.empty() ) finalImage[i] += lampSum[i] / (double)r.lampBatches();
+	size_t atMax = 0;
+	for( size_t i = 0; i < N; i++ ){
+		const double n = std::max( 1, nzCount[i] );
+		finalImage[i] = nzSum[i] / n;
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
+		atMax += nzCount[i] >= noiseMax;
 	}
-	rule = nullptr;
-	return r.report();
+	cerr << "noise target " << noiseTarget << ": " << total / N << " samples per pixel on average (and as many decision samples); "
+		<< atMax << " pixels (" << 100.0 * atMax / N << "%) took all " << noiseMax << endl;
 }
 
 // Run work(tile) for every tile on numThreads threads; the calling thread reports
-// progress meanwhile (what = NULL: says nothing), and wakes the moment the last tile is finished.
+// progress meanwhile, and wakes the moment the last tile is finished.
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) ){
 	std::atomic<int> nextTile(0);
 	std::mutex mtx;
@@ -1263,7 +1308,6 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 	while( tilesDone < numTiles ){
 		tileFinished.wait( lock );
 		int pct = 100 * tilesDone / numTiles;
-		if( !what ) continue;
 		if( tty ? pct != lastShown : ( pct / 25 != lastShown / 25 ) ){
 			cerr << ( tty ? "\r" : "" ) << what << ": " << pct << "%" << ( tty ? "  " : "\n" ) << flush;
 			lastShown = pct;
@@ -1272,24 +1316,15 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 	lock.unlock();
 	for( auto& w : workers )
 		w.join();
-	if( what ) cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
+	cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
 }
 
 /*****************************************************************************/
-// usage:  mray [--threads N] [--seed S] [--quality good|fine|finest] [--time-limit S]
+// usage:  mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]
 //              [--accel brute|bvh|embree] < scene.ray > image.ppm
 //   --threads N    worker threads (default: one per hardware thread)
 //   --seed S       random seed; the same seed gives the same image for any N
-//   --quality Q    how clean the picture is to be: good (fine, even grain), fine (the
-//                  default) or finest. Every pixel takes samples until what grain is left,
-//                  as the screen shows it, is under 3, 2 or 1% of white and no dot stands
-//                  out (stop_rule.h). Overrides the scene's `quality`; its `n` is not used
-//   --time-limit S stop the samples after S seconds (none by default), clean or not;
-//                  --max-samples M: at most M samples per pixel (default 65536;
-//                  at least 32, in steps of 16). A picture
-//                  a limit stopped first is written all the same, and said to be NOT CLEAN
-//   --preview      16 samples in every pixel: a quick look, not a finished picture
-//   --sampling     fixed: n x n samples in every pixel (the scene's n), clean or not;
+//   --sampling     fixed (default): n x n samples in every pixel;
 //                  adaptive: n x n only where 4 pilot samples disagree, 4 elsewhere: quicker
 //                  on flat pictures, but it can leave dark specks where light is rare
 //   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
@@ -1336,6 +1371,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  Overrides the scene's `texture_filter`
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
 //                  movie.py passes it (lens.h, film_grains.h)
+//   --noise-target T  sample each pixel until its noise estimate is under T (e.g.
+//                  0.01; 0 = off), up to --max-samples M (default 1024); overrides
+//                  the frame's `noise_target` / `max_samples` (renderNoiseTarget)
 //   --relief bump|displace  a procedural texture's `bump`: displace (default) makes
 //                  it geometry at load, bump keeps the shading-only tilt (displace.h);
 //                  overrides the scene's `relief`
@@ -1359,11 +1397,8 @@ int main( int argc, char* argv[] )
 	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
 	bool cliBloomEye = false;
 	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
-	const StopQuality* cliQuality = nullptr;	// --quality (NULL: as the frame says, else fine)
-	const char* setSamples = nullptr;	// --sampling or --preview: a set number of samples a pixel
-	bool preview = false;				// --preview
-	double timeLimit = 0.0;				// --time-limit, seconds a picture
-	bool maxGiven = false;				// --max-samples
+	double cliNoiseTarget = -1.0;	// --noise-target (-1: as the frame says)
+	int cliNoiseMax = 0;
 	std::string sequencePath;		// --sequence: frames listed in a file, one process
 	std::string accelName = defaultAccelName();
 	for( int i = 1; i < argc; i++ ){
@@ -1372,7 +1407,6 @@ int main( int argc, char* argv[] )
 		else if( a == "--seed" && i+1 < argc )	seed = strtoull( argv[++i], NULL, 10 );
 		else if( a == "--sampling" && i+1 < argc ){
 			string m = argv[++i];
-			setSamples = "--sampling";
 			if( m == "fixed" )			adaptive = false;
 			else if( m == "adaptive" )	adaptive = true;
 			else { cerr << "--sampling: fixed or adaptive" << endl; return 1; }
@@ -1469,24 +1503,8 @@ int main( int argc, char* argv[] )
 				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
 		}
 		else if( a == "--grain-frame" && i+1 < argc )	grainFrame = strtoull( argv[++i], NULL, 10 );
-		else if( a == "--quality" && i+1 < argc ){
-			cliQuality = StopQuality::find( argv[++i] );
-			if( !cliQuality ){ cerr << "--quality: good, fine or finest" << endl; return 1; }
-		}
-		else if( a == "--preview" ){ preview = true;  setSamples = "--preview"; }
-		else if( a == "--time-limit" && i+1 < argc ){
-			timeLimit = atof( argv[++i] );
-			if( !( timeLimit > 0.0 ) ){ cerr << "--time-limit: seconds, over 0" << endl; return 1; }
-		}
-		else if( a == "--max-samples" && i+1 < argc ){
-			const int m = atoi( argv[++i] );
-			if( m < 1 || m > StopRule::LIMIT_MAX ){
-				cerr << "--max-samples: 1 to " << StopRule::LIMIT_MAX << " samples per pixel" << endl; return 1; }
-			qualityMax = StopRule::roundMax( m );
-			maxGiven = true;
-		}
-		else if( a == "--noise-target" ){
-			cerr << "--noise-target: gone; use --quality good, fine (the default) or finest" << endl; return 1; }
+		else if( a == "--noise-target" && i+1 < argc )	cliNoiseTarget = std::max( 0.0, atof( argv[++i] ) );
+		else if( a == "--max-samples" && i+1 < argc )	cliNoiseMax = std::max( 1, atoi( argv[++i] ) );
 		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
 		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
 		else if( a == "--spectral-lanes" && i+1 < argc ){
@@ -1503,8 +1521,7 @@ int main( int argc, char* argv[] )
 		else if( a == "--ir-radius" && i+1 < argc )		ir.receiverRadius = std::max( 0.0, atof( argv[++i] ) );
 		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
 		else {
-			cerr << "usage: mray [--threads N] [--seed S] [--quality good|fine|finest] [--time-limit S] [--max-samples M]\n"
-				"            [--preview | --sampling fixed|adaptive [--threshold T]]\n"
+			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
@@ -1514,19 +1531,12 @@ int main( int argc, char* argv[] )
 				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1] [--linear-out F.pfm]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--relief bump|displace] [--relief-check]\n"
+				"            [--noise-target T [--max-samples M]]\n"
 				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
 				"            < scene.ray > image.ppm" << endl;
 			return 1;
 		}
 	}
-
-	if( cliQuality && setSamples ){
-		cerr << "--quality and " << setSamples << ": one or the other" << endl;  return 1; }
-	if( setSamples && ( timeLimit > 0.0 || maxGiven ) )
-		cerr << "warning: " << ( timeLimit > 0.0 ? "--time-limit" : "--max-samples" ) << ": not used with " << setSamples
-			<< " (a set number of samples; the limits are for --quality)" << endl;
-	if( preview ) adaptive = false;
-	int notClean = 0;		// images a limit stopped before they reached their quality
 
 	// asked for on the command line and not there: stop before rendering anything
 	if( denoiseOpt == 1 && !denoiseAvailable() ){
@@ -1590,7 +1600,7 @@ int main( int argc, char* argv[] )
 				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
 				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
 				sceneDenoise = false;
-				sceneQuality = nullptr;
+				sceneNoiseTarget = 0.0;  sceneNoiseMax = 0;
 				refinedPixels = 0;
 				adaptive = cliAdaptive;
 			};
@@ -1783,7 +1793,7 @@ int main( int argc, char* argv[] )
 		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
 		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
 			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY };
-		scene.buildLampPaths( lampCam, cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
+		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
@@ -1794,25 +1804,29 @@ int main( int argc, char* argv[] )
 		n = view.getSamplingSize();
 		if( n < 1 )
 			n = 1;
-		// a set number of samples, or (the default) as many as the quality takes
-		quality = setSamples ? nullptr : cliQuality ? cliQuality : sceneQuality ? sceneQuality : StopQuality::find( "fine" );
-		if( view.hasSamplingSize() && ( quality || preview ) )
-			cerr << "n " << n << ": not used (" << ( preview ? "a preview takes 16 samples per pixel" : "`quality " + std::string( quality->name )
-				+ "` decides the samples" ) << "; --sampling fixed takes n x n in every pixel)" << endl;
-		if( quality || preview ) n = 4;		// preview: 4 x 4; quality: only guiding's cells (trainGuide)
-		if( preview ) cerr << "PREVIEW: 16 samples in every pixel, for a quick look: not a finished picture" << endl;
+		// noise-target sampling (mrt-76) does not use the scene's n
+		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
+		noiseMode = noiseTarget > 0.0;
+		if( noiseMode )
+			n = std::min( n, MAX_N );
 		if( n > MAX_N ){
 			cerr << "n " << n << ": at most " << MAX_N << " (n x n = " << MAX_N * MAX_N << " samples per pixel)" << endl;
 			return 1;
 		}
 		nSqrd = n*n;
-		sampling_size = quality ? 0.125 : 1.0/n;		// (the texture filter's reach too: its smallest with a quality)
+		sampling_size = 1.0/n;
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle
 			numThreads = numTiles;
 
 		initBaseCount();
+		// noise-target sampling: rounds of doubling sample counts, so a power of 2
+		if( noiseMode ){
+			const int m = cliNoiseMax > 0 ? cliNoiseMax : sceneNoiseMax > 0 ? sceneNoiseMax : 1024;
+			noiseMax = (int)nextPow2( (uint32_t)std::max( 16, std::min( m, 1 << 16 ) ) );
+			adaptive = false;
+		}
 		finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 		const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
 		if( denoise && !denoiseAvailable() ){
@@ -1837,31 +1851,17 @@ int main( int argc, char* argv[] )
 				: "one wavelength per camera ray (the spectral scene's path follows one)" ) << endl;
 
 		// film_grains (mrt-96): keep the camera samples by film position, K x K cells a
-		//  pixel (the sample grid's n; with a quality there is no grid); display: the
+		//  pixel (the sample grid's n; noise-target sampling has no grid); display: the
 		//  samples are display values, as the image is (see the tone map below)
 		if( view.getFilmGrains().on() && !view.getFilmGrains().fromImage )
-			filmSamples.reset( finalImage.size(), quality ? FILM_CELLS : std::min( n, FILM_CELLS ),
+			filmSamples.reset( finalImage.size(), noiseMode ? FILM_CELLS : std::min( n, FILM_CELLS ),
 				!( rs.integrator == INTEGRATOR_PATH && rs.tonemap != TONEMAP_NONE ) );
 		else
 			filmSamples = FilmSamples();
 
-		// the stopping rule sees colours as the screen will show them (the output's tone map,
-		//  below). Made when the tracing starts: its clock runs from there
-		std::unique_ptr<StopRule> stopRule;
-		const auto startRule = [&]( void ){
-			const bool decode = rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE;
-			stopRule.reset( new StopRule( cam.numX, cam.numY, *quality, qualityMax, timeLimit, std::pow( 2.0, rs.exposure ),
-				[decode, &rs]( const gmVector3& c ){ return tonemap::apply( decode ? tonemap::srgbDecode( c ) : c, rs.tonemap, rs.exposure ); },
-				cliThreads ) );
-			return stopRule.get();
-		};
-		const std::string howMany = quality ? "until it is clean (quality " + std::string( quality->name ) + ", at most "
-				+ std::to_string( qualityMax ) + " samples per pixel)"
-			: std::string( "with " ) + ( adaptive ? "up to " : "" ) + std::to_string( nSqrd ) + " samples per pixel ("
-				+ ( preview ? "preview" : adaptive ? "adaptive" : "fixed" ) + ")";
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
-			cerr << "Rendering " << cam.numX << "x" << cam.numY << " " << howMany << " on the GPU." << endl;
+			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
 			GpuCameraIn gc;
 			gc.numX = cam.numX;  gc.numY = cam.numY;
 			gc.ru = cam.ru;  gc.rv = cam.rv;  gc.llu = cam.llu;  gc.llv = cam.llv;  gc.wr = cam.wr;
@@ -1877,18 +1877,18 @@ int main( int argc, char* argv[] )
 			GpuRenderOptions go;
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
 			go.adaptive = adaptive;  go.pilotSeed = pilotSeed();  go.threshold = thrSample;  go.warm = seqList.is_open();
-			if( quality ){ go.startRule = startRule;  go.samples = qualityMax; }
+			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
 			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
 				cerr << "gpu: no image (see above)" << endl;
 				return 2;
 			}
-			if( quality ) notClean += !stopRule->report();
 		}
 		else
 	#endif
 		{
-		cerr << "Rendering " << cam.numX << "x" << cam.numY << " " << howMany << " on "
+		cerr << "Rendering " << cam.numX << "x" << cam.numY << " with up to " << ( noiseMode ? noiseMax : nSqrd )
+			<< " samples per pixel (" << ( noiseMode ? "noise target" : adaptive ? "adaptive" : "fixed" ) << ") on "
 			<< numThreads << " threads (" << numTiles << " tiles)." << endl;
 
 		// path guiding (mrt-118; CPU, path only): train the guide first. Off: no guide
@@ -1903,8 +1903,8 @@ int main( int argc, char* argv[] )
 			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
 		}
 
-		if( quality )
-			notClean += !renderQuality( *startRule(), numThreads );
+		if( noiseMode )
+			renderNoiseTarget( numThreads, numTiles );
 		else
 		runTiles( numThreads, numTiles, adaptive ? "pass 1" : "render", renderTile );
 		if( adaptive ){
@@ -1916,8 +1916,8 @@ int main( int argc, char* argv[] )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
 		}
-		if( scene.lampPathsOn() && !quality && !gpuImage ){
-			traceLampPaths( 0, nSqrd, numThreads, "lamp paths" );
+		if( scene.lampPathsOn() && !gpuImage ){
+			traceLampPaths( nSqrd, numThreads );
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
 		scene.mneeReport();
@@ -2042,8 +2042,6 @@ int main( int argc, char* argv[] )
 		if( !seqList.is_open() ) break;
 	}
 	// again as the last line, where it is seen after a long render
-	if( notClean )
-		cerr << "warning: " << notClean << " image(s) NOT CLEAN (see above)" << endl;
 	if( undenoised )
 		cerr << "warning: " << undenoised << " image(s) NOT denoised, though the scene says `denoise on`:"
 			" this mray was built without Open Image Denoise" << endl;

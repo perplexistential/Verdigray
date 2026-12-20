@@ -36,5 +36,5 @@ for k in 0 5; do magick "$tmp/e${k}_t0.png" -crop 80x80+305+203 +repage -filter 
 panel "$tmp/z0.png" "(2c) the top of the eye 6x, shutter 0\nrender $s0 s"
 panel "$tmp/z5.png" "(2d) the top of the eye 6x, shutter 0.5: bob = under 1 px\nrender $s5 s"
 magick montage $args -tile 2x -geometry +6+6 -background white docs/notes/motion-blur.png
-echo "wrote docs/notes/motion-blur.png ($(nproc) threads; quality good; propeller 480 px, Dave's eye 640 px shown at 480)"
+echo "wrote docs/notes/motion-blur.png ($(nproc) threads; propeller 480 px, 144 samples a pixel; Dave's eye 640 px shown at 480, 36 samples)"
 rm -rf "$tmp"

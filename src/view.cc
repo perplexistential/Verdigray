@@ -57,7 +57,7 @@ void view_t::read( istream& ins )
 	else if( cmd == "xres" )   { ins >> num_x_pixels; seen_xres = true; }
 	else if( cmd == "focal" )  { ins >> focal_length; seen_focal = true; }
 	else if( cmd == "up" )     { ins >> up;           seen_up = true; }
-	else if( cmd == "n" )	   { ins >> n;  nGiven = true; }
+	else if( cmd == "n" )	   { ins >> n; }
 	else if( cmd == "aperture" )          { ins >> aperture; }
 	else if( cmd == "focus_distance" )    { ins >> focus_distance; }
 	else if( cmd == "aperture_blades" )   { ins >> aperture_blades; }

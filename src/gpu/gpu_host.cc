@@ -1372,6 +1372,43 @@ static bool refineFlags( const DevBuf& dAccum, const DevBuf& dLo, const DevBuf& 
 	return true;
 }
 
+// mray.cc noiseRound on the device's sums: a pixel goes on while it or a neighbour is
+//  over the target (Cycles' error, Dammertz et al. 2010). dAccum/dAccumA: the decision
+//  buffer's sums (all, even half; mrt-106), never the image's. active: how many go on
+static bool noiseRoundGpu( const DevBuf& dAccum, const DevBuf& dAccumA, DevBuf& dActive,
+		unsigned nx, unsigned ny, double target, size_t& active ){
+	const size_t n = (size_t)nx * ny;
+	std::vector<float4> acc( n ), half( n );
+	std::vector<unsigned char> act( n );
+	CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( half.data(), dAccumA.p, n * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
+	CUDA_CHECK( cudaMemcpy( act.data(), dActive.p, n, cudaMemcpyDeviceToHost ) );
+	std::vector<unsigned char> over( n, 0 );
+	for( size_t i = 0; i < n; i++ ){
+		if( !act[i] || acc[i].w <= 0.0f || half[i].w <= 0.0f ) continue;
+		const double Ir = acc[i].x / acc[i].w, Ig = acc[i].y / acc[i].w, Ib = acc[i].z / acc[i].w;
+		const double Ar = half[i].x / half[i].w, Ag = half[i].y / half[i].w, Ab = half[i].z / half[i].w;
+		const double err = ( fabs( Ir - Ar ) + fabs( Ig - Ag ) + fabs( Ib - Ab ) ) / ( 0.0001 + sqrt( std::max( 0.0, Ir + Ig + Ib ) ) );
+		over[i] = err > target;
+	}
+	active = 0;
+	for( unsigned py = 0; py < ny; py++ )
+		for( unsigned px = 0; px < nx; px++ ){
+			const size_t i = px + (size_t)py * nx;
+			bool on = false;
+			for( int dy = -1; dy <= 1 && !on; dy++ )
+				for( int dx = -1; dx <= 1 && !on; dx++ ){
+					const int qx = (int)px + dx, qy = (int)py + dy;
+					if( qx < 0 || qy < 0 || qx >= (int)nx || qy >= (int)ny ) continue;
+					on = over[qx + (size_t)qy * nx];
+				}
+			act[i] = act[i] && on;
+			active += act[i];
+		}
+	CUDA_CHECK( cudaMemcpy( dActive.p, act.data(), n, cudaMemcpyHostToDevice ) );
+	return true;
+}
+
 bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& opt,
 		std::vector<gmVector3>& image, std::vector<gmVector3>& aovAlbedo,
 		std::vector<gmVector3>& aovNormal, std::vector<float>& aovInk ){
@@ -2026,19 +2063,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.hatches = dHatches.as<GpuHatch>();
 	P.stipples = dStipples.as<GpuStipple>();
 	P.aovInk = dInk.as<float>();
-	// (a quality has no grid; its 8 is mray.cc's sampling_size 1/8, the texture filter's reach)
-	P.nGrid = opt.startRule ? 8 : std::max( 1, (int)std::lround( std::sqrt( (double)P.sampleCount ) ) );
+	P.nGrid = std::max( 1, (int)std::lround( std::sqrt( (double)P.sampleCount ) ) );
 	// mray.cc's adaptive sampling (unbiased since mrt-104, mray.cc renderTile's header):
 	//  a pilot of ADAPT_BASE samples per pixel (one per quadrant of the grid) from its own
 	//  seed decides, and is then cleared; every pixel then takes its own samples, all of
 	//  them where the pilot's samples or its neighbours' pilots disagree by more than the
 	//  threshold, else the first ADAPT_BASE
 	P.adaptive = opt.adaptive && P.sampleCount > ADAPT_BASE;
-	// mrt-159, a quality: stop_rule.h's rule picks the pixels of each round, dList
-	static_assert( (int)STOP_BATCH == (int)StopRule::BATCH, "stop_rule.h and shared/types.h" );
-	P.quality = opt.startRule ? 1 : 0;
-	DevBuf dList;
-	if( P.quality ) P.adaptive = 0;
+	// mrt-76 noise-target sampling: rounds of 16, 32, 64 ... samples up to noiseMax,
+	//  refine = the pixels still going (mray.cc renderNoiseTarget). mrt-106: the error
+	//  test reads a decision buffer (dDec, its even half dDecA) that a second launch per
+	//  sample fills from the pilot seed and that never reaches the image. programs.cu
+	//  still sums the image's even half into accumA (dAccumA); nothing reads it
+	P.noiseMode = opt.noiseTarget > 0.0;
+	DevBuf dAccumA, dDec, dDecA;
+	if( P.noiseMode ){
+		P.adaptive = 0;
+		P.sampleCount = std::max( 16, opt.noiseMax );
+		if( !dAccumA.alloc( numPix * sizeof( float4 ) ) || !dDec.alloc( numPix * sizeof( float4 ) )
+				|| !dDecA.alloc( numPix * sizeof( float4 ) ) ){ cerr << "gpu: out of device memory (noise target)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dAccumA.p, 0, dAccumA.bytes ) );
+		CUDA_CHECK( cudaMemset( dDec.p, 0, dDec.bytes ) );
+		CUDA_CHECK( cudaMemset( dDecA.p, 0, dDecA.bytes ) );
+		P.accumA = dAccumA.as<float4>();
+	}
 	// film_grains (mrt-96): the samples by film position (mray.cc filmSample)
 	DevBuf dFilm;
 	if( opt.filmSamples && opt.filmSamples->on() ){
@@ -2055,6 +2103,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			return false;
 		}
 		P.sampleLo = dLo.as<float4>();  P.sampleHi = dHi.as<float4>();  P.sampleSq = dSq.as<float4>();
+		P.refine = dRefine.as<unsigned char>();
+	}
+	if( P.noiseMode ){
+		if( !dRefine.alloc( numPix ) ){ cerr << "gpu: out of device memory (noise target)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dRefine.p, 1, numPix ) );
 		P.refine = dRefine.as<unsigned char>();
 	}
 	P.shellBase = B.shellBase;
@@ -2125,8 +2178,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const int hits = gCacheHits.exchange( 0 ), misses = gCacheMisses.exchange( 0 );
 	const char* cached = misses ? " (JIT, cache miss)" : hits ? " (cache hit)" : "";
 	cerr << "gpu: " << prop.name << ", " << ( prop.totalGlobalMem >> 20 ) << " MiB; start-up " << (int)tInit << " ms, accel " << (int)tBuild
-		<< " ms, pipeline " << (int)tPipeline << " ms" << cached << "; " << ( P.adaptive || P.quality ? "up to " : "" ) << P.sampleCount
-		<< " samples per pixel (" << ( P.quality ? "quality" : P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
+		<< " ms, pipeline " << (int)tPipeline << " ms" << cached << "; " << ( P.adaptive ? "up to " : "" ) << P.sampleCount
+		<< " samples per pixel (" << ( P.adaptive ? "adaptive" : "fixed" ) << ")" << endl;
 	if( opt.warm ){
 		char mib[64];
 		snprintf( mib, sizeof( mib ), "%.2f of %.2f MiB", sentBytes / 1048576.0, sceneBytes / 1048576.0 );
@@ -2144,29 +2197,24 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
 	int lastPct = -1;
 	size_t refined = 0;
-	auto launch = [&]( const LaunchParams& L, unsigned w, unsigned h, float& launchMs ) -> bool {
-		CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
-		CUDA_CHECK( cudaEventRecord( e0 ) );
-		OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, w, h, 1 ) );
-		CUDA_CHECK( cudaEventRecord( e1 ) );
-		CUDA_CHECK( cudaEventSynchronize( e1 ) );
-		CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
-		return true;
-	};
-	double sampled = (double)numPix * ( P.adaptive ? 0 : P.sampleCount );
-	// lamp paths `first` a pixel on, `count` a pixel (mray.cc traceLampPaths): their picture
+	// lamp paths, `count` a pixel (mray.cc traceLampPaths): their picture
 	std::vector<gmVector3> lampPic;
 	size_t lampStretch = 1 << 18;		// paths a launch, as `band`
-	auto traceLamps = [&]( unsigned long long first, unsigned long long count ) -> bool {
+	auto traceLamps = [&]( unsigned long long count ) -> bool {
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
 		const unsigned long long total = count * numPix;
 		sbt.raygenRecord = dRgLamps.dptr();
 		for( unsigned long long at = 0; at < total; ){
 			LaunchParams L = P;
-			L.lamp.first = first * numPix + at;
+			L.lamp.first = at;
 			const unsigned long long w = std::min<unsigned long long>( lampStretch, total - at );
 			float launchMs = 0.0f;
-			if( !launch( L, (unsigned)w, 1, launchMs ) ) return false;
+			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaEventRecord( e0 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, (unsigned)w, 1, 1 ) );
+			CUDA_CHECK( cudaEventRecord( e1 ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 			at += w;
 			if( launchMs > 1000.0 * BAND_SECONDS && lampStretch > 1024 ) lampStretch /= 2;
 			else if( launchMs < 250.0 * BAND_SECONDS && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
@@ -2180,90 +2228,22 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
 		return true;
 	};
-	// a quality (mray.cc renderQuality): stop_rule.h lists the pixels, a launch takes one
-	//  sample of each batch. When few pixels are left each has many batches side by side:
-	//  a launch costs about 1 ms, however small
-	if( P.quality ){
-		StopRule& rule = *opt.startRule();
-		if( P.filmCells ) rule.oneBatch = true;		// film cells are the pixel's: one launch entry each
-		size_t stretch = 32768;			// entries a launch, as `band`
-		std::vector<uint2> entries;
-		std::vector<float4> acc, alb, nor;
-		std::vector<float> ink;
-		image.assign( numPix, gmVector3() );		// sums, until the end
-		std::vector<gmVector3> lampSum;
-		if( P.lamp.on ){ rule.useLamp();  lampSum.assign( numPix, gmVector3() ); }
-		while( rule.plan() ){
-			while( rule.lampPass() ){
-				if( !traceLamps( (unsigned long long)rule.lampBatches() * StopRule::BATCH, StopRule::BATCH ) ) return false;
-				for( size_t i = 0; i < numPix; i++ ){ lampSum[i] += lampPic[i];  rule.addLamp( i, lampPic[i] ); }
-				rule.lampDone();
-			}
-			while( const size_t count = rule.pass() ){
-				const std::vector<uint32_t>& list = rule.list();
-				entries.clear();
-				for( size_t j = 0; j < count; j++ )
-					for( int b = 0; b < rule.passBatches(); b++ )
-						entries.push_back( make_uint2( list[j], (unsigned)( rule.batches( list[j] ) + b ) * StopRule::BATCH ) );
-				const size_t m = entries.size();
-				if( dAccum.bytes < m * sizeof( float4 ) && !dAccum.alloc( m * sizeof( float4 ) ) ) return false;
-				if( opt.wantAov && dInk.bytes < m * sizeof( float ) && ( !dAlb.alloc( m * sizeof( float4 ) )
-						|| !dNor.alloc( m * sizeof( float4 ) ) || !dInk.alloc( m * sizeof( float ) ) ) ) return false;
-				if( dList.bytes < m * sizeof( uint2 ) && !dList.alloc( m * sizeof( uint2 ) ) ) return false;
-				CUDA_CHECK( cudaMemcpy( dList.p, entries.data(), m * sizeof( uint2 ), cudaMemcpyHostToDevice ) );
-				P.accum = dAccum.as<float4>();  P.list = dList.as<uint2>();
-				P.aovAlbedo = dAlb.as<float4>();  P.aovNormal = dNor.as<float4>();  P.aovInk = dInk.as<float>();
-				for( int s = 0; s < StopRule::BATCH; s++ )
-					for( size_t at = 0; at < m; ){
-						LaunchParams L = P;
-						L.sampleIndex = s;
-						L.rowStart = (unsigned)at;
-						L.rowCount = 1;
-						const size_t w = std::min( stretch, m - at );
-						float launchMs = 0.0f;
-						if( !launch( L, (unsigned)w, 1, launchMs ) ) return false;
-						at += w;
-						if( launchMs > 1000.0 * BAND_SECONDS && stretch > 1024 ) stretch /= 2;
-						else if( launchMs < 250.0 * BAND_SECONDS && w == stretch && stretch < ( (size_t)1 << 24 ) ) stretch *= 2;
-					}
-				acc.resize( m );
-				CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, m * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
-				if( opt.wantAov ){
-					alb.resize( m );  nor.resize( m );  ink.resize( m );
-					CUDA_CHECK( cudaMemcpy( alb.data(), dAlb.p, m * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
-					CUDA_CHECK( cudaMemcpy( nor.data(), dNor.p, m * sizeof( float4 ), cudaMemcpyDeviceToHost ) );
-					CUDA_CHECK( cudaMemcpy( ink.data(), dInk.p, m * sizeof( float ), cudaMemcpyDeviceToHost ) );
-				}
-				for( size_t j = 0; j < m; j++ ){
-					const size_t i = entries[j].x;
-					const gmVector3 sum( acc[j].x, acc[j].y, acc[j].z );
-					image[i] += sum;
-					rule.add( i, sum / (double)StopRule::BATCH );
-					if( opt.wantAov ){
-						aovAlbedo[i] += gmVector3( alb[j].x, alb[j].y, alb[j].z );
-						aovNormal[i] += gmVector3( nor[j].x, nor[j].y, nor[j].z );
-						aovInk[i] += ink[j];
-					}
-				}
-				rule.passDone( count );
-			}
-		}
-		for( size_t i = 0; i < numPix; i++ ){
-			const double n = rule.batches( i ) * StopRule::BATCH;
-			image[i] = image[i] / n;
-			if( P.lamp.on ) image[i] += lampSum[i] / (double)rule.lampBatches();
-			if( opt.wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
-		}
-		sampled = rule.samples();
-	}
+	size_t active = numPix;
+	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
 	const int pilotN = P.adaptive ? ADAPT_BASE : 0;
 	const unsigned long long seed = P.seed;
-	for( int j = 0; !P.quality && j < pilotN + P.sampleCount; j++ ){
+	for( int j = 0; j < pilotN + P.sampleCount; j++ ){
 		const int k = j < pilotN ? j : j - pilotN;
 		P.sampleIndex = k;
 		P.pilot = j < pilotN;
 		P.seed = P.pilot ? opt.pilotSeed : seed;
+		// noise mode: at 16, 32, 64 ... the error test (mray.cc noiseRound) decides who goes on
+		if( P.noiseMode && k >= 16 && ( k & ( k - 1 ) ) == 0 ){
+			if( !noiseRoundGpu( dDec, dDecA, dRefine, camIn.numX, camIn.numY, opt.noiseTarget, active ) ) return false;
+			if( active == 0 ) break;
+		}
+		if( P.noiseMode ) sampled += (double)active;
 		if( P.adaptive && j == pilotN ){
 			if( !refineFlags( dAccum, dLo, dHi, dSq, dRefine, camIn.numX, camIn.numY, opt.threshold, refined ) )
 				return false;
@@ -2274,38 +2254,52 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
 			if( P.filmCells ) CUDA_CHECK( cudaMemset( dFilm.p, 0, dFilm.bytes ) );
 		}
-		LaunchParams L = P;
-		for( unsigned row = 0; row < camIn.numY; ){
-			L.rowStart = row;
-			L.rowCount = std::min( band, camIn.numY - row );
-			float launchMs = 0.0f;
-			if( !launch( L, camIn.numX, L.rowCount, launchMs ) ) return false;
-			row += L.rowCount;
-			if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
-				band = std::max( 8u, band / 2 );
-			else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < camIn.numY )
-				band = std::min( camIn.numY, band * 2 );
+		// noise mode: the image's sample k, then the decision buffer's (mray.cc noiseTile):
+		//  same k and active pixels, the pilot seed, its own sums, no AOVs or film cells
+		for( int pass = 0; pass < ( P.noiseMode ? 2 : 1 ); pass++ ){
+			LaunchParams L = P;
+			if( pass == 1 ){
+				L.seed = opt.pilotSeed;
+				L.accum = dDec.as<float4>();  L.accumA = dDecA.as<float4>();
+				L.wantAov = 0;  L.filmCells = nullptr;
+			}
+			for( unsigned row = 0; row < camIn.numY; ){
+				L.rowStart = row;
+				L.rowCount = std::min( band, camIn.numY - row );
+				CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+				CUDA_CHECK( cudaEventRecord( e0 ) );
+				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, camIn.numX, L.rowCount, 1 ) );
+				CUDA_CHECK( cudaEventRecord( e1 ) );
+				CUDA_CHECK( cudaEventSynchronize( e1 ) );
+				float launchMs = 0.0f;
+				CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+				row += L.rowCount;
+				if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
+					band = std::max( 8u, band / 2 );
+				else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < camIn.numY )
+					band = std::min( camIn.numY, band * 2 );
+			}
 		}
 		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }
 	}
 	P.seed = seed;
-	if( P.lamp.on && !P.quality && !traceLamps( 0, P.sampleCount ) ) return false;
+	if( P.lamp.on && !traceLamps( P.sampleCount ) ) return false;
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
-	if( P.adaptive )
-		sampled = (double)numPix * 2 * ADAPT_BASE + (double)refined * ( P.sampleCount - ADAPT_BASE );
+	if( P.noiseMode )
+		cerr << "gpu: noise target " << opt.noiseTarget << ": " << sampled / numPix << " samples per pixel on average (and as many decision samples); "
+			<< active << " pixels still going at " << P.sampleCount << endl;
 	if( P.adaptive )
 		cerr << "gpu: " << refined << " of " << numPix << " pixels (" << ( 100.0 * refined / numPix ) << "%) took all "
 			<< P.sampleCount << " samples" << endl;
 
-	// back into mray's buffers (a quality's picture is there already)
-	if( P.filmCells )
-		CUDA_CHECK( cudaMemcpy( opt.filmSamples->cells.data(), dFilm.p, dFilm.bytes, cudaMemcpyDeviceToHost ) );
-	if( !P.quality ){
+	// back into mray's buffers
 	std::vector<float4> acc( numPix ), alb, nor;
 	std::vector<float> ink;
 	CUDA_CHECK( cudaMemcpy( acc.data(), dAccum.p, dAccum.bytes, cudaMemcpyDeviceToHost ) );
+	if( P.filmCells )
+		CUDA_CHECK( cudaMemcpy( opt.filmSamples->cells.data(), dFilm.p, dFilm.bytes, cudaMemcpyDeviceToHost ) );
 	if( opt.wantAov ){
 		alb.resize( numPix );  nor.resize( numPix );
 		CUDA_CHECK( cudaMemcpy( alb.data(), dAlb.p, dAlb.bytes, cudaMemcpyDeviceToHost ) );
@@ -2324,9 +2318,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			aovInk[i] = (float)( ink[i] / n );
 		}
 	}
-	}
 
-	cerr << "gpu: traced in " << (int)tTrace << " ms (" << ( sampled / ( tTrace * 1e3 ) )
+	cerr << "gpu: traced in " << (int)tTrace << " ms (" << ( (double)numPix * P.sampleCount / ( tTrace * 1e3 ) )
 		<< " M samples/s); total on the GPU " << (int)ms( t0 ) << " ms" << endl;
 	return true;
 }
