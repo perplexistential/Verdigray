@@ -213,7 +213,8 @@ class material{
 		//double lastRefrIndex;
 		double blur;			// blur factor for refraction rays
 		double abbe;			// `dispersion`: Abbe number V_d (0 = none)
-		gmVector3* texMap;		// the texture map color at points
+		gmVector3* texMap;		// the texture map color at points (texOwner's)
+		std::shared_ptr<gmVector3[]> texOwner;	// shared by the material's copies
 		int texHeight;			// the height of the texture map
 		int texWidth;			// the width of the texture map
 

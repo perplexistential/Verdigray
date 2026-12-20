@@ -66,9 +66,9 @@ void sphere::read( std::istream& ins ){
 		}
 		else if( cmd == "begin_material" ){		// material
 			// call the material's parsing func.
-			material* m = new material();
-			m->read( ins );
-			mat = *m;
+			material m;
+			m.read( ins );
+			mat = m;
 			seen_mat = true;
 		}
 		else if( cmd == "time_xform" ){
@@ -556,7 +556,7 @@ void polygon::read( std::istream& ins ){
 			// the plane for which we're gathering vertices
 			plane* aPlane = new plane();
 
-			char* line = new char[1024];
+			char line[1024];
 			ins.getline(line, 1024, '\n');
 			// a trailing `# comment` is not part of the face (it used to add vertex 0
 			//  once per word: atoi of a word is 0), and tabs separate indices as spaces do
@@ -597,6 +597,7 @@ void polygon::read( std::istream& ins ){
 			if(aPlane){
 				polyList.push_back(*aPlane);
 				seen_poly = true;
+				delete aPlane;
 			}
 		}
 		else if( cmd == "transform" ){		// transformation matrix
@@ -615,9 +616,9 @@ void polygon::read( std::istream& ins ){
 		}
 		else if( cmd == "begin_material" ){		// material
 			// call the material's parsing func.
-			material* m = new material();
-			m->read( ins );
-			mat = *m;
+			material m;
+			m.read( ins );
+			mat = m;
 			seen_mat = true;
 		}
 		recoverBadNumber( ins, "begin_poly", cmd );
@@ -714,6 +715,7 @@ void polygon::read( std::istream& ins ){
 			}
 
 			edgePoly->polyList.push_back(*aPlane);
+			delete aPlane;
 		}
 
 		// calc face normals of the edge poly's faces
