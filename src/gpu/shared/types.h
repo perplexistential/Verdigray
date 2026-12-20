@@ -428,8 +428,8 @@ struct LaunchParams {
 	const GpuHatch*   hatches;
 	const GpuStipple* stipples;
 	float*            aovInk;		// sum of the samples whose first hit is ink
-	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc pixelPlan)
-	int               adaptive;		// pixelPlan's first 4 cells: one per quadrant; two passes
+	int               nGrid;		// the scene's n (n x n cells per pixel: mray.cc samplePlan)
+	int               adaptive;		// pixel_plan.h's first 4 cells: one per quadrant; two passes
 	int               pilot;		// adaptive pass 1 (mrt-104): the pilot's launches (seed = the pilot's;
 									//  the host clears what they summed): they only decide
 	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample

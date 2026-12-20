@@ -19,6 +19,7 @@
 #include <optix.h>
 #include "shared/hd.h"
 #include "shared/sampling.h"
+#include "shared/pixel_plan.h"
 #include "shared/types.h"
 #include "shared/bsdf.h"
 #include "shared/lights.h"
@@ -744,7 +745,7 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	if( strata ){
 		const int S = (int)nextPow2( (uint32_t)ps.count );
 		const uint64_t h = ps.hash( DIM_SSS );
-		const int s = (int)( (uint32_t)ps.k ^ ( (uint32_t)( h >> 40 ) & (uint32_t)( S - 1 ) ) );	// shuffledK
+		const int s = (int)ps.shuffledK( h );
 		st.fromHash( h, s, S );
 	}
 	else if( m.sssWalk ){
@@ -1570,9 +1571,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	bool causticFb = false;
 	// traced caustics (path.cc): from a vertex where mneeDirect ran (mneeHere), the light
 	//  reached through exactly such a chain is its: tracked while the path follows one
-	//  (mneeLen vertices so far, mneeR a mirror)
+	//  (mneeLen vertices so far, mneeR a mirror); mrt-156: if the solver took it
+	//  (mneeTakes), from where it began (mneeFrom) through the glass it met first
 	bool mneeTrack = false, mneeR = false;
-	int mneeLen = 0;
+	int mneeLen = 0, mneeSurf = -1;
+	MneeFrom mneeFrom = { f3( 0 ), f3( 0 ), true, 0 };
 	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda)
@@ -1729,8 +1732,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// a traced light's back: opaque and black
 			if( causticCovered && specular && ( !params.causticFallback || causticFb ) )
 				break;		// in the caustic map already
-			if( mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling ) )
-				break;		// mneeDirect's already
+			const bool chain = mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling );
+			if( chain ){
+				bool taken = mneeR;
+				for( int j = 0; !mneeR && j < params.numMneeGlass; j++ )
+					if( params.mneeGlass[j].surf == mneeSurf ) taken = mneeTakes( Lt, mneeFrom, pPrev + d * ( tShell + tl ), j );
+				if( taken ) break;		// the solver's already
+			}
 			// a spot: from where the ray hits it (t-f04f26)
 			float3 Le = lightAt( S, Lt, hl, lambda, lambda ) * ( PI / lightSolidAngle( Lt, pPrev ) ) * lightSpotToward( Lt, -d );
 			// mrt-102: each lane's colour, and what the lanes see together (path.cc seen)
@@ -1757,8 +1765,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 				w = pdfPrev / ( nL * pl + pdfPrev );
 			}
-			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, rdepth );
-			else addRadiance( L, seenX() * w, rdepth );
+			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
+			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, cdepth );
+			else addRadiance( L, seenX() * w, cdepth );
 			break;
 		}
 
@@ -1989,7 +1998,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				causticCovered = false;		// photons don't come this way
 			if( m.photonFallback ) causticFb = true;
 			if( mneeTrack ){
-				if( !reflected && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ) mneeLen++;
+				if( !reflected && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ){
+					if( mneeLen++ == 0 ) mneeSurf = surf;
+				}
 				else mneeTrack = false;
 			}
 			specular = true;
@@ -2185,11 +2196,22 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				ps.sample2D( depth, PSLOT_MNEE_E, in.ur[0][0], in.ur[0][1] );
 				ps.sample2D( depth, PSLOT_MNEE_F, in.ur[1][0], in.ur[1][1] );
 			}
+			// path.cc: where the bounce cannot bring the same light, the solver takes all
+			mneeFrom.p = p;  mneeFrom.ns = bs.ns;  mneeFrom.rdepth = rdepth;
+			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sssShare > 0.0f && !m.sssWalk );
 			float3 E = f3( 0 );
 			for( int li = 0; li < params.numLights; li++ ){
 				const GpuLight& Lt = params.lights[li];
 				if( Lt.directional || ( Lt.traced && !params.lightSampling ) ) continue;
 				in.li = li;
+				in.glass = 0;
+				if( params.numMneeGlass > 0 ){		// mrt-156: the callable's light point and glass pick
+					float3 y = Lt.position, ny;
+					float area;
+					if( lightIsArea( Lt ) ) y = lightSurfacePoint( Lt, in.u, in.v, ny, area );
+					in.glass = mneeTakes( Lt, mneeFrom, y, min( params.numMneeGlass - 1, (int)( in.ug * params.numMneeGlass ) ) );
+				}
+				if( !in.glass && params.numMneeMirrors <= 0 ) continue;
 				MneeOut out;
 				optixContinuationCall<void, const MneeIn*, Rng*, MneeOut*>( 0, &in, &ps.rng, &out );
 				for( int i = 0; i < out.n; i++ ){
@@ -2361,39 +2383,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	return L;
 }
 
-// mray.cc pixelPlan: sample k of a pixel takes cell `cell` of the n x n grid and shutter
-//  slice `slice`: a Fisher-Yates permutation of the slices and (adaptive) one random cell
-//  per quadrant first, the rest row by row, all from the pixel's stream 0 (the CPU's
-//  generator: the same cells and slices as the CPU)
-static __device__ void pixelPlan( unsigned long long pixel, int k, int& cell, int& slice ){
-	const int n = params.nGrid, N = n * n;
+// mray.cc samplePlan: sample k's cell of the n x n grid and its shutter slice, from the
+//  pixel's stream 0 (the CPU's generator: the same cells and slices as the CPU)
+static __device__ void samplePlan( unsigned long long pixel, int k, int& cell, int& slice ){
 	Rng r;
 	r.seed( params.seed, pixel, 0 );
-	uint16_t perm[32 * 32];
-	for( int i = 0; i < N; i++ ) perm[i] = (uint16_t)i;
-	for( int i = N - 1; i > 0; i-- ){
-		const int j = r.randInt( 0, i + 1 );
-		const uint16_t t = perm[i];  perm[i] = perm[j];  perm[j] = t;
-	}
-	slice = perm[k];
-	int first[4], count = 0;
-	if( params.adaptive ){
-		for( int qy = 0; qy < 2; qy++ )
-			for( int qx = 0; qx < 2; qx++ ){
-				const int x0 = qx * n / 2, x1 = ( qx + 1 ) * n / 2, y0 = qy * n / 2, y1 = ( qy + 1 ) * n / 2;
-				const int a = r.randInt( x0, x1 );
-				first[count++] = a * n + r.randInt( y0, y1 );
-			}
-		if( k < 4 ){ cell = first[k];  return; }
-	}
-	int left = k - count;
-	for( int c = 0; c < N; c++ ){
-		bool used = false;
-		for( int q = 0; q < count; q++ ) used = used || first[q] == c;
-		if( used ) continue;
-		if( left-- == 0 ){ cell = c;  return; }
-	}
-	cell = 0;
+	pixelPlan( params.nGrid, k, params.adaptive != 0, [&r]{ return r.next(); }, cell, slice );
 }
 
 // mray.cc lensPoint: a random point of the aperture (unit disc, or a polygon's fan).
@@ -2434,7 +2429,7 @@ static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, f
 		concentricDisc( u, v, lx, ly );
 }
 
-// mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
+// mray.cc samplePixel, both integrators: the cell's jittered point (pixel_plan.h), the
 //  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
 //  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
 struct CamRay {
@@ -2517,7 +2512,7 @@ template<bool STARS, bool GLARE>
 static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
-	if( !params.noiseMode ) pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
+	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;

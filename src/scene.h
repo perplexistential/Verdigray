@@ -582,7 +582,13 @@ class Scene{
 		std::vector<surface_t*> mneeGlassObjs;
 		bool mneeDisp = false;		// mrt-108: a glass object is dispersive (an RGB path's chain picks a wavelength)
 		bool mneeRough = false;		// mrt-108: a glass object is rough (its chains draw microfacet normals)
-		gmVector3 mneeDirect( const gmVector3& p, int depth, double lambda, double time,
+		// mrt-156: the vertex chains start from (normal ns). all: the solver takes every one,
+		//  as no bounce follows, or it would not carry the same light. rdepth: tracePath's
+		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; };
+		// (mnee.h solverTakes) glass object j's chains from there to y on light are
+		//  mneeDirect's; else the bounce's
+		bool mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j );
+		gmVector3 mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
 				const std::function<gmVector3( const gmVector3& )>& evalF );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
