@@ -58,7 +58,7 @@ begin_frame
       poly 20 21 22 23
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.055 0.03 0.018
+        color 0.16 0.07 0.03
         ambient 0 0 0
         phong 60
         specular 0.2
@@ -98,7 +98,7 @@ begin_frame
       poly 20 21 22 23
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.055 0.03 0.018
+        color 0.16 0.07 0.03
         ambient 0 0 0
         phong 60
         specular 0.2
@@ -138,7 +138,7 @@ begin_frame
       poly 20 21 22 23
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.055 0.03 0.018
+        color 0.16 0.07 0.03
         ambient 0 0 0
         phong 60
         specular 0.2
@@ -178,7 +178,7 @@ begin_frame
       poly 20 21 22 23
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.055 0.03 0.018
+        color 0.16 0.07 0.03
         ambient 0 0 0
         phong 60
         specular 0.2
@@ -197,42 +197,51 @@ begin_frame
         ambient 0 0 0
         phong 1
         specular 0
-        emission 2.6 1.75 0.95
+        emission 2.6 1.75 .95
       end_material
     end_poly
 
     begin_poly
-      vertex -30 -0.001 30
-      vertex 30 -0.001 30
-      vertex 30 -0.001 -30
-      vertex -30 -0.001 -30
+      vertex -40 -0.001 40
+      vertex 40 -0.001 40
+      vertex 40 -0.001 -40
+      vertex -40 -0.001 -40
       poly 0 1 2 3
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.1 0.065 0.045
+        color 0.2 0.1 0.045
         ambient 0 0 0
-        phong 80
-        specular 0.3
+        phong 60
+        specular 0.2
+        begin_texture wood
+          scale 1.2
+          color_a 0.2 0.1 0.045
+          color_b 0.09 0.042 0.018
+          rings 5
+          axis x
+          turbulence 1.1
+        end_texture
       end_material
     end_poly
 
     begin_light
       position -4 4 5
       radius 1
-      color .10 .12 .17
+      geometry off
+      color 0.16 0.19 0.27
     end_light
 
   end_scene
 
   begin_view
-    coi 0 0.92 0
-    eye 0.35 1.45 7.2
+    coi 0 0.95 0
+    eye 2.3 1.75 6.6
     vwidth 1
     aspect 1.5
     xres 1600
     focal 1.95
     up 0 1 0
-    n 24
+    n 32
   end_view
 
 end_frame

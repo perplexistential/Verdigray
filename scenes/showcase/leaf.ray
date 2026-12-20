@@ -1,4 +1,4 @@
-# A leaf with light behind it.
+# A leaf against the sky with the sun behind it.
 # Written by make_sss.py leaf (which also writes its meshes); edit that, not this.
 # Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < leaf.ray | magick - -flip out.png
 begin_frame
@@ -11,89 +11,1010 @@ begin_frame
   texture_filter off
 
   begin_scene
-    background 0.004 0.005 0.006
+    background 0.05 0.1 0.045
+    background2 0.42 0.56 0.72
 
     begin_mesh
       file "leaf.obj"
       smooth 1
       begin_material
-        color 0.42 0.72 0.06
+        color 0.2 0.52 0.03
         ambient 0 0 0
-        phong 50
-        specular 0.22
-        subsurface .7 1 .3  .022  1.0
-      end_material
-    end_mesh
-
-    begin_mesh
-      file "leafglow.obj"
-      smooth 1
-      begin_material
-        color 0 0 0
-        ambient 0 0 0
-        phong 1
-        specular 0
-        emission 1.15 1.2 .75
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
       end_material
     end_mesh
 
     begin_poly
-      vertex -0.135 0.17 -0.02
-      vertex -0.085 0.17 -0.02
-      vertex -0.085 -0.45 -0.02
-      vertex -0.135 -0.45 -0.02
-      vertex -0.135 -0.45 0.02
-      vertex -0.085 -0.45 0.02
-      vertex -0.085 0.17 0.02
-      vertex -0.135 0.17 0.02
-      vertex -0.135 -0.45 -0.02
-      vertex -0.085 -0.45 -0.02
-      vertex -0.085 -0.45 0.02
-      vertex -0.135 -0.45 0.02
-      vertex -0.135 0.17 0.02
-      vertex -0.085 0.17 0.02
-      vertex -0.085 0.17 -0.02
-      vertex -0.135 0.17 -0.02
-      vertex -0.135 -0.45 0.02
-      vertex -0.135 0.17 0.02
-      vertex -0.135 0.17 -0.02
-      vertex -0.135 -0.45 -0.02
-      vertex -0.085 -0.45 -0.02
-      vertex -0.085 0.17 -0.02
-      vertex -0.085 0.17 0.02
-      vertex -0.085 -0.45 0.02
+      vertex 0.10155 -0.73892 -0.14
+      vertex 0.096234 -0.73552 -0.15807
+      vertex 0.010854 -0.43949 -0.075283
+      vertex 0.015058 -0.44182 -0.06
+      vertex 0.096234 -0.73552 -0.15807
+      vertex 0.083743 -0.73499 -0.17256
+      vertex 0.00053809 -0.43924 -0.08754
+      vertex 0.010854 -0.43949 -0.075283
+      vertex 0.083743 -0.73499 -0.17256
+      vertex 0.06655 -0.73743 -0.1806
+      vertex -0.013845 -0.44112 -0.094341
+      vertex 0.00053809 -0.43924 -0.08754
+      vertex 0.06655 -0.73743 -0.1806
+      vertex 0.04806 -0.74236 -0.1806
+      vertex -0.029448 -0.44476 -0.094341
+      vertex -0.013845 -0.44112 -0.094341
+      vertex 0.04806 -0.74236 -0.1806
+      vertex 0.031934 -0.7488 -0.17256
+      vertex -0.043179 -0.44944 -0.08754
+      vertex -0.029448 -0.44476 -0.094341
+      vertex 0.031934 -0.7488 -0.17256
+      vertex 0.021367 -0.75548 -0.15807
+      vertex -0.052319 -0.45423 -0.075283
+      vertex -0.043179 -0.44944 -0.08754
+      vertex 0.021367 -0.75548 -0.15807
+      vertex 0.018452 -0.76108 -0.14
+      vertex -0.055058 -0.45818 -0.06
+      vertex -0.052319 -0.45423 -0.075283
+      vertex 0.018452 -0.76108 -0.14
+      vertex 0.023766 -0.76448 -0.12193
+      vertex -0.050854 -0.46051 -0.044717
+      vertex -0.055058 -0.45818 -0.06
+      vertex 0.023766 -0.76448 -0.12193
+      vertex 0.036257 -0.76501 -0.10744
+      vertex -0.040538 -0.46076 -0.03246
+      vertex -0.050854 -0.46051 -0.044717
+      vertex 0.036257 -0.76501 -0.10744
+      vertex 0.05345 -0.76257 -0.099404
+      vertex -0.026155 -0.45888 -0.025659
+      vertex -0.040538 -0.46076 -0.03246
+      vertex 0.05345 -0.76257 -0.099404
+      vertex 0.07194 -0.75764 -0.099404
+      vertex -0.010552 -0.45524 -0.025659
+      vertex -0.026155 -0.45888 -0.025659
+      vertex 0.07194 -0.75764 -0.099404
+      vertex 0.088066 -0.7512 -0.10744
+      vertex 0.0031789 -0.45056 -0.03246
+      vertex -0.010552 -0.45524 -0.025659
+      vertex 0.088066 -0.7512 -0.10744
+      vertex 0.098633 -0.74452 -0.12193
+      vertex 0.012319 -0.44577 -0.044717
+      vertex 0.0031789 -0.45056 -0.03246
+      vertex 0.098633 -0.74452 -0.12193
+      vertex 0.10155 -0.73892 -0.14
+      vertex 0.015058 -0.44182 -0.06
+      vertex 0.012319 -0.44577 -0.044717
+      vertex 0.015058 -0.44182 -0.06
+      vertex 0.010854 -0.43949 -0.075283
+      vertex -0.0516 -0.14484 -0.023814
+      vertex -0.048276 -0.14581 -0.01
+      vertex 0.010854 -0.43949 -0.075283
+      vertex 0.00053809 -0.43924 -0.08754
+      vertex -0.060549 -0.1449 -0.034892
+      vertex -0.0516 -0.14484 -0.023814
+      vertex 0.00053809 -0.43924 -0.08754
+      vertex -0.013845 -0.44112 -0.094341
+      vertex -0.073351 -0.14596 -0.04104
+      vertex -0.060549 -0.1449 -0.034892
+      vertex -0.013845 -0.44112 -0.094341
+      vertex -0.029448 -0.44476 -0.094341
+      vertex -0.087469 -0.14783 -0.04104
+      vertex -0.073351 -0.14596 -0.04104
+      vertex -0.029448 -0.44476 -0.094341
+      vertex -0.043179 -0.44944 -0.08754
+      vertex -0.10011 -0.15013 -0.034892
+      vertex -0.087469 -0.14783 -0.04104
+      vertex -0.043179 -0.44944 -0.08754
+      vertex -0.052319 -0.45423 -0.075283
+      vertex -0.10876 -0.1524 -0.023814
+      vertex -0.10011 -0.15013 -0.034892
+      vertex -0.052319 -0.45423 -0.075283
+      vertex -0.055058 -0.45818 -0.06
+      vertex -0.11172 -0.15419 -0.01
+      vertex -0.10876 -0.1524 -0.023814
+      vertex -0.055058 -0.45818 -0.06
+      vertex -0.050854 -0.46051 -0.044717
+      vertex -0.1084 -0.15516 0.0038143
+      vertex -0.11172 -0.15419 -0.01
+      vertex -0.050854 -0.46051 -0.044717
+      vertex -0.040538 -0.46076 -0.03246
+      vertex -0.099451 -0.1551 0.014892
+      vertex -0.1084 -0.15516 0.0038143
+      vertex -0.040538 -0.46076 -0.03246
+      vertex -0.026155 -0.45888 -0.025659
+      vertex -0.086649 -0.15404 0.02104
+      vertex -0.099451 -0.1551 0.014892
+      vertex -0.026155 -0.45888 -0.025659
+      vertex -0.010552 -0.45524 -0.025659
+      vertex -0.072531 -0.15217 0.02104
+      vertex -0.086649 -0.15404 0.02104
+      vertex -0.010552 -0.45524 -0.025659
+      vertex 0.0031789 -0.45056 -0.03246
+      vertex -0.059892 -0.14987 0.014892
+      vertex -0.072531 -0.15217 0.02104
+      vertex 0.0031789 -0.45056 -0.03246
+      vertex 0.012319 -0.44577 -0.044717
+      vertex -0.051235 -0.1476 0.0038143
+      vertex -0.059892 -0.14987 0.014892
+      vertex 0.012319 -0.44577 -0.044717
+      vertex 0.015058 -0.44182 -0.06
+      vertex -0.048276 -0.14581 -0.01
+      vertex -0.051235 -0.1476 0.0038143
+      vertex -0.048276 -0.14581 -0.01
+      vertex -0.0516 -0.14484 -0.023814
+      vertex -0.072772 0.13999 -0.012147
+      vertex -0.070001 0.13977 0
+      vertex -0.0516 -0.14484 -0.023814
+      vertex -0.060549 -0.1449 -0.034892
+      vertex -0.08054 0.14022 -0.021888
+      vertex -0.072772 0.13999 -0.012147
+      vertex -0.060549 -0.1449 -0.034892
+      vertex -0.073351 -0.14596 -0.04104
+      vertex -0.091766 0.1404 -0.027294
+      vertex -0.08054 0.14022 -0.021888
+      vertex -0.073351 -0.14596 -0.04104
+      vertex -0.087469 -0.14783 -0.04104
+      vertex -0.10423 0.14051 -0.027294
+      vertex -0.091766 0.1404 -0.027294
+      vertex -0.087469 -0.14783 -0.04104
+      vertex -0.10011 -0.15013 -0.034892
+      vertex -0.11545 0.14051 -0.021888
+      vertex -0.10423 0.14051 -0.027294
+      vertex -0.10011 -0.15013 -0.034892
+      vertex -0.10876 -0.1524 -0.023814
+      vertex -0.12322 0.14041 -0.012147
+      vertex -0.11545 0.14051 -0.021888
+      vertex -0.10876 -0.1524 -0.023814
+      vertex -0.11172 -0.15419 -0.01
+      vertex -0.126 0.14023 -3.4285e-18
+      vertex -0.12322 0.14041 -0.012147
+      vertex -0.11172 -0.15419 -0.01
+      vertex -0.1084 -0.15516 0.0038143
+      vertex -0.12323 0.14001 0.012147
+      vertex -0.126 0.14023 -3.4285e-18
+      vertex -0.1084 -0.15516 0.0038143
+      vertex -0.099451 -0.1551 0.014892
+      vertex -0.11546 0.13978 0.021888
+      vertex -0.12323 0.14001 0.012147
+      vertex -0.099451 -0.1551 0.014892
+      vertex -0.086649 -0.15404 0.02104
+      vertex -0.10423 0.1396 0.027294
+      vertex -0.11546 0.13978 0.021888
+      vertex -0.086649 -0.15404 0.02104
+      vertex -0.072531 -0.15217 0.02104
+      vertex -0.091773 0.13949 0.027294
+      vertex -0.10423 0.1396 0.027294
+      vertex -0.072531 -0.15217 0.02104
+      vertex -0.059892 -0.14987 0.014892
+      vertex -0.080546 0.13949 0.021888
+      vertex -0.091773 0.13949 0.027294
+      vertex -0.059892 -0.14987 0.014892
+      vertex -0.051235 -0.1476 0.0038143
+      vertex -0.072775 0.13959 0.012147
+      vertex -0.080546 0.13949 0.021888
+      vertex -0.051235 -0.1476 0.0038143
+      vertex -0.048276 -0.14581 -0.01
+      vertex -0.070001 0.13977 0
+      vertex -0.072775 0.13959 0.012147
+      vertex -0.070001 0.13977 0
+      vertex -0.072772 0.13999 -0.012147
+      vertex -0.064218 0.4492 -0.0052066
+      vertex -0.063033 0.44911 0
+      vertex -0.072772 0.13999 -0.012147
+      vertex -0.08054 0.14022 -0.021888
+      vertex -0.067539 0.44945 -0.009382
+      vertex -0.064218 0.4492 -0.0052066
+      vertex -0.08054 0.14022 -0.021888
+      vertex -0.091766 0.1404 -0.027294
+      vertex -0.072337 0.4498 -0.011699
+      vertex -0.067539 0.44945 -0.009382
+      vertex -0.091766 0.1404 -0.027294
+      vertex -0.10423 0.14051 -0.027294
+      vertex -0.077663 0.4502 -0.011699
+      vertex -0.072337 0.4498 -0.011699
+      vertex -0.10423 0.14051 -0.027294
+      vertex -0.11545 0.14051 -0.021888
+      vertex -0.082461 0.45055 -0.009382
+      vertex -0.077663 0.4502 -0.011699
+      vertex -0.11545 0.14051 -0.021888
+      vertex -0.12322 0.14041 -0.012147
+      vertex -0.085782 0.4508 -0.0052066
+      vertex -0.082461 0.45055 -0.009382
+      vertex -0.12322 0.14041 -0.012147
+      vertex -0.126 0.14023 -3.4285e-18
+      vertex -0.086967 0.45089 -1.4696e-18
+      vertex -0.085782 0.4508 -0.0052066
+      vertex -0.126 0.14023 -3.4285e-18
+      vertex -0.12323 0.14001 0.012147
+      vertex -0.085782 0.4508 0.0052066
+      vertex -0.086967 0.45089 -1.4696e-18
+      vertex -0.12323 0.14001 0.012147
+      vertex -0.11546 0.13978 0.021888
+      vertex -0.082461 0.45055 0.009382
+      vertex -0.085782 0.4508 0.0052066
+      vertex -0.11546 0.13978 0.021888
+      vertex -0.10423 0.1396 0.027294
+      vertex -0.077663 0.4502 0.011699
+      vertex -0.082461 0.45055 0.009382
+      vertex -0.10423 0.1396 0.027294
+      vertex -0.091773 0.13949 0.027294
+      vertex -0.072337 0.4498 0.011699
+      vertex -0.077663 0.4502 0.011699
+      vertex -0.091773 0.13949 0.027294
+      vertex -0.080546 0.13949 0.021888
+      vertex -0.067539 0.44945 0.009382
+      vertex -0.072337 0.4498 0.011699
+      vertex -0.080546 0.13949 0.021888
+      vertex -0.072775 0.13959 0.012147
+      vertex -0.064218 0.4492 0.0052066
+      vertex -0.067539 0.44945 0.009382
+      vertex -0.072775 0.13959 0.012147
+      vertex -0.070001 0.13977 0
+      vertex -0.063033 0.44911 0
+      vertex -0.064218 0.4492 0.0052066
+      vertex 0.098633 -0.74452 -0.12193
+      vertex 0.088066 -0.7512 -0.10744
+      vertex 0.07194 -0.75764 -0.099404
+      vertex 0.05345 -0.76257 -0.099404
+      vertex 0.036257 -0.76501 -0.10744
+      vertex 0.023766 -0.76448 -0.12193
+      vertex 0.018452 -0.76108 -0.14
+      vertex 0.021367 -0.75548 -0.15807
+      vertex 0.031934 -0.7488 -0.17256
+      vertex 0.04806 -0.74236 -0.1806
+      vertex 0.06655 -0.73743 -0.1806
+      vertex 0.083743 -0.73499 -0.17256
+      vertex 0.096234 -0.73552 -0.15807
+      vertex 0.10155 -0.73892 -0.14
+      vertex -0.063033 0.44911 0
+      vertex -0.064218 0.4492 -0.0052066
+      vertex -0.067539 0.44945 -0.009382
+      vertex -0.072337 0.4498 -0.011699
+      vertex -0.077663 0.4502 -0.011699
+      vertex -0.082461 0.45055 -0.009382
+      vertex -0.085782 0.4508 -0.0052066
+      vertex -0.086967 0.45089 -1.4696e-18
+      vertex -0.085782 0.4508 0.0052066
+      vertex -0.082461 0.45055 0.009382
+      vertex -0.077663 0.4502 0.011699
+      vertex -0.072337 0.4498 0.011699
+      vertex -0.067539 0.44945 0.009382
+      vertex -0.064218 0.4492 0.0052066
       poly 0 1 2 3
       poly 4 5 6 7
       poly 8 9 10 11
       poly 12 13 14 15
       poly 16 17 18 19
       poly 20 21 22 23
+      poly 24 25 26 27
+      poly 28 29 30 31
+      poly 32 33 34 35
+      poly 36 37 38 39
+      poly 40 41 42 43
+      poly 44 45 46 47
+      poly 48 49 50 51
+      poly 52 53 54 55
+      poly 56 57 58 59
+      poly 60 61 62 63
+      poly 64 65 66 67
+      poly 68 69 70 71
+      poly 72 73 74 75
+      poly 76 77 78 79
+      poly 80 81 82 83
+      poly 84 85 86 87
+      poly 88 89 90 91
+      poly 92 93 94 95
+      poly 96 97 98 99
+      poly 100 101 102 103
+      poly 104 105 106 107
+      poly 108 109 110 111
+      poly 112 113 114 115
+      poly 116 117 118 119
+      poly 120 121 122 123
+      poly 124 125 126 127
+      poly 128 129 130 131
+      poly 132 133 134 135
+      poly 136 137 138 139
+      poly 140 141 142 143
+      poly 144 145 146 147
+      poly 148 149 150 151
+      poly 152 153 154 155
+      poly 156 157 158 159
+      poly 160 161 162 163
+      poly 164 165 166 167
+      poly 168 169 170 171
+      poly 172 173 174 175
+      poly 176 177 178 179
+      poly 180 181 182 183
+      poly 184 185 186 187
+      poly 188 189 190 191
+      poly 192 193 194 195
+      poly 196 197 198 199
+      poly 200 201 202 203
+      poly 204 205 206 207
+      poly 208 209 210 211
+      poly 212 213 214 215
+      poly 216 217 218 219
+      poly 220 221 222 223
+      poly 224 225 226 227 228 229 230 231 232 233 234 235 236 237
+      poly 238 239 240 241 242 243 244 245 246 247 248 249 250 251
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.2 0.26 0.03
+        color 0.22 0.24 0.035
         ambient 0 0 0
-        phong 40
-        specular 0.2
+        phong 60
+        specular 0.3
+        subsurface .8 1 .4  .03  1.0
       end_material
     end_poly
 
+    begin_poly
+      vertex -2.9759 -1.6763 -1.6
+      vertex -2.966 -1.6648 -1.6322
+      vertex -1.073 -1.0533 -0.82562
+      vertex -1.0826 -1.0626 -0.8
+      vertex -2.966 -1.6648 -1.6322
+      vertex -2.9628 -1.6405 -1.658
+      vertex -1.0687 -1.0334 -0.84617
+      vertex -1.073 -1.0533 -0.82562
+      vertex -2.9628 -1.6405 -1.658
+      vertex -2.9669 -1.6082 -1.6724
+      vertex -1.0706 -1.0069 -0.85758
+      vertex -1.0687 -1.0334 -0.84617
+      vertex -2.9669 -1.6082 -1.6724
+      vertex -2.9776 -1.5743 -1.6724
+      vertex -1.0784 -0.97898 -0.85758
+      vertex -1.0706 -1.0069 -0.85758
+      vertex -2.9776 -1.5743 -1.6724
+      vertex -2.9928 -1.5454 -1.658
+      vertex -1.0904 -0.95527 -0.84617
+      vertex -1.0784 -0.97898 -0.85758
+      vertex -2.9928 -1.5454 -1.658
+      vertex -3.0094 -1.5274 -1.6322
+      vertex -1.1043 -0.94042 -0.82562
+      vertex -1.0904 -0.95527 -0.84617
+      vertex -3.0094 -1.5274 -1.6322
+      vertex -3.0241 -1.5237 -1.6
+      vertex -1.1174 -0.93737 -0.8
+      vertex -1.1043 -0.94042 -0.82562
+      vertex -3.0241 -1.5237 -1.6
+      vertex -3.034 -1.5352 -1.5678
+      vertex -1.127 -0.94673 -0.77438
+      vertex -1.1174 -0.93737 -0.8
+      vertex -3.034 -1.5352 -1.5678
+      vertex -3.0372 -1.5595 -1.542
+      vertex -1.1313 -0.96663 -0.75383
+      vertex -1.127 -0.94673 -0.77438
+      vertex -3.0372 -1.5595 -1.542
+      vertex -3.0331 -1.5918 -1.5276
+      vertex -1.1294 -0.99315 -0.74242
+      vertex -1.1313 -0.96663 -0.75383
+      vertex -3.0331 -1.5918 -1.5276
+      vertex -3.0224 -1.6257 -1.5276
+      vertex -1.1216 -1.021 -0.74242
+      vertex -1.1294 -0.99315 -0.74242
+      vertex -3.0224 -1.6257 -1.5276
+      vertex -3.0072 -1.6546 -1.542
+      vertex -1.1096 -1.0447 -0.75383
+      vertex -1.1216 -1.021 -0.74242
+      vertex -3.0072 -1.6546 -1.542
+      vertex -2.9906 -1.6726 -1.5678
+      vertex -1.0957 -1.0596 -0.77438
+      vertex -1.1096 -1.0447 -0.75383
+      vertex -2.9906 -1.6726 -1.5678
+      vertex -2.9759 -1.6763 -1.6
+      vertex -1.0826 -1.0626 -0.8
+      vertex -1.0957 -1.0596 -0.77438
+      vertex -1.0826 -1.0626 -0.8
+      vertex -1.073 -1.0533 -0.82562
+      vertex 0.064905 -0.793 -0.16077
+      vertex 0.063681 -0.79786 -0.14
+      vertex -1.073 -1.0533 -0.82562
+      vertex -1.0687 -1.0334 -0.84617
+      vertex 0.065157 -0.77962 -0.17742
+      vertex 0.064905 -0.793 -0.16077
+      vertex -1.0687 -1.0334 -0.84617
+      vertex -1.0706 -1.0069 -0.85758
+      vertex 0.064387 -0.76038 -0.18666
+      vertex 0.065157 -0.77962 -0.17742
+      vertex -1.0706 -1.0069 -0.85758
+      vertex -1.0784 -0.97898 -0.85758
+      vertex 0.062749 -0.73908 -0.18666
+      vertex 0.064387 -0.76038 -0.18666
+      vertex -1.0784 -0.97898 -0.85758
+      vertex -1.0904 -0.95527 -0.84617
+      vertex 0.060566 -0.71994 -0.17742
+      vertex 0.062749 -0.73908 -0.18666
+      vertex -1.0904 -0.95527 -0.84617
+      vertex -1.1043 -0.94042 -0.82562
+      vertex 0.058271 -0.70676 -0.16077
+      vertex 0.060566 -0.71994 -0.17742
+      vertex -1.1043 -0.94042 -0.82562
+      vertex -1.1174 -0.93737 -0.8
+      vertex 0.056319 -0.70214 -0.14
+      vertex 0.058271 -0.70676 -0.16077
+      vertex -1.1174 -0.93737 -0.8
+      vertex -1.127 -0.94673 -0.77438
+      vertex 0.055095 -0.707 -0.11923
+      vertex 0.056319 -0.70214 -0.14
+      vertex -1.127 -0.94673 -0.77438
+      vertex -1.1313 -0.96663 -0.75383
+      vertex 0.054843 -0.72038 -0.10258
+      vertex 0.055095 -0.707 -0.11923
+      vertex -1.1313 -0.96663 -0.75383
+      vertex -1.1294 -0.99315 -0.74242
+      vertex 0.055613 -0.73962 -0.09334
+      vertex 0.054843 -0.72038 -0.10258
+      vertex -1.1294 -0.99315 -0.74242
+      vertex -1.1216 -1.021 -0.74242
+      vertex 0.057251 -0.76092 -0.09334
+      vertex 0.055613 -0.73962 -0.09334
+      vertex -1.1216 -1.021 -0.74242
+      vertex -1.1096 -1.0447 -0.75383
+      vertex 0.059434 -0.78006 -0.10258
+      vertex 0.057251 -0.76092 -0.09334
+      vertex -1.1096 -1.0447 -0.75383
+      vertex -1.0957 -1.0596 -0.77438
+      vertex 0.061729 -0.79324 -0.11923
+      vertex 0.059434 -0.78006 -0.10258
+      vertex -1.0957 -1.0596 -0.77438
+      vertex -1.0826 -1.0626 -0.8
+      vertex 0.063681 -0.79786 -0.14
+      vertex 0.061729 -0.79324 -0.11923
+      vertex 0.063681 -0.79786 -0.14
+      vertex 0.064905 -0.793 -0.16077
+      vertex 1.4951 -0.82688 -0.6124
+      vertex 1.499 -0.82998 -0.6
+      vertex 0.064905 -0.793 -0.16077
+      vertex 0.065157 -0.77962 -0.17742
+      vertex 1.4922 -0.81845 -0.62234
+      vertex 1.4951 -0.82688 -0.6124
+      vertex 0.065157 -0.77962 -0.17742
+      vertex 0.064387 -0.76038 -0.18666
+      vertex 1.4909 -0.80636 -0.62786
+      vertex 1.4922 -0.81845 -0.62234
+      vertex 0.064387 -0.76038 -0.18666
+      vertex 0.062749 -0.73908 -0.18666
+      vertex 1.4913 -0.79302 -0.62786
+      vertex 1.4909 -0.80636 -0.62786
+      vertex 0.062749 -0.73908 -0.18666
+      vertex 0.060566 -0.71994 -0.17742
+      vertex 1.4935 -0.78106 -0.62234
+      vertex 1.4913 -0.79302 -0.62786
+      vertex 0.060566 -0.71994 -0.17742
+      vertex 0.058271 -0.70676 -0.16077
+      vertex 1.497 -0.77285 -0.6124
+      vertex 1.4935 -0.78106 -0.62234
+      vertex 0.058271 -0.70676 -0.16077
+      vertex 0.056319 -0.70214 -0.14
+      vertex 1.501 -0.77002 -0.6
+      vertex 1.497 -0.77285 -0.6124
+      vertex 0.056319 -0.70214 -0.14
+      vertex 0.055095 -0.707 -0.11923
+      vertex 1.5049 -0.77312 -0.5876
+      vertex 1.501 -0.77002 -0.6
+      vertex 0.055095 -0.707 -0.11923
+      vertex 0.054843 -0.72038 -0.10258
+      vertex 1.5078 -0.78155 -0.57766
+      vertex 1.5049 -0.77312 -0.5876
+      vertex 0.054843 -0.72038 -0.10258
+      vertex 0.055613 -0.73962 -0.09334
+      vertex 1.5091 -0.79364 -0.57214
+      vertex 1.5078 -0.78155 -0.57766
+      vertex 0.055613 -0.73962 -0.09334
+      vertex 0.057251 -0.76092 -0.09334
+      vertex 1.5087 -0.80698 -0.57214
+      vertex 1.5091 -0.79364 -0.57214
+      vertex 0.057251 -0.76092 -0.09334
+      vertex 0.059434 -0.78006 -0.10258
+      vertex 1.5065 -0.81894 -0.57766
+      vertex 1.5087 -0.80698 -0.57214
+      vertex 0.059434 -0.78006 -0.10258
+      vertex 0.061729 -0.79324 -0.11923
+      vertex 1.503 -0.82715 -0.5876
+      vertex 1.5065 -0.81894 -0.57766
+      vertex 0.061729 -0.79324 -0.11923
+      vertex 0.063681 -0.79786 -0.14
+      vertex 1.499 -0.82998 -0.6
+      vertex 1.503 -0.82715 -0.5876
+      vertex -2.9906 -1.6726 -1.5678
+      vertex -3.0072 -1.6546 -1.542
+      vertex -3.0224 -1.6257 -1.5276
+      vertex -3.0331 -1.5918 -1.5276
+      vertex -3.0372 -1.5595 -1.542
+      vertex -3.034 -1.5352 -1.5678
+      vertex -3.0241 -1.5237 -1.6
+      vertex -3.0094 -1.5274 -1.6322
+      vertex -2.9928 -1.5454 -1.658
+      vertex -2.9776 -1.5743 -1.6724
+      vertex -2.9669 -1.6082 -1.6724
+      vertex -2.9628 -1.6405 -1.658
+      vertex -2.966 -1.6648 -1.6322
+      vertex -2.9759 -1.6763 -1.6
+      vertex 1.499 -0.82998 -0.6
+      vertex 1.4951 -0.82688 -0.6124
+      vertex 1.4922 -0.81845 -0.62234
+      vertex 1.4909 -0.80636 -0.62786
+      vertex 1.4913 -0.79302 -0.62786
+      vertex 1.4935 -0.78106 -0.62234
+      vertex 1.497 -0.77285 -0.6124
+      vertex 1.501 -0.77002 -0.6
+      vertex 1.5049 -0.77312 -0.5876
+      vertex 1.5078 -0.78155 -0.57766
+      vertex 1.5091 -0.79364 -0.57214
+      vertex 1.5087 -0.80698 -0.57214
+      vertex 1.5065 -0.81894 -0.57766
+      vertex 1.503 -0.82715 -0.5876
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      poly 24 25 26 27
+      poly 28 29 30 31
+      poly 32 33 34 35
+      poly 36 37 38 39
+      poly 40 41 42 43
+      poly 44 45 46 47
+      poly 48 49 50 51
+      poly 52 53 54 55
+      poly 56 57 58 59
+      poly 60 61 62 63
+      poly 64 65 66 67
+      poly 68 69 70 71
+      poly 72 73 74 75
+      poly 76 77 78 79
+      poly 80 81 82 83
+      poly 84 85 86 87
+      poly 88 89 90 91
+      poly 92 93 94 95
+      poly 96 97 98 99
+      poly 100 101 102 103
+      poly 104 105 106 107
+      poly 108 109 110 111
+      poly 112 113 114 115
+      poly 116 117 118 119
+      poly 120 121 122 123
+      poly 124 125 126 127
+      poly 128 129 130 131
+      poly 132 133 134 135
+      poly 136 137 138 139
+      poly 140 141 142 143
+      poly 144 145 146 147
+      poly 148 149 150 151
+      poly 152 153 154 155
+      poly 156 157 158 159
+      poly 160 161 162 163
+      poly 164 165 166 167
+      poly 168 169 170 171 172 173 174 175 176 177 178 179 180 181
+      poly 182 183 184 185 186 187 188 189 190 191 192 193 194 195
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.24 0.15 0.07
+        ambient 0 0 0
+        phong 1
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.60424
+      rotate -53.348 -11.809 133.75
+      translate -7.4921 6.9082 -5.5645
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.737838
+      rotate -32.332 -39.28 -126.02
+      translate -9.08 3.2294 -3.0424
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.832328
+      rotate 20.045 -36.788 -60.848
+      translate -0.84423 5.9318 -12.259
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.858018
+      rotate -51.328 12.702 54.944
+      translate -4.5162 8.5797 -10.461
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.581271
+      rotate 33.459 43.858 15.244
+      translate 0.65905 -2.8604 -9.8256
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.858811
+      rotate 24.804 1.0047 -27.537
+      translate -9.8698 5.1674 -4.9232
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.656789
+      rotate 21.259 -54.811 -145.18
+      translate -3.1542 6.5612 -6.8724
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.714934
+      rotate -25.716 59.673 -97.416
+      translate -9.933 -1.9614 -3.6431
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.646707
+      rotate -24.417 29.633 -57.386
+      translate 0.34206 -2.8902 -10.582
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.571564
+      rotate -37.113 31.819 36.938
+      translate -3.4073 7.001 -6.3961
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.710657
+      rotate -55.719 23.675 126.7
+      translate 0.24603 -1.1009 -8.0712
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.556366
+      rotate -31.1 55.921 88.077
+      translate -13.15 4.001 -4.9327
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.836275
+      rotate -30.659 -37.03 -17.874
+      translate -6.4644 8.2006 -7.778
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.665958
+      rotate -59.06 -54.624 -105.74
+      translate -10.83 -0.93876 -5.7516
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.583986
+      rotate 38.175 -9.1257 -93.467
+      translate 1.1785 -0.66448 -9.3667
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.786889
+      rotate -45.036 -55.093 -2.9864
+      translate -8.2496 5.9946 -3.6427
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.735235
+      rotate 17.379 -10.881 156.05
+      translate -0.089564 5.3634 -8.4285
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.562904
+      rotate -17.878 -30.17 124.58
+      translate -9.0175 -2.0362 -3.4417
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.639038
+      rotate -35.761 -35.032 -85.931
+      translate -0.78677 6.297 -7.5569
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.874812
+      rotate -3.4656 58.868 -31.052
+      translate -7.9758 -3.0261 -1.8879
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.810654
+      rotate -10.571 -48.851 -92.505
+      translate 1.0196 2.4037 -12.718
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.667806
+      rotate 5.6909 35.941 45.598
+      translate -1.5455 9.3035 -12.817
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.790086
+      rotate -33.17 50.736 146.01
+      translate 0.97595 0.80927 -11.655
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.783923
+      rotate -55.546 47.876 -119.16
+      translate -11.173 6.8563 -6.6361
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.608543
+      rotate 3.519 8.3047 78.878
+      translate 0.39702 6.59 -8.5114
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "leaf_far.obj"
+      smooth 1
+      scale 0.872827
+      rotate -58.689 45.171 -122.92
+      translate -7.8809 -2.2426 -1.7699
+      begin_material
+        color 0.2 0.52 0.03
+        ambient 0 0 0
+        phong 70
+        specular 0.08
+        subsurface .55 1 .14  .018  1.0
+      end_material
+    end_mesh
+
     begin_light
-      position -3.5 5 4
-      radius 1.2
-      color .48 .50 .56
+      position -1.6 4.2 -3.6
+      radius 0.9
+      geometry off
+      color 2.6 2.4 1.6
+    end_light
+
+    begin_light
+      position 2.5 2 4
+      radius 1.5
+      geometry off
+      color 0.22 0.25 0.3
     end_light
 
   end_scene
 
   begin_view
-    coi -0.02 1.42 0
-    eye 1 1.9 5.6
+    coi -0.05 1.13 0.1
+    eye 2.1 1.6 3.5
     vwidth 1
-    aspect 0.9
+    aspect 0.82
     xres 1600
-    focal 1.55
+    focal 1.26
     up 0 1 0
-    n 24
+    n 32
+    aperture 0.16
+    focus_distance 4.05
+    lens_model thin
   end_view
 
 end_frame

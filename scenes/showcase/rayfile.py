@@ -65,10 +65,12 @@ def mesh(path, mat, scale=None, rotate=None, translate=None, smooth=True):
     return s + mat + "    end_mesh\n\n"
 
 
-def scene(name, header, settings, body, view, background=(0, 0, 0)):
+def scene(name, header, settings, body, view, background=(0, 0, 0), background2=None):
     out = "".join("# %s\n" % line if line else "#\n" for line in header)
     out += "begin_frame\n\n" + "".join("  %s\n" % s for s in settings)
-    out += "\n  begin_scene\n    background %s\n\n" % v(background) + body + "  end_scene\n\n"
+    out += "\n  begin_scene\n    background %s\n" % v(background)
+    out += "    background2 %s\n" % v(background2) if background2 else ""
+    out += "\n" + body + "  end_scene\n\n"
     out += "  begin_view\n" + "".join("    %s\n" % s for s in view) + "  end_view\n\nend_frame\n"
     with open(os.path.join(HERE, name), "w") as f:
         f.write(out)
