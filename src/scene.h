@@ -240,7 +240,7 @@ struct RenderSettings {
 	int        maxBounces = 4;					// path: diffuse/glossy bounces
 	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
-	double     clampIndirect = 10.0;			// path: brightest light found after the first hit (0 = off)
+	double     clampIndirect = 0.0;				// path: cap on light found after the first hit (0 = none; a cap removes light)
 	int        spectralLanes = 4;				// path, spectral scenes: wavelengths per path (1 or 4)
 	// path: a homogeneous fog filling the scene's bounding box (path.cc)
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)

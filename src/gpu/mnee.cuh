@@ -303,9 +303,7 @@ static __forceinline__ __device__ bool mneeTakes( const GpuLight& Lt, const Mnee
 	const GpuMneeGlass& G = params.mneeGlass[j];
 	if( params.materials[G.surf].motion >= 0 ) return false;
 	if( from.all ) return true;
-	const float clamp = from.rdepth > 0 ? params.clampIndirect : 0.0f;
-	const bool sizeTest = clamp <= 0.0f || max3( Lt.color ) * PI <= clamp * lightSolidAngle( Lt, from.p );
-	return mn::solverTakes( from.p, from.ns, y, G.c, G.r, params.numMneeGlass, Lt.traced ? lightSampleArea( Lt ) : 0.0f, sizeTest );
+	return mn::solverTakes( from.p, from.ns, y, G.c, G.r, params.numMneeGlass, Lt.traced ? lightSampleArea( Lt ) : 0.0f );
 }
 
 // the callable's arguments: the diffuse vertex x0 (geometric normal gn), one light,
