@@ -21,8 +21,9 @@
 // Automatic Stopping Condition for Monte Carlo Global Illumination" (WSCG 2010); letting
 // finished areas start again is Jeffery's (MoonRay, SIGGRAPH 2019). The test reads the
 // picture's own samples, so it is not strictly unbiased (Kirk and Arvo 1991): the mean
-// light was off by a few hundredths of a percent (candle +0.04, Cornell box -0.02). A test on separate
-// samples has no such error, but cannot see a dot that is in the picture.
+// light was off by 0.04% on a Cornell box; on a candle and a film frame no shift showed
+// (measured to about 0.04%). A test on separate samples has no such error, but cannot see a
+// dot that is in the picture.
 //
 // Every pixel gets START batches first; then N grows by a half or a third a round (2, 3,
 // 4, 6, 8, 12 ... batches), all pixels together, so a picture stopped early is even.

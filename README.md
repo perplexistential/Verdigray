@@ -89,7 +89,7 @@ mray renders until the picture is clean. A pixel takes samples until the grain l
 - **The scene's `n` counts only with `--sampling fixed`** (or `adaptive`). Otherwise mray says it is not used.
 - **How long?** From its first rounds on, mray says about how much longer it needs, and which share of the pixels it does not expect to get clean. It sees only what it has sampled so far, so the numbers move. A hard scene can take hours on a CPU: `--time-limit` stops it, `--preview` gives a quick look, `--gpu` is many times faster.
 - **`NOT CLEAN`** in the messages means a limit stopped the samples first, with the share of pixels still over what the quality allows. The picture is written all the same and the exit code is 0.
-- **The light is right to a few hundredths of a percent.** The samples that decide are the picture's own, which moves its mean light a little: by +0.03 to +0.04% on a candle scene and -0.02% on a Cornell box. `--sampling fixed` has no such error.
+- **The light is right to a few hundredths of a percent.** The samples that decide are the picture's own, which moves its mean light a little: by -0.04% on a Cornell box at 800 x 800. On a candle (1600 wide) and an outdoor film frame (1920 wide) no shift showed; the measurement is good to about 0.04%. `--sampling fixed` has no such error.
 - **Brightening it later shows more grain.** The grain is judged with the scene's own exposure and tone curve. A picture graded brighter afterwards, for example from `--linear-out`, can show grain that was too dark to see. Set `exposure` to what you mean to show, or use `finest`.
 
 The rule is in `src/stop_rule.h`, with its sources.
