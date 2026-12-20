@@ -6,8 +6,7 @@
 # and the linear floats, and that the surfaces were kept, or read again, where they should be.
 set -u
 mray=$(realpath "${1:-$(dirname "$0")/../mray}"); shift
-# the scenes differ in n, so fixed sampling, unless a quality is asked for
-case " $* " in *" --quality "*) flags=(--no-denoise "$@");; *) flags=(--no-denoise --sampling fixed "$@");; esac
+flags=(--no-denoise "$@")
 trap '' PIPE
 D=$(mktemp -d); trap 'rm -rf "$D"' EXIT; cd "$D" || exit 1
 mkdir seq one
