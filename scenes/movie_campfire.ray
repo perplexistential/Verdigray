@@ -30,26 +30,6 @@ begin_frame
       color .14 .22 .42
     end_light
 
-    # the fire's light: a ball in the flames' hot core, blackbody 2000 K, falling off
-    #  as 1 / d^2 (`color` S at 1 m), and next-event estimated from every surface and the smoke
-    begin_light
-      position 0 0.46 0
-      radius 0.17
-      blackbody 2050 {9*(1 + 0.10*sin(2*pi*3*t) + 0.06*sin(2*pi*5*t + 1.3) + 0.04*sin(2*pi*7*t + 0.4))}
-      falloff 1
-      shadow_samples 2
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-    # the flames in front of the logs: a weaker light low on the camera's side
-    begin_light
-      position 0.04 0.30 0.40
-      radius 0.12
-      blackbody 1950 1.17
-      falloff 1
-      shadow_samples 1
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-
     # the ground: bare earth
     begin_poly
       vertex -40 0 -40
@@ -4232,7 +4212,6 @@ begin_frame
       temperature 2400 1000
       temperature_noise 0.4
       emission 13 13 13
-      light_proxy
     end_volume
 
     # the dimmer body of the fire behind the ribbons, low among the logs
@@ -4250,7 +4229,6 @@ begin_frame
       temperature 2100 1100
       temperature_noise 0.2
       emission 6 6 6
-      light_proxy
     end_volume
 
     # the smoke: thin, grey, drifting up from above the flames, lit by the fire

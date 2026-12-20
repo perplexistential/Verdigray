@@ -115,9 +115,8 @@ one source wavelength, the bounce choosing the base or the dye and moving the pa
 wavelength), and `clamp_indirect` is scaled by Scene::spectralClampScale. The fog
 (`fog density`) and `begin_volume` media (box, sphere, teardrop; noise, flame sheets, fire):
 before a ray's surface or light, the fog's free-flight distance (PSLOT_FOG) and each
-volume's delta tracking pick where it scatters; there the volume's glow is added (with
-`light_proxy`, only where the proxy light cannot stand in), the throughput takes the albedo,
-the lights, emitters and sky are sampled with the phase function (fogInScatter) and the
+volume's delta tracking pick where it scatters; there the volume's glow is added, the
+throughput takes the albedo, the lights, emitters and sky are sampled with the phase function (fogInScatter) and the
 bounce is drawn from Henyey-Greenstein; every shadow ray, from surfaces too, is dimmed by
 the fog and ratio-tracked through the volumes. The trackers draw from the sample's own
 random stream (the CPU's randDouble), so GPU and CPU volumes agree in expectation, not
