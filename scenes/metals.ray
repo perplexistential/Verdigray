@@ -4,6 +4,7 @@
 # brushed) copper disc, roughness_uv 0.06 0.45, whose highlight is a radial streak.
 # Render: ./render.sh scenes/metals.ray docs/notes/metals.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background .62 .64 .68

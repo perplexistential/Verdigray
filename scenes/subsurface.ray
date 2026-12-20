@@ -7,6 +7,7 @@
 # For the plain-diffuse version delete the `subsurface` lines.
 # The same scene engraved: subsurface_copper.ray.
 begin_frame
+  integrator whitted
 
   begin_scene
     background .08 .08 .1

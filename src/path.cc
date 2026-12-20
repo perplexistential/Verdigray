@@ -2,8 +2,8 @@
 //    file: path.cc
 // purpose: `integrator path`: a unidirectional path tracer over the scene's
 //          physically based materials, so light bounces (colour bleeding, soft
-//          ambient fill, lit ceilings). The default `integrator whitted` never
-//          comes here, so old scenes render exactly as before.
+//          ambient fill, lit ceilings). The default; `integrator whitted`, the
+//          original renderer, never comes here.
 //
 // The estimator is the standard one (Veach 1997, ch. 9-10; pbrt-v4 section 13.4,
 // "Improving the sampling of light"): at every vertex, next-event estimation

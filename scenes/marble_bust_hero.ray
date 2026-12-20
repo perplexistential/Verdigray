@@ -3,6 +3,7 @@
 # wall, and a shallow depth of field focused on the eyes.
 # Render (from scenes/, so the model path resolves):  nice ../mray < marble_bust_hero.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.02 0.018 0.017

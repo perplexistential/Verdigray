@@ -1,5 +1,6 @@
 # scenes/desert_1_leister.ray: copy of scenes/desert_1.ray with hatch parameters chosen per docs/notes/leister-check.md
 begin_frame
+  integrator whitted
 
   begin_scene
     background	.78 .216 .098

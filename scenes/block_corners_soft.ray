@@ -1,6 +1,7 @@
 # scenes/block_corners_soft.ray: block_corners.ray with its positional light given a radius
 # (soft shadows, also through the glass cube). Otherwise block_corners.ray unchanged.
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.33 0.0 0.6
