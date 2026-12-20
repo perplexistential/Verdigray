@@ -50,14 +50,15 @@
 // flame comes to a point; the noise (as it is before the threshold) moves it:
 //   heat(p) = clamp( e(p) (1 - h) + temperature_noise x (2 n(p) - 1), 0, 1 )
 //   T(p)    = TOP + (BASE - TOP) heat(p)
-//   Le(p)   = emission x blackbody(T) x (T / BASE)^4 x glow(T)       (per sigma_t)
+//   Le(p)   = emission x RGB(T) / max RGB(BASE)                       (per sigma_t)
 // so tongues of flame lick up where the noise is high and the gas above cools to
 // dark smoke (the albedo); with an animated `offset` the flames rise and flicker.
-// blackbody(T) is spectrum.h's colour with its largest channel 1 (Planck through
-// the CIE matching functions); (T / BASE)^4 is Stefan-Boltzmann's law for the
-// brightness, and glow(T) fades it out from 1000 K down to 700 K (Draper's point,
-// about 800 K, is where hot things start to glow visibly). `emission` defaults to
-// 1 1 1 here and scales (and may tint) it. The glow is added where delta tracking
+// RGB(T) is the linear sRGB of a blackbody at T, Planck's law through the CIE matching
+// functions (spectrum.h, with the source). BASE is the hottest gas, at the foot of the
+// flame: dividing by its brightest channel makes `emission` (1 1 1 if not given) that
+// gas's radiance per unit of sigma_t in that channel. All cooler gas follows from
+// Planck's law alone: at BASE 2400 K, gas at 1800 K gives 1/25 of it, at 1000 K nothing
+// that can be seen. The glow is added where delta tracking
 // makes a real collision (mrt-45's estimator: Le per unit sigma_t, so the
 // expected glow along a ray is the integral of T(t) sigma_t Le; the collision
 // estimator of Novak et al.'s 2018 STAR). pbrt-v4's VolPathIntegrator instead

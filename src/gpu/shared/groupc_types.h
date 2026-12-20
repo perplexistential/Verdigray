@@ -87,7 +87,7 @@ struct GpuMedia {
 	float3           fogLo, fogHi;
 	const GpuVolume* volumes;
 	int              numVolumes;
-	const float*     blackbody;		// BLACKBODY_N x 3 (spectrum.h blackbodyRGB)
+	const float*     blackbody;		// BLACKBODY_N x 4 (spectrum.h BlackbodyTable): rgb, lnPeak
 };
 
 } // namespace mrt

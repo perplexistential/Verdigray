@@ -189,8 +189,16 @@ MRT_HD float3 blackbodyRGB( const float* tab, float T ){
 	int i = (int)x;
 	i = i < BLACKBODY_N - 2 ? i : BLACKBODY_N - 2;
 	const float f = x - i;
-	const float* a = tab + 3 * i;
-	return f3( a[0] * ( 1 - f ) + a[3] * f, a[1] * ( 1 - f ) + a[4] * f, a[2] * ( 1 - f ) + a[5] * f );
+	const float* a = tab + 4 * i;
+	return f3( a[0] * ( 1 - f ) + a[4] * f, a[1] * ( 1 - f ) + a[5] * f, a[2] * ( 1 - f ) + a[6] * f );
+}
+// spectrum.h blackbodyRelative's ln: the brightest channel at T, before rgb's scaling
+MRT_HD float blackbodyLn( const float* tab, float T ){
+	const float x = clampf( ( T - BLACKBODY_T0 ) / BLACKBODY_DT, 0.0f, (float)( BLACKBODY_N - 1 ) );
+	int i = (int)x;
+	i = i < BLACKBODY_N - 2 ? i : BLACKBODY_N - 2;
+	const float* a = tab + 4 * i + 3;
+	return a[0] + ( a[4] - a[0] ) * ( x - i );
 }
 
 // Volume::emissionAt: the glow at p per unit of sigma_t
@@ -220,11 +228,8 @@ MRT_HD float3 volEmissionAt( const GpuVolume& V, const float* blackbody, float3 
 	volField( V, p, h, n, e );
 	const float heat = clampf( e * ( 1.0f - h ) + V.tNoise * ( 2.0f * n - 1.0f ), 0.0f, 1.0f );
 	const float T = V.tTop + ( V.tBase - V.tTop ) * heat;
-	const float glow = volSmooth01( ( T - 700.0f ) / 300.0f );
-	if( glow <= 0.0f )
-		return f3( 0 );
-	const float r = T / V.tBase;
-	return mul( V.emission, blackbodyRGB( blackbody, T ) * ( r * r * r * r * glow ) );
+	return mul( V.emission, blackbodyRGB( blackbody, T )
+		* expf( blackbodyLn( blackbody, T ) - blackbodyLn( blackbody, V.tBase ) ) );
 }
 
 //////////// the trackers ////////////

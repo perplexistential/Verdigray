@@ -291,10 +291,6 @@ gmVector3 Volume::emissionAt( const gmVector3& p ) const {
 		return gmVector3( emission[0] * k[0] * tint[0], emission[1] * k[1] * tint[1], emission[2] * k[2] * tint[2] );
 	}
 	const double T = temperature( p );
-	const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
-	if( glow <= 0.0 )
-		return gmVector3();
-	const double r = T / tBase;
-	const gmVector3 c = spectrum::blackbodyRGB( T ) * ( r * r * r * r * glow );
+	const gmVector3 c = spectrum::blackbodyRGB( T ) * spectrum::blackbodyRelative( T, tBase );
 	return gmVector3( emission[0] * c[0], emission[1] * c[1], emission[2] * c[2] );
 }
