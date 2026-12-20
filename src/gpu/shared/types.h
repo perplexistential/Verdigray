@@ -352,6 +352,8 @@ struct GpuCamera {
 
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
 enum { ADAPT_BASE = 4 };
+// stop_rule.h StopRule::BATCH
+enum { STOP_BATCH = 16 };
 
 // everything a launch reads
 struct LaunchParams {
@@ -361,11 +363,13 @@ struct LaunchParams {
 	float4*  aovNormal;		// xyz sum
 	unsigned rowStart, rowCount;	// this launch's band of rows
 	int      sampleIndex;	// k: the camera sample of every pixel in this launch
-	int      sampleCount;	// n x n: the pixel's total (noise mode: max_samples)
-	// mrt-76 noise-target sampling (mray.cc renderNoiseTarget): refine = the pixels
-	//  still sampling; accumA sums the even-numbered samples
-	int      noiseMode;
-	float4*  accumA;
+	int      sampleCount;	// n x n: the pixel's total (quality: the safety limit)
+	// mrt-159, a quality (stop_rule.h): a launch is a stretch of `list` from rowStart on.
+	//  Each entry is one batch of one pixel: {pixel, its first sample's number}; a pixel may
+	//  have several. accum and the AOVs are then per entry and hold only that batch's
+	//  STOP_BATCH samples (sampleIndex 0 starts them anew); the host adds the batches up
+	int      quality;
+	const uint2* list;
 	// film_grains (mrt-96, film_grains.h FilmSamples): every sample, by where it hit the
 	//  film, K x K cells a pixel (rgb sum, w = samples); NULL: not kept
 	float4*  filmCells;
