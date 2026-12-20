@@ -563,14 +563,8 @@ def write_png(name, width, height, rgb):
                 + chunk(b"IDAT", zlib.compress(lines, 9)) + chunk(b"IEND", b""))
 
 
-def berry_skin(name, base, pips, seed, width=256, height=192):
-    """A berry's skin as a picture: a faint dusty bloom and, in some, the dark shadow of two seeds. The seeds
-    are painted on the side that faces the camera: hidden geometry does not show in the subsurface walk."""
-    facing = unit((.48, -.13, .87))
-    along = unit([(0, 1, 0)[k] - facing[1] * facing[k] for k in range(3)])
-    across = cross(facing, along)
-    rng = random.Random(seed)                            # no two skins carry the pips the same way
-    turn, apart, part = rng.uniform(-1.2, 1.2), rng.uniform(.06, .11), rng.uniform(.34, .46)
+def berry_skin(name, base, seed, width=256, height=192):
+    """A berry's skin as a picture: its colour, a faint dusty bloom and a little mottling."""
     rows = bytearray()
     for row in range(height):
         t = 1 - (row + .5) / height                      # OBJ v runs up, image rows down
@@ -580,26 +574,13 @@ def berry_skin(name, base, pips, seed, width=256, height=192):
             dust = .30 * smooth(.42, .78, fbm(d[0] * 2.6 + d[1] * 1.9, d[2] * 2.6 - d[1] * 1.3, 4, seed))
             mottle = 1 + .16 * (fbm(d[0] * 5 - d[2] * 2, d[1] * 5 + d[2] * 3, 4, seed + 7) - .5)
             c = [min(1.0, base[k] * mottle) * (1 - dust) + (.66, .72, .74)[k] * dust for k in range(3)]
-            if pips and sum(d[k] * facing[k] for k in range(3)) > .5:
-                px = sum(d[k] * along[k] for k in range(3))
-                py = sum(d[k] * across[k] for k in range(3))
-                x, y = px * math.cos(turn) - py * math.sin(turn), px * math.sin(turn) + py * math.cos(turn)
-                shade = 0.0
-                for side in (-1, 1):
-                    f = (x + part * .5 - side * .04) / part  # pointed at one end, blunt at the other
-                    if 0 < f < 1:
-                        half = .10 * math.sin(math.pi * f) ** .6 * (.35 + .65 * f)
-                        off = y - side * (apart + .02 * f)
-                        shade = max(shade, smooth(half + .12, half - .07, abs(off))
-                                    * smooth(0.0, .25, f) * smooth(1.0, .75, f))
-                c = [c[k] * (1 - .55 * shade) + (.20, .11, .01)[k] * .55 * shade for k in range(3)]
             rows.extend(int(255 * max(0.0, min(1.0, v_)) + .5) for v_ in c)
     write_png(name, width, height, bytes(rows))
 
 
 def bunch(skin, stalk):
     """A loose bunch laid on a table, stalk to the right, the stems showing between the berries.
-    skin(ripeness 0..3, seeded, i), stalk: materials; returns the scene body."""
+    skin(ripeness 0..3, i), stalk: materials; returns the scene body."""
     rng = random.Random(21)
     berry_mesh("grape.obj")
     body, berries = "", []
@@ -610,9 +591,10 @@ def bunch(skin, stalk):
             for i in range(count):
                 z = (i - (count - 1) / 2) * .43 + rng.uniform(-.09, .09) - .28
                 p = (x + rng.uniform(-.09, .09), y + rng.uniform(-.04, .07), z)
-                berries.append((p, rng.uniform(.130, .205), rng.randrange(4), rng.random() < .45))
-    for k, (p, r, ripe, seeded) in enumerate(berries):
-        body += mesh("grape.obj", skin(ripe, seeded, k), scale=r,
+                berries.append((p, rng.uniform(.130, .205), rng.randrange(4)))
+                rng.random()                             # an unused draw that keeps the accepted arrangement
+    for k, (p, r, ripe) in enumerate(berries):
+        body += mesh("grape.obj", skin(ripe, k), scale=r,
                      rotate=(rng.uniform(-24, 24), 0, rng.uniform(64, 116)), translate=p)
         hub = (p[0] * .8 + .14, p[1] * .45 + .10, -.28)
         body += tube([hub, ((hub[0] + p[0]) / 2, (hub[1] + p[1]) / 2 + .05, (hub[2] + p[2]) / 2),
@@ -627,14 +609,12 @@ def bunch(skin, stalk):
 def grapes():
     """A bunch of grapes on a table by a window."""
     for ripe, base in enumerate(RIPENESS):
-        for seeded in (False, True):
-            for variant in (0, 1):
-                berry_skin("grape_skin%d%d%d.png" % (ripe, seeded, variant), base, seeded,
-                           3 + ripe * 4 + seeded * 2 + variant)
+        for variant in (0, 1):
+            berry_skin("grape_skin%d%d.png" % (ripe, variant), base, 3 + ripe * 4 + variant)
 
-    def skin(ripe, seeded, k):
+    def skin(ripe, k):
         return material((1, 1, 1), phong=18, specular=.06, extra=[
-            'texture_map "grape_skin%d%d%d.png"' % (ripe, seeded, k % 2), "subsurface .9 1 .55  .085  1.0"])
+            'texture_map "grape_skin%d%d.png"' % (ripe, k % 2), "subsurface .9 1 .55  .085  1.0"])
 
     body = bunch(skin, material((.28, .34, .055), phong=30, specular=.12,
                                 extra=texture("noise", (.32, .38, .06), (.18, .15, .03), 9)))
@@ -655,7 +635,7 @@ def plate_drawing():
             "begin_stipple", "  spacing %g" % spacing, "  hb %g" % hb, "  hf %g" % hf, "  jitter 1", "  seed %d" % seed,
             "  ink_color .10 .07 .05", "  paper_color %s" % v(paper), "  paper_mix 0", "end_stipple"])
 
-    body = bunch(lambda ripe, seeded, k: ink(1 + k % 5, hb=.36 + .07 * ripe), ink(7, .009, .66))
+    body = bunch(lambda ripe, k: ink(1 + k % 5, hb=.36 + .07 * ripe), ink(7, .009, .66))
     body += quad([(-40, -.02, -40), (40, -.02, -40), (40, -.02, 40), (-40, -.02, 40)], (0, 1, 0),
                  ink(13, .016, .05, 1.0, edge=False, ambient=.55))
     body += ("    begin_light\n      position -4 6 4\n      radius 1.6\n      shadow_samples 36\n      color 1 1 1\n"
