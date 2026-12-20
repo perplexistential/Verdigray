@@ -1145,7 +1145,8 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 			double dist = l.length();
 			if( dist <= gmEPSILON ) continue;
 			l = l / dist;
-			if( light->isArea() ) tMax = dist - gmEPSILON;
+			// the ray ends at the lamp (Whitted's point lights: the whole ray, as ever)
+			if( light->isArea() || settings.integrator == INTEGRATOR_PATH ) tMax = dist - gmEPSILON;
 			// path mode: a traced light falls off; Whitted keeps its no-falloff
 			//  model for every term (its diffuse beside this has none either)
 			if( light->isTraced() && settings.integrator == INTEGRATOR_PATH ){
