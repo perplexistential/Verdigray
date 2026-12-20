@@ -80,3 +80,30 @@ def scene(name, header, settings, body, view, background=(0, 0, 0), background2=
 def view(eye, coi, focal, xres, n, aspect=1, up=(0, 1, 0), extra=()):
     return ["coi " + v(coi), "eye " + v(eye), "vwidth 1", "aspect %g" % aspect, "xres %d" % xres,
             "focal %g" % focal, "up " + v(up), "n %d" % n] + list(extra)
+
+
+def unit(vec):
+    n = math.sqrt(sum(c * c for c in vec))
+    return [c / n for c in vec]
+
+
+def tube(points, radii, mat, sides=14):
+    """A closed round stalk along a polyline, its radius given at each point."""
+    rings = []
+    for i, p in enumerate(points):
+        a, b = points[max(i - 1, 0)], points[min(i + 1, len(points) - 1)]
+        d = unit([b[k] - a[k] for k in range(3)])
+        e = unit(cross(d, (0, 0, 1) if abs(d[2]) < .9 else (1, 0, 0)))
+        f = cross(d, e)
+        rings.append([tuple(p[k] + radii[i] * (math.cos(j / sides * 2 * math.pi) * e[k]
+                                              + math.sin(j / sides * 2 * math.pi) * f[k]) for k in range(3))
+                      for j in range(sides)])
+    faces = []
+    for i in range(len(points) - 1):
+        for j in range(sides):
+            side = [rings[i][j], rings[i][(j + 1) % sides], rings[i + 1][(j + 1) % sides], rings[i + 1][j]]
+            out = [(side[0][k] + side[2][k]) / 2 - (points[i][k] + points[i + 1][k]) / 2 for k in range(3)]
+            faces.append((side, out))
+    for end, other in ((0, 1), (len(points) - 1, len(points) - 2)):
+        faces.append((rings[end], [points[end][k] - points[other][k] for k in range(3)]))
+    return poly(faces, mat)

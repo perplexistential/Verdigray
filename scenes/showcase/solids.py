@@ -1,6 +1,6 @@
 """Closed meshes for the showcase scenes, made from scratch (no downloaded models), written as OBJ with
 smooth normals. Subsurface light walks inside a closed surface, so every solid here is watertight."""
-import math, os
+import math, os, struct, zlib
 from rayfile import HERE, cross
 
 
@@ -116,3 +116,12 @@ def turned_mesh(profile, nu, nv):
         for j in range(1, nv - 1):
             tris += [(at(i, j), at(i, j + 1), at(i + 1, j + 1)), (at(i, j), at(i + 1, j + 1), at(i + 1, j))]
     return verts, tris
+
+
+def write_png(name, width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    lines = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
+    with open(os.path.join(HERE, name), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(lines, 9)) + chunk(b"IEND", b""))
