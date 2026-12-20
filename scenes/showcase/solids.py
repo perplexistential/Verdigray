@@ -4,16 +4,16 @@ import math, os
 from rayfile import HERE, cross
 
 
-def write_obj(name, verts, tris):
+def write_obj(name, verts, tris, uvs=None, uvtris=None):
     """Smooth normals by area-weighted face normals; degenerate triangles are dropped."""
     normals = [[0.0, 0.0, 0.0] for _ in verts]
     keep = []
-    for t in tris:
+    for index, t in enumerate(tris):
         a, b, c = (verts[i] for i in t)
         n = cross([b[i]-a[i] for i in range(3)], [c[i]-a[i] for i in range(3)])
         if math.sqrt(sum(x*x for x in n)) < 1e-12:
             continue
-        keep.append(t)
+        keep.append((index, t))
         for i in t:
             for k in range(3):
                 normals[i][k] += n[k]
@@ -24,8 +24,13 @@ def write_obj(name, verts, tris):
         for n in normals:
             length = math.sqrt(sum(x*x for x in n)) or 1.0
             f.write("vn %.5f %.5f %.5f\n" % tuple(x/length for x in n))
-        for t in keep:
-            f.write("f " + " ".join("%d//%d" % (i+1, i+1) for i in t) + "\n")
+        for uv in uvs or ():
+            f.write("vt %.5f %.5f\n" % uv)
+        for index, t in keep:
+            if uvs:
+                f.write("f " + " ".join("%d/%d/%d" % (i+1, j+1, i+1) for i, j in zip(t, uvtris[index])) + "\n")
+            else:
+                f.write("f " + " ".join("%d//%d" % (i+1, i+1) for i in t) + "\n")
 
 
 def plate(name, front, back, nu, nv, wrap=False):
@@ -89,6 +94,10 @@ def smooth(a, b, x):
 
 
 def turned(name, profile, nu, nv):
+    write_obj(name, *turned_mesh(profile, nu, nv))
+
+
+def turned_mesh(profile, nu, nv):
     """A solid of revolution that need not be round: profile(a, t) -> (r, y) for angle a, t from 0 (bottom
     centre) to 1 (top centre); r must be 0 at both ends."""
     verts = [(0.0, profile(0, 0)[1], 0.0)]
@@ -106,4 +115,4 @@ def turned(name, profile, nu, nv):
         tris.append((top, at(i + 1, nv - 1), at(i, nv - 1)))
         for j in range(1, nv - 1):
             tris += [(at(i, j), at(i, j + 1), at(i + 1, j + 1)), (at(i, j), at(i + 1, j + 1), at(i + 1, j))]
-    write_obj(name, verts, tris)
+    return verts, tris

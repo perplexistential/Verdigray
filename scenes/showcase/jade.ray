@@ -1,4 +1,4 @@
-# A carved jade bowl against the light.
+# A carved jade bowl on its stand against the light.
 # Written by make_sss.py jade (which also writes its meshes); edit that, not this.
 # Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < jade.ray | magick - -flip out.png
 begin_frame
@@ -7,7 +7,7 @@ begin_frame
   max_bounces 8
   clamp_indirect 0
   tonemap agx
-  exposure 0
+  exposure -0.55
   texture_filter off
 
   begin_scene
@@ -16,24 +16,36 @@ begin_frame
     begin_mesh
       file "jade.obj"
       smooth 1
+      translate 0 0.15 0
       begin_material
         color 0.3 0.62 0.36
         ambient 0 0 0
         phong 140
         specular 0.09
         begin_texture marble
-          scale 1.5
+          scale 1.9
           color_a 0.12 0.4 0.2
           color_b 0.22 0.48 0.26
           turbulence 4
-          seed 4
+          seed 11
           axis y
-          ramp 0 0.03 0.22 0.11
-          ramp 0.4 0.07 0.34 0.17
-          ramp 0.75 0.11 0.36 0.18
-          ramp 1 0.2 0.46 0.25
+          ramp 0 0.015 0.15 0.07
+          ramp 0.4 0.04 0.25 0.12
+          ramp 0.75 0.08 0.34 0.16
+          ramp 1 0.17 0.43 0.23
         end_texture
-        subsurface .45 1 .55  .07  1.0
+        subsurface .25 1 .38  .055  1.0
+      end_material
+    end_mesh
+
+    begin_mesh
+      file "stand.obj"
+      smooth 1
+      begin_material
+        color 0.36 0.125 0.05
+        ambient 0 0 0
+        phong 250
+        specular 0.4
       end_material
     end_mesh
 
@@ -45,15 +57,19 @@ begin_frame
       poly 0 1 2 3
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.075 0.072 0.068
+        color 0.21 0.115 0.055
         ambient 0 0 0
-        phong 50
-        specular 0.08
-        begin_texture noise
-          scale 2.5
-          color_a 0.085 0.08 0.074
-          color_b 0.045 0.044 0.044
-          octaves 5
+        phong 400
+        specular 0.12
+        reflectivity .09 .085 .08
+        gloss .16
+        begin_texture wood
+          scale 1.3
+          color_a 0.24 0.13 0.062
+          color_b 0.12 0.06 0.028
+          rings 5
+          axis x
+          turbulence 1.2
         end_texture
       end_material
     end_poly
@@ -83,15 +99,15 @@ begin_frame
       position 2.2 2.6 -2.4
       radius 0.8
       geometry off
-      color 1.1 1.16 1.3
+      color 3.6 3.5 3.2
       falloff 2
     end_light
 
     begin_light
-      position -2.6 1.7 -2.4
-      radius 0.7
+      position -4.2 3.4 -2.4
+      radius 0.9
       geometry off
-      color 1.15 1.12 0.96
+      color 1.4 1.36 1.16
     end_light
 
     begin_light
@@ -101,11 +117,18 @@ begin_frame
       color 0.3 0.32 0.36
     end_light
 
+    begin_light
+      position 1.3 3.4 0.9
+      radius 0.8
+      geometry off
+      color 1.15 1.08 0.95
+    end_light
+
   end_scene
 
   begin_view
-    coi 0 0.34 0
-    eye 0.7 1.95 4.3
+    coi 0 0.42 0
+    eye 0.7 1.55 4.3
     vwidth 1
     aspect 1.35
     xres 1600
@@ -113,7 +136,7 @@ begin_frame
     up 0 1 0
     n 32
     aperture 0.05
-    focus_distance 4.645
+    focus_distance 4.501
     lens_model thin
   end_view
 
