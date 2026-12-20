@@ -381,11 +381,12 @@ double Scene::emitterPdfArea( surface_t* s ){
 // a point y (normal ny) on the emitters, chosen by power then uniformly by area;
 //  returns its emission, pdfA its density per unit area
 gmVector3 Scene::sampleEmitter( const gmVector3& p, double u0, double u1, double u2,
-		gmVector3& y, gmVector3& ny, double& pdfA ){
+		gmVector3& y, gmVector3& ny, double& pdfA, surface_t** which ){
 	double target = u0 * emitterPower;
 	size_t i = std::lower_bound( emitterCdf.begin(), emitterCdf.end(), target ) - emitterCdf.begin();
 	if( i >= emitters.size() ) i = emitters.size() - 1;
 	const Emitter& e = emitters[i];
+	if( which ) *which = e.surface;
 	if( e.sphere ){
 		double z = 1.0 - 2.0 * u1, r = sqrt( std::max( 0.0, 1.0 - z * z ) ), phi = 2.0 * M_PI * u2;
 		ny = gmVector3( r * cos( phi ), r * sin( phi ), z );
@@ -1073,6 +1074,8 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		const double scale = len( y - x0 );
 		if( !( scale > gmEPSILON ) ) continue;
 		const double same = 1e-5 * scale;
+		const bool lampShares = dot( from.lampG, from.lampG ) > 0.0 && lampDensity( light ) > 0.0;
+		const int lampK = settings.maxBounces + 8 - depth - 2;	// glass vertices both still have room for
 
 		// a solved chain's contribution, without the seed's 1/p
 		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
@@ -1151,6 +1154,9 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
 			gmVector3 w0 = toG( vx[0].p ) - p;
 			w0.normalize();
+			// mrt-160: shared by the path tracer and the lamp paths (tracePath's LampTrack)
+			if( lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && lamp.aimsAt( tr.surf[k - 1] ) && ( k < 2 || lampGlass( tr.surf[0] ) ) )
+				return zero;
 			const gmVector3 f = evalF( w0 );
 			if( f[0] + f[1] + f[2] <= 0.0 ) return zero;
 			const gmVector3 C = lightAt( light, lambda, lambda ) * sp;
@@ -1182,7 +1188,9 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		};
 
 		// glass: one object picked (x K), one random seed into it
-		if( !mneeGlassObjs.empty() ){
+		//  (mrt-160: all its chains are shared with the lamp paths where the surface is flat)
+		const bool lampTakesAll = lampShares && lampK >= 2 && lamp.allGlass && dot( from.lampG, from.ns ) > 1.0 - 1e-12;
+		if( !mneeGlassObjs.empty() && !lampTakesAll ){
 			const int K = (int)mneeGlassObjs.size(), j = std::min( K - 1, (int)( ug * K ) );
 			mn::Vtx vx[mn::MAXV];
 			int k = 0;
@@ -1404,6 +1412,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  tracked while the path follows one (mneeLen vertices so far, mneeR a mirror).
 	//  mrt-156: if the solver took it (mneeTakes), from where it began (mneeFrom) through
 	//  the glass it met first; else it stays the bounce's, clamped as the solver's would be
+	// mrt-160, paths from the lamps (lamp_paths.h): may one make this path too, so far?
+	//  q > 0: yes: the density of its first vertex, seen directly, which scattered
+	//  as matt; glass: the last vertex is glass they aim at. first: no vertex yet
+	struct LampTrack { bool first = true, glass = false;  double q = 0.0; } lt;
+	lt.first = lamp.on;
+	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)
+	auto lampShared = [&](){ return lt.q > 0.0 && lt.glass && specular; };
+	auto lampWeight = [&]( const gmVector3& y, const gmVector3& ny, double pA ){
+		const double cosL = -dot( ny, ray.get_dir_norm() );
+		return pA > 0.0 && cosL > 0.0 ? 1.0 / ( 1.0 + lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, lt.q ) ) : 1.0;
+	};
 	bool mneeTrack = false, mneeR = false;
 	int mneeLen = 0;
 	MneeFrom mneeFrom;
@@ -1582,7 +1601,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( causticDrop() )
 					break;		// in the caustic map already
 				const bool chain = mneeTrack && specular && mneeLen > 0 && !( hl->isTraced() && !settings.lightSampling );
-				if( chain && mneeTook( hl, pPrev + d * ( tShell + tl ) ) )
+				const double lampPA = lampShared() ? lampDensity( hl ) : 0.0;
+				if( chain && !( lampPA > 0.0 ) && mneeTook( hl, pPrev + d * ( tShell + tl ) ) )
 					break;		// the manifold chain's (mneeDirect) already
 				gmVector3 LeK[PathLanes::N];
 				for( int k = 0; k < nA; k++ ){
@@ -1607,6 +1627,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
+				}
+				if( lampPA > 0.0 ){
+					const gmVector3 y = pPrev + d * ( tShell + tl );
+					gmVector3 ny = hl->isRect() ? hl->sampleNormal( pPrev ) : y - hl->getVector();
+					ny.normalize();
+					w = lampWeight( y, ny, lampPA );
 				}
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 				break;
@@ -1711,6 +1737,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					w = pdfPrev / ( pdfPrev + pe );
 				}
 			}
+			gmVector3 face;
+			if( lampShared() && lampFace( s, hit, ng, face ) )
+				w = lampWeight( p, face, lampDensity( s ) );
 			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){
@@ -1729,6 +1758,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( !onHair && m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			const bool entering = dot( d, n ) < 0.0;
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
+			lt.first = false;		// seen through glass first: no lamp path gets to the camera
+			if( lt.q > 0.0 ){
+				if( lampGlass( s ) ) lt.glass = lamp.aimsAt( s );
+				else lt.q = 0.0;
+			}
 			if( !entering && !sheet ){
 				// Beer: the ray crossed the inside (refract_extinct is per unit length)
 				gmVector3 ext = m->getRefractExtinction();
@@ -2300,12 +2334,28 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * ( ggxSpec ? 1.0 - Eo : 1.0 ) ); }, 0 );
 		}
 
+		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
+		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
+		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && !isMetal && !layered && !onHair && !walkExit && !relief;
+		gmVector3 lampG;
+		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
+		if( lampOk ){
+			if( !ngFront ) lampG = -lampG;
+			lampOk = dot( lampG, wo ) > 0.0;
+		}
+		double lampQ = 0.0;
+		if( lampOk && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
+			double fx, fy;
+			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
+		}
+
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
 		if( mneeHere ){
 			mneeFrom.p = p;  mneeFrom.ns = ns;  mneeFrom.rdepth = rdepth;
 			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
 			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
+			mneeFrom.lampG = lampQ > 0.0 && bounces < maxBounces ? lampG : gmVector3();
 			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
 			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
 				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
@@ -2550,6 +2600,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			causticCovered = causticHere;
 			causticFb = false;
 			bounces++;
+		}
+		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
+			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 ) ) lt.q = 0.0;
+			else if( !specular ) lt.q = lampQ;
+			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
+			lt.first = lt.glass = false;
 		}
 		if( !specular ){		// a new start for a manifold chain (or none)
 			mneeTrack = mneeHere;
