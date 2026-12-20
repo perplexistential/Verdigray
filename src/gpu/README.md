@@ -182,9 +182,9 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`__raygen__renderGlare`, `renderStarsGlare`). Parity (mrt-99, 36 spp, seed 1): dgauss50
   f/2.8 out of focus bias 1.4, mean 1.000; wide22 0.1, 1.000; dgauss50 f/16 + diffraction +
   `bloom eye` 2.0, 0.999 (linear means within 0.05% per channel).
-- **Sampling** is mray.cc's, sample for sample: pixelPlan (the per-pixel Fisher-Yates slice
-  permutation and cell order), the same draws in the same order (x, y jitter, time, lens), and
-  with `--sampling adaptive` (mray's default) the same two passes: a pilot of 4 spread samples
+- **Sampling** is mray.cc's, sample for sample: samplePlan (`shared/pixel_plan.h`: each
+  sample's cell and shutter slice), the same draws in the same order (x, y jitter, time, lens), and
+  with `--sampling adaptive` the same two passes: a pilot of 4 spread samples
   from its own seed (decides only, then cleared: unbiased, mrt-104), then each pixel's own 4, or
   all n^2 where the pilot's samples or a neighbour's pilot mean differ by more than `--threshold`.
   The flags are computed on the host between the passes; the refined-pixel counts equal the

@@ -19,6 +19,7 @@
 #include <optix.h>
 #include "shared/hd.h"
 #include "shared/sampling.h"
+#include "shared/pixel_plan.h"
 #include "shared/types.h"
 #include "shared/bsdf.h"
 #include "shared/lights.h"
@@ -2361,39 +2362,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	return L;
 }
 
-// mray.cc pixelPlan: sample k of a pixel takes cell `cell` of the n x n grid and shutter
-//  slice `slice`: a Fisher-Yates permutation of the slices and (adaptive) one random cell
-//  per quadrant first, the rest row by row, all from the pixel's stream 0 (the CPU's
-//  generator: the same cells and slices as the CPU)
-static __device__ void pixelPlan( unsigned long long pixel, int k, int& cell, int& slice ){
-	const int n = params.nGrid, N = n * n;
+// mray.cc samplePlan: sample k's cell of the n x n grid and its shutter slice, from the
+//  pixel's stream 0 (the CPU's generator: the same cells and slices as the CPU)
+static __device__ void samplePlan( unsigned long long pixel, int k, int& cell, int& slice ){
 	Rng r;
 	r.seed( params.seed, pixel, 0 );
-	uint16_t perm[32 * 32];
-	for( int i = 0; i < N; i++ ) perm[i] = (uint16_t)i;
-	for( int i = N - 1; i > 0; i-- ){
-		const int j = r.randInt( 0, i + 1 );
-		const uint16_t t = perm[i];  perm[i] = perm[j];  perm[j] = t;
-	}
-	slice = perm[k];
-	int first[4], count = 0;
-	if( params.adaptive ){
-		for( int qy = 0; qy < 2; qy++ )
-			for( int qx = 0; qx < 2; qx++ ){
-				const int x0 = qx * n / 2, x1 = ( qx + 1 ) * n / 2, y0 = qy * n / 2, y1 = ( qy + 1 ) * n / 2;
-				const int a = r.randInt( x0, x1 );
-				first[count++] = a * n + r.randInt( y0, y1 );
-			}
-		if( k < 4 ){ cell = first[k];  return; }
-	}
-	int left = k - count;
-	for( int c = 0; c < N; c++ ){
-		bool used = false;
-		for( int q = 0; q < count; q++ ) used = used || first[q] == c;
-		if( used ) continue;
-		if( left-- == 0 ){ cell = c;  return; }
-	}
-	cell = 0;
+	pixelPlan( params.nGrid, k, params.adaptive != 0, [&r]{ return r.next(); }, cell, slice );
 }
 
 // mray.cc lensPoint: a random point of the aperture (unit disc, or a polygon's fan).
@@ -2434,7 +2408,7 @@ static __device__ void lensPointStratified( const PixelSampler& ps, float& lx, f
 		concentricDisc( u, v, lx, ly );
 }
 
-// mray.cc samplePixel, both integrators: the cell's jittered point (pixelPlan), the
+// mray.cc samplePixel, both integrators: the cell's jittered point (pixel_plan.h), the
 //  shutter time, the thin lens and cat's eye; the same draws from the sample's stream in
 //  the same order as the CPU. dRaw keeps the CPU's length (the edge test reads it)
 struct CamRay {
@@ -2517,7 +2491,7 @@ template<bool STARS, bool GLARE>
 static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
-	if( !params.noiseMode ) pixelPlan( ps.pixel, params.sampleIndex, cell, slice );
+	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;

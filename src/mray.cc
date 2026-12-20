@@ -46,6 +46,7 @@ using namespace std;
 #include "lens.h"
 #include "traced_camera.h"
 #include "film_grains.h"
+#include "gpu/shared/pixel_plan.h"
 #include "acoustics.h"
 #include "displace.h"
 #include <random>
@@ -71,7 +72,7 @@ Scene scene;
 // writes only to the pixels of its own tile, so no lock is needed.
 // ---------------------------------------------------------------------------
 static const int TILE = 16;
-static const int MAX_N = 32;			// n x n samples per pixel, n <= MAX_N
+static const int MAX_N = 256;			// n x n samples per pixel, n <= MAX_N (an error above it)
 
 static std::vector<gmVector3> finalImage;
 static int                 n = 4;			// the scene's n: n x n samples per pixel (the cap)
@@ -479,37 +480,15 @@ static void frame_read( istream& ins )
 
 // Each pixel takes nSqrd samples: one in each cell of an n x n grid (jittered
 // inside the cell), and each at its own slice of the shutter time. The slices are
-// a random permutation of 0..nSqrd-1 per pixel (Fisher-Yates), so that the samples
-// together cover the whole shutter interval.
-//
-// The cells are visited in a per-pixel order whose first baseCount entries (when
-// adaptive) are one random cell from each quadrant of the grid, so the early samples
-// are spread over the pixel (an unrefined pixel weights them by quadrant area:
-// quadrantWeight) and differ from pixel to pixel (neighbours must not all miss the
-// same thin feature). The rest follow row by row. All of it comes from the stream of
-// sd (the pixel's seed; the adaptive pilot's is pilotSeed), so a plan is repeatable.
-static void pixelPlan( unsigned px, unsigned py, uint16_t* perm, uint16_t* order, uint64_t sd = seed ){
+// a random permutation of 0..nSqrd-1 per pixel, so that the samples together cover the
+// whole shutter interval. When adaptive, the first baseCount samples are in one random
+// cell from each quadrant of the grid (gpu/shared/pixel_plan.h, the GPU's too), so that
+// they differ from pixel to pixel (neighbours must not all miss the same thin feature).
+// All of it comes from the stream of sd (the pixel's seed; the adaptive pilot's is
+// pilotSeed), so a plan is repeatable.
+static void samplePlan( unsigned px, unsigned py, int k, int& cell, int& slice, uint64_t sd = seed ){
 	rngSeed( sd, (uint64_t)py * cam.numX + px, 0 );
-	for( int i = 0; i < nSqrd; i++ )
-		perm[i] = i;
-	for( int i = nSqrd - 1; i > 0; i-- )
-		std::swap( perm[i], perm[ randInt( 0, i + 1 ) ] );
-
-	bool used[MAX_N*MAX_N] = {};
-	int count = 0;
-	if( adaptive ){
-		for( int qy = 0; qy < 2; qy++ )
-			for( int qx = 0; qx < 2; qx++ ){
-				int x0 = qx * n / 2,  x1 = ( qx + 1 ) * n / 2,
-					y0 = qy * n / 2,  y1 = ( qy + 1 ) * n / 2;
-				int c = randInt( x0, x1 ) * n + randInt( y0, y1 );
-				used[c] = true;
-				order[count++] = c;
-			}
-	}
-	for( int c = 0; c < nSqrd; c++ )
-		if( !used[c] )
-			order[count++] = c;
+	mrt::pixelPlan( n, k, adaptive, []{ return rngNext(); }, cell, slice );
 }
 
 // Ink lines (mrt-72, `edge_pixels W` in a material): after Choudhury & Parker,
@@ -904,7 +883,7 @@ static inline double maxDiff( const gmVector3& a, const gmVector3& b ){
 // mean is the pixel's. The cost is BASE_SAMPLES more samples per pixel.
 static inline uint64_t pilotSeed( void ){ return seed ^ 0xA5A1C0DE5EEDF00DULL; }
 
-// the share of the pixel that quadrant k (pixelPlan's order: qx = k&1, qy = k>>1) covers,
+// the share of the pixel that quadrant k (samplePlan's order: qx = k&1, qy = k>>1) covers,
 // times 4: 1 for an even n
 static inline double quadrantWeight( int k ){
 	const int qx = k & 1, qy = k >> 1;
@@ -920,17 +899,16 @@ static void renderTile( int tile ){
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 
-	uint16_t perm[MAX_N*MAX_N], order[MAX_N*MAX_N];
-
 	for( unsigned py = y0; py < y1; py++ ){
 		for( unsigned px = x0; px < x1; px++ ){
 			const size_t i = px + (size_t)py*cam.numX;
 			if( adaptive ){
 				const uint64_t ps = pilotSeed();
-				pixelPlan( px, py, perm, order, ps );
 				gmVector3 sum, sq, lo, hi;
 				for( int k = 0; k < baseCount; k++ ){
-					const gmVector3 c = samplePixel( px, py, order[k], perm[k], k, ps );
+					int cell, slice;
+					samplePlan( px, py, k, cell, slice, ps );
+					const gmVector3 c = samplePixel( px, py, cell, slice, k, ps );
 					sum += c;
 					for( int ch = 0; ch < 3; ch++ ) sq[ch] += c[ch] * c[ch];
 					if( k == 0 ){ lo = c; hi = c; }
@@ -946,11 +924,12 @@ static void renderTile( int tile ){
 				continue;
 			}
 
-			pixelPlan( px, py, perm, order );
 			gmVector3 sum, alb, nor;
 			float ink = 0.0f;
 			for( int k = 0; k < nSqrd; k++ ){
-				sum += filmSample( px, py, order[k], perm[k], k );
+				int cell, slice;
+				samplePlan( px, py, k, cell, slice );
+				sum += filmSample( px, py, cell, slice, k );
 				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 			}
 			// mrt-121: with guiding, the training passes' samples too (see trainGuide)
@@ -1002,7 +981,6 @@ static void refineTile( int tile ){
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 
-	uint16_t perm[MAX_N*MAX_N], order[MAX_N*MAX_N];
 	long refined = 0;
 
 	for( unsigned py = y0; py < y1; py++ ){
@@ -1020,13 +998,14 @@ static void refineTile( int tile ){
 
 			// the pixel's own samples, with the same cells and time slices whether
 			// refined or not
-			pixelPlan( px, py, perm, order );
 			const int count = refine ? nSqrd : baseCount;
 			gmVector3 sum, alb, nor;
 			float ink = 0.0f;
 			for( int k = 0; k < count; k++ ){
 				const double w = refine ? 1.0 : quadrantWeight( k );
-				sum += filmSample( px, py, order[k], perm[k], k ) * w;
+				int cell, slice;
+				samplePlan( px, py, k, cell, slice );
+				sum += filmSample( px, py, cell, slice, k ) * w;
 				if( wantAov ){ alb += pixSamp.albedo * w;  nor += pixSamp.normal * w;  ink += (float)( pixSamp.ink * w ); }
 			}
 			finalImage[i] = sum / (double)count;
@@ -1145,16 +1124,16 @@ static void guideTile( int tile ){
 	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
 	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
 	// these samples are kept in the frame and there are fewer of them than strata, so
-	//  each takes a random one (the pixel's permutations, for the sub-pixel cell and the
+	//  each takes a random one (two of samplePlan's permutations, for the sub-pixel cell and the
 	//  shutter slice): cell k would cover only the pixel's left edge and bias the frame
-	uint16_t cell[MAX_N*MAX_N], slice[MAX_N*MAX_N], order[MAX_N*MAX_N];
 	for( unsigned py = y0; py < y1; py++ )
-		for( unsigned px = x0; px < x1; px++ ){
-			pixelPlan( px, py, cell, order, guideSeed );
-			pixelPlan( px, py, slice, order, ~guideSeed );
-			for( int k = guideK0; k < guideK1; k++ )
-				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, cell[k % nSqrd], slice[k % nSqrd], k, guideSeed );
-		}
+		for( unsigned px = x0; px < x1; px++ )
+			for( int k = guideK0; k < guideK1; k++ ){
+				int row, cell, slice;
+				samplePlan( px, py, k % nSqrd, row, cell, guideSeed );
+				samplePlan( px, py, k % nSqrd, row, slice, ~guideSeed );
+				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, cell, slice, k, guideSeed );
+			}
 }
 static void guideEstimate( void ){
 	const int W = cam.numX, H = cam.numY;
@@ -1708,8 +1687,15 @@ int main( int argc, char* argv[] )
 		n = view.getSamplingSize();
 		if( n < 1 )
 			n = 1;
-		if( n > MAX_N )
-			n = MAX_N;
+		// noise-target sampling (mrt-76) does not use the scene's n
+		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
+		noiseMode = noiseTarget > 0.0;
+		if( noiseMode )
+			n = std::min( n, MAX_N );
+		if( n > MAX_N ){
+			cerr << "n " << n << ": at most " << MAX_N << " (n x n = " << MAX_N * MAX_N << " samples per pixel)" << endl;
+			return 1;
+		}
 		nSqrd = n*n;
 		sampling_size = 1.0/n;
 
@@ -1718,9 +1704,7 @@ int main( int argc, char* argv[] )
 			numThreads = numTiles;
 
 		initBaseCount();
-		// noise-target sampling (mrt-76): rounds of doubling sample counts, so a power of 2
-		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
-		noiseMode = noiseTarget > 0.0;
+		// noise-target sampling: rounds of doubling sample counts, so a power of 2
 		if( noiseMode ){
 			const int m = cliNoiseMax > 0 ? cliNoiseMax : sceneNoiseMax > 0 ? sceneNoiseMax : 1024;
 			noiseMax = (int)nextPow2( (uint32_t)std::max( 16, std::min( m, 1 << 16 ) ) );
