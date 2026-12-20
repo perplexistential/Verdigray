@@ -1,4 +1,4 @@
-# Glycerin soap with the light behind it.
+# Glycerin soap on a sill by the window.
 # Written by make_sss.py soap (which also writes its meshes); edit that, not this.
 # Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < soap.ray | magick - -flip out.png
 begin_frame
@@ -11,89 +11,168 @@ begin_frame
   texture_filter off
 
   begin_scene
-    background 0.006 0.006 0.007
+    background 0.09 0.105 0.13
 
     begin_mesh
       file "soap.obj"
       smooth 1
-      rotate 0 9.1673 0
-      translate -0.05 0.27 0
+      rotate 0 14 0
+      translate -0.35 0.27 0.05
       begin_material
         color 0.96 0.46 0.05
         ambient 0 0 0
         phong 250
         specular 0.5
-        subsurface 1 .9 .8  0.22  1.0
+        subsurface 1 .9 .8  0.34  1.0
       end_material
     end_mesh
 
     begin_mesh
       file "soap.obj"
       smooth 1
-      rotate 0 -17.189 0
-      translate 0.1 0.81 -0.04
+      rotate 0 -27 0
+      translate -0.22 0.81 -0.02
       begin_material
         color 0.92 0.14 0.2
         ambient 0 0 0
         phong 250
         specular 0.5
-        subsurface 1 .9 .8  0.24  1.0
+        subsurface 1 .9 .8  0.36  1.0
       end_material
     end_mesh
 
     begin_mesh
       file "soap.obj"
       smooth 1
-      rotate 0 24.064 0
-      translate -0.02 1.35 0.02
+      rotate 0 38 63
+      translate 1 0.6 0.3
       begin_material
         color 0.12 0.72 0.48
         ambient 0 0 0
         phong 250
         specular 0.5
-        subsurface 1 .9 .8  0.24  1.0
+        subsurface 1 .9 .8  0.36  1.0
       end_material
     end_mesh
 
     begin_poly
-      vertex -30 -0.001 30
-      vertex 30 -0.001 30
-      vertex 30 -0.001 -30
-      vertex -30 -0.001 -30
+      vertex -5 0 -1.7
+      vertex 5 0 -1.7
+      vertex 5 -0.3 -1.7
+      vertex -5 -0.3 -1.7
+      vertex -5 -0.3 1.5
+      vertex 5 -0.3 1.5
+      vertex 5 0 1.5
+      vertex -5 0 1.5
+      vertex -5 -0.3 -1.7
+      vertex 5 -0.3 -1.7
+      vertex 5 -0.3 1.5
+      vertex -5 -0.3 1.5
+      vertex -5 0 1.5
+      vertex 5 0 1.5
+      vertex 5 0 -1.7
+      vertex -5 0 -1.7
+      vertex -5 -0.3 1.5
+      vertex -5 0 1.5
+      vertex -5 0 -1.7
+      vertex -5 -0.3 -1.7
+      vertex 5 -0.3 -1.7
+      vertex 5 0 -1.7
+      vertex 5 0 1.5
+      vertex 5 -0.3 1.5
+      poly 0 1 2 3
+      poly 4 5 6 7
+      poly 8 9 10 11
+      poly 12 13 14 15
+      poly 16 17 18 19
+      poly 20 21 22 23
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.34 0.32 0.29
+        ambient 0 0 0
+        phong 1
+        specular 0
+        begin_texture noise
+          scale 5
+          color_a 0.36 0.34 0.31
+          color_b 0.29 0.275 0.25
+          octaves 4
+        end_texture
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -40 -2.4 40
+      vertex 40 -2.4 40
+      vertex 40 -2.4 -40
+      vertex -40 -2.4 -40
       poly 0 1 2 3
       transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
       begin_material
-        color 0.1 0.095 0.09
+        color 0.2 0.1 0.045
         ambient 0 0 0
-        phong 40
-        specular 0.12
+        phong 60
+        specular 0
+        begin_texture wood
+          scale 1.2
+          color_a 0.2 0.1 0.045
+          color_b 0.09 0.042 0.018
+          rings 5
+          axis x
+          turbulence 1.1
+        end_texture
+      end_material
+    end_poly
+
+    begin_poly
+      vertex -30 -2 -5.5
+      vertex 30 -2 -5.5
+      vertex 30 30 -5.5
+      vertex -30 30 -5.5
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.2 0.22 0.22
+        ambient 0 0 0
+        phong 1
+        specular 0
+        begin_texture noise
+          scale 1.6
+          color_a 0.2 0.22 0.22
+          color_b 0.164 0.1804 0.1804
+          octaves 5
+        end_texture
       end_material
     end_poly
 
     begin_light
-      position 3.2 2.2 -4.5
+      position 2.6 2.9 -3.8
       radius 1.4
       geometry off
-      color 4.2 3.9 3.4
+      color 4.6 4.3 3.7
     end_light
 
     begin_light
       position -4 3.5 3.5
       radius 1.5
-      color .32 .34 .40
+      geometry off
+      color 0.55 0.58 0.66
     end_light
 
   end_scene
 
   begin_view
-    coi 0 0.72 0
-    eye 0.7 2.3 5.4
+    coi 0.12 0.42 0
+    eye 2.3 2.7 4.8
     vwidth 1
-    aspect 1.25
+    aspect 1.35
     xres 1600
-    focal 1.9
+    focal 1.72
     up 0 1 0
-    n 24
+    n 32
+    aperture 0.05
+    focus_distance 5.744
+    lens_model thin
   end_view
 
 end_frame
