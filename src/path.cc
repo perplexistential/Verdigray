@@ -2373,6 +2373,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			double fx, fy;
 			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
 		}
+		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
+		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
+		//  weight takes the bounce's density toward wi (lamp::glossySeen, after the bounce), its
+		//  lobe pick from the material's own colour: lampPc, lampPS. Not the profile's subsurface,
+		//  whose bounce carries the whole albedo while its light samples carry 1 - sss
+		bool lampGloss = false;
+		double lampPc = 0.0, lampPS = 0.0;
+		if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			double fx, fy;
+			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampGloss = lampPc > 0.0;
+			if( lampGloss && ggxSpec )
+				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
@@ -2380,7 +2395,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			mneeFrom.p = p;  mneeFrom.ns = ns;  mneeFrom.rdepth = rdepth;
 			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
 			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
-			mneeFrom.lampG = lampQ > 0.0 && bounces < maxBounces ? lampG : gmVector3();
+			mneeFrom.lampG = ( lampQ > 0.0 || lampGloss ) && bounces < maxBounces ? lampG : gmVector3();
 			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
 			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
 				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
@@ -2627,7 +2642,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
-			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 ) ) lt.q = 0.0;
+			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
+			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex, and its exit ends it)
+				const double ci = dot( ns, wi );
+				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
 			lt.first = lt.glass = false;
