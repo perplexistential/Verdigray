@@ -135,6 +135,7 @@ struct BlackbodyTable {
 	static constexpr double T0 = 500.0, DT = 10.0;
 	static constexpr int N = 1451;
 	float rgb[N][3];
+	float lnPeak[N];		// ln of the brightest channel before that scaling (blackbodyRelative)
 	BlackbodyTable( void ){
 		const double c2 = 1.4387769e7;		// hc / k in nm K
 		for( int j = 0; j < N; j++ ){
@@ -153,13 +154,18 @@ struct BlackbodyTable {
 				-0.9689 * X + 1.8758 * Y + 0.0415 * Z,
 				 0.0557 * X - 0.2040 * Y + 1.0570 * Z };
 			const double m = std::max( c[0], std::max( c[1], c[2] ) );
+			lnPeak[j] = m > 0.0 ? (float)log( m ) : -1e30f;
 			for( int k = 0; k < 3; k++ )
 				rgb[j][k] = m > 0.0 ? (float)( std::max( 0.0, c[k] ) / m ) : 0.0f;
 		}
 	}
 };
-inline gmVector3 blackbodyRGB( double T ){
+inline const BlackbodyTable& blackbodyTable( void ){
 	static const BlackbodyTable t;
+	return t;
+}
+inline gmVector3 blackbodyRGB( double T ){
+	const BlackbodyTable& t = blackbodyTable();
 	double x = ( T - BlackbodyTable::T0 ) / BlackbodyTable::DT;
 	x = std::min( std::max( x, 0.0 ), (double)( BlackbodyTable::N - 1 ) );
 	const int i = std::min( (int)x, BlackbodyTable::N - 2 );
@@ -167,6 +173,20 @@ inline gmVector3 blackbodyRGB( double T ){
 	return gmVector3( t.rgb[i][0] * ( 1 - f ) + t.rgb[i + 1][0] * f,
 	                  t.rgb[i][1] * ( 1 - f ) + t.rgb[i + 1][1] * f,
 	                  t.rgb[i][2] * ( 1 - f ) + t.rgb[i + 1][2] * f );
+}
+// How bright a blackbody at T looks beside one at BASE: the brightest channels of their
+//  linear sRGB, both from Planck's law (M. Planck, Annalen der Physik 4, 1901, 553-563)
+//  through the matching functions as above. Visible light falls much faster with T than
+//  the T^4 of Stefan-Boltzmann's law, which counts the heat too. ln is what the table
+//  holds, as it is nearly straight over a 10 K step.
+inline double blackbodyRelative( double T, double base ){
+	const BlackbodyTable& t = blackbodyTable();
+	auto ln = [&]( double K ){
+		const double x = std::min( std::max( ( K - BlackbodyTable::T0 ) / BlackbodyTable::DT, 0.0 ), (double)( BlackbodyTable::N - 1 ) );
+		const int i = std::min( (int)x, BlackbodyTable::N - 2 );
+		return t.lnPeak[i] + ( t.lnPeak[i + 1] - t.lnPeak[i] ) * ( x - i );
+	};
+	return exp( ln( T ) - ln( base ) );
 }
 
 } // namespace spectrum
