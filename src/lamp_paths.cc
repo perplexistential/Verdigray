@@ -9,6 +9,7 @@
 #include "accel.h"
 #include "texfilter.h"
 #include "tonemap.h"
+#include "microfacet.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -48,6 +49,39 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 	face.normalize();
 	if( dot( face, n ) < 0.0 ) face = -face;
 	return true;
+}
+
+// mrt-169: a glossy or waxy surface's f cos toward wi, seen from wo (unit vectors; ns the shading
+//  normal on their side), as tracePath's evalF has it: the GGX highlight over the coupled diffuse
+//  (`shading phong`: the diffuse alone, its highlight is the light samples'), a random walk's
+//  share left out of the diffuse. dens: lamp::glossySeen's factor over Pc, the lobe's pick from
+//  the material's own colour as path.cc's lampPS. kd: the albedo as the camera sees it, x (1 - R)
+static gmVector3 glossyF( material* m, const gmVector3& kd, const gmVector3& R, const gmVector3& ns,
+		const gmVector3& wo, const gmVector3& wi, bool linear, bool shadingPhong, double& dens ){
+	dens = 0.0;
+	const double ci = dot( ns, wi );
+	if( !( ci > 0.0 ) ) return gmVector3();
+	const double dShare = 1.0 - ( m->hasSubsurface() ? m->getSubsurfaceStrength() : 0.0 );
+	const double ks = m->getSpecularStrength();
+	if( !( ks > 0.0 ) || shadingPhong ){
+		dens = 1.0;
+		return kd * ( dShare * ci / M_PI );
+	}
+	const double ksG = std::min( 1.0, ks ), sA = m->getSpecAlpha();
+	const gmVector3 kS = gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) * ksG;
+	gmVector3 tX = cross( fabs( ns[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), ns );
+	tX.normalize();
+	const gmVector3 tY = cross( ns, tX );
+	gmVector3 woL( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
+	if( woL[2] < 1e-4 ){ woL[2] = 1e-4;  woL.normalize(); }
+	const gmVector3 wiL( dot( wi, tX ), dot( wi, tY ), ci );
+	const double Eo = ksG * m->specAlbedo( woL[2] );
+	const double coupling = ( 1.0 - Eo ) * ( 1.0 - ksG * m->specAlbedo( ci ) ) / ( 1.0 - ksG * m->getSpecEavg() );
+	const gmVector3 base = linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor();
+	const double pS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+		mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+	dens = mrt::lamp::glossySeen( 1.0, pS, ci, ggx::pdfVNDF( woL, wiL, sA, sA ) );
+	return kd * ( dShare * ci / M_PI * coupling ) + mul( kS, ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), woL, wiL, sA, sA ) );
 }
 
 // a traced light's radiance (the same toward every point: scene.h, mrt-86)
@@ -256,11 +290,16 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		const double aD = mean3( kd ), aR = mean3( R );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
 		const bool matte = m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
+		// mrt-169: glossy or waxy, joined to the camera with its whole f (the path tracer's
+		//  evalF: the GGX highlight over the coupled diffuse, a random walk's share left out of
+		//  the diffuse; the walk itself is the path tracer's); a path does not go on from it as
+		//  matt. Not the profile's subsurface (path.cc lampGloss)
+		const bool gloss = !matte && ( !m->hasSubsurface() || m->subsurfaceWalk() );
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( matte && matt < most ){
+		if( ( matte || gloss ) && matt < most ){
 			gmVector3 c = toG( lamp.cam.eye ) - p;
 			const double dist = c.length();
 			c = c / dist;
@@ -289,9 +328,19 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 						flat = look( cr, seen, al );
 						kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 					}
-					if( flat && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
-						const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
-						const gmVector3 e = mul( beta, kdSeen ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
+					// (a glossy surface with no diffuse: path.cc keeps all its light, aD > 0)
+					if( flat && ( matte || mean3( kdSeen ) > 0.0 ) && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
+						gmVector3 e;
+						if( matte ){
+							const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
+							e = mul( beta, kdSeen ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
+						}
+						else{
+							double dens;
+							const gmVector3 fc = glossyF( m, kdSeen, R, N, c, -d, linear, settings.shadingPhong, dens );
+							const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc * dens );
+							e = mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0 + r ) ) );
+						}
 						const double rgb[3] = { e[0], e[1], e[2] };
 						out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
 					}
