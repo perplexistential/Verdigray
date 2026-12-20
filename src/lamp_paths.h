@@ -1,0 +1,90 @@
+// *****************************************************************************
+//    file: lamp_paths.h
+// purpose: Paths traced from the lamps through glass to the camera (mrt-160): the light a
+//          camera path finds only by chance, when its last bounce happens to go through
+//          the glass to a small lamp, and then shows as a lone bright dot.
+//
+// A lamp path leaves a point on a lamp, aimed at a glass object, and goes on as light does.
+// At every matt surface it lands on, that point is joined to the camera by a ray and its
+// light added to the pixel that sees it (Veach 1997, "light tracing", strategy t = 1 of
+// bidirectional path tracing). The camera's paths still find the same light: the balance
+// heuristic shares it between the two (gpu/shared/lamp.h), so nothing is counted twice and
+// nothing a lamp path misses is lost. One lamp path per camera sample.
+//
+// Which light is shared (path.cc keeps the same list as it goes, LampTrack):
+//   - the lamp: traced sphere and rectangle lights without a spot, still `emission` surfaces;
+//   - next to the lamp: one of the aimed-at glass objects;
+//   - between: smooth glass, sharp mirrors, matt surfaces;
+//   - the surface the camera sees, directly: matt.
+// All other light is the path tracer's and the caustics solver's (mneeDirect), as without
+// lamp paths; for shared light the solver stays out. The solver keeps the last bounce
+// (max_bounces reached), which neither the path tracer nor a lamp path has.
+//
+// The lamp paths make a picture of their own, summed in 64-bit integers so that the threads'
+// order does not change it, and added to the camera's.
+// *****************************************************************************
+
+#ifndef LAMP_PATHS_H
+#define LAMP_PATHS_H
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+#include "gpu/shared/mnee.h"
+#include "gpu/shared/lamp.h"
+
+class surface_t;
+class hit_t;
+class material;
+class Light;
+
+typedef mrt::lamp::Cam<mrt::mnee::D3, double> LampCam;
+typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
+
+struct LampTracer {
+	bool on = false;
+	LampCam cam;
+	std::vector<LampTarget> targets;
+	std::vector<surface_t*> objects;	// targets' surfaces
+	std::vector<Light*> lights;
+	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
+	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
+	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
+	double top = 0.0;					// the brightest lamp's radiance
+	double unit = 1.0;					// one step of the integer picture: start()
+	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
+	//  radiance before its 63 bits are full (light through glass never exceeds the lamp's)
+	void start( double paths ){ unit = top * paths * std::ldexp( 1.0, -53 ); }
+	double pixels( void ) const { return (double)cam.w * cam.h; }
+	bool aimsAt( const surface_t* s ) const {
+		for( const surface_t* o : objects ) if( o == s ) return true;
+		return false;
+	}
+	double weight( const mrt::mnee::D3& y, const mrt::mnee::D3& toGlass, double cosL, double pA, double seen ) const {
+		return mrt::lamp::ratio( pixels(), pA, mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, toGlass ), cosL, seen );
+	}
+};
+
+// the lamp paths' picture: sums of radiance x paths, RGB a pixel
+class LampPicture {
+public:
+	void reset( size_t pixels ){ sum.assign( pixels * 3, 0 ); }
+	void add( size_t pixel, const double c[3], double unit ){		// any thread
+		for( int k = 0; k < 3; k++ ){
+			const double v = c[k] / unit;
+			// (2^62: only so that the cast is defined; one path brings at most about 2^53 / samples a pixel)
+			if( v > 0.0 ) __atomic_fetch_add( &sum[pixel * 3 + k], (int64_t)( v < 4.6e18 ? v + 0.5 : 4.6e18 ), __ATOMIC_RELAXED );
+		}
+	}
+	double at( size_t pixel, int k ) const { return (double)sum[pixel * 3 + k]; }
+private:
+	std::vector<int64_t> sum;
+};
+
+// smooth, clear, still glass that a lamp path goes through as the path tracer does
+bool lampGlass( surface_t* s );
+// the true face normal at a hit, turned to the side of n, the (perhaps interpolated)
+//  normal; false: not handled (it moves)
+bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face );
+
+#endif

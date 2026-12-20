@@ -1,0 +1,329 @@
+// Paths from the lamps through glass to the camera: see lamp_paths.h.
+
+#include "scene.h"
+#include "lamp_paths.h"
+#include "photon.h"
+#include "functions.h"
+#include "rng.h"
+#include "sampler.h"
+#include "accel.h"
+#include "texfilter.h"
+#include "tonemap.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <limits>
+#include <map>
+
+using std::cerr;
+using std::endl;
+
+static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
+static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+static inline mrt::mnee::D3 toD( const gmVector3& v ){ return mrt::mnee::d3( v[0], v[1], v[2] ); }
+static inline gmVector3 toG( const mrt::mnee::D3& v ){ return gmVector3( v.x, v.y, v.z ); }
+
+// path.cc's surfaces that Whitted shades, where every path ends
+static bool whittedShades( material* m ){
+	return m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn()
+		|| !( m->isMetal() || m->hasShadingOn() || m->isLayered() );
+}
+
+bool lampGlass( surface_t* s ){
+	material* m = s->getMaterial();
+	return m->isDielectric() && m->getRefractIndex() > 0.0 && !m->isThinWalled() && !m->hasThinFilm()
+		&& m->getBlur() <= 0.0 && !m->isDispersive() && reliefFree( m ) && !s->movesWithTime() && !whittedShades( m );
+}
+
+bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
+	if( s->movesWithTime() ) return false;
+	face = n;
+	const plane* f = hit.getFace();
+	if( !f || hit.getSphereRadius() > 0.0 || !f->getCornerNormals() ) return true;
+	face = f->faceNormal();
+	face.normalize();
+	if( dot( face, n ) < 0.0 ) face = -face;
+	return true;
+}
+
+// a traced light's radiance (the same toward every point: scene.h, mrt-86)
+static gmVector3 lampRadiance( Light* l ){
+	gmVector3 n;
+	double area;
+	const gmVector3 y = l->surfacePoint( 0.5, 0.5, n, area );
+	return l->getColor() * ( M_PI / l->solidAngle( y ) );
+}
+
+double Scene::lampDensity( Light* l ){
+	for( Light* k : lamp.lights ) if( k == l ) return mean3( lampRadiance( l ) ) / lamp.total;
+	return 0.0;
+}
+double Scene::lampDensity( surface_t* s ){
+	return lamp.emitPower > 0.0 && emitterPdfArea( s ) > 0.0 && starSampled( s )
+		? mean3( s->getMaterial()->getEmission() ) / lamp.total : 0.0;
+}
+
+void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
+	lamp = LampTracer();
+	if( settings.integrator != INTEGRATOR_PATH || !settings.lampPaths ) return;
+	std::list<surface_t*> glass;
+	for( surface_t* s : surfacesInScene ) if( lampGlass( s ) ) glass.push_back( s );
+	if( glass.empty() ) return;
+	double top = 0.0;
+	for( const Emitter& e : emitters ) if( starSampled( e.surface ) ){
+		lamp.emitPower = emitterPower;
+		top = std::max( top, max3( e.emission ) );
+	}
+	lamp.total = lamp.emitPower;
+	for( Light* l : tracedLights ){
+		if( l->getIsSpot() ) continue;
+		gmVector3 n;
+		double area;
+		l->surfacePoint( 0.5, 0.5, n, area );
+		const gmVector3 Le = lampRadiance( l );
+		const double power = area * mean3( Le );
+		if( !( power > 0.0 ) ) continue;
+		lamp.total += power;
+		lamp.lights.push_back( l );
+		lamp.lightPower.push_back( lamp.total );
+		top = std::max( top, max3( Le ) );
+	}
+	if( !( lamp.total > 0.0 ) ) return;
+	// what they do not handle yet, for the whole picture
+	const char* why = cameraWhyNot ? cameraWhyNot
+		: mediaOn ? "fog or volumes"
+		: spectralOn ? "lamps or materials with spectra"
+		: settings.causticsMode != CAUSTICS_TRACED ? "`caustics photons`"
+		: !settings.lightSampling ? "`light_sampling off`"
+		: settings.guiding ? "`guiding on`" : nullptr;
+	if( why ){
+		cerr << "lamp paths: off (not with " << why << ")" << endl;
+		return;
+	}
+	// the glass objects' bounding spheres, in scene-file order
+	std::vector<AccelPrim> prims, shells;
+	gatherAccelPrims( glass, prims, shells );
+	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;
+	for( const AccelPrim& p : prims ){
+		const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
+		auto it = box.find( p.surf );
+		if( it == box.end() ){ box[p.surf] = std::make_pair( lo, hi );  continue; }
+		for( int a = 0; a < 3; a++ ){
+			it->second.first[a] = std::min( it->second.first[a], lo[a] );
+			it->second.second[a] = std::max( it->second.second[a], hi[a] );
+		}
+	}
+	std::vector<std::pair<LampTarget, surface_t*> > all;
+	for( surface_t* s : glass ){
+		auto it = box.find( s );
+		if( it == box.end() ) continue;
+		LampTarget t;
+		t.c = toD( ( it->second.first + it->second.second ) * 0.5 );
+		t.r = ( it->second.second - it->second.first ).length() * 0.5;
+		// a sphere is its own bounding sphere (its box's is 1.7 times as large)
+		if( !strcmp( s->name(), "sphere" ) ) t.r = ( (sphere*)s )->getRadius() * ( 1.0 + 1e-6 );
+		if( t.r > 0.0 ) all.push_back( std::make_pair( t, s ) );
+	}
+	std::stable_sort( all.begin(), all.end(), []( const std::pair<LampTarget, surface_t*>& a, const std::pair<LampTarget, surface_t*>& b ){
+		return a.first.r > b.first.r; } );
+	if( all.size() > mrt::lamp::MAX_TARGETS ) all.resize( mrt::lamp::MAX_TARGETS );
+	if( all.empty() ) return;
+	for( const auto& a : all ){ lamp.targets.push_back( a.first );  lamp.objects.push_back( a.second ); }
+	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
+		[&]( surface_t* s ){ return lampGlass( s ) && lamp.aimsAt( s ); } );
+	lamp.cam = cam;
+	lamp.top = top;
+	lamp.on = true;
+	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
+		<< " through " << all.size() << " glass object(s)" << endl;
+}
+
+// Lamp path number `index` of the seed's picture, its light added to `out`
+void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
+	rngSeed( seed ^ 0x1A3B5C7D9E0F2143ULL, index );
+	const double inf = std::numeric_limits<double>::infinity();
+	const int maxVertices = settings.vertexLimit();	// tracePath's
+	const bool linear = settings.tonemap != TONEMAP_NONE;
+
+	// a point on a lamp, by power; its radiance; the direction into a glass object's sphere
+	gmVector3 y, ny, Le;
+	const double pick = randDouble() * lamp.total, a = randDouble(), b = randDouble();
+	if( pick < lamp.emitPower ){
+		double unused;
+		surface_t* s = nullptr;
+		Le = sampleEmitter( gmVector3(), pick / lamp.emitPower, a, b, y, ny, unused, &s );
+		if( !starSampled( s ) ) return;
+	}
+	else{
+		const size_t i = std::min( lamp.lights.size() - 1,
+			(size_t)( std::upper_bound( lamp.lightPower.begin(), lamp.lightPower.end(), pick ) - lamp.lightPower.begin() ) );
+		double area;
+		y = lamp.lights[i]->surfacePoint( a, b, ny, area );
+		Le = lampRadiance( lamp.lights[i] );
+	}
+	const double pA = mean3( Le ) / lamp.total;
+	const int K = (int)lamp.targets.size(), j = std::min( K - 1, (int)( randDouble() * K ) );
+	const double ua = randDouble(), ph = 2.0 * M_PI * randDouble();
+	const double time = randDouble();		// in the shutter: what moves can stand in the light's way
+	gmVector3 d = toG( mrt::lamp::aim( lamp.targets[j], toD( y ), ua, sin( ph ), cos( ph ) ) );
+	d.normalize();
+	const double cosL = dot( ny, d );
+	if( !( cosL > 0.0 && pA > 0.0 ) ) return;
+	const double pw = mrt::lamp::aimPdf( lamp.targets.data(), K, toD( y ), toD( d ) );
+	if( !( pw > 0.0 ) ) return;
+	gmVector3 beta = Le * ( cosL / ( pA * pw ) );
+
+	ray_t ray;
+	ray.set_origin( y );
+	ray.set_dir( d );
+	int matt = 0;			// matt vertices the path has bounced off
+	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
+	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
+	for( int v = 1; v < maxVertices; v++ ){
+		hit_t hit;
+		surface_t* s = checkIntersections( ray, gmEPSILON, inf, hit, time );
+		if( !s ) return;
+		d = ray.get_dir_norm();
+		const double tHit = hit.getT();
+		double tl;
+		bool front;
+		if( !tracedLights.empty() && nearestLight( ray.get_origin(), d, gmEPSILON, tHit, tl, front ) ) return;
+		material* m = s->getMaterial();
+		if( whittedShades( m ) || ( m->isHair() && !strcmp( s->name(), "hair" ) ) ) return;
+		const gmVector3 p = ray.get_p();
+		// a `geometry off` light stops a bounce (not a shadow ray): tracePath, going the other way
+		for( Light* l : lightsInScene )
+			if( !l->isTraced() && l->hitBy( p, -d, tl ) && tl < tHit && l->emitsToward( p ) ) return;
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+		gmVector3 face;
+		if( !lampFace( s, hit, n, face ) ) return;
+		const double gi = fabs( dot( d, face ) ), si = fabs( dot( d, n ) );
+		if( !( gi > 1e-9 && si > 1e-9 ) ) return;
+
+		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
+			if( !lampGlass( s ) || ( v == 1 && !lamp.aimsAt( s ) ) ) return;
+			const bool entering = dot( d, n ) < 0.0;
+			if( !entering ){
+				const gmVector3 e = m->getRefractExtinction();
+				beta = mul( beta, gmVector3( exp( -e[0] * tHit ), exp( -e[1] * tHit ), exp( -e[2] * tHit ) ) );
+			}
+			const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior;
+			const gmVector3 nn = entering ? n : -n;
+			const double cosI = std::min( 1.0, si ), sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
+			double F = 1.0, cosT = 0.0;
+			if( sin2T < 1.0 ){
+				cosT = sqrt( 1.0 - sin2T );
+				const double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT ), rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
+				F = 0.5 * ( rs * rs + rp * rp );
+			}
+			if( randDouble() < F ) d = d + nn * ( 2.0 * cosI );
+			else{
+				d = d * eta + nn * ( eta * cosI - cosT );
+				// the path tracer carries radiance through glass without its eta^2; the same here,
+				//  or a lamp or a camera inside the glass would be off by it
+				beta = beta * ( eta * eta );
+			}
+			d.normalize();
+			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
+			const double so = fabs( dot( d, n ) );
+			if( !( so > 1e-9 ) ) return;
+			beta = beta * ( fabs( dot( d, face ) ) * si / ( so * gi ) );
+			ray.set_origin( p );
+			ray.set_dir( d );
+			continue;
+		}
+		if( v == 1 || m->isMetal() || m->isLayered() ) return;
+
+		// matt and mirror, as tracePath picks between them
+		hit_t seen = hit;
+		auto look = [&]( ray_t& from, hit_t& at, gmVector3& albedo ) -> bool {		// false: relief
+			albedo = surfaceAlbedo( s, from, at, time );		// may tilt the normal
+			if( linear ) albedo = tonemap::srgbDecode( albedo );
+			gmVector3 nb = at.getNormal();
+			nb.normalize();
+			return nb[0] == n[0] && nb[1] == n[1] && nb[2] == n[2];
+		};
+		gmVector3 albedo;
+		const bool even = look( ray, hit, albedo );
+		gmVector3 R = m->isReflective() ? m->getReflect() : gmVector3();
+		for( int c = 0; c < 3; c++ ) R[c] = std::min( 1.0, std::max( 0.0, R[c] ) );
+		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+		const double aD = mean3( kd ), aR = mean3( R );
+		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+		const bool matte = m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
+		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
+		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
+
+		// joined to the camera
+		if( matte && matt < most ){
+			gmVector3 c = toG( lamp.cam.eye ) - p;
+			const double dist = c.length();
+			c = c / dist;
+			double fx, fy;
+			if( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 ){
+				const double Pc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( face ), fx, fy );
+				if( Pc > 0.0 && fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ){
+					ray_t sr;
+					sr.set_origin( p );
+					sr.set_dir( c );
+					// the colour as the camera's path sees it: filtered over its pixel, and so the relief
+					gmVector3 kdSeen = kd;
+					bool flat = even;
+					if( texfilter::enabled ){
+						ray_t cr;
+						cr.set_origin( toG( lamp.cam.eye ) );
+						cr.set_dir( -c );
+						cr.set_p( dist );
+						mrt::mnee::D3 dx, dy;
+						mrt::lamp::pixelRays( lamp.cam, fx, fy, dx, dy );
+						cr.diff.ox = cr.diff.oy = cr.get_origin();
+						cr.diff.dx = toG( dx );
+						cr.diff.dy = toG( dy );
+						cr.diff.valid = true;
+						gmVector3 al;
+						flat = look( cr, seen, al );
+						kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
+					}
+					if( flat && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
+						const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
+						const gmVector3 e = mul( beta, kdSeen ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
+						const double rgb[3] = { e[0], e[1], e[2] };
+						out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
+					}
+				}
+			}
+		}
+
+		// on
+		if( !even ) return;
+		if( randDouble() < pMirror ){
+			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
+			if( matt == 0 ) most = settings.bounceLimit() - 1;
+			d = d - N * ( 2.0 * dot( d, N ) );
+			d.normalize();
+			if( dot( d, G ) <= 0.0 ) return;
+			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
+		}
+		else{
+			if( !matte || !( aD > 0.0 ) || ++matt >= most ) return;
+			const double live = std::min( 1.0, max3( kd ) );
+			if( randDouble() >= live ) return;
+			double x, z;
+			concentricDisc( randDouble(), randDouble(), x, z );
+			const double up = sqrt( std::max( 0.0, 1.0 - x * x - z * z ) );
+			gmVector3 e1 = cross( fabs( G[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), G );
+			e1.normalize();
+			const gmVector3 e2 = cross( G, e1 );
+			d = e1 * x + e2 * z + G * up;
+			if( dot( d, N ) <= 0.0 ) return;
+			beta = mul( beta, kd ) * ( si / ( gi * live * ( 1.0 - pMirror ) ) );
+		}
+		ray.set_origin( p );
+		ray.set_dir( d );
+	}
+}
