@@ -13,8 +13,36 @@
 #include <sstream>
 #include <vector>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
 #include "material.h"
 #include "input_line.h"
+
+// A material ends by tabulating its highlight's and its sheen's directional albedo, about
+//  10 ms each. A table depends only on the numbers it is made from, so each is worked out
+//  once per process and copied after that (mrt-158: a head with 15,561 hair blocks made the
+//  same table 15,561 times). The key is those numbers' exact bits, nothing rounded. The
+//  lock is held while a table is made, so materials may be read on any thread.
+namespace {
+template<class Table> class TableCache {
+	public:
+		template<class Make> const Table& get( double a, double b, Make make ){
+			const Key k( bits( a ), bits( b ) );
+			std::lock_guard<std::mutex> g( lock );
+			auto it = kept.find( k );
+			if( it == kept.end() ) it = kept.emplace( k, make() ).first;
+			return it->second;		// a std::map entry stays where it is, and none is erased
+		}
+	private:
+		typedef std::pair<uint64_t, uint64_t> Key;
+		static uint64_t bits( double v ){ uint64_t u;  std::memcpy( &u, &v, sizeof( u ) );  return u; }
+		std::mutex lock;
+		std::map<Key, Table> kept;
+};
+struct HighlightTable { double E[ggx::SPEC_E_N], Eavg; };
+}
 
 material::material( void ){
 
@@ -710,11 +738,25 @@ void material::read( std::istream& ins ){
 	if( seen_extinct && seen_refr_index )
 		bIsDielectric = true;
 
-	layers.finish();
+	// the sheen's table: from its alpha alone
+	if( layers.sheen > 0.0 ){
+		static TableCache<std::vector<double>> sheens;
+		layers.sheenE = sheens.get( layers.sheenAlpha, 0.0, [&]{ layers.finish();  return layers.sheenE; } );
+	}
+	else layers.finish();
 	// the Phong highlight's GGX lobe (mrt-97, microfacet.h)
 	specAlpha = ggx::phongAlpha( phongExp );
-	if( specStrength > 0.0 )
-		ggx::tabulateAlbedo( 0.04, specAlpha, specE, specEavg );
+	if( specStrength > 0.0 ){
+		static TableCache<HighlightTable> highlights;
+		const double f0 = 0.04;
+		const HighlightTable& t = highlights.get( f0, specAlpha, [&]{
+			HighlightTable n;
+			ggx::tabulateAlbedo( f0, specAlpha, n.E, n.Eavg );
+			return n;
+		} );
+		std::copy( t.E, t.E + ggx::SPEC_E_N, specE );
+		specEavg = t.Eavg;
+	}
 }
 
 gmVector3 material::getColor(double x, double y){
