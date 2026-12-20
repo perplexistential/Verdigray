@@ -3199,7 +3199,7 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 	long long* at = params.lamp.out + 3 * pixel;
 	for( int k = 0; k < 3; k++ ){
 		const float v = comp( c, k ) / params.lamp.unit;
-		if( v > 0.0f ) atomicAdd( at + k, (long long)( v < 3.6e16f ? v + 0.5f : 3.6e16f ) );
+		if( v > 0.0f ) atomicAdd( (unsigned long long*)at + k, (unsigned long long)( v < 3.6e16f ? v + 0.5f : 3.6e16f ) );
 	}
 }
 
