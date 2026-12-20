@@ -11,6 +11,8 @@
 #include "mesh.h"
 #include "hair.h"
 #include "displace.h"
+#include "env.h"		// whole types: freeContents() deletes them
+#include "photon.h"
 #include "functions.h"
 #include <gmMat4.h>
 #include "input_line.h"
