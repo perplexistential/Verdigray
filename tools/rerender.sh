@@ -84,7 +84,7 @@ if cpu_only:
     args = [a for a in args if a != "--gpu"]
 elif "--gpu" not in args:
     args.append("--gpu")
-ODD = re.compile(r"(?i)warning|error|cannot|could not|not found|no such|missing|ignored|NOT ON THE GPU")
+ODD = re.compile(r"(?i)NOT CLEAN|warning|error|cannot|could not|not found|no such|missing|ignored|NOT ON THE GPU")
 
 def log(size, n, secs, err):
     entry = env.get("RR_ENTRY", "-")
@@ -118,8 +118,10 @@ if CHECK:
     for a in args:
         if skip:
             skip = False
-        elif a in ("--sampling", "--noise-target", "--max-samples"):
+        elif a in ("--sampling", "--quality", "--time-limit", "--max-samples"):
             skip = True
+        elif a == "--preview":
+            pass
         else:
             kept.append(a)
     args = kept + ["--sampling", "fixed"]
@@ -266,7 +268,6 @@ mp4codec(){ local c; for c in libx264 libopenh264 mpeg4; do ffmpeg -hide_banner 
 sheet(){	# sheet SPEC W H FLAGS OUT TMP
 	local spec=$1 W=$2 H=$3 flags=$4 final=$5 t=$6
 	local n=- hero= cols=1 p scene label edit rest pw i=0 tiles=() top=()
-	case $flags in --spp-hint\ *) n=$(awk -v s="${flags#* }" 'BEGIN{printf "%d", sqrt(s)+0.5}') ;; esac
 	while IFS= read -r p; do
 		case $p in
 			hero=*) hero=${p#hero=}; continue ;;

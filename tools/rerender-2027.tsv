@@ -122,7 +122,7 @@ wiki/2026/fire.png	984x552	copy	notes/fire.png	-	-	-	identical copy
 notes/fog.png	1920x786	sheet	-	-	tile=2x1;;penumbra_wine::clear::::;;penumbra_wine::fog 0.015::::s/^(\s*)begin_scene\s*$/&\n\1fog density 0.015\n\1fog_color 1 0.85 0.6\n\1fog_g 0.5/	-	-
 wiki/2026/fog.png	1920x786	copy	notes/fog.png	-	-	-	identical copy
 notes/hair.png	1476x552	tool	tools/hair_sheet.sh	-	-	-	archive README
-notes/hdr-env.png	1920x1370	sheet	-	--spp-hint 36	tile=2x2;;metals_path::plain lights::::;;metals_studio::studio HDRI::::;;metals_sky::sky HDRI::::;;caustics_studio::caustics, studio::::	make fetch-hdri	metals_path as first panel is inferred
+notes/hdr-env.png	1920x1370	sheet	-	-	tile=2x2;;metals_path::plain lights::::;;metals_studio::studio HDRI::::;;metals_sky::sky HDRI::::;;caustics_studio::caustics, studio::::	make fetch-hdri	metals_path as first panel is inferred
 wiki/2026/hdr-env.png	1920x1370	copy	notes/hdr-env.png	-	-	-	identical copy
 notes/iridescence.png	1476x573	tool	tools/iridescence_sheet.sh	-	-	-	archive README
 notes/layered-materials.png	2460x570	tool	tools/layered_sheet.sh	-	-	-	archive README

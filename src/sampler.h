@@ -36,7 +36,8 @@ struct PixelSampler {
 	bool      primary  = false;	// shading the camera ray's first hit (set per sample)
 	uint64_t  seed = 0, pixel = 0;
 	int       k = 0;				// this camera sample's index in the pixel
-	int       count = 1;			// samples per pixel (the scene's n x n)
+	int       count = 1;			// samples per pixel (the scene's n x n; quality: the safety limit)
+	bool      open = false;			// quality: the pixel may stop at any multiple of 16 samples
 
 	// first-hit AOVs of this sample, for the denoiser
 	bool      hit = false;
@@ -51,7 +52,7 @@ extern thread_local PixelSampler pixSamp;
 
 // sample dimensions: each gets its own scramble
 enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
-	// mrt-76: noise-target sampling's sub-pixel point, the camera's wavelength, the
+	// mrt-76: the sub-pixel point where there is no n x n grid (quality), the camera's wavelength, the
 	//  diffraction draw (the GPU's sampling.h has the same numbers)
 	DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
 	// mrt-85: the camera's next-event estimation for the stars (a point on an emitter)
@@ -144,6 +145,14 @@ inline double shutterTimeStratified( double r ){
 	uint32_t k = owenIndex( (uint32_t)pixSamp.k, (uint32_t)h, P );
 	uint32_t s = ( reverseBits32( k ) ^ (uint32_t)( h >> 32 ) ) / ( (uint32_t)( 0x100000000ull / P ) );
 	return ( s + r ) / P;
+}
+
+// Stratum s of S (a power of 2; s = shuffledK) for a value that is cut into S equal slices.
+// While the samples go on (open) the first ones hold one block of s, so one corner of the
+// slices: reversing the bits spreads any 2^m of them evenly. With a set count all S are
+// taken, and s stays as it was
+inline int openStratum( int s, int S ){
+	return pixSamp.open ? (int)( ( (uint64_t)reverseBits32( (uint32_t)s ) * (uint64_t)S ) >> 32 ) : s;
 }
 
 // the unit square onto the unit disc, keeping strata compact (Shirley and Chiu 1997)

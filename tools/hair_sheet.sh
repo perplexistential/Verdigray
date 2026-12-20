@@ -23,5 +23,5 @@ panel hair_furball "(1) a fur ball: short curly clumped fur"
 panel hair_swatches "(2) blonde, brown, black: melanin only"
 panel hair_rug "(3) a shag rug (hair_color)"
 eval magick montage $args -tile 3x1 -geometry +6+6 -pointsize 18 -background white docs/notes/hair.png
-echo "wrote docs/notes/hair.png ($(nproc) threads, ${1:-all}; 480 x 480 each, 64 samples a pixel, denoised; studio HDRI)"
+echo "wrote docs/notes/hair.png ($(nproc) threads, ${1:-all}; 480 x 480 each, quality fine, denoised; studio HDRI)"
 rm -rf "$tmp"

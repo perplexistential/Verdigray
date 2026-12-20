@@ -9,6 +9,8 @@
 #ifndef MRT_GPU_RENDER_H
 #define MRT_GPU_RENDER_H
 
+#include <functional>
+#include "stop_rule.h"
 #include <cstdint>
 #include <vector>
 #include <gm.h>
@@ -49,8 +51,8 @@ struct GpuRenderOptions {
 	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
 	uint64_t pilotSeed = 0;		// adaptive: the pilot's seed (mray.cc pilotSeed; independent of seed's samples)
 	double   threshold = 0.06;	// thrSample = thrNeighbour
-	double   noiseTarget = 0.0;	// > 0: noise-target sampling (mray.cc renderNoiseTarget)
-	int      noiseMax = 1024;		//  up to this many samples (a power of 2)
+	std::function<StopRule*( void )> startRule;	// mrt-159, set: sample until stop_rule.h's rule is
+							//  satisfied, at most `samples` a pixel. Called as the tracing starts; the caller owns it
 	FilmSamples* filmSamples = nullptr;	// film_grains (mrt-96): filled with the samples by film position
 	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
 							//  (mray --sequence: one process renders a movie's frames)

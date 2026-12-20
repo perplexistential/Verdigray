@@ -47,6 +47,7 @@ public:
   gmVector3 getEye( void ){ return eye; }
   gmVector3 getCoi( void ){ return coi; }
   int getSamplingSize( void ){ return n; }
+  bool hasSamplingSize( void ){ return nGiven; }	// the view says `n`
   double getAspectRatio( void ){ return aspect_ratio; }
   // thin lens (optional; aperture 0 = pinhole)
   double getAperture( void ){ return aperture; }
@@ -75,6 +76,7 @@ private:
   double    focal_length;  // Distance from eye to near clipping plane
   gmVector3 up;            // Approximate viewport up vector
   int n;				   // the sampling length
+  bool nGiven = false;
   double    aperture;      // lens radius (world units); 0 = pinhole
   double    focus_distance;// distance from eye to the plane that is in focus, along the view axis
   int       aperture_blades; // 0 = round lens, >= 3 = regular polygon with this many sides
