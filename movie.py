@@ -3,7 +3,7 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
-               [--noise-target T] [--max-samples M] [--denoise]
+               [--quality good|fine|finest] [--sampling fixed] [--time-limit S] [--denoise]
                [--shutter S] [--shutter-steps K] [--shutter-position start|center|end]
                [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
 
@@ -53,9 +53,11 @@ mesh whose key files are missing (the export's shutter differs) is shown unblurr
 warning. The moving blocks take their first state, everything else (the camera, lights) the
 frame's time. NOT blurred: the camera, lights, volumes, materials and vertex lists; the script
 names any of those that move.
-Frames are finals: not denoised. Each pixel is sampled until its noise is under a target
-(mray --noise-target, default 0.02, up to --max-samples 512 per pixel); --noise-target 0
-samples as the scene's n says instead. --denoise runs Open Image Denoise on the frames (a
+Frames are finals: not denoised. Each pixel is sampled until it is clean (mray --quality;
+good by default here, unless the scene says its own `quality`); --sampling fixed takes the
+scene's n x n samples in every pixel instead, clean or not. --time-limit S stops a frame's
+samples after S seconds; frames a limit stopped too soon are counted at the end.
+--denoise runs Open Image Denoise on the frames (a
 fast preview, not a final: the denoiser guesses at what the samples didn't reach).
 --gpu renders every frame on the GPU in ONE mray process (mray --gpu --sequence), so the
 CUDA/OptiX context and the compiled pipeline are made once, not once per frame.
@@ -341,9 +343,12 @@ def main():
     ap.add_argument("--denoise", action="store_true",
                     help="preview: denoise the frames with Open Image Denoise (finals are not denoised)")
     ap.add_argument("--no-denoise", action="store_true", help="(the default now; kept so old commands still run)")
-    ap.add_argument("--noise-target", type=float, default=0.02,
-                    help="sample each pixel until its noise estimate is under this (default 0.02; 0 = the scene's n)")
-    ap.add_argument("--max-samples", type=int, default=512, help="noise target: at most this many samples per pixel (default 512)")
+    ap.add_argument("--quality", choices=["good", "fine", "finest"],
+                    help="how clean each frame is to be (mray --quality; default good)")
+    ap.add_argument("--sampling", choices=["fixed"], help="fixed: the scene's n x n samples in every pixel, clean or not")
+    ap.add_argument("--time-limit", type=float, metavar="S", help="stop a frame's samples after S seconds (default: none)")
+    ap.add_argument("--max-samples", type=int, help="at most this many samples per pixel (mray's default: 65536)")
+    ap.add_argument("--noise-target", nargs="?", help=argparse.SUPPRESS)
     ap.add_argument("--gpu", action="store_true",
                     help="render on the GPU (mray --gpu), all frames in one warm process")
     ap.add_argument("--texture-filter", choices=["on", "off"],
@@ -353,6 +358,10 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
+    if any(w.split("=")[0] == "--noise-target" for w in sys.argv[1:]):
+        die("--noise-target: gone; use --quality good (the default), fine or finest, or --sampling fixed for the scene's n")
+    if a.quality and a.sampling:
+        die("--quality and --sampling: one or the other")
 
     name = os.path.splitext(os.path.basename(a.scene))[0]
     scene, st, tracks = parse_animation(open(a.scene).read())
@@ -398,16 +407,26 @@ def main():
                       + ", ".join(still), file=sys.stderr)
         return ray
 
+    own_quality = re.search(r"(?m)^\s*quality\s+\w", scene)    # the scene's own word comes before our default
+    a.quality = a.quality or (None if own_quality else "good")
     mray_flags = ["--seed", str(seed), "--denoise" if a.denoise else "--no-denoise"] + \
-        (["--noise-target", str(a.noise_target), "--max-samples", str(a.max_samples)] if a.noise_target > 0 else []) + \
+        (["--sampling", a.sampling] if a.sampling else ["--quality", a.quality] if a.quality else []) + \
+        (["--time-limit", str(a.time_limit)] if a.time_limit else []) + \
+        (["--max-samples", str(a.max_samples)] if a.max_samples else []) + \
         (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else []) + \
         (["--texture-filter", a.texture_filter] if a.texture_filter else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
-    noise = re.compile(r"\s*(pass \d|render: |Rendering |samples \d+-\d+ |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
+    noise = re.compile(r"\s*(pass \d|render: |Rendering |quality \w+: |n \d+: not used|first samples: |NOT CLEAN: |warning: 1 image.* NOT CLEAN|embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
                        r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: "
                        r"|gpu: warm: )")
 
+    unclean = os.path.join(fdir, "not_clean.txt")   # frames a limit stopped before they were clean (--resume reads it)
+
     def say_once(i, err):
+        if a.still is None and re.search(r"^NOT CLEAN: ", err, re.M):
+            os.makedirs(fdir, exist_ok=True)
+            with open(unclean, "a") as f:
+                f.write(f"{i}\n")
         msgs = [l for l in err.replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
         if msgs and not warned:
             warned.append(1)
@@ -424,6 +443,7 @@ def main():
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
         say_once(i, r.stderr.decode())
         subprocess.run(["magick", "-", "-flip", png], input=r.stdout, check=True)
+        return r.stderr.decode()
 
     def render_sequence(todo, progress):
         """--gpu: the frames (i, png) in one mray --sequence process; each frame's .ray and
@@ -473,14 +493,14 @@ def main():
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if a.still is not None:
         png = os.path.splitext(out)[0] + f"_t{a.still:g}.png"
-        render(round(a.still * fps), a.still, png)
-        print(f"wrote {png}")
+        said = render(round(a.still * fps), a.still, png)
+        print(f"wrote {png}" + (" (NOT CLEAN: a limit stopped its samples first)" if "\nNOT CLEAN: " in said else ""))
         return
 
     os.makedirs(fdir, exist_ok=True)
     if not a.resume:
         for old in os.listdir(fdir):
-            if old.startswith("frame_"):
+            if old.startswith("frame_") or old == "not_clean.txt":
                 os.remove(os.path.join(fdir, old))
     t0 = time.time()
     done = [0]                                # frames rendered by this run
@@ -502,6 +522,10 @@ def main():
         progress(i, part)
     print(file=sys.stderr)
     render_seconds = time.time() - t0
+    not_clean = sorted({int(w) for w in open(unclean).read().split()}) if os.path.exists(unclean) else []
+    if not_clean:
+        print(f"movie: NOT CLEAN: {len(not_clean)} of the {frames} frames were stopped by a limit first: "
+              + " ".join(map(str, not_clean[:40])) + (" ..." if len(not_clean) > 40 else ""), file=sys.stderr)
 
     # The first encoder that works. Fedora's ffmpeg-free lists libopenh264 but fails to open it
     # unless the openh264 package is installed, so each is tried rather than trusted.

@@ -24,5 +24,5 @@ panel volumes_cloud "(2) a cloud lit by the sun: self-shadowed"
 panel volumes_shafts "(3a) sun shafts through slats, hazy room" "--sampling fixed"
 panel volumes_spot "(3b) a spotlight cone in haze" "--sampling fixed"
 eval magick montage $args -tile 2x2 -geometry +6+6 -pointsize 18 -background white docs/notes/volumes.png
-echo "wrote docs/notes/volumes.png ($(nproc) threads, ${1:-all}; 480 x 480 each, denoised; 64 samples a pixel, the haze scenes 256, fixed)"
+echo "wrote docs/notes/volumes.png ($(nproc) threads, ${1:-all}; 480 x 480 each, denoised; quality fine, the haze scenes 256 samples a pixel, fixed)"
 rm -rf "$tmp"

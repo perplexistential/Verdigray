@@ -53,7 +53,11 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 |---|---|
 | `--threads N` | worker threads (default: one per hardware thread). A bare number as the first argument means the same |
 | `--seed S` | random seed (default 1). The same seed gives the same image for any thread count |
-| `--sampling fixed\|adaptive` | `fixed` (default) takes the full `n` x `n` samples in every pixel; `adaptive` takes them only where 4 trial samples disagree and 4 elsewhere, which is quicker on flat pictures but can leave dark specks in shade |
+| `--quality good\|fine\|finest` | how clean the picture is to be: `good` (a fine, even grain may show), `fine` (the default) or `finest`. Every pixel takes as many samples as that needs. Overrides the scene (`quality fine` in the frame). See [Clean pictures](#clean-pictures) |
+| `--time-limit S` | stop taking samples after S seconds (default: no limit; the first 32 in every pixel always come). The picture is written as it stands, and mray says `NOT CLEAN` if it did not reach its quality |
+| `--max-samples M` | the safety limit: at most M samples in a pixel (default 65536; at least 32, in steps of 16), with the same `NOT CLEAN`. Both limits belong to `--quality`: with a set number of samples mray warns that they are not used |
+| `--preview` | 16 samples in every pixel, for a quick look: noisy, and not a finished picture |
+| `--sampling fixed\|adaptive` | a set number of samples instead of a quality, clean or not: `fixed` takes the full `n` x `n` samples in every pixel; `adaptive` takes them only where 4 trial samples disagree and 4 elsewhere, which is quicker on flat pictures but can leave dark specks in shade |
 | `--threshold T` | adaptive sampling: the colour difference (0 to 1, default 0.06) that triggers full sampling |
 | `--stratify on\|off` | stratify lens, area-light and subsurface samples over each pixel's samples (default `on`) |
 | `--accel brute\|bvh\|embree` | how rays find what they hit (also written `--accel=NAME`). `embree` is the default, `bvh` (mine) when built without Embree, `brute` tests every object. All three give the same image |
@@ -77,6 +81,18 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--ir-seconds S` | impulse response: longest response (default 0 = up to 8 s, trimmed at -70 dB) |
 | `--ir-order K` | impulse response: image-source order for early reflections, 0 to 8 (default 3) |
 | `--ir-radius M` | impulse response: receiver radius in metres (default 0 = automatic, 0.3 m) |
+
+## Clean pictures
+
+mray renders until the picture is clean. A pixel takes samples until the grain left around it, as the screen will show it after the scene's own exposure and tone curve, is under 3% of white (`good`), 2% (`fine`, the default) or 1% (`finest`), and until no single bright dot near it would stand out. Neighbouring pixels help to decide when to stop; none of their light enters the picture, and nothing is blurred or clamped to get there.
+
+- **The scene's `n` counts only with `--sampling fixed`** (or `adaptive`). Otherwise mray says it is not used.
+- **How long?** From its first rounds on, mray says about how much longer it needs, and which share of the pixels it does not expect to get clean. It sees only what it has sampled so far, so the numbers move. A hard scene can take hours on a CPU: `--time-limit` stops it, `--preview` gives a quick look, `--gpu` is many times faster.
+- **`NOT CLEAN`** in the messages means a limit stopped the samples first, with the share of pixels still over what the quality allows. The picture is written all the same and the exit code is 0.
+- **The light is right to a few hundredths of a percent.** The samples that decide are the picture's own, which moves its mean light a little: by -0.04% on a Cornell box at 800 x 800. On a candle (1600 wide) and an outdoor film frame (1920 wide) no shift showed; the measurement is good to about 0.04%. `--sampling fixed` has no such error.
+- **Brightening it later shows more grain.** The grain is judged with the scene's own exposure and tone curve. A picture graded brighter afterwards, for example from `--linear-out`, can show grain that was too dark to see. Set `exposure` to what you mean to show, or use `finest`.
+
+The rule is in `src/stop_rule.h`, with its sources.
 
 ## Features
 
@@ -138,7 +154,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 ### Camera and picture
 
 - [Rays and the camera](https://github.com/perplexistential/Verdigray/wiki/Feature-Rays-and-camera): one ray per pixel from the eye into the scene (`begin_view`).
-- [Supersampling](https://github.com/perplexistential/Verdigray/wiki/Feature-Supersampling): several jittered rays per pixel for smooth edges (`n`).
+- [Supersampling](https://github.com/perplexistential/Verdigray/wiki/Feature-Supersampling): several jittered rays per pixel for smooth edges (`quality`; `n` with `--sampling fixed`).
 - [Motion blur](https://github.com/perplexistential/Verdigray/wiki/Feature-Motion-blur): things that move during the exposure smear (`motion_sphere`, `motion_transform`, `shutter` in movies). Meshes too, rigid or bending: `time_xform` / `motion_transform` on a `begin_mesh`, or its shape at several times in the shutter (`motion_file`, one OBJ per key), on the CPU (Embree's motion-blurred triangles) and the GPU (OptiX motion triangles). Each camera sample has one time, and every ray it spawns (shadows, reflections, refraction, subsurface) meets the geometry where it is at that time.
 - [Depth of field](https://github.com/perplexistential/Verdigray/wiki/Feature-Depth-of-field): one distance sharp, the rest blurred (`aperture`, `focus_distance`). Shot through a traced lens by default (`lens_model thin` for the thin lens).
 - [Bloom and glare](https://github.com/perplexistential/Verdigray/wiki/Feature-Bloom-and-glare): bright light spilling past its edges, with star-like streaks (`bloom`, `glare`).
@@ -232,7 +248,7 @@ make movie                                    # scenes/movie_copper_orbit.ray; M
 ./movie.py scenes/movie_copper_orbit.ray      # -> renders/movies/movie_copper_orbit.mp4, frames beside it
 ```
 
-`movie.py` flags: `--frames N`, `--fps F`, `--seed S`, `--threads T`, `--out PATH.mp4`, `--still SECONDS` (one frame only), `--shutter S`, `--shutter-steps K` and `--shutter-position start|center|end` (motion blur), `--resume` (keep the frames already rendered), `--keep-ray` (keep each frame's expanded scene), `--no-denoise`, `--gpu` (one `mray --gpu --sequence` for the whole movie), `--cwd DIR` (run mray from DIR, which the scene's paths are relative to; `scenes/` by default). Frames are denoised by default.
+`movie.py` flags: `--frames N`, `--fps F`, `--seed S`, `--threads T`, `--out PATH.mp4`, `--still SECONDS` (one frame only), `--quality good|fine|finest` (how clean each frame is to be, default the scene's own or `good`), `--sampling fixed` (the scene's `n` x `n` samples instead), `--time-limit S` (seconds of samples a frame), `--shutter S`, `--shutter-steps K` and `--shutter-position start|center|end` (motion blur), `--resume` (keep the frames already rendered), `--keep-ray` (keep each frame's expanded scene), `--denoise` (a fast preview), `--gpu` (one `mray --gpu --sequence` for the whole movie), `--cwd DIR` (run mray from DIR, which the scene's paths are relative to; `scenes/` by default). Frames are not denoised unless asked.
 
 `{expression}` in a movie scene is replaced each frame by its value; `{expression:spec}` formats it with a Python format spec, so a file can change every frame: `file meshes/walker_{frame:04d}.obj` reads `walker_0000.obj`, `walker_0001.obj`, ... A mesh that changes shape like this is marked `deforming` in its `begin_mesh` block. With a shutter, an integer spec names the frame a sub-frame time belongs to (never the next frame's file); a float spec names sub-frames (`walker_{frame:.4f}.obj` reads `walker_11.7500.obj`), and a mesh whose file changes inside the shutter gets the later files as `motion_file` keys, so it blurs. In `mray --sequence` (which `movie.py --gpu` uses) the other OBJ files are read once for the whole movie, and on the GPU the meshes that did not change keep their acceleration structures and their data on the card from frame to frame; only the deforming ones are rebuilt.
 
@@ -302,7 +318,7 @@ cd out/room && ../../mray < scene.ray | magick - -flip ../room.png    # render f
 | area lights (square, rectangle, disk, ellipse) | a one-sided glowing polygon with Cycles' radiance, P / (π A) |
 | sun | `direction` light (hard shadows) |
 | world: equirectangular environment texture with Z rotation and strength, or a flat colour | `environment` (`.hdr` copied, other formats converted), or `background` |
-| Cycles samples (up to 256), bounces (up to 8), indirect clamp, exposure | `n`, `max_bounces`, `clamp_indirect`, `exposure`, `integrator path`, `denoise on`, `tonemap agx` |
+| Cycles samples (up to 256), bounces (up to 8), indirect clamp, exposure | `n` (used with `--sampling fixed`), `max_bounces`, `clamp_indirect`, `exposure`, `integrator path`, `denoise on`, `tonemap agx` |
 
 Any other surface shader (and a missing material) becomes a grey plastic, and any other node driving an input uses a constant instead; the exporter prints a `WARNING:` for each.
 

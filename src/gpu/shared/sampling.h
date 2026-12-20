@@ -7,7 +7,7 @@
 //          PDIM_*) as the CPU's sample k, so the noise has the same structure.
 //
 // The sub-pixel cell and shutter slice come from pixel_plan.h on both, jittered with the
-// random stream; noise-target sampling takes the point from its own dimension (DIM_PIXEL).
+// random stream; a quality takes the point from its own dimension (DIM_PIXEL).
 // *****************************************************************************
 
 #ifndef MRT_GPU_SAMPLING_H
