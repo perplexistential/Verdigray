@@ -390,7 +390,7 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 	else if( cmd == "max_bounces" ){
 		int b = 4;
 		ins >> b;
-		if( !ins.fail() ) rs.maxBounces = std::max( 0, std::min( b, 64 ) );
+		if( !ins.fail() ) rs.maxBounces = std::max( -1, std::min( b, RenderSettings::PATH_SAFETY ) );	// -1: no limit
 	}
 	else if( cmd == "tonemap" ){
 		ins >> v;
