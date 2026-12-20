@@ -2,6 +2,7 @@
 # copper-red ink on warm paper. White materials (hb 0.4, hf 1.3), so the lighting alone
 # sets the tone: lit sides go almost bare, the soft shadow fills in, the umbra merges.
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.96 0.9 0.8

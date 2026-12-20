@@ -4,6 +4,7 @@
 # One key light: bands are per light, so a single light gives clean shapes.
 # Render (from scenes/):  ../mray < cel_bust.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.80 0.84 0.88

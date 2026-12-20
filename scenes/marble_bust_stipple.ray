@@ -4,6 +4,7 @@
 # (begin_stipple, src/stipple_set.h); the dots sit in the mesh's own frame.
 # Render (from scenes/, so the model path resolves): ../mray < marble_bust_stipple.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.97 0.94 0.85

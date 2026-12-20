@@ -146,7 +146,7 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	rngSeed( seed ^ 0x1A3B5C7D9E0F2143ULL, index );
 	const double inf = std::numeric_limits<double>::infinity();
-	const int maxVertices = settings.maxBounces + 8;	// tracePath's
+	const int maxVertices = settings.vertexLimit();	// tracePath's
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 
 	// a point on a lamp, by power; its radiance; the direction into a glass object's sphere
@@ -181,7 +181,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	ray.set_origin( y );
 	ray.set_dir( d );
 	int matt = 0;			// matt vertices the path has bounced off
-	int most = settings.maxBounces;		// and may have: tracePath stops at a mirror once they are used up
+	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
 		hit_t hit;
@@ -303,7 +303,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		if( !even ) return;
 		if( randDouble() < pMirror ){
 			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
-			if( matt == 0 ) most = settings.maxBounces - 1;
+			if( matt == 0 ) most = settings.bounceLimit() - 1;
 			d = d - N * ( 2.0 * dot( d, N ) );
 			d.normalize();
 			if( dot( d, G ) <= 0.0 ) return;

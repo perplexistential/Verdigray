@@ -7,6 +7,7 @@
 # that half shows the f<0 sawtooth (Eq.3) is continuous too.
 # Line spacing = a / |(e1,e2,e3)| = 1 / 8.33 = 0.12 world units (~17 lines across).
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.52 0.76 0.68

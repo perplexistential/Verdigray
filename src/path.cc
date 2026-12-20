@@ -2,8 +2,8 @@
 //    file: path.cc
 // purpose: `integrator path`: a unidirectional path tracer over the scene's
 //          physically based materials, so light bounces (colour bleeding, soft
-//          ambient fill, lit ceilings). The default `integrator whitted` never
-//          comes here, so old scenes render exactly as before.
+//          ambient fill, lit ceilings). The default; `integrator whitted`, the
+//          original renderer, never comes here.
 //
 // The estimator is the standard one (Veach 1997, ch. 9-10; pbrt-v4 section 13.4,
 // "Improving the sampling of light"): at every vertex, next-event estimation
@@ -75,9 +75,10 @@
 // shaded colours and the background are decoded from sRGB first, and show up as
 // written. Light colours and `emission` are intensities, used as written.
 //
-// Bounces: `max_bounces N` (default 4) counts diffuse and glossy bounces;
-// mirror and glass bounces are free up to N + 8 in total, so light gets through
-// a glass with wine in it (six interfaces).
+// Bounces: paths end by Russian roulette, which loses no light. `max_bounces N`
+// cuts them after N diffuse and glossy bounces, which does; mirror and glass
+// bounces are then free up to N + 8 in total, so light gets through a glass with
+// wine in it (six interfaces).
 //
 // Samples come from the per-pixel Sobol points of sampler.h: each bounce and each
 // decision has its own dimension, stratified over the pixel's samples (padded
@@ -139,6 +140,7 @@
 #include "texfilter.h"
 #include "camera_optics.h"
 #include "gpu/shared/mnee.h"
+#include <mutex>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -166,11 +168,9 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
 
-// `clamp_indirect X` (default 10, 0 = off): a contribution found after the first
-// vertex is scaled down to at most X in its brightest channel. Rare paths (a
-// caustic through the glass, a diffuse bounce onto a small bright light) are
-// fireflies the denoiser cannot remove. Biased, on purpose; X = 10 is about
-// 5.8 stops over mid grey, past AgX's white.
+// `clamp_indirect X` (default 0 = off): a contribution found after the first
+// vertex is scaled down to at most X in its brightest channel. It removes real
+// light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
 static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
 	if( !( c[0] == c[0] && c[1] == c[1] && c[2] == c[2] ) )
 		return;		// NaN
@@ -550,10 +550,11 @@ double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
 
 // next-event estimation at a point p in the fog, the ray having come along d:
 //  light from the lights and emitters scattered toward -d (phase x Le x Tr),
-//  before the albedo and the path's throughput. MIS with the phase-sampled bounce.
+//  before the albedo and the path's throughput. MIS with the phase-sampled bounce;
+//  last: a bounce limit ends the path here, so no bounce shares the light (weight 1).
 //  nl wavelengths lam[] (mrt-102; the lights' colours differ by lane, all else is
 //  shared): out[k] for lam[k]
-void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time,
+void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, bool last, double time,
 		int nl, const double* lam, gmVector3* out ){
 	const double inf = std::numeric_limits<double>::infinity();
 	for( int k = 0; k < nl; k++ ) out[k] = gmVector3();
@@ -605,7 +606,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 		if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
 		const double sa = M_PI / light->solidAngle( p );
 		double f = phaseHG( dot( d, wi ), g );
-		double w = pl / ( pl + f );
+		double w = last ? 1.0 : pl / ( pl + f );
 		const double kf = f * mediaTr( p, wi, dist ) * w / pl;
 		for( int k = 0; k < nl; k++ ) out[k] += ( C[k] * sa ) * kf;
 	}
@@ -627,7 +628,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 				if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
 					double pe = pA * dist * dist / cosY;
 					double f = phaseHG( dot( d, wi ), g );
-					double w = pe / ( pe + f );
+					double w = last ? 1.0 : pe / ( pe + f );
 					const gmVector3 e = E * ( f * mediaTr( p, wi, dist ) * w / pe );
 					for( int k = 0; k < nl; k++ ) out[k] += e;
 				}
@@ -644,7 +645,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 			shadowRay.set_dir( wi );
 			if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
 				double f = phaseHG( dot( d, wi ), g );
-				double w = pe / ( pe + f );
+				double w = last ? 1.0 : pe / ( pe + f );
 				const gmVector3 e = Le * ( f * mediaTr( p, wi, inf ) * w / pe );
 				for( int k = 0; k < nl; k++ ) out[k] += e;
 			}
@@ -888,6 +889,22 @@ void Scene::buildMnee( void ){
 		<< " mirror prims, " << lights << " lights" << endl;
 }
 
+// paths that reached RenderSettings::PATH_SAFETY, and the throughput they still had
+static std::mutex cutLock;
+static long cutPaths = 0;
+static double cutLeft = 0.0;
+static void countCut( double left ){
+	std::lock_guard<std::mutex> g( cutLock );
+	cutPaths++;  cutLeft += left;
+}
+
+void Scene::pathReport( void ){
+	if( cutPaths )
+		cerr << "warning: " << cutPaths << " paths were cut at the safety limit of " << RenderSettings::PATH_SAFETY
+			<< " vertices; they still carried a throughput of " << cutLeft / cutPaths << " on average, and where they are part of the picture that light is missing" << endl;
+	cutPaths = 0;  cutLeft = 0.0;
+}
+
 void Scene::mneeReport( void ){
 	if( !mneeOn || !smsEstimates ) return;
 	cerr << "caustics: " << smsEstimates << " SMS estimates, " << (double)smsTrials / smsEstimates
@@ -897,10 +914,8 @@ void Scene::mneeReport( void ){
 
 bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
 	if( from.all ) return true;
-	const double clamp = from.rdepth > 0 ? settings.clampIndirect : 0.0;
-	const bool sizeTest = clamp <= 0.0 || max3( light->getColor() ) * M_PI <= clamp * light->solidAngle( from.p );
 	return mn::solverTakes( toD( from.p ), toD( from.ns ), toD( y ), toD( mneeGlassCentres[j] ), (float)mneeGlassRadii[j],
-		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f, sizeTest );
+		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f );
 }
 
 gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
@@ -1075,7 +1090,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		if( !( scale > gmEPSILON ) ) continue;
 		const double same = 1e-5 * scale;
 		const bool lampShares = dot( from.lampG, from.lampG ) > 0.0 && lampDensity( light ) > 0.0;
-		const int lampK = settings.maxBounces + 8 - depth - 2;	// glass vertices both still have room for
+		const int lampK = settings.vertexLimit() - depth - 2;	// glass vertices both still have room for
 
 		// a solved chain's contribution, without the seed's 1/p
 		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
@@ -1295,7 +1310,8 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
 		gmVector3* camDirect, double* camDirectPdf, const PathLanes* camLanes ){
 	const double inf = std::numeric_limits<double>::infinity();
-	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
+	const int maxBounces = settings.bounceLimit(), maxVertices = settings.vertexLimit();
+	int bounces = 0;			// diffuse and glossy bounces so far
 	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
 
 	gmVector3 L;
@@ -1332,6 +1348,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	auto scaleAll = [&]( double f ){ for( int k = 0; k < nA; k++ ) bet[k] = bet[k] * f; };
 	auto deadAll = [&](){
 		for( int k = 0; k < nA; k++ ) if( max3( bet[k] ) > 0.0 ) return false;
+		return true;
+	};
+	// a limit ends the path at this vertex: its light samples take full weight, as no
+	//  bounce follows to find the rest
+	auto endsAt = [&]( int depth ){ return bounces >= maxBounces || depth + 1 >= maxVertices; };
+	// no vertex left after this one; where only the safety limit says so, it is counted
+	auto lastVertex = [&]( int depth ){
+		if( depth + 1 < maxVertices ) return false;
+		if( settings.maxBounces < 0 ) countCut( max3( betaSum() ) );
 		return true;
 	};
 	// Russian roulette on the lanes' mean throughput; true: the path ends
@@ -1384,7 +1409,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return false;
 	};
 	ray_t ray = camRay;
-	int bounces = 0;			// diffuse and glossy bounces so far
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
 	gmVector3 pPrev = ray.get_origin();
@@ -1563,10 +1587,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					pixSamp.normal = gmVector3();
 				}
 				gmVector3 fogS[PathLanes::N];
-				fogInScatter( pm, d, g, depth, time, nA, lam, fogS );
+				fogInScatter( pm, d, g, depth, endsAt( depth ), time, nA, lam, fogS );
 				addLanes( [&]( int k ){ return mul( bet[k], fogS[k] ); }, depth );
 				pixSamp.primary = false;
-				if( bounces >= maxBounces || depth + 1 >= maxVertices || deadAll() )
+				if( bounces >= maxBounces || deadAll() || lastVertex( depth ) )
 					break;
 				double u, v, c, c2;
 				sample2D( depth, PSLOT_BSDF, u, v );
@@ -1772,7 +1796,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					for( int k = 0; k < nA; k++ )
 						bet[k] = bet[k] * exp( -m->getAbsorption()->at( lam[k] ) * tHit );
 			}
-			if( depth + 1 >= maxVertices )
+			if( lastVertex( depth ) )
 				break;
 			double ior = m->getRefractIndex();
 			if( m->isDispersive() && !sheet ){
@@ -2148,7 +2172,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
 				+ guiding::ALPHA * ( 1.0 - pMirror ) * gSamp->pdf( gLeaf, wi );
 		};
-		auto pdfL = [&]( const gmVector3& wi ) -> double { return guided ? pdfMix( wi ) : pdfB( wi ); };
+		const bool last = endsAt( depth );
+		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : guided ? pdfMix( wi ) : pdfB( wi ); };
 
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
@@ -2195,7 +2220,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( !evalLanes( wi, h ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
-				if( !shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ) continue;
+				if( !shadowThrough( shadowRay, gmEPSILON, lightDist - gmEPSILON, time, tr ) ) continue;	// to the lamp, not past it
 				// through the fog and volumes to the light (or the fog's side)
 				const double mt = mediaOn ? mediaTr( p, wi, lightDist ) : 1.0;
 				for( int k = 0; k < nA; k++ ){
@@ -2366,7 +2391,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		pixSamp.primary = false;	// from here on, not the camera ray's first hit
 
 		////////// the bounce //////////
-		if( bounces >= maxBounces || depth + 1 >= maxVertices )
+		if( bounces >= maxBounces || lastVertex( depth ) )
 			break;
 		double u, v, c, c2;
 		sample2D( depth, PSLOT_BSDF, u, v );

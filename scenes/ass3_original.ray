@@ -1,4 +1,5 @@
 begin_frame
+  integrator whitted
 
   begin_scene
     background .4 .4 .4

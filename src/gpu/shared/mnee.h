@@ -358,10 +358,9 @@ MRT_MN_CALL bool measure( const Vtx* v, int k, const D3& x0, const D3& y, const 
 //  counted once, provided the bounce can keep it: the callers (mneeTakes) give the solver
 //  everything where no bounce follows. area: the lamp's; 0: no bounce gives this light
 //  exactly (a point light; `geometry off`, a disc to a bounce and a sphere to the solver),
-//  so only the test that loses nothing is made. sizeTest: whether a large lamp may go to
-//  the bounce (not where clamp_indirect would cut what the bounce brings)
+//  so only the test that loses nothing is made
 template<class V>
-MRT_MN bool solverTakes( const V& x0, const V& ns, const V& y, const V& c, float r, int K, float area, bool sizeTest ){
+MRT_MN bool solverTakes( const V& x0, const V& ns, const V& y, const V& c, float r, int K, float area ){
 	const float ax = (float)( c.x - x0.x ), ay = (float)( c.y - x0.y ), az = (float)( c.z - x0.z );
 	if( ax * (float)ns.x + ay * (float)ns.y + az * (float)ns.z < -r ) return false;		// all of it below x0's horizon
 	if( !( area > 0.0f ) ) return true;
@@ -370,7 +369,7 @@ MRT_MN bool solverTakes( const V& x0, const V& ns, const V& y, const V& c, float
 	// a lamp that is large from the glass: a bounce hits it often enough. The solver's
 	//  variance grows with K (it picks one object), the bounce's with 1 / solid angle
 	const float bm2 = b2 > r2 ? b2 : r2;
-	if( sizeTest && area * (float)K > LAMP_SR * bm2 ) return false;
+	if( area * (float)K > LAMP_SR * bm2 ) return false;
 	if( a2 <= r2 || b2 <= r2 ) return true;
 	// how far the light must turn at the object at least: the angle at c, less what the
 	//  sphere's size gives. Two refractions at n 1.5 turn it by 96 degrees at most
