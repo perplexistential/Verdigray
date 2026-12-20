@@ -31,7 +31,8 @@ def drop_lights(text):
 
 
 def frame_settings(text, lines):
-    """Put the render settings just after begin_frame."""
+    """Put the render settings just after begin_frame (in place of the scene's own integrator)."""
+    text = re.sub(r"(?m)^[ \t]*integrator\s.*\n", "", text)
     block = "".join(f"  {l}\n" for l in lines)
     return text.replace("begin_frame\n", "begin_frame\n\n" + block, 1)
 

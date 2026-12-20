@@ -419,7 +419,10 @@ struct LaunchParams {
 	int                lightSampling;	// RenderSettings::lightSampling (0: brute force)
 
 	// render settings (scene.h RenderSettings)
-	int    maxBounces;
+	int    maxBounces;		// RenderSettings::bounceLimit, vertexLimit
+	int    maxVertices;
+	unsigned* cutPaths;		// not NULL: no max_bounces; the paths the safety limit cut, and the
+	float*    cutLeft;		//  throughput they still had (gpu_host.cc reports it)
 	float  clampIndirect;
 	int    linear;			// tone mapped: colours are decoded from sRGB
 	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y

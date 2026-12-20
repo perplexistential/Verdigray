@@ -5,6 +5,7 @@
 # The box is 4 wide, centred on the origin; the front is open and the camera looks in.
 # Render (from scenes/):  ../mray < cornell_box.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0 0 0

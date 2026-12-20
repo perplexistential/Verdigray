@@ -8,6 +8,7 @@
 #   plinth one lamina, wider and lighter diagonal hatching; silhouette edges on the bust.
 # Render (from scenes/, so the model path resolves):  nice ../mray < marble_bust_engraving.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.72 0.45 0.2

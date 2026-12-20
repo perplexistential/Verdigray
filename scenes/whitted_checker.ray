@@ -5,6 +5,7 @@
 # focused on the glass sphere so the chrome one and the far tiles go slightly soft.
 # Render (from scenes/):  ../mray < whitted_checker.ray | magick - -flip out.png
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.5 0.7 1.0
