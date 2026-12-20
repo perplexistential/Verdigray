@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include "material.h"
+#include "file_stamp.h"
 #include "input_line.h"
 
 // A material ends by tabulating its highlight's and its sheen's directional albedo, about
@@ -631,6 +632,7 @@ void material::read( std::istream& ins ){
 					texPath = strtok(&texPath[1], "\"");
 				}
 
+				filestamp::of( texPath );		// noted, so mray --sequence sees it change
 				texIn.open(texPath.data(), std::ifstream::in);
 
 				// if successful, read the plain (P3) PPM: "P3", width, height, maxval,
@@ -668,7 +670,8 @@ void material::read( std::istream& ins ){
 							std::cerr << "texture " << texPath << ": truncated (" << w << "x" << h << " texels expected)" << std::endl;
 						else{
 							texWidth = w;  texHeight = h;
-							texMap = new gmVector3[px.size()];
+							texOwner.reset( new gmVector3[px.size()] );
+							texMap = texOwner.get();
 							std::copy( px.begin(), px.end(), texMap );
 							// indicate a successful texture load
 							bIsTextureMapped = true;

@@ -191,13 +191,17 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   CPU's (part2 5579, depth_of_field 54430; part3 12593 vs 12559, float vs double at the
   threshold).
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
-  `scene.ray image.ppm [grain-frame]`); with `--gpu` the CUDA/OptiX context and every compiled
+  `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
   of movie_copper_orbit on nellie: 8.2 s warm, 15.5 s with one mray --gpu per frame.
   The CPU path is unchanged (a sequence gives the same bytes as separate runs). Between
   frames `Scene::freeContents` frees the previous frame's surfaces (polygons now free their
   vertices and edge shell), lights, caustic map and environment (20 frames of heavy_field:
   max RSS 1.5 GB before, 0.6 GB after, most of it the CUDA context).
+- **Many pictures of one scene** (another view, crop, size, seed, sample count or light): list
+  them in one `--sequence`. While the spheres, polygons, meshes and hair are the last picture's and
+  none of their files changed on disk, they stay loaded (CPU tree, the GPU's trees and arrays) and
+  only the rest of the scene file is read. Same bytes as a fresh process each.
 - **Debugging:** `MRT_GPU_TRACE=1` prints each set-up stage, to find where a run stops.
 - **Spheres** are custom primitives (`__intersection__sphere`): OptiX's built-in sphere
   reports nothing to a ray that starts inside it (SSS probes, a camera or light inside a

@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <sys/stat.h>
 #include "mesh.h"
+#include "file_stamp.h"
 #include "input_line.h"
 
 #pragma GCC diagnostic push
@@ -121,12 +122,12 @@ static bool displaceMesh( const tinyobj::attrib_t& at, const vector<tinyobj::sha
 bool meshSurface::cacheFiles = false;
 
 // an OBJ file as tinyobjloader parsed it; with meshSurface::cacheFiles kept by path while
-//  the file's size and modification time stay the same (mesh.h)
+//  the file is unchanged on disk (file_stamp.h)
 struct ObjFile {
 	tinyobj::attrib_t attrib;
 	vector<tinyobj::shape_t> shapes;
 	string warning;
-	long long size = -1, mtime = -1;
+	filestamp::Stamp stamp;
 	mutable unsigned long long frame = 0;	// the last frame that read it
 };
 static map<string, shared_ptr<const ObjFile>> objFiles;
@@ -143,13 +144,11 @@ void meshSurface::endFrame( void ){
 static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& cached ){
 	auto& files = objFiles;
 	cached = false;
-	struct stat st;
-	const bool known = stat( path.c_str(), &st ) == 0;
-	const long long size = known ? (long long)st.st_size : -1;
-	const long long mtime = known ? (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
+	const filestamp::Stamp stamp = filestamp::of( path );
+	const bool known = stamp.exists();
 	if( keep && known ){
 		auto it = files.find( path );
-		if( it != files.end() && it->second->size == size && it->second->mtime == mtime ){
+		if( it != files.end() && it->second->stamp == stamp ){
 			cached = true;
 			it->second->frame = objFrame;
 			return it->second;
@@ -167,8 +166,7 @@ static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& c
 	f->attrib = std::move( const_cast<tinyobj::attrib_t&>( reader.GetAttrib() ) );		// the reader is ours, and done
 	f->shapes = std::move( const_cast<vector<tinyobj::shape_t>&>( reader.GetShapes() ) );
 	f->warning = reader.Warning();
-	f->size = size;
-	f->mtime = mtime;
+	f->stamp = stamp;
 	f->frame = objFrame;
 	if( keep && known ) files[path] = f;
 	else files.erase( path );
