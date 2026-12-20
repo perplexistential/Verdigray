@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include <gm.h>
+#include "lamp_paths.h"
 #include "surfaces.h"
 #include "accel.h"
 #include "bloom.h"
@@ -213,6 +214,8 @@ typedef list<surface_t*> surfaceList;
 //     reference for checking the MIS estimator; slow and noisy). Compare on
 //     materials without a Phong highlight (`specular 0`) or subsurface: those
 //     terms exist only as light samples, so brute force has none of them
+//   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
+//     a lamp through glass is also traced from the lamp, where the scene has both
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -278,6 +281,8 @@ struct RenderSettings {
 	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
 	bool       lightSampling = true;
+	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
+	bool       lampPaths = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -458,6 +463,12 @@ class Scene{
 		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );
+		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
+		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
+		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
+		bool lampPathsOn( void ) const { return lamp.on; }
+		double lampUnit( void ) const { return lamp.unit; }
+		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 
@@ -541,7 +552,7 @@ class Scene{
 	private:
 		// path.cc helpers
 		gmVector3 sampleEmitter( const gmVector3& p, double u0, double u1, double u2,
-				gmVector3& y, gmVector3& ny, double& pdfA );
+				gmVector3& y, gmVector3& ny, double& pdfA, surface_t** which = nullptr );
 		double emitterPdfArea( surface_t* s );
 		std::vector<Emitter> emitters;
 		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
@@ -590,12 +601,19 @@ class Scene{
 		bool mneeRough = false;		// mrt-108: a glass object is rough (its chains draw microfacet normals)
 		// mrt-156: the vertex chains start from (normal ns). all: the solver takes every one,
 		//  as no bounce follows, or it would not carry the same light. rdepth: tracePath's
-		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; };
+		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
+		//  of a vertex such a path can come from; zero: none
+		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; };
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
 		bool mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j );
 		gmVector3 mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
 				const std::function<gmVector3( const gmVector3& )>& evalF );
+		// paths from the lamps (lamp_paths.cc): a point's density on a lamp, per unit area
+		//  (0: not a lamp they start from)
+		LampTracer lamp;
+		double lampDensity( Light* l );
+		double lampDensity( surface_t* s );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		bool causticFallback = false;
