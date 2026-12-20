@@ -1,0 +1,118 @@
+// *****************************************************************************
+//    file: gpu/shared/lamp.h
+// purpose: Paths traced from the lamp (lamp_paths.h): the densities and the weight, one
+//          copy for the CPU (path.cc, lamp_paths.cc, in doubles) and the GPU (programs.cu, in
+//          floats). Both tracers must give the same path the same weight, or light is
+//          lost or counted twice.
+//
+// A path that both can make: eye, x1 (matt, seen directly), ..., glass, y on a lamp.
+// Every vertex between is matt, a sharp mirror or smooth glass. With N pixels and as many
+// lamp paths as camera samples, the expected numbers of it are
+//   from the eye:   Pc(x1)  q(x1)  prod (cos / pi at each matt vertex)  prod (picks)
+//   from the lamp:  N  pA(y)  pw(w)  the same products, read the other way
+// per unit area at x1 and the rest of the path's measure. A matt vertex's cos / pi
+// belongs to the side a tracer arrives at or leaves by, so what does not cancel is one
+// cosine at the lamp and one pi (Veach 1997, 10.2 and 10.3, for this short list of
+// surfaces); a Fresnel or a mirror pick is the same both ways. Their ratio is ratio()
+// below, and the balance heuristic gives the lamp path r / (1 + r), the camera's 1 / (1 + r).
+// Russian roulette is left out of both: a weight may be any function of the path alone.
+// *****************************************************************************
+
+#ifndef MRT_GPU_LAMP_H
+#define MRT_GPU_LAMP_H
+
+#include <math.h>
+
+#if defined( __CUDACC__ )
+#  define MRT_LP __host__ __device__ __forceinline__
+#else
+#  define MRT_LP inline
+#endif
+
+namespace mrt {
+namespace lamp {
+
+enum { MAX_TARGETS = 64 };		// glass objects aimed at: the largest ones (the rest stay the path tracer's)
+
+// the pinhole camera, as mray.cc aims it: film point (fx, fy) in pixels looks along
+//  (llu + fx ru) U + (llv + fy rv) V + wr W
+template<class V, class R> struct Cam {
+	V eye, U, Vv, W;
+	R llu, llv, ru, rv, wr;
+	int w, h;
+};
+// a glass object's bounding sphere
+template<class V, class R> struct Target { V c;  R r; };
+
+template<class R> MRT_LP R root( R x ){ return x > R( 0 ) ? (R)sqrt( x ) : R( 0 ); }
+
+// the density of one pixel's camera rays at x, per unit area of a surface with normal n,
+//  and the film point x is seen at; 0: behind the camera
+template<class V, class R>
+MRT_LP R pixelDensity( const Cam<V, R>& c, const V& x, const V& n, R& fx, R& fy ){
+	const V v = x - c.eye;
+	const R t = c.wr / dot( v, c.W );
+	if( !( t > R( 0 ) ) ) return R( 0 );
+	fx = ( dot( v, c.U ) * t - c.llu ) / c.ru;
+	fy = ( dot( v, c.Vv ) * t - c.llv ) / c.rv;
+	// film area -> solid angle (d^2 / cos at the film) -> area at x
+	const R d2 = dot( v, v ), d = root( d2 ), cf = (R)fabs( dot( v, c.W ) ) / d, df = (R)fabs( c.wr ) / cf;
+	return df * df / ( c.ru * c.rv * cf ) * (R)fabs( dot( n, v ) ) / ( d2 * d );
+}
+
+// the cone of directions from y that hold a target: 1 - cos of its half angle (2: inside it)
+template<class V, class R>
+MRT_LP R coneSize( const Target<V, R>& t, const V& y ){
+	const V a = t.c - y;
+	const R s2 = t.r * t.r / dot( a, a );
+	// not 1 - cos: a small far object's would be lost in a float
+	return s2 < R( 1 ) ? s2 / ( R( 1 ) + root( R( 1 ) - s2 ) ) : R( 2 );
+}
+
+// a direction from y at target t, uniform over its cone
+template<class V, class R>
+MRT_LP V aim( const Target<V, R>& t, const V& y, R a, R sinPhi, R cosPhi ){
+	V w = t.c - y;
+	const R l = root( dot( w, w ) );
+	if( l > R( 0 ) ) w = w * ( R( 1 ) / l );
+	else{ w.x = R( 0 );  w.y = R( 0 );  w.z = R( 1 ); }
+	const R m = a * coneSize( t, y ), st = root( m * ( R( 2 ) - m ) );
+	V e;
+	e.x = e.y = e.z = R( 0 );
+	if( (R)fabs( w.x ) < R( 0.9 ) ) e.x = R( 1 ); else e.y = R( 1 );
+	e = cross( e, w );
+	e = e * ( R( 1 ) / root( dot( e, e ) ) );
+	const V f = cross( w, e );
+	return e * ( st * cosPhi ) + f * ( st * sinPhi ) + w * ( R( 1 ) - m );
+}
+
+// the density of unit direction w from y: one of the k targets picked evenly, then aim()
+template<class V, class R>
+MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
+	R f = R( 0 );
+	for( int i = 0; i < k; i++ ){
+		const R m = coneSize( t[i], y );
+		if( m < R( 2 ) ){
+			// w against the axis by the distance between them: 1 - cos, without the loss
+			V a = t[i].c - y;
+			a = a * ( R( 1 ) / root( dot( a, a ) ) ) - w;
+			if( !( R( 0.5 ) * dot( a, a ) <= m ) ) continue;
+		}
+		f = f + R( 1 ) / m;
+	}
+	return f / ( R( 6.283185307179586 ) * R( k ) );
+}
+
+// lamp paths expected over camera paths expected (see the top). pA: y's density per unit
+//  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1 x the chance that x1
+//  scatters as matt (not as a mirror)
+template<class R>
+MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
+	if( !( seen > R( 0 ) && cosL > R( 0 ) ) ) return R( 0 );
+	return pixels * pA * pw * R( 3.141592653589793 ) / ( cosL * seen );
+}
+
+}	// namespace lamp
+}	// namespace mrt
+
+#endif

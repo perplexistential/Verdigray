@@ -1181,19 +1181,56 @@ static void qualityChunk( int chunk ){
 		rule->add( i, sum / (double)StopRule::BATCH );
 	}
 }
+// The lamp paths' picture (mrt-160, lamp_paths.h): as many paths as the picture has camera
+//  samples, added to it
+static inline mrt::mnee::D3 toLampD( const gmVector3& v ){ return mrt::mnee::d3( v[0], v[1], v[2] ); }
+static LampPicture lampPicture;
+static const uint64_t LAMP_CHUNK = 4096;
+static uint64_t lampFrom = 0, lampTo = 0;		// this picture's paths
+static void lampChunk( int chunk ){
+	const uint64_t from = lampFrom + chunk * LAMP_CHUNK;
+	for( uint64_t i = from; i < std::min( lampTo, from + LAMP_CHUNK ); i++ ) scene.lampPath( seed, i, lampPicture );
+}
+// paths `first` a pixel on, `count` a pixel, into lampPicture
+static void traceLampPaths( int first, int count, int numThreads, const char* what ){
+	const uint64_t size = finalImage.size();
+	lampPicture.reset( size );
+	lampFrom = first * size;
+	lampTo = lampFrom + count * size;
+	const int chunks = (int)( ( count * size + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
+	runTiles( std::min( numThreads, chunks ), chunks, what, lampChunk );
+}
+static gmVector3 lampPixel( size_t i ){
+	return gmVector3( lampPicture.at( i, 0 ), lampPicture.at( i, 1 ), lampPicture.at( i, 2 ) )
+		* ( scene.lampUnit() / (double)( lampTo - lampFrom ) );
+}
+
 static bool renderQuality( StopRule& r, int numThreads ){
 	rule = &r;
 	qualitySum.assign( finalImage.size(), gmVector3() );
-	while( r.plan() )
+	std::vector<gmVector3> lampSum;
+	if( scene.lampPathsOn() ){ r.useLamp();  lampSum.assign( finalImage.size(), gmVector3() ); }
+	while( r.plan() ){
+		while( r.lampPass() ){
+			traceLampPaths( r.lampBatches() * StopRule::BATCH, StopRule::BATCH, numThreads, nullptr );
+			for( size_t i = 0; i < finalImage.size(); i++ ){
+				const gmVector3 c = lampPixel( i );
+				lampSum[i] += c;
+				r.addLamp( i, c );
+			}
+			r.lampDone();
+		}
 		while( ( ruleCount = r.pass() ) > 0 ){
 			ruleChunk = std::max<size_t>( 1, std::min<size_t>( 64, ruleCount / ( 4 * numThreads ) ) );
 			const int chunks = (int)( ( ruleCount + ruleChunk - 1 ) / ruleChunk );
 			runTiles( std::min( numThreads, chunks ), chunks, r.samples() > 0 ? nullptr : "first samples", qualityChunk );
 			r.passDone( ruleCount );
 		}
+	}
 	for( size_t i = 0; i < finalImage.size(); i++ ){
 		const double n = r.batches( i ) * StopRule::BATCH;
 		finalImage[i] = qualitySum[i] / n;
+		if( !lampSum.empty() ) finalImage[i] += lampSum[i] / (double)r.lampBatches();
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / n;  aovNormal[i] = aovNormal[i] / n;  aovInk[i] = (float)( aovInk[i] / n ); }
 	}
 	rule = nullptr;
@@ -1311,7 +1348,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1;
+	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1386,6 +1423,12 @@ int main( int argc, char* argv[] )
 			if( m == "traced" )			cliCaustics = CAUSTICS_TRACED;
 			else if( m == "photons" )	cliCaustics = CAUSTICS_PHOTONS;
 			else { cerr << "--caustics: traced or photons" << endl; return 1; }
+		}
+		else if( a == "--lamp-paths" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliLampPaths = 1;
+			else if( m == "off" )	cliLampPaths = 0;
+			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
 		}
 		else if( a == "--guiding" && i+1 < argc ){
 			string m = argv[++i];
@@ -1463,7 +1506,7 @@ int main( int argc, char* argv[] )
 			cerr << "usage: mray [--threads N] [--seed S] [--quality good|fine|finest] [--time-limit S] [--max-samples M]\n"
 				"            [--preview | --sampling fixed|adaptive [--threshold T]]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1590,6 +1633,7 @@ int main( int argc, char* argv[] )
 		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
+		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
@@ -1736,6 +1780,12 @@ int main( int argc, char* argv[] )
 		}
 		else if( rs.causticPhotons > 0 && rs.integrator != INTEGRATOR_PATH )
 			cerr << "caustics: ignored (they need `integrator path`)" << endl;
+		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
+		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
+			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY };
+		scene.buildLampPaths( lampCam, gpuImage ? "--gpu" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
+			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
 		if( numThreads < 1 )
 			numThreads = 1;
@@ -1865,6 +1915,10 @@ int main( int argc, char* argv[] )
 			cerr << refinedPixels << " of " << total << " pixels (" << ( 100.0 * refinedPixels / total )
 				<< "%) took all " << nSqrd << " samples; " << perPixel << " samples per pixel on average." << endl;
 		}
+		}
+		if( scene.lampPathsOn() && !quality ){
+			traceLampPaths( 0, nSqrd, numThreads, "lamp paths" );
+			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
 		scene.mneeReport();
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and

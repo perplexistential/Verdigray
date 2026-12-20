@@ -28,12 +28,19 @@
 // Every pixel gets START batches first; then N grows by a half or a third a round (2, 3,
 // 4, 6, 8, 12 ... batches), all pixels together, so a picture stopped early is even.
 //
+// Light traced from the lamps (lamp_paths.h) makes a second picture of its own, a batch of it
+// BATCH paths a pixel over the whole frame. It is part of every pixel here, its brightness,
+// grain and dots. It goes on when that costs less time than the camera samples it saves, or
+// when a pixel cannot get clean without it; a pixel that only waits for it takes no samples.
+//
 //   StopRule rule( ... );
-//   while( rule.plan() )                    // judge, and list the next round's pixels
+//   while( rule.plan() ){                   // judge, and list the next round's pixels
+//       while( rule.lampPass() ){ ... trace a batch of lamp paths, addLamp() every pixel ...; rule.lampDone(); }
 //       while( size_t c = rule.pass() ){    // the first c of list() take passBatches() batches each
 //           ... trace them, add() their batches ...
 //           rule.passDone( c );
 //       }
+//   }
 //   bool clean = rule.report();
 // *****************************************************************************
 
@@ -74,14 +81,23 @@ public:
 	void add( size_t i, const gmVector3& mean );	// one batch's mean. One thread per pixel
 	bool oneBatch = false;					// passBatches() is always 1
 
+	void useLamp( void ){ lampPx.resize( px.size() ); }	// before the first plan()
+	bool lampPass( void );					// another batch of lamp paths now?
+	void addLamp( size_t i, const gmVector3& mean );	// that batch's picture. One thread per pixel
+	void lampDone( void );
+	int lampBatches( void ) const { return lampN; }
+
 	bool report( void );						// the last word, to stderr; true: clean
 	double samples( void ) const { return (double)traced * BATCH; }
 
 private:
 	struct Pixel { float sum[3] = { 0, 0, 0 }, sq[3] = { 0, 0, 0 }, top[3] = { 0, 0, 0 };  int n = 0; };
-	struct Seen { gmVector3 m, se1, x; };		// what a pixel is judged by: brightness, one batch's error, largest excess
+	// what a pixel is judged by: brightness; one batch's variance and its largest excess, of
+	//  camera samples and of lamp paths
+	struct Seen { gmVector3 m, var, x, lampVar, lampX; };
 
-	double left( const Seen& s, double n ) const;	// what shows after n batches, 1 = just allowed
+	double left( const Seen& s, double n, double lamp ) const;	// what shows after n batches and `lamp` of lamp paths, 1 = just allowed
+	int enough( const Seen& s, int n, double lamp ) const;	// the fewest camera batches from n on that would do; maxN: none
 	bool look( int x, int y, Seen& s ) const;		// false: a value here is not finite
 	void judge( void );
 	void progress( bool roundOver );
@@ -98,6 +114,11 @@ private:
 	std::vector<Pixel> px;
 	std::vector<float> shows;			// left() of each pixel, kept while nothing near it changes
 	std::vector<int> want;				// batches each pixel takes this round
+	std::vector<Pixel> lampPx;			// the lamp paths' picture (n not used); empty: none
+	std::vector<uint8_t> lampDoes;		// over, but not once the lamp paths' next batches are in
+	int lampN = 0, lampTo = 0;			// its batches, and how many it is to have this round
+	double lampSeconds = 0, lampStart = 0;
+	bool lampPays = false, lampNew = false;
 	std::vector<uint32_t> order, pixels;	// all pixels, tile by tile; this round's, most batches first
 	int round = 0, passNo = 0, passN = 1, levelN = 0;
 	bool timeUp = false;
