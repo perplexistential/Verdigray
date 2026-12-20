@@ -6,10 +6,8 @@
 //          pixel p draws the same Sobol point in every path dimension (path.cc's
 //          PDIM_*) as the CPU's sample k, so the noise has the same structure.
 //
-// One difference: the CPU picks each sample's sub-pixel cell from a per-pixel
-// Fisher-Yates order (mray.cc pixelPlan) and jitters it with the random stream.
-// The GPU takes the sub-pixel point from its own Sobol dimension (DIM_PIXEL), which
-// is as well stratified and needs no per-pixel table.
+// The sub-pixel cell and shutter slice come from pixel_plan.h on both, jittered with the
+// random stream; noise-target sampling takes the point from its own dimension (DIM_PIXEL).
 // *****************************************************************************
 
 #ifndef MRT_GPU_SAMPLING_H
