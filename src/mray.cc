@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <chrono>
 #include <string>
+#include <list>
 #include <vector>
 #include <unordered_map>
 #include <climits>
@@ -33,6 +34,8 @@
 using namespace std;
 
 //#include "functions.h"
+#include "file_stamp.h"
+#include "scene_text.h"
 #include "view.h"
 #include "scene.h"
 #include "mesh.h"
@@ -477,6 +480,44 @@ static void frame_read( istream& ins )
 	}
 }
 
+
+// frame_read through a line counter, so parse warnings name the scene line
+static void readCounted( istream& in ){
+	LineCountingBuf lineCounter( in.rdbuf() );
+	std::streambuf* original = in.rdbuf( &lineCounter );
+	sceneLineCounter() = &lineCounter;
+	frame_read( in );
+	sceneLineCounter() = nullptr;
+	in.rdbuf( original );
+}
+static void readPicture( std::istringstream& in, const std::string& text ){
+	in.clear();
+	in.str( text );
+	readCounted( in );
+}
+
+// mray --sequence: the last picture's surfaces, out of the scene while the next one is
+//  read, with what tells whether that one has the same: their part of the scene file
+//  (scene_text.h), the files they were read from (file_stamp.h), and whether bumps were
+//  made into relief. accel (CPU): the tree over them.
+struct KeptSurfaces {
+	bool valid = false;
+	std::string text;
+	filestamp::Stamps files;
+	bool reliefBump = false;
+	std::list<surface_t*> surfaces;
+	std::vector<surface_t*> replaced;
+	Accel* accel = NULL;
+	void free( void ){
+		delete accel;
+		accel = NULL;
+		for( surface_t* s : surfaces ) delete s;
+		for( surface_t* s : replaced ) delete s;
+		surfaces.clear();
+		replaced.clear();
+		valid = false;
+	}
+};
 
 // Each pixel takes nSqrd samples: one in each cell of an n x n grid (jittered
 // inside the cell), and each at its own slice of the shutter time. The slices are
@@ -1291,7 +1332,12 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
 //   --sequence LIST  render several frames in one process: each line of LIST is
-//                  `scene.ray image.ppm [grain-frame]` (instead of stdin/stdout). With
+//                  `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]` (instead
+//                  of stdin/stdout); seed and linear are that picture's --seed and
+//                  --linear-out. While the surfaces (spheres, polygons, meshes, hair) are
+//                  the same as the last picture's and no file they came from has changed
+//                  on disk, they are kept with their tree, and only the rest is read: the
+//                  view, size, samples, lights, sky and settings may all differ. With
 //                  --gpu the CUDA/OptiX context and compiled pipelines stay warm from
 //                  frame to frame, and so does the scene on the device: geometry and
 //                  data the same as the last frame's are not built or sent again, a
@@ -1477,15 +1523,21 @@ int main( int argc, char* argv[] )
 		seqList.open( sequencePath );
 		if( !seqList ){ cerr << "--sequence: cannot read '" << sequencePath << "'" << endl;  return 1; }
 		meshSurface::cacheFiles = true;		// static OBJ files parsed once (mesh.h)
+		filestamp::on = true;
 	}
 	const bool cliAdaptive = adaptive;		// initBaseCount turns it off for a small n
+	const uint64_t cliSeed = seed;			// a line of the list may have its own
+	const std::string cliLinearOut = linearOut;
+	KeptSurfaces kept;						// --sequence: the last picture's surfaces
 	const int cliThreads = numThreads;		// capped per frame by its tile count
 	const uint64_t cliGrainFrame = grainFrame;
 	for( int frameNo = 0; ; frameNo++ ){
 		numThreads = cliThreads;
 		grainFrame = cliGrainFrame;
-		std::istream* in = &cin;
-		std::ifstream frameIn;
+		seed = cliSeed;
+		linearOut = cliLinearOut;
+		std::istringstream frameIn;
+		bool reused = false;			// this picture has the last one's surfaces
 		FILE* frameOut = stdout;
 		if( seqList.is_open() ){
 			std::string line, inPath, outPath;
@@ -1493,17 +1545,28 @@ int main( int argc, char* argv[] )
 			std::istringstream ls( line );
 			if( !( ls >> inPath >> outPath ) )
 				break;
-			uint64_t g;
-			if( ls >> g ) grainFrame = g;
-			frameIn.open( inPath );
+			for( std::string word; ls >> word; ){
+				char* end = nullptr;
+				const bool named = word.compare( 0, 5, "seed=" ) == 0;
+				if( word.compare( 0, 7, "linear=" ) == 0 ){ linearOut = word.substr( 7 );  continue; }
+				const char* digits = word.c_str() + ( named ? 5 : 0 );
+				const uint64_t v = strtoull( digits, &end, 10 );
+				if( !isdigit( (unsigned char)*digits ) || *end ){
+					cerr << "--sequence: '" << word << "' is not a grain frame, seed=N or linear=F.pfm" << endl;
+					return 1;
+				}
+				( named ? seed : grainFrame ) = v;
+			}
+			std::ifstream file( inPath );
 			frameOut = fopen( outPath.c_str(), "wb" );
-			if( !frameIn || !frameOut ){
+			if( !file || !frameOut ){
 				cerr << "--sequence: cannot read '" << inPath << "' or write '" << outPath << "'" << endl;
 				return 1;
 			}
-			in = &frameIn;
+			const std::string text( ( std::istreambuf_iterator<char>( file ) ), std::istreambuf_iterator<char>() );
+			cerr << "sequence: frame " << frameNo << ": " << inPath << " -> " << outPath << endl;
 			// a fresh scene, as a new process would start with (globals are zeroed, then built)
-			if( frameNo > 0 ){
+			auto fresh = [&]( void ){
 				scene.freeContents();
 				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
 				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
@@ -1511,22 +1574,39 @@ int main( int argc, char* argv[] )
 				sceneNoiseTarget = 0.0;  sceneNoiseMax = 0;
 				refinedPixels = 0;
 				adaptive = cliAdaptive;
+			};
+			if( frameNo > 0 ){
+				scene.swapSurfaces( kept.surfaces, kept.replaced );		// out of it, so fresh() leaves them
+				fresh();
 			}
-			cerr << "sequence: frame " << frameNo << ": " << inPath << " -> " << outPath << endl;
+			std::string surfaces, rest;
+			const bool split = splitSceneText( text, surfaces, rest );
+			if( split && kept.valid && surfaces == kept.text && filestamp::unchanged( kept.files ) ){
+				scene.swapSurfaces( kept.surfaces, kept.replaced );
+				readPicture( frameIn, rest );
+				reused = kept.reliefBump == ( cliRelief >= 0 ? cliRelief == 1 : scene.settings.reliefBump );
+				if( !reused ){		// the relief is part of the surfaces
+					scene.swapSurfaces( kept.surfaces, kept.replaced );
+					fresh();
+				}
+				else cerr << "sequence: the surfaces are the last picture's: kept" << endl;
+			}
+			if( !reused ){
+				kept.free();
+				filestamp::seen.clear();
+				readPicture( frameIn, text );
+				meshSurface::endFrame();
+				image_texture::endFrame();
+				kept.valid = split;
+				kept.text.swap( surfaces );
+				kept.files = filestamp::seen;
+				kept.reliefBump = cliRelief >= 0 ? cliRelief == 1 : scene.settings.reliefBump;
+			}
 		}
-		// Read in the data (through a line counter, so parse warnings name the scene line)
-		{
-			LineCountingBuf lineCounter( in->rdbuf() );
-			std::streambuf* original = in->rdbuf( &lineCounter );
-			sceneLineCounter() = &lineCounter;
-			frame_read( *in );
-			if( meshSurface::cacheFiles ) meshSurface::endFrame();
-			sceneLineCounter() = nullptr;
-			in->rdbuf( original );
-		}
+		else readCounted( cin );
 		// relief: bumped surfaces become displaced triangles (displace.h)
 		if( cliRelief >= 0 ) scene.settings.reliefBump = cliRelief == 1;
-		scene.applyRelief();
+		if( !reused ) scene.applyRelief();
 		// sized lights become traced geometry, their radiance set from the coi (mrt-86)
 		scene.prepareLights( view.getCoi(), view.getEye() );
 		RenderSettings& rs = scene.settings;
@@ -1588,14 +1668,15 @@ int main( int argc, char* argv[] )
 		Accel* accel = NULL;
 		if( !gpuImage ){
 			auto buildStart = std::chrono::steady_clock::now();
-			accel = makeAccel( accelName, *scene.getSurfaceList() );
+			accel = kept.accel ? kept.accel : makeAccel( accelName, *scene.getSurfaceList() );
 			if( !accel ){
 				cerr << "unknown or unavailable --accel '" << accelName << "'; use "
 					<< availableAccelNames() << endl;
 				return 2;
 			}
 			scene.setAccel( accel );
-			cerr << "accel: " << accel->name() << ", built in "
+			if( kept.accel ) cerr << "accel: " << accel->name() << ", kept" << endl;
+			else cerr << "accel: " << accel->name() << ", built in "
 				<< std::chrono::duration<double, std::milli>(
 						std::chrono::steady_clock::now() - buildStart ).count()
 				<< " ms" << endl;
@@ -1915,7 +1996,8 @@ int main( int argc, char* argv[] )
 		}
 		fwrite( out.data(), 1, out.size(), frameOut );
 
-		delete accel;
+		if( seqList.is_open() ) kept.accel = accel;		// freed with the surfaces it is over
+		else delete accel;
 		if( frameOut != stdout ) fclose( frameOut );
 		if( !seqList.is_open() ) break;
 	}

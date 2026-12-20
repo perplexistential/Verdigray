@@ -59,7 +59,7 @@
 // surfaces, not sampled as a light. `displace` is applied to every key.
 //
 // mray --sequence sets meshSurface::cacheFiles: an OBJ file is then parsed once per
-// process (its parse kept, by path, while the file's size and time stay the same), so
+// process (its parse kept, by path, while the file is unchanged, file_stamp.h), so
 // the static meshes of a movie are not read again for every frame; `deforming` meshes
 // are read each time, and never kept, and a file a frame does not use is let go.
 //

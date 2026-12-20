@@ -311,6 +311,12 @@ class Scene{
 		// frees the surfaces, lights, caustic map and environment (mray --sequence,
 		//  between frames)
 		void freeContents( void );
+		// the surfaces (with the relief's sources) out of the scene, or into it: mray
+		//  --sequence keeps them while the next picture has the same ones
+		void swapSurfaces( std::list<surface_t*>& surfaces, std::vector<surface_t*>& replaced ){
+			surfacesInScene.swap( surfaces );
+			replacedSurfaces.swap( replaced );
+		}
 		// relief (displace.h): bumped surfaces become displaced triangles, unless
 		//  `relief bump`; called once the frame is read, before the lights and accel
 		void applyRelief( void );

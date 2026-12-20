@@ -236,6 +236,10 @@ make movie                                    # scenes/movie_copper_orbit.ray; M
 
 `{expression}` in a movie scene is replaced each frame by its value; `{expression:spec}` formats it with a Python format spec, so a file can change every frame: `file meshes/walker_{frame:04d}.obj` reads `walker_0000.obj`, `walker_0001.obj`, ... A mesh that changes shape like this is marked `deforming` in its `begin_mesh` block. With a shutter, an integer spec names the frame a sub-frame time belongs to (never the next frame's file); a float spec names sub-frames (`walker_{frame:.4f}.obj` reads `walker_11.7500.obj`), and a mesh whose file changes inside the shutter gets the later files as `motion_file` keys, so it blurs. In `mray --sequence` (which `movie.py --gpu` uses) the other OBJ files are read once for the whole movie, and on the GPU the meshes that did not change keep their acceleration structures and their data on the card from frame to frame; only the deforming ones are rebuilt.
 
+### Many pictures of one scene
+
+`mray --sequence LIST` renders a list of pictures in one process. Each line is `scene.ray image.ppm`, then optionally a grain frame, `seed=N` and `linear=FILE.pfm` (that picture's `--seed` and `--linear-out`). While the spheres, polygons, meshes and hair in the next scene file are written exactly as in the last one, and no file they were read from has changed on disk, they stay loaded with their acceleration structures, on the CPU and with `--gpu`. Only the rest is read again, so another camera, crop, size, sample count, seed, light, sky or fog starts tracing almost at once. Every picture has the same bytes as one from a fresh process (`tools/check_sequence.sh [./mray --gpu]` compares them).
+
 ### The showcase video
 
 ```sh
