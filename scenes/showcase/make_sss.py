@@ -2,7 +2,7 @@
 """Writes the subsurface set, one idea per picture, all shapes built here (no downloaded models).
     python3 make_sss.py NAME [xres] [n]
 NAME: lithophane jade citrus candle leaf soap grapes plate_drawing (the grapes, drawn in ink, same view)"""
-import functools, math, os, random, struct, sys, zlib
+import functools, math, os, random, sys
 from rayfile import *
 from solids import *
 
@@ -42,33 +42,6 @@ def table(y=0.0, a=(.20, .10, .045), b=(.09, .042, .018), gloss=.12):
 def wall(z, color):
     plaster = material(color, extra=texture("noise", color, tuple(c * .82 for c in color), 1.6, "octaves 5"))
     return quad([(-30, -2, z), (30, -2, z), (30, 30, z), (-30, 30, z)], (0, 0, 1), plaster)
-
-
-def unit(vec):
-    n = math.sqrt(sum(c * c for c in vec))
-    return [c / n for c in vec]
-
-
-def tube(points, radii, mat, sides=14):
-    """A closed round stalk along a polyline, its radius given at each point."""
-    rings = []
-    for i, p in enumerate(points):
-        a, b = points[max(i - 1, 0)], points[min(i + 1, len(points) - 1)]
-        d = unit([b[k] - a[k] for k in range(3)])
-        e = unit(cross(d, (0, 0, 1) if abs(d[2]) < .9 else (1, 0, 0)))
-        f = cross(d, e)
-        rings.append([tuple(p[k] + radii[i] * (math.cos(j / sides * 2 * math.pi) * e[k]
-                                              + math.sin(j / sides * 2 * math.pi) * f[k]) for k in range(3))
-                      for j in range(sides)])
-    faces = []
-    for i in range(len(points) - 1):
-        for j in range(sides):
-            side = [rings[i][j], rings[i][(j + 1) % sides], rings[i + 1][(j + 1) % sides], rings[i + 1][j]]
-            out = [(side[0][k] + side[2][k]) / 2 - (points[i][k] + points[i + 1][k]) / 2 for k in range(3)]
-            faces.append((side, out))
-    for end, other in ((0, 1), (len(points) - 1, len(points) - 2)):
-        faces.append((rings[end], [points[end][k] - points[other][k] for k in range(3)]))
-    return poly(faces, mat)
 
 
 def path_profile(points, t):
@@ -554,15 +527,6 @@ def berry_mesh(name, nu=72, nv=54):
     write_obj(name, verts, tris, uvs, uvtris)
 
 
-def write_png(name, width, height, rgb):
-    def chunk(kind, data):
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-    lines = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
-    with open(os.path.join(HERE, name), "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-                + chunk(b"IDAT", zlib.compress(lines, 9)) + chunk(b"IEND", b""))
-
-
 def berry_skin(name, base, seed, width=256, height=192):
     """A berry's skin as a picture: its colour, a faint dusty bloom and a little mottling."""
     rows = bytearray()
@@ -571,8 +535,9 @@ def berry_skin(name, base, seed, width=256, height=192):
         for col in range(width):
             a = (col + .5) / width * 2 * math.pi
             d = (math.sin(math.pi * t) * math.cos(a), -math.cos(math.pi * t), math.sin(math.pi * t) * math.sin(a))
-            dust = .30 * smooth(.42, .78, fbm(d[0] * 2.6 + d[1] * 1.9, d[2] * 2.6 - d[1] * 1.3, 4, seed))
-            mottle = 1 + .16 * (fbm(d[0] * 5 - d[2] * 2, d[1] * 5 + d[2] * 3, 4, seed + 7) - .5)
+            cloud = sum(fbm(d[k] * 2.2 + 5 * k, d[(k + 1) % 3] * 2.2, 4, seed + k) for k in range(3)) / 3   # no direction
+            dust = .14 * smooth(.42, .70, cloud)
+            mottle = 1 + .09 * (fbm(d[0] * 5 - d[2] * 2, d[1] * 5 + d[2] * 3, 4, seed + 7) - .5)
             c = [min(1.0, base[k] * mottle) * (1 - dust) + (.66, .72, .74)[k] * dust for k in range(3)]
             rows.extend(int(255 * max(0.0, min(1.0, v_)) + .5) for v_ in c)
     write_png(name, width, height, bytes(rows))
@@ -613,14 +578,14 @@ def grapes():
             berry_skin("grape_skin%d%d.png" % (ripe, variant), base, 3 + ripe * 4 + variant)
 
     def skin(ripe, k):
-        return material((1, 1, 1), phong=18, specular=.06, extra=[
-            'texture_map "grape_skin%d%d.png"' % (ripe, k % 2), "subsurface .9 1 .55  .085  1.0"])
+        return material((1, 1, 1), phong=70, specular=.12, extra=[
+            'texture_map "grape_skin%d%d.png"' % (ripe, k % 2), "subsurface .9 1 .55  .055  1.0"])
 
     body = bunch(skin, material((.28, .34, .055), phong=30, specular=.12,
                                 extra=texture("noise", (.32, .38, .06), (.18, .15, .03), 9)))
     body += table(0, (.16, .075, .032), (.075, .034, .015), .18) + wall(-4.5, (.13, .135, .12))
-    body += lamp((-2.6, 2.6, -3.2), 1.2, (7.0, 6.3, 4.6))      # the window, behind and to the left
-    body += lamp((3.5, 3.5, 3.5), 1.5, (.60, .63, .72))
+    body += lamp((-2.6, 2.6, -3.2), 1.2, (5.2, 4.65, 3.4))      # the window, behind and to the left
+    body += lamp((5.0, 2.6, 1.2), .9, (.95, 1.0, 1.15))
     save("grapes", body, what="Grapes on a table by the window.", background=(.05, .06, .075), aperture=.05,
          **GRAPE_VIEW)
 

@@ -22,10 +22,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -151,10 +151,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin01.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -280,10 +280,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -409,10 +409,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin31.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -538,10 +538,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin20.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -667,10 +667,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -796,10 +796,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -925,10 +925,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin01.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1054,10 +1054,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin30.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1183,10 +1183,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin21.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1312,10 +1312,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin30.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1441,10 +1441,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin01.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1570,10 +1570,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin20.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1699,10 +1699,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1828,10 +1828,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -1957,10 +1957,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2086,10 +2086,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin30.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2215,10 +2215,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2344,10 +2344,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin30.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2473,10 +2473,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2602,10 +2602,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin30.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2731,10 +2731,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin01.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2860,10 +2860,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -2989,10 +2989,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin11.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -3118,10 +3118,10 @@ begin_frame
       begin_material
         color 1 1 1
         ambient 0 0 0
-        phong 18
-        specular 0.06
+        phong 70
+        specular 0.12
         texture_map "grape_skin10.png"
-        subsurface .9 1 .55  .085  1.0
+        subsurface .9 1 .55  .055  1.0
       end_material
     end_mesh
 
@@ -3904,14 +3904,14 @@ begin_frame
       position -2.6 2.6 -3.2
       radius 1.2
       geometry off
-      color 7 6.3 4.6
+      color 5.2 4.65 3.4
     end_light
 
     begin_light
-      position 3.5 3.5 3.5
-      radius 1.5
+      position 5 2.6 1.2
+      radius 0.9
       geometry off
-      color 0.6 0.63 0.72
+      color 0.95 1 1.15
     end_light
 
   end_scene
