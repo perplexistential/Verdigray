@@ -747,15 +747,14 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 		const uint64_t h = ps.hash( DIM_SSS );
 		const int s = (int)ps.shuffledK( h );
 		st.fromHash( h, s, S );
-		if( params.quality ) st.sCut = (int)( ( (uint64_t)reverseBits32( (uint32_t)s ) * (uint64_t)S ) >> 32 );
 	}
 	else if( m.sssWalk ){
-		st.s = st.sCut = 0;  st.S = 1;  st.lightOff = -1;
+		st.s = 0;  st.S = 1;  st.lightOff = -1;
 		st.axisOff = st.chOff = 0;
 		st.rOff = st.phiOff = 0.0f;
 	}
 	else{
-		st.s = st.sCut = 0;  st.S = 1;  st.lightOff = -1;
+		st.s = 0;  st.S = 1;  st.lightOff = -1;
 		st.axisOff = min( (int)( ps.rng.uniform() * 4 ), 3 );
 		st.chOff = min( (int)( ps.rng.uniform() * 3 ), 2 );
 		st.rOff = ps.rng.uniform();  st.phiOff = ps.rng.uniform();
@@ -783,11 +782,11 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 
 		const int ch = ( k + st.chOff ) % 3;
 		const float dc = comp( d, ch );
-		const float ur = fmodf( ( k + ( st.sCut + ps.rng.uniform() ) / st.S ) / N + st.rOff, 1.0f );
+		const float ur = fmodf( ( k + ( st.s + ps.rng.uniform() ) / st.S ) / N + st.rOff, 1.0f );
 		const float r = sss::sampleR( dc, ur ), rMax = sss::rMax( dc );
 		if( r >= rMax ) continue;
 		const float phi = 2.0f * PI * fmodf( st.phiOff + k * 0.6180339887498949f
-				+ ( st.sCut + ps.rng.uniform() ) / ( N * st.S ), 1.0f );
+				+ ( st.s + ps.rng.uniform() ) / ( N * st.S ), 1.0f );
 		const float l = 2.0f * sqrtf( rMax * rMax - r * r );
 		const float3 base = po + ( vx * cosf( phi ) + vy * sinf( phi ) ) * r - vz * ( 0.5f * l );
 
@@ -2513,11 +2512,11 @@ template<bool STARS, bool GLARE>
 static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
-	if( !params.quality ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
+	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;
-	if( params.quality ){		// mray.cc samplePixel: no grid, the sub-pixel point from DIM_PIXEL
+	if( params.noiseMode ){		// mray.cc noise-target sampling: the sub-pixel point from DIM_PIXEL
 		float u, v;
 		if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, u, v );
 		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
@@ -2541,7 +2540,7 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	const double jitter = ps.rng.uniformD();
 	double time = ( jitter + slice ) / nSqrd;
 	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
-	if( params.quality ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
+	if( params.noiseMode ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
 	ps.time = (float)time;
 	// mrt-76: the camera's wavelength (traced lens, diffraction), then the traced lens.
 	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
@@ -2824,16 +2823,7 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 		const float w = 4.0f * ( ( qx + 1 ) * n / 2 - qx * n / 2 ) * ( ( qy + 1 ) * n / 2 - qy * n / 2 ) / (float)( n * n );
 		c = c * w;  aov.albedo = aov.albedo * w;  aov.normal = aov.normal * w;  aov.ink *= w;
 	}
-	// a quality: the sums are the launch entry's, not the pixel's (types.h)
-	const unsigned long long at = params.quality ? params.rowStart + optixGetLaunchIndex().x : pixel;
-	if( params.quality && params.sampleIndex == 0 ){
-		params.accum[at] = make_float4( 0.0f, 0.0f, 0.0f, 0.0f );
-		if( params.wantAov ){
-			params.aovAlbedo[at] = params.aovNormal[at] = make_float4( 0.0f, 0.0f, 0.0f, 0.0f );
-			params.aovInk[at] = 0.0f;
-		}
-	}
-	float4& a = params.accum[at];
+	float4& a = params.accum[pixel];
 	a = make_float4( a.x + c.x, a.y + c.y, a.z + c.z, a.w + 1.0f );
 	if( params.filmCells ){		// film_grains (mrt-96): film_grains.h FilmSamples::add
 		const int K = params.filmK;
@@ -2844,12 +2834,16 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 		float4& f = params.filmCells[pixel * K * K + cy * K + cx];
 		f = make_float4( f.x + c.x, f.y + c.y, f.z + c.z, f.w + 1.0f );
 	}
+	if( params.noiseMode && !( params.sampleIndex & 1 ) ){		// the even half (mray.cc noiseTile)
+		float4& h = params.accumA[pixel];
+		h = make_float4( h.x + c.x, h.y + c.y, h.z + c.z, h.w + 1.0f );
+	}
 	if( params.wantAov ){
-		float4& al = params.aovAlbedo[at];
+		float4& al = params.aovAlbedo[pixel];
 		al = make_float4( al.x + aov.albedo.x, al.y + aov.albedo.y, al.z + aov.albedo.z, 0.0f );
-		float4& nn = params.aovNormal[at];
+		float4& nn = params.aovNormal[pixel];
 		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
-		params.aovInk[at] += aov.ink;
+		params.aovInk[pixel] += aov.ink;
 	}
 }
 
@@ -2859,24 +2853,20 @@ template<bool STARS, bool GLARE>
 static __device__ __forceinline__ void renderSample(){
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
-	unsigned px = idx.x, py = params.rowStart + idx.y;
-	int k = params.sampleIndex;
-	if( params.quality ){		// the launch is a stretch of the rule's batches
-		const uint2 e = params.list[params.rowStart + idx.x];
-		px = e.x % cam.numX;  py = e.x / cam.numX;
-		k += e.y;
-	}
+	const unsigned px = idx.x, py = params.rowStart + idx.y;
 	if( px >= cam.numX || py >= cam.numY ) return;
 	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
 	// adaptive pass 2: only the pixels pass 1 flagged
 	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
+	// noise-target sampling: only the pixels still sampling
+	if( params.noiseMode && !params.refine[pixel] ) return;
 
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
 	ps.stratify = params.stratify != 0;
 	ps.seed = params.seed;  ps.pixel = pixel;
-	ps.k = k;  ps.count = params.sampleCount;
-	ps.rng.seed( params.seed, pixel, (uint64_t)k + 1 );
+	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
+	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );
 
 	if( params.whitted ){
 		Aov aov;

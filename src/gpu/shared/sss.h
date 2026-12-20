@@ -32,12 +32,11 @@ MRT_HD float rMax( float d ){ return 3.0f * d * logf( 750.0f ); }
 // calcSubsurface's offsets (scene.cc): axis, channel, radius and angle strata
 struct Strata {
 	int axisOff, chOff, s, S, lightOff;
-	int sCut;		// the slice of radius and angle (sampler.h openStratum)
 	float rOff, phiOff;
 	// h: the pixel's hash for DIM_SSS; s: its shuffled sample index; S: next pow2 of
 	//  the pixel's sample count (sampler.h shuffledK)
 	MRT_HD void fromHash( uint64_t h, int s_, int S_ ){
-		S = S_;  s = sCut = s_;
+		S = S_;  s = s_;
 		axisOff = (int)( ( h & 3 ) + s ) % 4;
 		chOff = (int)( ( ( h >> 2 ) % 3 ) + s ) % 3;
 		rOff = ( ( h >> 8 ) & 0xffffff ) / 16777216.0f;

@@ -966,7 +966,7 @@ def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     p = argparse.ArgumentParser(prog="export_verdigray.py")
     p.add_argument("out_dir")
-    p.add_argument("--samples", type=int, help="samples per pixel with mray --sampling fixed (default: the Cycles setting, at most 256)")
+    p.add_argument("--samples", type=int, help="samples per pixel (default: the Cycles setting, at most 256)")
     p.add_argument("--width", type=int, help="image width in pixels (default: the render resolution)")
     p.add_argument("--animation", action="store_true",
                    help="export the animation for movie.py: static meshes once, deforming ones per frame")

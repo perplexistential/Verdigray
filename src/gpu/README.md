@@ -182,11 +182,7 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`__raygen__renderGlare`, `renderStarsGlare`). Parity (mrt-99, 36 spp, seed 1): dgauss50
   f/2.8 out of focus bias 1.4, mean 1.000; wide22 0.1, 1.000; dgauss50 f/16 + diffraction +
   `bloom eye` 2.0, 0.999 (linear means within 0.05% per channel).
-- **Quality** (mrt-159, the default): `src/stop_rule.cc` decides on the host, the same code as for
-  the CPU. A launch entry is one batch of 16 samples of one pixel (`LaunchParams::list`), so when
-  few pixels are left each has many batches side by side; the host adds the batches up (double).
-  Do not loop over samples in the raygen instead: OptiX then needs over 10 GB to compile it.
-- **Fixed and adaptive sampling** are mray.cc's, sample for sample: samplePlan (`shared/pixel_plan.h`: each
+- **Sampling** is mray.cc's, sample for sample: samplePlan (`shared/pixel_plan.h`: each
   sample's cell and shutter slice), the same draws in the same order (x, y jitter, time, lens), and
   with `--sampling adaptive` the same two passes: a pilot of 4 spread samples
   from its own seed (decides only, then cleared: unbiased, mrt-104), then each pixel's own 4, or
