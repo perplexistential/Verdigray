@@ -1315,7 +1315,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  image is written as rendered)
 //   --integrator   whitted (default) or path: path tracing (path.cc); overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
-//                  --clamp-indirect X: its `clamp_indirect` (0 = off);
+//                  --clamp-indirect X: its `clamp_indirect` (0 = off, the default);
 //                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
@@ -1635,6 +1635,9 @@ int main( int argc, char* argv[] )
 			cerr << "texture_filter: off (point samples, as before)" << endl;
 		if( rs.integrator == INTEGRATOR_PATH ){
 			cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
+			if( rs.clampIndirect > 0.0 )
+				cerr << "warning: clamp_indirect " << rs.clampIndirect
+					<< " removes light: whatever is found brighter than that after the first hit is cut (0 = off, the default)" << endl;
 			scene.buildEmitters();
 			scene.buildFog();
 			scene.buildEnvironment();

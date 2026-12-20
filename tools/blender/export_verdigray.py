@@ -658,7 +658,7 @@ class Exporter:
             warn("view look '%s' ignored" % vs.look)
         lines = ["  integrator path",
                  "  max_bounces %d" % bounces,
-                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 10),
+                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 0),
                  "  tonemap agx",
                  "  exposure " + num(vs.exposure),
                  "  denoise on"]

@@ -166,11 +166,9 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
 
-// `clamp_indirect X` (default 10, 0 = off): a contribution found after the first
-// vertex is scaled down to at most X in its brightest channel. Rare paths (a
-// caustic through the glass, a diffuse bounce onto a small bright light) are
-// fireflies the denoiser cannot remove. Biased, on purpose; X = 10 is about
-// 5.8 stops over mid grey, past AgX's white.
+// `clamp_indirect X` (default 0 = off): a contribution found after the first
+// vertex is scaled down to at most X in its brightest channel. It removes real
+// light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
 static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
 	if( !( c[0] == c[0] && c[1] == c[1] && c[2] == c[2] ) )
 		return;		// NaN
@@ -896,10 +894,8 @@ void Scene::mneeReport( void ){
 
 bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
 	if( from.all ) return true;
-	const double clamp = from.rdepth > 0 ? settings.clampIndirect : 0.0;
-	const bool sizeTest = clamp <= 0.0 || max3( light->getColor() ) * M_PI <= clamp * light->solidAngle( from.p );
 	return mn::solverTakes( toD( from.p ), toD( from.ns ), toD( y ), toD( mneeGlassCentres[j] ), (float)mneeGlassRadii[j],
-		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f, sizeTest );
+		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f );
 }
 
 gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
