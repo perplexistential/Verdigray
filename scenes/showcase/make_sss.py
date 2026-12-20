@@ -2,7 +2,7 @@
 """Writes the subsurface set, one idea per picture, all shapes built here (no downloaded models).
     python3 make_sss.py NAME [xres] [n]
 NAME: lithophane jade citrus candle leaf soap grapes plate_drawing (the grapes, drawn in ink, same view)"""
-import functools, math, random, sys
+import functools, math, os, random, struct, sys, zlib
 from rayfile import *
 from solids import *
 
@@ -170,18 +170,31 @@ def jade():
 
     turned("jade.obj", profile, 420, 260)
     stone = material((.30, .62, .36), phong=140, specular=.09, extra=texture(
-        "marble", (.12, .40, .20), (.22, .48, .26), 1.5, "turbulence 4", "seed 4", "axis y",
-        stops=((0, (.03, .22, .11)), (.4, (.07, .34, .17)), (.75, (.11, .36, .18)), (1, (.20, .46, .25))))
-        + ["subsurface .45 1 .55  .07  1.0"])
-    slate = material((.075, .072, .068), phong=50, specular=.08,
-                     extra=texture("noise", (.085, .080, .074), (.045, .044, .044), 2.5, "octaves 5"))
-    body = mesh("jade.obj", stone) + quad([(-40, 0, -40), (40, 0, -40), (40, 0, 40), (-40, 0, 40)], (0, 1, 0), slate)
+        "marble", (.12, .40, .20), (.22, .48, .26), 1.9, "turbulence 4", "seed 11", "axis y",
+        stops=((0, (.015, .15, .07)), (.4, (.04, .25, .12)), (.75, (.08, .34, .16)), (1, (.17, .43, .23))))
+        + ["subsurface .25 1 .38  .055  1.0"])
+    body = mesh("jade.obj", stone, translate=(0, .15, 0))
+
+    def stand(a, t):
+        """A waisted rosewood stand on four low feet, its top dished to take the bowl's foot ring."""
+        r, y = path_profile([(0, .03), (.44, .02), (.50, .0), (.55, .03), (.53, .07), (.42, .095), (.42, .115),
+                             (.47, .145), (.43, .17), (.36, .165), (.30, .15), (0, .15)], t)
+        lift = .045 * smooth(.2, .75, math.cos(2 * a + .5) ** 2) * smooth(.06, .0, y) * smooth(.2, .45, r)
+        return r, y + lift
+
+    turned("stand.obj", stand, 200, 120)
+    body += mesh("stand.obj", material((.36, .125, .05), phong=250, specular=.4))
+    polish = material((.21, .115, .055), phong=400, specular=.12,
+                      extra=["reflectivity .09 .085 .08", "gloss .16"]
+                      + texture("wood", (.24, .13, .062), (.12, .060, .028), 1.3, "rings 5", "axis x", "turbulence 1.2"))
+    body += quad([(-40, 0, -40), (40, 0, -40), (40, 0, 40), (-40, 0, 40)], (0, 1, 0), polish)
     body += wall(-3.6, (.30, .29, .27))
-    body += lamp((2.2, 2.6, -2.4), .8, (1.1, 1.16, 1.3), falloff=2)   # daylight on the wall
-    body += lamp((-2.6, 1.7, -2.4), .7, (1.15, 1.12, .96))       # the window, low behind and to the left
+    body += lamp((2.2, 2.6, -2.4), .8, (3.6, 3.5, 3.2), falloff=2)   # daylight on the wall
+    body += lamp((-4.2, 3.4, -2.4), .9, (1.4, 1.36, 1.16))       # the window, low behind and to the left
     body += lamp((3.0, 3.6, 3.0), 1.4, (.30, .32, .36))
-    save("jade", body, (.7, 1.95, 4.3), (0, .34, 0), 1.85, 1.35,
-         "A carved jade bowl against the light.", background=(.02, .022, .026), aperture=.05)
+    body += lamp((1.3, 3.4, .9), .8, (1.15, 1.08, .95))       # from above: the shadow under the stand
+    save("jade", body, (.7, 1.55, 4.3), (0, .42, 0), 1.85, 1.35,
+         "A carved jade bowl on its stand against the light.", exposure=-.55, background=(.02, .022, .026), aperture=.05)
 
 
 # -------------------------------------------------------------------------------------------------- citrus
@@ -510,106 +523,121 @@ def soap():
 
 # -------------------------------------------------------------------------------------------------- grapes
 
-GRAPE_VIEW = dict(eye=(.7, 2.85, 4.6), coi=(.02, .30, .12), focal=1.85, aspect=1.35)
+GRAPE_VIEW = dict(eye=(.7, 2.85, 4.6), coi=(.02, .34, -.12), focal=1.95, aspect=1.35)
+RIPENESS = ((.50, .68, .11), (.60, .72, .11), (.70, .74, .12), (.80, .73, .14))   # one variety, small steps
 
 
-def add_tube(solid, points, radii, sides):
-    """The closed stalk of tube(), appended to a (verts, tris) pair for an OBJ."""
-    verts, tris = solid
-    start = len(verts)
-    for i, p in enumerate(points):
-        a, b = points[max(i - 1, 0)], points[min(i + 1, len(points) - 1)]
-        d = unit([b[k] - a[k] for k in range(3)])
-        e = unit(cross(d, (0, 0, 1) if abs(d[2]) < .9 else (1, 0, 0)))
-        f = cross(d, e)
-        verts += [tuple(p[k] + radii[i] * (math.cos(j / sides * 2 * math.pi) * e[k]
-                                           + math.sin(j / sides * 2 * math.pi) * f[k]) for k in range(3))
-                  for j in range(sides)]
-    for i in range(len(points) - 1):
-        for j in range(sides):
-            a, b = start + i * sides + j, start + i * sides + (j + 1) % sides
-            tris += [(a, b, b + sides), (a, b + sides, a + sides)]
-    for end, forward in ((0, False), (len(points) - 1, True)):
-        centre = len(verts)
-        verts.append(tuple(points[end]))
-        for j in range(sides):
-            a, b = start + end * sides + j, start + end * sides + (j + 1) % sides
-            tris.append((centre, a, b) if forward else (centre, b, a))
+def berry_mesh(name, nu=72, nv=54):
+    """An oval berry, long axis y, with the UVs its painted skin needs."""
+    verts, tris = turned_mesh(lambda a, t: (math.sin(math.pi * t) if 0 < t < 1 else 0, -1.22 * math.cos(math.pi * t)),
+                              nu, nv)
+    uvs = [(i / nu, j / nv) for j in range(nv + 1) for i in range(nu + 1)]
+
+    def place(k):                                        # (column, row) of a vertex; the poles have no column
+        if k == 0 or k == len(verts) - 1:
+            return None, 0 if k == 0 else nv
+        return (k - 1) % nu, (k - 1) // nu + 1
+
+    uvtris = []
+    for t in tris:
+        spots = [place(k) for k in t]
+        columns = [i for i, j in spots if i is not None]
+        wraps = max(columns) - min(columns) > nu // 2
+        corner = []
+        for i, j in spots:
+            if i is None:
+                i = columns[0]
+            if wraps and i < nu // 2:
+                i += nu
+            corner.append(j * (nu + 1) + i)
+        uvtris.append(corner)
+    write_obj(name, verts, tris, uvs, uvtris)
 
 
-def bunch(skin, stalk, pulp, seed, threads):
-    """A bunch laid on a table, stalk to the right, and two berries cut open in front of it.
-    skin(ripeness, i), stalk, pulp, seed, threads: materials; returns the scene body."""
-    rng = random.Random(8)
-    turned("grape.obj", lambda a, t: (math.sin(math.pi * t) if 0 < t < 1 else 0, -1.12 * math.cos(math.pi * t)),
-           72, 54)
-    ball("grape_pip_base.obj", 24, 18)
-    pips, core = ([], []), ([], [])
-    for side, turn in ((-1, .30), (1, -.12)):          # two pips, points together, not a matched pair
-        axis, radii = [], []
-        for j in range(9):
-            f = j / 8
-            z = -.16 + .38 * f
-            x = side * .07 + side * math.sin(turn) * (z + .16)
-            axis.append((x, .045, z))
-            radii.append(.012 + .11 * math.sin(math.pi * min(1.0, f * .92 + .04)) ** .8 * (.3 + .7 * f))
-        add_tube(pips, axis, radii, 16)
-    spread = random.Random(3)                          # the pale threads that run from the core to the skin
-    for k in range(7):
-        a = k / 7 * 2 * math.pi + spread.uniform(-.15, .15)
-        end = spread.uniform(.62, .84)
-        add_tube(core, [(.06 * math.cos(a), .034, .06 * math.sin(a)),
-                        (.5 * end * math.cos(a + .12), .034, .5 * end * math.sin(a + .12)),
-                        (end * math.cos(a), .014, end * math.sin(a))], [.014, .008, .003], 8)
-    write_obj("grape_pips.obj", [(x, .045 + .7 * (y - .045), z) for x, y, z in pips[0]], pips[1])
-    write_obj("grape_core.obj", *core)
+def write_png(name, width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    lines = b"".join(b"\0" + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
+    with open(os.path.join(HERE, name), "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(lines, 9)) + chunk(b"IEND", b""))
+
+
+def berry_skin(name, base, pips, seed, width=256, height=192):
+    """A berry's skin as a picture: a faint dusty bloom and, in some, the dark shadow of two seeds. The seeds
+    are painted on the side that faces the camera: hidden geometry does not show in the subsurface walk."""
+    facing = unit((.48, -.13, .87))
+    along = unit([(0, 1, 0)[k] - facing[1] * facing[k] for k in range(3)])
+    across = cross(facing, along)
+    rng = random.Random(seed)                            # no two skins carry the pips the same way
+    turn, apart, part = rng.uniform(-1.2, 1.2), rng.uniform(.06, .11), rng.uniform(.34, .46)
+    rows = bytearray()
+    for row in range(height):
+        t = 1 - (row + .5) / height                      # OBJ v runs up, image rows down
+        for col in range(width):
+            a = (col + .5) / width * 2 * math.pi
+            d = (math.sin(math.pi * t) * math.cos(a), -math.cos(math.pi * t), math.sin(math.pi * t) * math.sin(a))
+            dust = .30 * smooth(.42, .78, fbm(d[0] * 2.6 + d[1] * 1.9, d[2] * 2.6 - d[1] * 1.3, 4, seed))
+            mottle = 1 + .16 * (fbm(d[0] * 5 - d[2] * 2, d[1] * 5 + d[2] * 3, 4, seed + 7) - .5)
+            c = [min(1.0, base[k] * mottle) * (1 - dust) + (.66, .72, .74)[k] * dust for k in range(3)]
+            if pips and sum(d[k] * facing[k] for k in range(3)) > .5:
+                px = sum(d[k] * along[k] for k in range(3))
+                py = sum(d[k] * across[k] for k in range(3))
+                x, y = px * math.cos(turn) - py * math.sin(turn), px * math.sin(turn) + py * math.cos(turn)
+                shade = 0.0
+                for side in (-1, 1):
+                    f = (x + part * .5 - side * .04) / part  # pointed at one end, blunt at the other
+                    if 0 < f < 1:
+                        half = .10 * math.sin(math.pi * f) ** .6 * (.35 + .65 * f)
+                        off = y - side * (apart + .02 * f)
+                        shade = max(shade, smooth(half + .12, half - .07, abs(off))
+                                    * smooth(0.0, .25, f) * smooth(1.0, .75, f))
+                c = [c[k] * (1 - .55 * shade) + (.20, .11, .01)[k] * .55 * shade for k in range(3)]
+            rows.extend(int(255 * max(0.0, min(1.0, v_)) + .5) for v_ in c)
+    write_png(name, width, height, bytes(rows))
+
+
+def bunch(skin, stalk):
+    """A loose bunch laid on a table, stalk to the right, the stems showing between the berries.
+    skin(ripeness 0..3, seeded, i), stalk: materials; returns the scene body."""
+    rng = random.Random(21)
+    berry_mesh("grape.obj")
     body, berries = "", []
-    for rows, y in ((((-1.10, 1), (-.80, 2), (-.46, 3), (-.10, 4), (.28, 4), (.64, 3)), .19),
-                    (((-.78, 1), (-.42, 2), (-.04, 3), (.34, 3), (.66, 2)), .47),
-                    (((-.25, 1), (.12, 2), (.46, 1)), .72)):
+    for rows, y in ((((-1.22, 1), (-.88, 2), (-.48, 3), (-.04, 3), (.40, 3), (.82, 2)), .20),
+                    (((-.90, 1), (-.48, 2), (-.04, 2), (.42, 2), (.80, 1)), .50),
+                    (((-.34, 1), (.16, 1), (.56, 1)), .76)):
         for x, count in rows:
             for i in range(count):
-                z = (i - (count - 1) / 2) * .34 + rng.uniform(-.05, .05) - .28
-                p = (x + rng.uniform(-.07, .07), y + rng.uniform(-.03, .05), z)
-                berries.append((p, rng.uniform(.150, .222), rng.random()))
-    for k, (p, r, ripe) in enumerate(berries):
-        body += mesh("grape.obj", skin(ripe, k), scale=r, rotate=(rng.uniform(-20, 20), 0, rng.uniform(62, 112)),
-                     translate=p)
-        hub = (p[0] * .75 + .18, p[1] * .6 + .08, -.28)
-        body += tube([hub, ((hub[0] + p[0]) / 2, (hub[1] + p[1]) / 2 + .03, (hub[2] + p[2]) / 2),
-                      (p[0] + r * .55, p[1], p[2])], [.022, .016, .012], stalk, 8)
-    body += tube([(-.75, .14, -.28), (-.1, .22, -.28), (.5, .33, -.29), (.95, .45, -.30), (1.22, .66, -.28),
-                  (1.38, .92, -.22), (1.55, 1.02, -.16)], [.030, .045, .060, .066, .058, .050, .047], stalk)
-    body += tube([(.95, .45, -.30), (1.20, .40, -.05), (1.42, .24, .12), (1.62, .07, .10)],
+                z = (i - (count - 1) / 2) * .43 + rng.uniform(-.09, .09) - .28
+                p = (x + rng.uniform(-.09, .09), y + rng.uniform(-.04, .07), z)
+                berries.append((p, rng.uniform(.130, .205), rng.randrange(4), rng.random() < .45))
+    for k, (p, r, ripe, seeded) in enumerate(berries):
+        body += mesh("grape.obj", skin(ripe, seeded, k), scale=r,
+                     rotate=(rng.uniform(-24, 24), 0, rng.uniform(64, 116)), translate=p)
+        hub = (p[0] * .8 + .14, p[1] * .45 + .10, -.28)
+        body += tube([hub, ((hub[0] + p[0]) / 2, (hub[1] + p[1]) / 2 + .05, (hub[2] + p[2]) / 2),
+                      (p[0] + r * .8, p[1] + .02, p[2])], [.030, .022, .019], stalk, 8)
+    body += tube([(-1.0, .15, -.28), (-.35, .24, -.28), (.3, .34, -.29), (.95, .46, -.30), (1.22, .66, -.28),
+                  (1.38, .92, -.22), (1.55, 1.02, -.16)], [.030, .048, .062, .068, .058, .050, .047], stalk)
+    body += tube([(.95, .46, -.30), (1.20, .40, -.05), (1.42, .24, .12), (1.62, .07, .10)],
                  [.030, .024, .017, .008], stalk, 8)
-    # two halves, cut faces up and tipped a little toward the viewer
-    turned("grape_half.obj", lambda a, t: path_profile([(0, -1.0), (.5, -.87), (.87, -.5), (1.0, 0), (.95, .02),
-                                                        (.90, -.04), (0, -.04)], t), 96, 90)
-    turned("grape_flesh.obj", lambda a, t: (math.sin(math.pi * t) ** .3 * .915 if 0 < t < 1 else 0,
-                                            -.015 - .055 * math.cos(math.pi * t)), 96, 40)
-    for p, r, tilt, ripe in (((-.42, .215, .74), .215, (22, 0, 8), .2), ((.22, .21, .92), .205, (26, 0, -10), .7)):
-        body += mesh("grape_half.obj", skin(ripe, 90), scale=r, rotate=tilt, translate=p)
-        body += mesh("grape_flesh.obj", pulp, scale=r, rotate=tilt, translate=p)
-        body += mesh("grape_pips.obj", seed, scale=r, rotate=tilt, translate=p)
-        body += mesh("grape_core.obj", threads, scale=r, rotate=tilt, translate=p)
     return body
 
 
 def grapes():
     """A bunch of grapes on a table by a window."""
-    def skin(ripe, k):
-        base = (.55, .78, .14) if ripe < .45 else (.80, .76, .15) if ripe < .72 else (.82, .50, .10) if ripe < .88 \
-            else (.55, .16, .12)
-        bloom = tuple(.85 * c + .15 * w for c, w in zip(base, (.66, .72, .80)))
-        return material(base, phong=60, specular=.18, extra=texture(
-            "turbulence", base, bloom, 7, "seed %d" % (k % 7), "octaves 4",
-            stops=((0, base), (.35, base), (.75, bloom), (1, bloom))) + ["subsurface .9 1 .55  .15  1.0"])
+    for ripe, base in enumerate(RIPENESS):
+        for seeded in (False, True):
+            for variant in (0, 1):
+                berry_skin("grape_skin%d%d%d.png" % (ripe, seeded, variant), base, seeded,
+                           3 + ripe * 4 + seeded * 2 + variant)
 
-    body = bunch(skin, material((.17, .15, .030), phong=30, specular=.15,
-                                extra=texture("noise", (.20, .19, .035), (.11, .062, .018), 9)),
-                 material((.90, .96, .62), phong=500, specular=.9, extra=["subsurface 1 1 .6  .09  1.0"]),
-                 material((.26, .14, .035), phong=200, specular=.5),
-                 material((.93, .95, .72), phong=200, specular=.3, extra=["subsurface 1 1 .8  .09  1.0"]))
+    def skin(ripe, seeded, k):
+        return material((1, 1, 1), phong=18, specular=.06, extra=[
+            'texture_map "grape_skin%d%d%d.png"' % (ripe, seeded, k % 2), "subsurface .9 1 .55  .085  1.0"])
+
+    body = bunch(skin, material((.28, .34, .055), phong=30, specular=.12,
+                                extra=texture("noise", (.32, .38, .06), (.18, .15, .03), 9)))
     body += table(0, (.16, .075, .032), (.075, .034, .015), .18) + wall(-4.5, (.13, .135, .12))
     body += lamp((-2.6, 2.6, -3.2), 1.2, (7.0, 6.3, 4.6))      # the window, behind and to the left
     body += lamp((3.5, 3.5, 3.5), 1.5, (.60, .63, .72))
@@ -627,8 +655,7 @@ def plate_drawing():
             "begin_stipple", "  spacing %g" % spacing, "  hb %g" % hb, "  hf %g" % hf, "  jitter 1", "  seed %d" % seed,
             "  ink_color .10 .07 .05", "  paper_color %s" % v(paper), "  paper_mix 0", "end_stipple"])
 
-    body = bunch(lambda ripe, k: ink(1 + k % 5, hb=.36 + .20 * ripe), ink(7, .009, .66), ink(9, .010, .20),
-                 ink(11, .006, .95), ink(15, .006, .30, edge=False))
+    body = bunch(lambda ripe, seeded, k: ink(1 + k % 5, hb=.36 + .07 * ripe), ink(7, .009, .66))
     body += quad([(-40, -.02, -40), (40, -.02, -40), (40, -.02, 40), (-40, -.02, 40)], (0, 1, 0),
                  ink(13, .016, .05, 1.0, edge=False, ambient=.55))
     body += ("    begin_light\n      position -4 6 4\n      radius 1.6\n      shadow_samples 36\n      color 1 1 1\n"
