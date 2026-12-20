@@ -3,7 +3,9 @@
 // purpose: image textures for UV mapping; see image_texture.h
 // *************************************************************************
 
+#include <atomic>
 #include "image_texture.h"
+#include "file_stamp.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -18,13 +20,33 @@ static inline float unit( uint16_t v ){ return v / 65535.0f; }
 
 void image_texture::StbFree::operator()( void* p ) const { stbi_image_free( p ); }
 
+namespace {
+struct CachedImage { std::shared_ptr<image_texture> image; filestamp::Stamp stamp; unsigned long long frame; };
+std::map<std::string, CachedImage> cache;
+std::mutex cacheLock;
+unsigned long long cacheFrame = 0;
+}
+
+uint64_t image_texture::nextId( void ){
+	static std::atomic<uint64_t> n( 0 );
+	return ++n;
+}
+
+void image_texture::endFrame( void ){
+	std::lock_guard<std::mutex> g( cacheLock );
+	for( auto it = cache.begin(); it != cache.end(); )
+		it = it->second.frame == cacheFrame ? std::next( it ) : cache.erase( it );
+	cacheFrame++;
+}
+
 std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
-	static std::map<std::string, std::shared_ptr<image_texture>> cache;
-	static std::mutex lock;
-	std::lock_guard<std::mutex> g( lock );
+	std::lock_guard<std::mutex> g( cacheLock );
+	const filestamp::Stamp stamp = filestamp::of( path );
 	auto it = cache.find( path );
-	if( it != cache.end() )
-		return it->second;
+	if( it != cache.end() && it->second.stamp == stamp ){
+		it->second.frame = cacheFrame;
+		return it->second.image;
+	}
 
 	int w = 0, h = 0, comp = 0;
 	auto t = std::make_shared<image_texture>();
@@ -43,7 +65,7 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	t->file = path;
 	std::cerr << "image texture '" << path << "': " << w << " x " << h << ", "
 			  << comp << " channel(s) in the file, " << ( t->px16 ? 16 : 8 ) << " bits" << std::endl;
-	cache[path] = t;
+	cache[path] = CachedImage{ t, stamp, cacheFrame };
 	return t;
 }
 

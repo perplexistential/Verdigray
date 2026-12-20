@@ -30,7 +30,13 @@
 class image_texture{
 	public:
 		// NULL (and a message on stderr) if the file can't be read
+		//  One copy per file, kept for the next call. mray --sequence: read again when the
+		//  file has changed on disk (file_stamp.h), and endFrame() lets go of the files not
+		//  asked for since the last call (a material that has one keeps its own hold)
 		static std::shared_ptr<image_texture> load( const std::string& path );
+		static void endFrame( void );
+		// this image's own number: never used again, as a freed image's address may be
+		const uint64_t id = nextId();
 
 		// bilinear, wrapping in u and v
 		gmVector3 sample( double u, double v ) const;
@@ -60,6 +66,7 @@ class image_texture{
 		const std::string& path( void ) const { return file; }
 
 	private:
+		static uint64_t nextId( void );
 		int w = 0, h = 0;
 		// level 0, w * h * 3 values, row 0 at v = 1: stb's own buffer (freed with
 		//  stbi_image_free, image_texture.cc), one of the two set

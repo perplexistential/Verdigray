@@ -1122,8 +1122,10 @@ struct WarmGas {
 //  The scene's data arrays (triangles, materials, images, ...) are kept by name with a host
 //  copy of what was sent: the same bytes again send nothing, the same size sends only the
 //  MiB that differ (a deforming mesh's triangles in the middle of the scene's), anything else
-//  goes up anew. An image_texture never changes once loaded (its cache keeps it for the whole
-//  process), so it is kept by its address and level count instead, with no host copy.
+//  goes up anew. An image_texture never changes once loaded, so it is kept by its number
+//  (image_texture::id) and level count instead, with no host copy.
+//  The hair's two GASes are kept while the curve arrays are the last frame's bytes, and the
+//  subsurface walk's GASes while the triangles, the mesh keys and the surfaces that walk are.
 struct WarmData {
 	std::vector<unsigned char> host;
 	std::shared_ptr<DevBuf> dev;
@@ -1133,6 +1135,15 @@ struct SceneBuf {
 	std::shared_ptr<DevBuf> d;
 	template<class T> T* as( void ) const { return d ? d->as<T>() : nullptr; }
 };
+struct WarmHair {
+	DevBuf gas, gasIn;			// the curves, and the boxes of the inside query
+	OptixTraversableHandle h = 0, hIn = 0;
+};
+struct WarmWalk {
+	std::vector<int> key;		// per walking surface: triFirst, triCount, its keys' first vertex and number
+	std::deque<DevBuf> gas;
+	std::vector<std::pair<OptixTraversableHandle, int>> inst;	// (GAS, first triangle)
+};
 // the warm state of GpuRenderOptions::warm: the context and the pipelines made so far, and
 //  the last frame's scene on the device
 struct WarmGpu {
@@ -1141,7 +1152,15 @@ struct WarmGpu {
 	std::deque<PipeSet> pipes;		// a deque: pointers to its entries stay valid
 	std::vector<WarmGas> gas;		// the last frame's triangle and sphere runs, in order
 	std::map<std::string, WarmData> data;
-	std::map<std::pair<const image_texture*, int>, std::shared_ptr<DevBuf>> images;	// (image, levels)
+	std::map<std::pair<uint64_t, int>, std::shared_ptr<DevBuf>> images;	// (image's id, levels)
+	WarmHair hair;
+	WarmWalk walk;
+	// did the last frame send these very bytes under that name? (before put() sends this one's)
+	template<class T> bool sent( const char* name, const std::vector<T>& v ) const {
+		auto it = data.find( name );
+		return it != data.end() && it->second.dev && it->second.host.size() == v.size() * sizeof( T )
+			&& ( v.empty() || !memcmp( it->second.host.data(), v.data(), v.size() * sizeof( T ) ) );
+	}
 };
 
 static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
@@ -1427,8 +1446,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// geometry: a triangle GAS, a sphere GAS, a hair-curve GAS and the hair's inside
 	//  query (a box per curve segment) under one IAS (instance 0-3 -> SBT records 0-3)
 	DevBuf dInstances, ias;
-	DevBuf dCurveVerts, dCurveWidths, dCurveIndex, gasCurve, dCurveBoxes, gasCurveIn;
-	OptixTraversableHandle hCurve = 0, hCurveIn = 0, hTop = 0;
+	OptixTraversableHandle hTop = 0;
+	WarmHair ownHair;
+	WarmHair& hair = opt.warm ? warm.hair : ownHair;
+	WarmWalk ownWalk;
+	WarmWalk& walk = opt.warm ? warm.walk : ownWalk;
 	const bool hasCurves = !B.curveSegs.empty();
 	// hair.cc's curves are Embree round B-splines, swept spheres with round ends
 	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
@@ -1557,7 +1579,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 	}
 	if( opt.warm ) warm.gas = std::move( gasNow );
-	if( hasCurves ){
+	const bool hairKept = opt.warm && hasCurves && hair.h && hair.hIn
+		&& warm.sent( "CurvePts", B.curvePoints ) && warm.sent( "CurveSegs", B.curveSegs );
+	if( !hairKept ){		// the last frame's goes before this one's is built
+		hair.h = hair.hIn = 0;
+		hair.gas.alloc( 0 );  hair.gasIn.alloc( 0 );
+	}
+	if( hasCurves && !hairKept ){
+		DevBuf dCurveVerts, dCurveWidths, dCurveIndex, dCurveBoxes;		// needed for the builds only
 		// round cubic B-splines, the same control points and radii as hair.cc gives Embree.
 		//  Any-hit stays on (the self-hit rule, __anyhit__curve)
 		std::vector<float3> v;
@@ -1584,7 +1613,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.curveArray.indexStrideInBytes = sizeof( unsigned );
 		in.curveArray.flag = OPTIX_GEOMETRY_FLAG_NONE;
 		in.curveArray.endcapFlags = curveEndcaps;
-		if( !buildGas( ctx, in, gasCurve, hCurve ) ) return false;
+		if( !buildGas( ctx, in, hair.gas, hair.h ) ) return false;
 
 		// the inside query: OptiX's curves never report the strand a ray starts inside,
 		//  Embree's report its far wall (hair.cc). A box per segment (its 4 control points
@@ -1618,19 +1647,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		bin.customPrimitiveArray.strideInBytes = sizeof( OptixAabb );
 		bin.customPrimitiveArray.flags = &boxFlag;
 		bin.customPrimitiveArray.numSbtRecords = 1;
-		if( !buildGas( ctx, bin, gasCurveIn, hCurveIn ) ) return false;
+		if( !buildGas( ctx, bin, hair.gasIn, hair.hIn ) ) return false;
 	}
 	// the subsurface random walk's boundary (Scene::checkIntersectionsOn: its own surface
 	//  alone). A still polygon with walk SSS gets its triangles in a GAS of their own,
 	//  under an instance on mask 8 that no other trace includes, so scenes without it keep
 	//  the same instances; programs.cu sssWalk traces mask 8 alone (moving polygons and
-	//  spheres keep the scene trace there). Rebuilt each frame: walk SSS on a deforming
-	//  mesh changes shape with it
-	std::deque<DevBuf> walkBufs;
-	std::vector<std::pair<OptixTraversableHandle, int>> walkInst;	// (GAS, first triangle)
+	//  spheres keep the scene trace there). Rebuilt when any
+	//  triangle or key changed: walk SSS on a deforming mesh changes shape with it
+	std::vector<int> walkKey;
 	for( GpuMaterial& m : B.materials ){
-		m.sssInst = 0;
-		if( !( m.sss > 0.0f && m.sssWalk && m.motion < 0 && m.w.shellOwner < 0 && m.w.triCount > 0 ) ) continue;
+		m.sssInst = m.sss > 0.0f && m.sssWalk && m.motion < 0 && m.w.shellOwner < 0 && m.w.triCount > 0 ? 1 : 0;
+		if( !m.sssInst ) continue;
+		const int dk = B.deformOf( (int)( &m - B.materials.data() ) );
+		walkKey.insert( walkKey.end(), { m.w.triFirst, m.w.triCount, dk >= 0 ? B.deforms[dk].first : -1, dk >= 0 ? B.deforms[dk].nKeys : 1 } );
+	}
+	const bool walkKept = opt.warm && walk.key == walkKey && ( walkKey.empty()
+		|| ( warm.sent( "Tri", B.triangles ) && warm.sent( "DeformVerts", B.deformVerts ) ) );
+	if( !walkKept ){
+		walk.gas.clear();
+		walk.inst.clear();
+		walk.key.swap( walkKey );
+	}
+	for( GpuMaterial& m : B.materials ){
+		if( !m.sssInst || walkKept ) continue;
 		std::vector<float3> v;
 		v.reserve( (size_t)m.w.triCount * 3 );
 		for( int i = m.w.triFirst; i < m.w.triFirst + m.w.triCount; i++ ){
@@ -1645,7 +1685,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			v.insert( v.end(), B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount,
 				B.deformVerts.begin() + d.first + 3 * (size_t)d.triCount * d.nKeys );
 		}
-		DevBuf& vin = walkBufs.emplace_back();
+		DevBuf vin;		// needed for the build only
 		if( !vin.upload( v ) ){ cerr << "gpu: out of device memory (subsurface walk)" << endl;  return false; }
 		CUdeviceptr vb = vin.dptr();
 		std::vector<CUdeviceptr> vbKeys;
@@ -1660,9 +1700,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		in.triangleArray.flags = &walkFlags;
 		in.triangleArray.numSbtRecords = 1;
 		OptixTraversableHandle h = 0;
-		if( !buildGas( ctx, in, walkBufs.emplace_back(), h, walkKeys ) ) return false;
-		walkInst.push_back( std::make_pair( h, m.w.triFirst ) );
-		m.sssInst = 1;
+		if( !buildGas( ctx, in, walk.gas.emplace_back(), h, walkKeys ) ) return false;
+		walk.inst.push_back( std::make_pair( h, m.w.triFirst ) );
 	}
 	// instances: SBT offset by geometry type (two records each: ray type 0 and Whitted's
 	//  ray type 1): 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query. The
@@ -1684,9 +1723,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			instBase.push_back( base );
 		};
 		for( const Run& R : runs ) add( R.h, R.sphere ? 2 : 0, R.shell ? 4 : 1, (int)R.first );
-		if( hCurve ) add( hCurve, 4, 1, 0 );
-		if( hCurveIn ) add( hCurveIn, 6, 2, 0 );
-		for( const auto& w : walkInst ) add( w.first, 0, 8, w.second );
+		if( hair.h ) add( hair.h, 4, 1, 0 );
+		if( hair.hIn ) add( hair.hIn, 6, 2, 0 );
+		for( const auto& w : walk.inst ) add( w.first, 0, 8, w.second );
 		if( !dInstances.upload( inst ) ) return false;
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
@@ -1812,7 +1851,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const int last = g.levels - 1;
 		const size_t bytes = ( g.off[last] + (size_t)g.lw[last] * g.lh[last] * 3 ) * sizeof( float );
 		sceneBytes += bytes;
-		const auto key = std::make_pair( t, g.levels );
+		const auto key = std::make_pair( t->id, g.levels );
 		if( opt.warm ){
 			auto it = warm.images.find( key );
 			if( it != warm.images.end() ){ out.d = it->second;  return true; }
@@ -1838,7 +1877,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	for( auto it = warm.images.begin(); it != warm.images.end(); ){
 		bool used = false;
 		for( size_t i = 0; i < B.images.size(); i++ )
-			if( B.imageTex[i] == it->first.first && B.images[i].levels == it->first.second ) used = true;
+			if( B.imageTex[i] && B.imageTex[i]->id == it->first.first && B.images[i].levels == it->first.second ) used = true;
 		it = used ? std::next( it ) : warm.images.erase( it );
 	}
 	for( size_t i = 0; i < B.images.size(); i++ ){
@@ -1919,7 +1958,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.curvePoints = dCurvePts.as<float4>();
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
-	P.curveInside = hCurveIn ? 1 : 0;
+	P.curveInside = hair.hIn ? 1 : 0;
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
@@ -2086,7 +2125,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		char mib[64];
 		snprintf( mib, sizeof( mib ), "%.2f of %.2f MiB", sentBytes / 1048576.0, sceneBytes / 1048576.0 );
 		cerr << "gpu: warm: " << ( runs.size() - gasKept ) << " of " << runs.size() << " triangle/sphere acceleration structures built, "
-			<< gasKept << " kept; " << mib << " of scene data sent" << endl;
+			<< gasKept << " kept; " << ( hasCurves ? hairKept ? "hair kept; " : "hair built; " : "" )
+			<< ( walk.inst.empty() ? "" : walkKept ? "subsurface kept; " : "subsurface built; " ) << mib << " of scene data sent" << endl;
 	}
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog

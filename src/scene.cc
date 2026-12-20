@@ -726,7 +726,7 @@ void Scene::read( istream& ins ){
 	if(!hasTwoBGColors)
 		currentBG = background1;
 
-	if(!seen_a_surface)
+	if( !seen_a_surface && surfacesInScene.empty() )		// (kept ones: mray --sequence)
 		cerr << "Did not see any surfaces in the script." << endl;
 }
 /////////////////////////////////////////////////
