@@ -176,6 +176,20 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 		const JoinBall q = { toD( b->getCenter() ), b->getRadius(), s->getMaterial()->getRefractIndex() };
 		if( q.r > 0.0 && q.n > 1.000001 ){ lamp.balls.push_back( q );  lamp.ballObjs.push_back( s ); }
 	}
+	if( !lamp.balls.empty() ){
+		std::vector<AccelPrim> all, edges;
+		gatherAccelPrims( surfacesInScene, all, edges );
+		all.insert( all.end(), edges.begin(), edges.end() );
+		lamp.ballEmpty.assign( lamp.balls.size(), 1 );
+		for( size_t i = 0; i < lamp.balls.size(); i++ ) for( const AccelPrim& p : all ){
+			if( p.owner == lamp.ballObjs[i] ) continue;
+			const JoinBall& q = lamp.balls[i];
+			const double c[3] = { q.c.x, q.c.y, q.c.z };
+			double d2 = 0.0;		// from the centre to the box
+			for( int a = 0; a < 3; a++ ){ const double d = std::max( { p.lo[a] - c[a], c[a] - p.hi[a], 0.0 } );  d2 += d * d; }
+			if( d2 <= q.r * q.r ){ lamp.ballEmpty[i] = 0;  break; }
+		}
+	}
 	lamp.top = top;
 	lamp.on = true;
 	lamp.noSolver = lamp.allGlass && !mneeGlassObjs.empty() && !lamp.lights.empty();
@@ -229,7 +243,9 @@ void Scene::joinBall( int b, const gmVector3& p, int v, const gmVector3& N, cons
 				ray_t sr;
 				sr.set_origin( x[j] );
 				sr.set_dir( e );
-				clear = !occluded( sr, j ? hair : 0.0, l - ( j <= in ? hair : gmEPSILON ), time );
+				const double t0 = j ? hair : 0.0, t1 = l - ( j <= in ? hair : gmEPSILON );
+				clear = j > 0 && j <= in && lamp.ballEmpty[b] ? !( hasTracedLights() && lightBlocks( sr, t0, t1 ) )
+					: !occluded( sr, t0, t1, time );
 				// a `geometry off` light stops a bounce (tracePath; not the camera's own ray)
 				double tl;
 				if( j && clear ) for( Light* L : lightsInScene )

@@ -102,12 +102,21 @@ MRT_LP int ways( const Pair<V, R>& P, R n, int in, R* t, int* way ){
 	// where turn is least
 	R low = R( 0 ), least = start;
 	if( turnRate( P.a, P.b, n, in, R( 0 ), R( 1 ) ) < R( 0 ) ){
-		R hi = half;
+		// turnRate = 0 as sum of w c / sqrt( A + c c ) = 2 in c = cos t: rising and concave,
+		//  so Newton from c = 0 climbs to the root and never passes it
+		const R A = P.a * P.a - R( 1 ), B = P.b * P.b - R( 1 ), M = n * n - R( 1 );
+		R c = R( 0 );
 		for( int i = newtonSteps( R( 0 ) ); i > 0; i-- ){
-			const R m = R( 0.5 ) * ( low + hi );
-			if( turnRate( P.a, P.b, n, in, sine( m ), cosine( m ) ) < R( 0 ) ) low = m; else hi = m;
+			const R cc = c * c, qa = R( 1 ) / ( A + cc ), qb = R( 1 ) / ( B + cc ), qm = R( 1 ) / ( M + cc );
+			const R ra = lamp::root( qa ), rb = lamp::root( qb ), rm = lamp::root( qm ) * R( 2 * in );
+			const R step = ( R( 2 ) - c * ( ra + rb + rm ) ) / ( A * qa * ra + B * qb * rb + M * qm * rm );
+			c = c + step;
+			if( !( step > R( 4 ) * Num<R>::tiny() * c ) ) break;
 		}
-		least = turn( P.a, P.b, n, in, low, sine( low ) );
+		if( c > R( 1 ) ) c = R( 1 );
+		const R sn = lamp::root( R( 1 ) - c * c );
+		low = arc( sn, c );
+		least = turn( P.a, P.b, n, in, low, sn );
 	}
 	int k = 0;
 	for( int i = 0; i < 2 * MAX_IN; i++ ){

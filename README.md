@@ -120,6 +120,7 @@ Each name links to its wiki page: pictures, how it works, and for most of them t
 - [Path tracing and filmic tone](https://github.com/perplexistential/Verdigray/wiki/Feature-Path-tracing-and-filmic-tone): light that bounces from wall to wall, with ACES or AgX-style tone curves (`integrator path`, `tonemap`).
 - [Caustics](https://github.com/perplexistential/Verdigray/wiki/Feature-Caustics): glass and mirrors focusing light into bright shapes, traced by specular manifold sampling (`caustics traced`, the default; path), or by the older photon map (`caustics photons` with `caustic_photons`).
 - Lamp paths (`lamp_paths on|off`, on by default; path): light from area lamps and glowing surfaces through smooth glass is also traced from the lamp and joined to the camera, weighted against the path tracer (balance heuristic, Veach 1997). It clears the bright dots from matt surfaces the camera sees directly. Off by itself with fog, an aperture, a traced lens or spectral rendering; the log says why.
+- Glass join (`glass_join on|off`, on by default; path, with lamp paths): lamp paths are also joined to surfaces the camera sees in a smooth, unmoving glass ball, mirrored or through it, up to three crossings inside. It clears the bright dots inside the ball. Rough, moving and dispersive balls and glass meshes render as before.
 - [Studio and sky lighting](https://github.com/perplexistential/Verdigray/wiki/Feature-Studio-and-sky-lighting): light a scene with an HDR photograph of a studio or a sky (`environment`; path).
 
 ### Colour by wavelength

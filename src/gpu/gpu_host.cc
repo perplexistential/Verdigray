@@ -794,7 +794,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
-		for( const JoinBall& b : T.balls ) lampBalls.push_back( { { f( b.c ), (float)b.r, (float)b.n }, -1 } );
+		for( size_t b = 0; b < T.balls.size(); b++ )
+			lampBalls.push_back( { { f( T.balls[b].c ), (float)T.balls[b].r, (float)T.balls[b].n }, -1, T.ballEmpty[b] && !scene.hasTracedLights() } );
 		int li = 0;
 		for( Light* l : *scene.getLightList() ){
 			lampLightPA.push_back( (float)scene.lampDensity( l ) );

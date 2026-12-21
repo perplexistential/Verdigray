@@ -308,7 +308,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
-struct GpuLampBall { glassjoin::Ball<float3, float> q;  int surf; };		// LampTracer::balls
+struct GpuLampBall { glassjoin::Ball<float3, float> q;  int surf, empty; };		// LampTracer::balls; empty: nothing in it, no lamp either
 struct GpuLampLight { int light;  float upTo, pA; };	// LampTracer::lightPower, over its total
 typedef lamp::Target<float3, float> GpuLampTarget;
 struct GpuLamps {

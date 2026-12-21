@@ -1937,7 +1937,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const float cosI = fminf_( 1.0f, -dot( d, nn ) );
 			const float3 Fc = shellReflectance( m, p, cosI );
 			const float F = clampf( mean3( Fc ), 0.001f, 0.999f );
-			lampFirst = false;  lampQ = 0.0f;		// mrt-160: lamp paths end at a sheet
+			lampFirst = false;  lampQ = 0.0f;  lampBall = -1;		// mrt-160: lamp paths end at a sheet
 			float u, v, c, c2;
 			ps.sample2D( depth, PSLOT_BSDF, u, v );
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
@@ -2428,8 +2428,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			else if( lampSeenHere || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
 			lampFirst = lampGl = false;
-			lampBall = -1;
 		}
+		lampBall = -1;		// always: what was met may stand in the ball
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
 			if( mneeTrack ){
 				if( mneeLen == 0 && !b.countsBounce && m.kind == MAT_PHONG && m.mneeMirror && !relief && !walkExit ){ mneeLen = 1;  mneeR = true; }
@@ -3307,9 +3307,14 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 				if( j > 0 ) a = a + ( a - B.q.c ) * side;
 				if( j <= in ) z = z + ( z - B.q.c ) * side;
 				else z = leave( z, J.face, -along );
-				float3 e;
-				const float len = shadowToward( a, z, e );
-				clear = len > 0.0f && mneeVisible( a, e, len, J.time );
+				// not traced: inside an empty ball, and the gap where the ball rests on p's surface, if
+				//  these two shifts close half of it (a ray would start behind the surface)
+				const bool gap = j == in + 1 && dot( a - z, J.G ) < 0.5f * dot( x[j] - J.p, J.G );
+				if( !gap && !( j > 0 && j <= in && B.empty ) ){
+					float3 e;
+					const float len = shadowToward( a, z, e );
+					clear = len > 0.0f && mneeVisible( a, e, len, J.time );
+				}
 				// a `geometry off` light stops a bounce (tracePath; not the camera's own ray)
 				float tl;
 				if( j && clear ) for( int q = 0; q < params.numLights; q++ ){
