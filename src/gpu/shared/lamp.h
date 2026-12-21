@@ -125,9 +125,8 @@ MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 
 // mrt-169, a glossy x1 (the Phong highlight's GGX lobe over a coupled diffuse, path.cc ggxSpec):
 //  the camera's bounce there is not cos / pi but (1 - pS) cos / pi + pS D(wi), so its density
-//  of the path, in the place of seen above, is Pc times that over cos / pi (CPU so far; the GPU
-//  still shares a matt x1 only, which is right on its own). Both sides of a tracer call
-//  this with the same arguments: pS from specPick() below on the material's own colour, not
+//  of the path, in the place of seen above, is Pc times that over cos / pi. Both sides of a tracer
+//  call this with the same arguments: pS from specPick() below on the material's own colour, not
 //  its texture, so that it is one function of the path on both sides. dGgx: the lobe's pdf of
 //  wi (visible normals, Heitz 2018), cosI: wi against the shading normal
 template<class R>
