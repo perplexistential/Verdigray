@@ -182,12 +182,9 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	}
 	lamp.top = top;
 	lamp.on = true;
-	lamp.noSolver = lamp.allGlass && !mneeGlassObjs.empty() && !lamp.lights.empty();
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)"
 		<< ( cam.lens == mrt::lamp::LENS_THIN ? ", joined to the thin lens" : cam.lens ? ", joined through the traced lens" : "" ) << endl;
-	if( lamp.noSolver )
-		cerr << "caustics: the light of " << lamp.lights.size() << " light(s) through glass is left to the lamp paths and the bounces" << endl;
 }
 
 // mrt-171: the film points that see p by way of the lens point q, w the unit direction to it,
