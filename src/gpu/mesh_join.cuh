@@ -1,0 +1,226 @@
+// mrt-174: lamp paths joined to the camera through glass meshes, on the GPU: mesh_join.cc's
+//  meshSolve, meshFind and meshSeen (src/mesh_join.h says what they do and why it adds up).
+//  Compiled only into the IRs with MRT_MESH_JOIN (Makefile), and included by programs.cu after
+//  mnee.cuh, whose double hit (mneeHitD) it uses.
+//
+//  The table of starts is the CPU's (gpu_host.cc). One continuation callable (SBT callable 2)
+//  solves one start: the lamp paths' raygen calls it for each start its lookup picks, tracePath
+//  for the one start of its own cell and chain. In doubles, as the CPU: Newton stops at 1e-5 of a
+//  pixel, and the area of the landing is a small difference of large numbers.
+//  Differences from the CPU, none of which moves the mean:
+//  - tracePath asks at the matt point, not when it meets the lamp;
+//  - a chain is named by the surfaces' numbers, not their addresses;
+//  - "the same film point" is wider (JOIN_SAME): the camera's path is traced in floats.
+
+// pixels between the film point a camera path left from and the one the lookup finds for its
+//  landing point; and the same as a distance on the surface, where a pixel covers next to none of it
+#define JOIN_SAME 0.05f
+#define JOIN_SAME_AT 4e-6f
+
+// what a start is asked. film: 1: only an answer at film point (fx, fy) counts
+struct JoinIn { float3 D;  int surf, start, film;  float time, fx, fy; };
+// the chain found: its film point, the light it lets through, the way from D to its last surface;
+//  the camera paths that keep to it, expected; the area of D's surface one pixel of film covers
+struct JoinOut { float3 T, back;  float fx, fy, keep, area; };
+
+// e = a u + b v in the plane of u and v (least squares); false: they are parallel
+static __forceinline__ __device__ bool joinInPlane( const mn::D3& u, const mn::D3& v, const mn::D3& e, double& a, double& b ){
+	const double uu = mn::dot( u, u ), uv = mn::dot( u, v ), vv = mn::dot( v, v ), det = uu * vv - uv * uv;
+	if( !( det > 1e-24 * uu * vv ) ) return false;
+	const double eu = mn::dot( e, u ), ev = mn::dot( e, v );
+	a = ( vv * eu - uv * ev ) / det;
+	b = ( uu * ev - uv * eu ) / det;
+	return true;
+}
+
+// Table::about, for the tree walk: may start w's cell hold a film point that lands on D?
+static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 D ){
+	const float3 u = w.dp0, v = w.dp1, e = D - w.p;
+	const float uu = dot( u, u ), uv = dot( u, v ), vv = dot( v, v ), det = uu * vv - uv * uv;
+	if( !( det > 0.0f ) ) return false;
+	const float eu = dot( e, u ), ev = dot( e, v ), c = params.join.cell * 1.001f;
+	return fabsf( ( vv * eu - uv * ev ) / det - w.offx ) <= c && fabsf( ( uu * ev - uv * eu ) / det - w.offy ) <= c;
+}
+
+// Scene::meshSolve, with Scene::meshChain in it (one place in the program that traces a ray)
+extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinOut* out ){
+	const GpuJoinStart& w = params.join.starts[in->start];
+	const lamp::Cam<float3, float>& C = params.lamp.cam;
+	if( w.surf != in->surf ) return 0;
+	const mn::D3 D = mnD( in->D ), U = mnD( C.U ), V = mnD( C.Vv ), W = mnD( C.W );
+	const double cell = params.join.cell, mx = (double)w.fx + w.offx, my = (double)w.fy + w.offy;		// its cell's middle
+	double gx = w.fx, gy = w.fy, sx, sy, err = mn::len( D - mnD( w.p ) );
+	if( !joinInPlane( mnD( w.dp0 ), mnD( w.dp1 ), D - mnD( w.p ), sx, sy ) ) return 0;
+	for( int traced = 0; traced < 12; traced++ ){
+		const double x = gx + sx, y = gy + sy;
+		if( !( fabs( x - mx ) <= 3.0 * cell && fabs( y - my ) <= 3.0 * cell ) ) return 0;
+
+		// the camera's ray at film point (x, y) through w's chain, with its derivatives by x and y
+		const mn::D3 fu = U * (double)C.ru, fv = V * (double)C.rv;
+		mn::D3 d = U * ( C.llu + x * C.ru ) + V * ( C.llv + y * C.rv ) + W * (double)C.wr;
+		const double l = mn::len( d );
+		d = d * ( 1.0 / l );
+		mn::D3 dd0 = ( fu - d * mn::dot( d, fu ) ) * ( 1.0 / l ), dd1 = ( fv - d * mn::dot( d, fv ) ) * ( 1.0 / l );
+		mn::D3 from = mnD( C.eye ), df0 = mn::d3( 0, 0, 0 ), df1 = df0, p = from, gn = d;
+		double keep = 1.0, scale = 1.0;
+		float3 T = f3( 1 );
+		unsigned long long key = 0;
+		bool on = false;		// it went that way, and landed on D's surface
+		for( int i = 0; i <= w.len; i++ ){
+			const float3 dir = mnF( d ), o = i ? leave( mnF( from ), mnF( gn ), dir ) : C.eye;
+			const Hit h = traceClosest( o, dir, 0.0f, INF, -1, in->time );
+			if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) break;
+			float tl;
+			bool front;
+			if( params.numTraced > 0 && nearestTracedLight( params, o, dir, 0.0f, h.t, tl, front ) >= 0 ) break;
+			bool lit = false;
+			for( int k = 0; i && k < params.numLights; k++ ){
+				const GpuLight& Lt = params.lights[k];
+				if( !Lt.traced && lightHitBy( Lt, o, dir, tl ) && tl < h.t && lightEmitsToward( Lt, o ) ) lit = true;
+			}
+			if( lit ) break;
+			const int s = hitSurface( h );
+			const int bits = params.lamp.surf[s].bits;
+			mn::D3 n, g;
+			mn::Shape sh;
+			if( !mneeHitD( h, from, d, p, n, g, sh ) ) break;
+			const double cf = mn::dot( d, g ), t = mn::len( p - from );
+			if( !( fabs( cf ) > 1e-9 ) ) break;
+			mn::D3 dp0 = df0 + dd0 * t, dp1 = df1 + dd1 * t;
+			dp0 = dp0 - d * ( mn::dot( dp0, g ) / cf );
+			dp1 = dp1 - d * ( mn::dot( dp1, g ) / cf );
+			df0 = dp0;  df1 = dp1;
+			if( i == w.len ){ on = s == w.surf && key == w.key;  break; }
+			if( !( bits & LAMP_GLASS ) ) break;
+
+			const mn::D3 dn0 = mn::normalMove( sh, p, dp0 ), dn1 = mn::normalMove( sh, p, dp1 );
+			const GpuMaterial& m = params.materials[s];
+			const bool entering = mn::dot( d, n ) < 0.0, reflected = w.bits >> i & 1;
+			if( !entering ) T = mul( T, beer( m.glass.ext, (float)t ) );
+			const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
+			const mn::D3 nn = n * sgn;
+			const double ci = fmin( 1.0, -mn::dot( d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
+			double F = 1.0, ct = 0.0;
+			if( s2 < 1.0 ){
+				ct = sqrt( 1.0 - s2 );
+				const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
+				F = 0.5 * ( rs * rs + rp * rp );
+			}
+			const double share = reflected ? F : 1.0 - F;
+			if( !( share > 0.0 ) || ( !reflected && !( ct > 0.0 ) ) ) break;
+			T = T * (float)share;
+			const double k = fmin( 1.0, scale * (double)max3( T ) / 0.01 );		// glass_split.h: a weak branch goes on at the floor
+			if( !( k > 0.0 ) ) break;
+			keep *= k;
+			scale /= k;
+			key = joinKey( key, s, reflected );
+			const mn::D3 da0 = dn0 * sgn, da1 = dn1 * sgn;
+			const double dc0 = -( mn::dot( dd0, nn ) + mn::dot( d, da0 ) ), dc1 = -( mn::dot( dd1, nn ) + mn::dot( d, da1 ) );
+			mn::D3 wi, dw0, dw1;
+			if( reflected ){
+				wi = d + nn * ( 2.0 * ci );
+				dw0 = dd0 + ( nn * dc0 + da0 * ci ) * 2.0;
+				dw1 = dd1 + ( nn * dc1 + da1 * ci ) * 2.0;
+			}
+			else{
+				const double q = eta * ci - ct, qc = eta - eta * eta * ci / ct;
+				wi = d * eta + nn * q;
+				dw0 = dd0 * eta + nn * ( qc * dc0 ) + da0 * q;
+				dw1 = dd1 * eta + nn * ( qc * dc1 ) + da1 * q;
+			}
+			const double wl = mn::len( wi );
+			if( !( wl > 1e-10 ) ) break;
+			d = wi * ( 1.0 / wl );
+			dd0 = ( dw0 - d * mn::dot( d, dw0 ) ) * ( 1.0 / wl );
+			dd1 = ( dw1 - d * mn::dot( d, dw1 ) ) * ( 1.0 / wl );
+			from = p;
+			gn = g;
+		}
+
+		double a = 0.0, b = 0.0, e = 0.0;
+		if( on ) on = joinInPlane( df0, df1, D - p, a, b );
+		if( on ) e = mn::len( D - p );
+		if( on && fabs( a ) < 1e-5 && fabs( b ) < 1e-5 ){		// meshjoin::SOLVED
+			if( !( e < 1e-5 * ( 1.0 + mn::len( D ) ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell ) ) return 0;
+			if( in->film ){
+				const float ex = (float)( x - in->fx ), ey = (float)( y - in->fy );
+				if( !( fabsf( ex ) < JOIN_SAME && fabsf( ey ) < JOIN_SAME )
+					&& !( mn::len( df0 * ex + df1 * ey ) < JOIN_SAME_AT * ( 1.0 + mn::len( D ) ) ) ) return 0;
+			}
+			const double area = mn::len( mn::cross( df0, df1 ) );
+			if( !( area > 0.0 ) ) return 0;
+			out->T = T;
+			out->back = mnF( d * -1.0 );
+			out->fx = (float)x;  out->fy = (float)y;
+			out->keep = (float)keep;  out->area = (float)area;
+			return 1;
+		}
+		if( !on || !( e < err ) ){		// too far: half of it
+			sx *= 0.5;  sy *= 0.5;
+			continue;
+		}
+		gx = x;  gy = y;  sx = a;  sy = b;  err = e;
+	}
+	return 0;
+}
+
+static __forceinline__ __device__ int joinSolve( const JoinIn& in, JoinOut& out ){
+	return optixContinuationCall<int, const JoinIn*, JoinOut*>( 2, &in, &out );
+}
+
+// what is counted for the report (gpu_host.cc): light in 1/1024ths
+static __forceinline__ __device__ void joinCount( int what, float light = -1.0f ){
+	atomicAdd( params.join.counts + what, light < 0.0f ? 1ull : (unsigned long long)( fminf_( light, 1e12f ) * 1024.0f + 0.5f ) );
+}
+
+// Scene::meshSeen: the density, for lamp::ratio's `seen`, of the camera path that left along
+//  camD and met D on surf by way of chain (key, len); 0: a lamp path does not find it
+static __device__ __noinline__ float joinSeen( float3 D, int surf, float3 camD, unsigned long long key, int len, float time ){
+	const lamp::Cam<float3, float>& C = params.lamp.cam;
+	const float t = C.wr / dot( camD, C.W );
+	if( !( t > 0.0f ) ) return 0.0f;
+	JoinIn in;
+	in.fx = ( dot( camD, C.U ) * t - C.llu ) / C.ru;
+	in.fy = ( dot( camD, C.Vv ) * t - C.llv ) / C.rv;
+	const int i = (int)floorf( in.fx / params.join.cell ), j = (int)floorf( in.fy / params.join.cell );
+	if( i < 0 || j < 0 || i >= params.join.nx || j >= params.join.ny ) return 0.0f;
+	const int* first = params.join.first + ( (size_t)j * params.join.nx + i );
+	joinCount( JOIN_ASKED );
+	for( int k = first[0]; k < first[1]; k++ ){
+		const GpuJoinStart& w = params.join.starts[k];
+		if( w.key != key || w.len != len ) continue;
+		in.D = D;  in.surf = surf;  in.start = k;  in.film = 1;  in.time = time;
+		JoinOut f;
+		if( !joinSolve( in, f ) ) return 0.0f;
+		joinCount( JOIN_FOUND );
+		return f.keep / ( f.area * w.often );
+	}
+	joinCount( JOIN_NO_START );
+	return 0.0f;
+}
+
+// Scene::meshFind: goes over the starts that may land on D, each with its own chance
+struct JoinWalk {
+	enum { DEEP = 48 };
+	int stack[DEEP], n = 0, at = 0, end = 0;		// nodes to open; the open leaf's starts left
+	float leaf = 1.0f;							// the open leaf's `often`
+	__device__ __forceinline__ void enter( float3 D, int i, float from, Rng& rng ){
+		const GpuJoinNode& q = params.join.nodes[i];
+		if( !( D.x >= q.lo.x && D.x <= q.hi.x && D.y >= q.lo.y && D.y <= q.hi.y && D.z >= q.lo.z && D.z <= q.hi.z ) ) return;
+		if( ( q.often >= from || rng.uniform() * from < q.often ) && n < DEEP ) stack[n++] = i;
+	}
+	// the next start picked, or -1
+	__device__ __forceinline__ int next( float3 D, int surf, Rng& rng ){
+		for( ;; ){
+			while( at < end ){
+				const int k = params.join.order[at++];
+				const GpuJoinStart& w = params.join.starts[k];
+				if( w.surf == surf && ( w.often >= leaf || rng.uniform() * leaf < w.often ) && joinAbout( w, D ) ) return k;
+			}
+			if( n == 0 ) return -1;
+			const GpuJoinNode& q = params.join.nodes[stack[--n]];
+			if( q.count ){ at = q.left;  end = q.left + q.count;  leaf = q.often; }
+			else{ enter( D, q.left, q.often, rng );  enter( D, q.left + 1, q.often, rng ); }
+		}
+	}
+};

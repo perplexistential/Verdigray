@@ -1847,7 +1847,7 @@ int main( int argc, char* argv[] )
 		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
-		if( scene.settings.meshJoin && gpuImage ) cerr << "mesh join: off (CPU only)" << endl;
+		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
 		else scene.buildMeshJoin();
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
@@ -1955,7 +1955,7 @@ int main( int argc, char* argv[] )
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
 		scene.mneeReport();
-		scene.meshJoinReport();
+		if( !gpuImage ) scene.meshJoinReport();
 		scene.pathReport();
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)

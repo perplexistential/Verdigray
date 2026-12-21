@@ -73,6 +73,11 @@ extern "C" unsigned int mrt_programs_motion_ir_len;
 //  MRT_LAMP_WAX (mrt-173), or both
 extern "C" unsigned char mrt_programs_split_ir[], mrt_programs_motion_split_ir[], mrt_programs_wax_ir[],
 	mrt_programs_motion_wax_ir[], mrt_programs_split_wax_ir[], mrt_programs_motion_split_wax_ir[];
+// ... and MRT_MESH_JOIN (mrt-174), with MRT_GLASS_SPLIT
+extern "C" unsigned char mrt_programs_split_join_ir[], mrt_programs_motion_split_join_ir[],
+	mrt_programs_split_wax_join_ir[], mrt_programs_motion_split_wax_join_ir[];
+extern "C" unsigned int mrt_programs_split_join_ir_len, mrt_programs_motion_split_join_ir_len,
+	mrt_programs_split_wax_join_ir_len, mrt_programs_motion_split_wax_join_ir_len;
 extern "C" unsigned int mrt_programs_split_ir_len, mrt_programs_motion_split_ir_len, mrt_programs_wax_ir_len,
 	mrt_programs_motion_wax_ir_len, mrt_programs_split_wax_ir_len, mrt_programs_motion_split_wax_ir_len;
 
@@ -223,6 +228,12 @@ class GpuSceneBuilder {
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
 		std::vector<GpuLampTarget>       lampTargets;
+		// mrt-174: Scene::meshJoin's table (empty: off)
+		std::vector<GpuJoinStart>        joinStarts;
+		std::vector<GpuJoinNode>         joinNodes;
+		std::vector<int>                 joinFirst, joinOrder;
+		double                           joinCell = 1.0;
+		int                              joinNx = 0, joinNy = 0;
 
 		void build( Scene& scene );
 
@@ -242,9 +253,41 @@ class GpuSceneBuilder {
 		GpuMaterial exportMaterial( surface_t* s, Scene& scene );
 		int addMotion( surface_t* s, const gmVector3* sphereCenter );
 		void exportGroupC( Scene& scene );
+		void buildJoin( Scene& scene );
 		int addCurve( const float* v, int n );
 		void report( void );
 };
+
+// Scene::meshJoin's table for the device (mrt-174): in floats, its chains named by the surfaces' numbers
+void GpuSceneBuilder::buildJoin( Scene& scene ){
+	const meshjoin::Table& T = scene.meshJoin;
+	std::map<const surface_t*, int> number;
+	for( surface_t* s : *scene.getSurfaceList() ){ const int i = (int)number.size();  number[s] = i; }
+	auto f = []( const gmVector3& v ){ return make_float3( (float)v[0], (float)v[1], (float)v[2] ); };
+	std::map<uint64_t, unsigned long long> keys;
+	for( const auto& v : T.via ) keys[v.first] = 0;
+	joinFirst = T.first;  joinOrder = T.order;
+	joinCell = T.cell;  joinNx = T.nx;  joinNy = T.ny;
+	joinStarts.reserve( T.starts.size() );
+	for( const meshjoin::Start& w : T.starts ){
+		unsigned long long& key = keys[w.chain.key];
+		if( !key ){
+			const std::vector<surface_t*>& via = T.via.at( w.chain.key );
+			for( int i = 0; i < w.chain.len; i++ ) key = joinKey( key, number[via[i]], w.chain.bits >> i & 1 );
+		}
+		joinStarts.push_back( { key, f( w.p ), f( w.dp[0] ), f( w.dp[1] ), (float)w.fx, (float)w.fy, (float)w.off[0], (float)w.off[1],
+			(float)w.often, w.chain.bits, w.chain.len, number[w.s] } );
+	}
+	for( const meshjoin::Node& n : T.nodes ){
+		// boxes a little wider, for the rounding
+		float lo[3], hi[3];
+		for( int k = 0; k < 3; k++ ){
+			const double e = 1e-6 * ( 1.0 + std::max( fabs( n.lo[k] ), fabs( n.hi[k] ) ) );
+			lo[k] = (float)( n.lo[k] - e );  hi[k] = (float)( n.hi[k] + e );
+		}
+		joinNodes.push_back( { make_float3( lo[0], lo[1], lo[2] ), make_float3( hi[0], hi[1], hi[2] ), (float)n.often, n.left, n.count } );
+	}
+}
 
 int GpuSceneBuilder::addImageEntry( const void* key, const GpuImage& g, const image_texture* t, std::vector<float> rgb ){
 	images.push_back( g );
@@ -826,7 +869,9 @@ void GpuSceneBuilder::build( Scene& scene ){
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
+			if( scene.meshJoin.on && ( o.bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && scene.meshJoinable( s ) ) o.bits |= LAMP_JOIN;
 		}
+		if( scene.meshJoin.on ) buildJoin( scene );
 	}
 
 	// the emitters exactly as Scene::buildEmitters chose them
@@ -1150,9 +1195,10 @@ struct PipeSet {
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
+	bool join = false;		// mrt-174: and lamp paths joined through glass (MRT_MESH_JOIN)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[15] = {};
+	OptixProgramGroup groups[16] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1247,8 +1293,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		  { { mrt_programs_wax_ir, mrt_programs_wax_ir_len }, { mrt_programs_motion_wax_ir, mrt_programs_motion_wax_ir_len } } },
 		{ { { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } },
 		  { { mrt_programs_split_wax_ir, mrt_programs_split_wax_ir_len }, { mrt_programs_motion_split_wax_ir, mrt_programs_motion_split_wax_ir_len } } } };
-	const unsigned char* ir = irs[P.split][P.wax][P.motion].ir;
-	const size_t irLen = irs[P.split][P.wax][P.motion].len;
+	const struct { const unsigned char* ir; size_t len; } joinIrs[2][2] = {		// [wax][motion], all with split
+		{ { mrt_programs_split_join_ir, mrt_programs_split_join_ir_len }, { mrt_programs_motion_split_join_ir, mrt_programs_motion_split_join_ir_len } },
+		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } } };
+	const unsigned char* ir = P.join ? joinIrs[P.wax][P.motion].ir : irs[P.split][P.wax][P.motion].ir;
+	const size_t irLen = P.join ? joinIrs[P.wax][P.motion].len : irs[P.split][P.wax][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1267,8 +1316,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  9-11 its closest-hit on triangles, spheres, curves (group D: ray type 1), 12 the
 	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0), 13 a surface
 	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1),
-	//  14 the raygen of the paths from the lamps (mrt-160)
-	OptixProgramGroupDesc desc[15] = {};
+	//  14 the raygen of the paths from the lamps (mrt-160), 15 their join to the camera through
+	//  glass (mesh_join.cuh; SBT callable 2; only P.join)
+	OptixProgramGroupDesc desc[16] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1308,8 +1358,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[13].callables.moduleCC = P.module;  desc[13].callables.entryFunctionNameCC = "__continuation_callable__direct";
 	desc[14].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[14].raygen.module = P.module;  desc[14].raygen.entryFunctionName = "__raygen__lamps";
+	desc[15].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+	desc[15].callables.moduleCC = P.module;  desc[15].callables.entryFunctionNameCC = "__continuation_callable__join";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
 	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14 };
+	if( P.join ) P.used.push_back( 15 );
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -1811,12 +1864,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	bool bothWays = false;
 	if( !whitted && scene.settings.glassSplit )
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) bothWays = true;
+	const bool joining = bothWays && !B.joinNodes.empty();		// mrt-174
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.wax == B.throughWax ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joining && w.wax == B.throughWax ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.wax = B.throughWax;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.wax = B.throughWax;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1843,14 +1897,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	SbtRecord<Empty> cc[2];		// by SBT index: 0 mnee, 1 direct
+	std::vector<SbtRecord<Empty>> cc( joining ? 3 : 2 );		// by SBT index: 0 mnee, 1 direct, 2 join
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
+	if( joining ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[2] ) );
 	DevBuf dRg, dRgPhotons, dRgLamps, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dRgLamps.upload( std::vector<SbtRecord<Empty>>{ rgLamps } )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
-			|| !dCc.upload( std::vector<SbtRecord<Empty>>{ cc[0], cc[1] } ) )
+			|| !dCc.upload( cc ) )
 		return false;
 	stage( "pipeline linked" );
 	OptixShaderBindingTable sbt = {};
@@ -1863,7 +1918,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.hitgroupRecordCount = (unsigned)hitRecords.size();
 	sbt.callablesRecordBase = dCc.dptr();
 	sbt.callablesRecordStrideInBytes = sizeof( SbtRecord<Empty> );
-	sbt.callablesRecordCount = 2;
+	sbt.callablesRecordCount = (unsigned)cc.size();
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
 
 	// scene data (warm: WarmData, only what changed is sent) and outputs
@@ -1989,9 +2044,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  at least). An IR without it has a shorter LaunchParams, and OptiX wants that one's size
 	const unsigned maxBand = !bothWays ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, (unsigned)split::POOL_PIXELS / std::max( 1u, camIn.numX ) ) );
-	const size_t paramsSize = bothWays ? sizeof( LaunchParams ) : offsetof( LaunchParams, splitPool );
+	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
+	const size_t paramsSize = joining ? sizeof( LaunchParams ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
-	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * split::BRANCH_BYTES ) ){
+	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joining ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
 		cerr << "gpu: out of device memory (glass_split)" << endl;
 		return false;
 	}
@@ -2192,6 +2248,21 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.lamp.targets = dLampTargets.as<GpuLampTarget>();  P.lamp.numTargets = (int)B.lampTargets.size();
 		P.lamp.out = dLampOut.as<long long>();
 	}
+	// joined to the camera through glass (mrt-174, mesh_join.cuh)
+	SceneBuf dJoinStarts, dJoinFirst, dJoinOrder, dJoinNodes;
+	DevBuf dJoinCounts;
+	if( joining ){
+		if( !put( dJoinStarts, "JoinStarts", B.joinStarts ) || !put( dJoinFirst, "JoinFirst", B.joinFirst ) || !put( dJoinOrder, "JoinOrder", B.joinOrder )
+				|| !put( dJoinNodes, "JoinNodes", B.joinNodes ) || !dJoinCounts.alloc( JOIN_COUNTS * sizeof( unsigned long long ) ) ){
+			cerr << "gpu: out of device memory (mesh_join)" << endl;
+			return false;
+		}
+		CUDA_CHECK( cudaMemset( dJoinCounts.p, 0, dJoinCounts.bytes ) );
+		P.join = { dJoinStarts.as<GpuJoinStart>(), dJoinFirst.as<int>(), dJoinOrder.as<int>(), dJoinNodes.as<GpuJoinNode>(),
+			dJoinCounts.as<unsigned long long>(), (float)B.joinCell, B.joinNx, B.joinNy };
+		const size_t sent = B.joinStarts.size() * sizeof( GpuJoinStart ) + ( B.joinFirst.size() + B.joinOrder.size() ) * sizeof( int ) + B.joinNodes.size() * sizeof( GpuJoinNode );
+		cerr << "gpu: mesh join: " << B.joinStarts.size() << " starts, " << sent / 1048576.0 << " MiB on the device" << endl;
+	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
@@ -2332,7 +2403,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }
 	}
 	P.seed = seed;
+	const double tCamera = ms( tRender );
 	if( P.lamp.on && !traceLamps( P.sampleCount ) ) return false;
+	if( joining ){		// (meshJoinReport)
+		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( ms( tRender ) - tCamera ) << " ms" << endl;
+		unsigned long long c[JOIN_COUNTS];
+		CUDA_CHECK( cudaMemcpy( c, dJoinCounts.p, dJoinCounts.bytes, cudaMemcpyDeviceToHost ) );
+		cerr << "mesh join: " << c[JOIN_ANSWERS] << " joined lamp paths; the camera's paths asked for " << c[JOIN_ASKED] << " of their own and "
+			<< 100.0 * c[JOIN_FOUND] / std::max( 1ull, c[JOIN_ASKED] ) << "% were found (" << c[JOIN_NO_START] << " had no start, "
+			<< c[JOIN_ASKED] - c[JOIN_FOUND] - c[JOIN_NO_START] << " no answer)" << endl;
+		cerr << "mesh join: the shared light, unweighted: by the camera's paths " << c[JOIN_BY_CAMERA] / 1024.0
+			<< ", by the lamp's " << c[JOIN_BY_LAMP] / 1024.0 / numPix << endl;
+	}
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
 	if( P.noiseMode )
