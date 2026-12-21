@@ -216,6 +216,8 @@ typedef list<surface_t*> surfaceList;
 //     terms exist only as light samples, so brute force has none of them
 //   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
 //     a lamp through glass is also traced from the lamp, where the scene has both
+//   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
+//     lamp paths also reach surfaces the camera sees in a clear glass ball, mirrored or through it
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -290,6 +292,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
+	bool       glassJoin = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -478,6 +482,8 @@ class Scene{
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
+		void joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
+			const std::function<void( const gmVector3&, double, const gmVector3&, ray_t*, size_t )>& add );
 		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
 		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
 		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it

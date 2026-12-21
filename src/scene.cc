@@ -561,6 +561,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lightSampling = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": light_sampling: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "glass_join" ){
+		ins >> v;
+		if( v == "on" )			rs.glassJoin = true;
+		else if( v == "off" )	rs.glassJoin = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glass_join: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "lamp_paths" ){
 		ins >> v;
 		if( v == "on" )			rs.lampPaths = true;
