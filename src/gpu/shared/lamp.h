@@ -34,6 +34,13 @@ namespace lamp {
 
 enum { MAX_TARGETS = 64 };		// glass objects aimed at: the largest ones (the rest stay the path tracer's)
 
+// mrt-171, a camera with a lens. A path to it has one more vertex, the point q where its ray
+//  crosses the plane through the eye (the thin lens itself; a traced lens's entrance pupil,
+//  the ray's line carried on as if there were no glass). A lamp path picks q evenly on
+//  `radius`; the camera's ray brings its own. The weight is a function of q and the path
+//  alone, so both sides get the same number (lensDensity, seenFrom).
+enum { LENS_NONE = 0, LENS_THIN, LENS_TRACED };
+
 // the pinhole camera, as mray.cc aims it: film point (fx, fy) in pixels looks along
 //  (llu + fx ru) U + (llv + fy rv) V + wr W
 template<class V, class R> struct Cam {
@@ -41,6 +48,15 @@ template<class V, class R> struct Cam {
 	R llu, llv, ru, rv, wr;
 	int w, h;
 	R ds;			// its texture filter's width in pixels (mray.cc: max(1/8, 1/n))
+	int lens;		// LENS_*; the rest is for a lens only
+	R radius;		// of the lens, or of the disc that holds a traced lens's entrance pupil
+	R focus;		// thin: the focus plane's distance
+	int blades;		// thin: >= 3: a polygon, as mray.cc lensPoint
+	R bladeRot;
+	R filmScale;	// traced: film mm per viewport unit (the film is the image turned over)
+	// traced: a pixel's light, and the camera's density (its pupil bounds at the film's centre;
+	//  any constant is right, this one shares the light well), over cos / area: mray.cc
+	R gain, dens;
 };
 // the directions ds pixels over in x and in y from film point (fx, fy): the camera ray's
 //  differentials, so that a texture is filtered here as the path tracer sees it
@@ -50,6 +66,22 @@ MRT_LP void pixelRays( const Cam<V, R>& c, R fx, R fy, V& dx, V& dy ){
 	const V a = c.W * c.wr;
 	dx = c.U * ( u + c.ds * c.ru ) + c.Vv * v + a;
 	dy = c.U * u + c.Vv * ( v + c.ds * c.rv ) + a;
+}
+// the same for a camera with a lens: rays from a, the first one along unit w (mray.cc `aimed`)
+template<class V, class R>
+MRT_LP void lensRays( const Cam<V, R>& c, R fx, R fy, const V& a, const V& w, V& dx, V& dy ){
+	pixelRays( c, fx, fy, dx, dy );
+	if( c.lens == LENS_THIN ){
+		const R s = -c.focus / c.wr;
+		dx = c.eye + dx * s - a;
+		dy = c.eye + dy * s - a;
+	}
+	else{
+		V p0 = c.U * ( c.llu + fx * c.ru ) + c.Vv * ( c.llv + fy * c.rv ) + c.W * c.wr;
+		p0 = p0 * ( R( 1 ) / (R)sqrt( dot( p0, p0 ) ) );
+		dx = w + dx * ( R( 1 ) / (R)sqrt( dot( dx, dx ) ) ) - p0;
+		dy = w + dy * ( R( 1 ) / (R)sqrt( dot( dy, dy ) ) ) - p0;
+	}
 }
 // a glass object's bounding sphere
 template<class V, class R> struct Target { V c;  R r; };
@@ -68,6 +100,62 @@ MRT_LP R pixelDensity( const Cam<V, R>& c, const V& x, const V& n, R& fx, R& fy 
 	// film area -> solid angle (d^2 / cos at the film) -> area at x
 	const R d2 = dot( v, v ), d = root( d2 ), cf = (R)fabs( dot( v, c.W ) ) / d, df = (R)fabs( c.wr ) / cf;
 	return df * df / ( c.ru * c.rv * cf ) * (R)fabs( dot( n, v ) ) / ( d2 * d );
+}
+
+// a point on the lens, evenly: a disc, or the thin lens's polygon (mray.cc lensPoint)
+template<class V, class R>
+MRT_LP V lensPoint( const Cam<V, R>& c, R u, R v ){
+	const R pi2 = R( 6.283185307179586 );
+	R x, y;
+	if( c.lens == LENS_THIN && c.blades >= 3 ){
+		const R a = pi2 / (R)c.blades, fu = u * (R)c.blades;
+		const int i = (int)fu, k = i < c.blades ? i : c.blades - 1;
+		const R a0 = c.bladeRot + (R)k * a, a1 = a0 + a, r = root( fu - (R)k );
+		const R w0 = r * ( R( 1 ) - v ), w1 = r * v;
+		x = w0 * (R)cos( a0 ) + w1 * (R)cos( a1 );
+		y = w0 * (R)sin( a0 ) + w1 * (R)sin( a1 );
+	}
+	else{
+		const R r = root( u );
+		x = r * (R)cos( pi2 * v );
+		y = r * (R)sin( pi2 * v );
+	}
+	return c.eye + c.U * ( x * c.radius ) + c.Vv * ( y * c.radius );
+}
+
+// a camera with a lens, through its point q: the density of one pixel's rays at x, per unit
+//  area of a surface with normal n. A traced lens: cos / distance^2 alone, times gain or dens
+template<class V, class R>
+MRT_LP R lensDensity( const Cam<V, R>& c, const V& q, const V& x, const V& n ){
+	const V v = x - q;
+	const R d2 = dot( v, v ), d = root( d2 ), cf = -dot( v, c.W ) / d;
+	if( !( cf > R( 0 ) ) ) return R( 0 );
+	const R g = (R)fabs( dot( n, v ) ) / ( d2 * d );
+	// thin: film -> focus plane (focus / wr)^2 -> solid angle: the pinhole's, with the eye at q
+	return c.lens == LENS_THIN ? c.wr * c.wr / ( c.ru * c.rv * cf * cf * cf ) * g : cf * g;
+}
+
+// thin: the film point that sees x through q
+template<class V, class R>
+MRT_LP void thinFilm( const Cam<V, R>& c, const V& q, const V& x, R& fx, R& fy ){
+	const V v = x - q, f = ( q - c.eye ) + v * ( -c.focus / dot( v, c.W ) );		// on the focus plane
+	const R s = -c.wr / c.focus;
+	fx = ( dot( f, c.U ) * s - c.llu ) / c.ru;
+	fy = ( dot( f, c.Vv ) * s - c.llv ) / c.rv;
+}
+
+// the camera's side of the weight: `seen` of ratio() for the camera ray from o that hit x.
+//  0: no lamp path can make it (past a traced lens's disc), so it stays the camera's
+template<class V, class R>
+MRT_LP R seenFrom( const Cam<V, R>& c, const V& o, const V& x, const V& n ){
+	if( c.lens == LENS_NONE ){
+		R fx, fy;
+		return pixelDensity( c, x, n, fx, fy );
+	}
+	if( c.lens == LENS_THIN ) return lensDensity( c, o, x, n );
+	const V v = x - o, q = x - v * ( dot( x - c.eye, c.W ) / dot( v, c.W ) ), e = q - c.eye;
+	if( !( dot( e, e ) < c.radius * c.radius ) ) return R( 0 );
+	return c.dens * lensDensity( c, q, x, n );
 }
 
 // the cone of directions from y that hold a target: 1 - cos of its half angle (2: inside it)

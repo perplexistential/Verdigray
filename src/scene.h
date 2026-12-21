@@ -290,6 +290,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
+	bool       lampLens = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -473,7 +475,8 @@ class Scene{
 		void pathReport( void );		// paths the safety limit cut, if any
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
-		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
+		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot );
+		void lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w, LampSeen& at, double& dist );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }

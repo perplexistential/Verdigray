@@ -16,6 +16,7 @@
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 #include "lamp.h"			// mrt-160: paths from the lamps
+#include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {

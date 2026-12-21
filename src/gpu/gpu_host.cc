@@ -790,7 +790,9 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lamps.allGlass = T.allGlass;  lamps.noSolver = T.noSolver;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
-			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
+			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds,
+			T.cam.lens, (float)T.cam.radius, (float)T.cam.focus, T.cam.blades, (float)T.cam.bladeRot,
+			(float)T.cam.filmScale, (float)T.cam.gain, (float)T.cam.dens };
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		int li = 0;

@@ -22,6 +22,10 @@
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.
 //
+// A camera with a lens (mrt-171, `lamp_lens on`): the point is joined to a random point of the
+// thin lens, or of a traced lens's entrance pupil and on through the glass to the film
+// (gpu/shared/lamp_lens.h), at four wavelengths, each to the pixel it lands on.
+//
 // The lamp paths make a picture of their own, summed in 64-bit integers so that the threads'
 // order does not change it, and added to the camera's.
 // *****************************************************************************
@@ -34,6 +38,7 @@
 #include <vector>
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
+#include "gpu/shared/lamp_lens.h"
 
 class surface_t;
 class hit_t;
@@ -46,6 +51,7 @@ typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
 struct LampTracer {
 	bool on = false;
 	LampCam cam;
+	const optics::LensSystem* lens = nullptr;	// cam.lens LENS_TRACED: its glass
 	std::vector<LampTarget> targets;
 	std::vector<surface_t*> objects;	// targets' surfaces
 	std::vector<Light*> lights;
@@ -86,6 +92,9 @@ public:
 private:
 	std::vector<int64_t> sum;
 };
+
+// where a point's light reaches the film: at most one pixel a wavelength
+struct LampSeen { int n = 0;  double fx[optics::HERO_N], fy[optics::HERO_N];  gmVector3 c[optics::HERO_N]; };
 
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );

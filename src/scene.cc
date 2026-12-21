@@ -567,6 +567,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lampPaths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_paths: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "lamp_lens" ){
+		ins >> v;
+		if( v == "on" )			rs.lampLens = true;
+		else if( v == "off" )	rs.lampLens = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_lens: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "guiding" ){
 		ins >> v;
 		if( v == "on" )			rs.guiding = true;
