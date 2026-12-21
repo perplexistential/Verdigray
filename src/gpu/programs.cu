@@ -1786,7 +1786,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( chain && !( lampPA > 0.0f ) ){
 				bool taken = mneeR;
 				for( int j = 0; !mneeR && j < params.numMneeGlass; j++ )
-					if( params.mneeGlass[j].surf == mneeSurf ) taken = mneeTakes( Lt, mneeFrom, pPrev + d * ( tShell + tl ), j );
+					if( params.mneeGlass[j].surf == mneeSurf ) taken = mneeTakes( hl, mneeFrom, pPrev + d * ( tShell + tl ), j );
 				if( taken ) break;		// the solver's already
 			}
 			// a spot: from where the ray hits it (t-f04f26)
@@ -2294,7 +2294,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					float3 y = Lt.position, ny;
 					float area;
 					if( lightIsArea( Lt ) ) y = lightSurfacePoint( Lt, in.u, in.v, ny, area );
-					in.glass = mneeTakes( Lt, mneeFrom, y, min( params.numMneeGlass - 1, (int)( in.ug * params.numMneeGlass ) ) );
+					in.glass = mneeTakes( li, mneeFrom, y, min( params.numMneeGlass - 1, (int)( in.ug * params.numMneeGlass ) ) );
 				}
 				if( !in.glass && params.numMneeMirrors <= 0 ) continue;
 				MneeOut out;
