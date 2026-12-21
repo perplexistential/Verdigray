@@ -108,6 +108,16 @@ static gmVector3 glossyF( material* m, const gmVector3& kd, const gmVector3& R, 
 	return kd * ( dShare * ci / M_PI * coupling ) + mul( kS, ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), woL, wiL, sA, sA ) );
 }
 
+// a direction about unit vector n, by the cosine
+static gmVector3 cosineAbout( const gmVector3& n ){
+	double x, z;
+	concentricDisc( randDouble(), randDouble(), x, z );
+	const double up = sqrt( std::max( 0.0, 1.0 - x * x - z * z ) );
+	gmVector3 a = cross( fabs( n[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), n );
+	a.normalize();
+	return a * x + cross( n, a ) * z + n * up;
+}
+
 // a traced light's radiance (the same toward every point: scene.h, mrt-86)
 static gmVector3 lampRadiance( Light* l ){
 	gmVector3 n;
@@ -198,6 +208,8 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	lamp.on = true;
 	const size_t wax = settings.waxLampPaths ? std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax ) : 0;
 	lamp.wax = wax > 0;
+	lamp.gloss = settings.glossLampPaths;
+	if( lamp.gloss ) cerr << "lamp paths: and on from glossy and waxy surfaces" << endl;
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)" << endl;
@@ -398,7 +410,17 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-			if( gloss && lamp.wax && aD > 0.0 && lampWax( s ) ){
+			const double wax = gloss && lamp.wax && aD > 0.0 && lampWax( s ) ? m->getSubsurfaceStrength() : 0.0;
+			// mrt-176: from a glossy or waxy surface by the highlight's lobe (pS), the diffuse, or
+			//  through the wax (pWalk), about as the light divides
+			double pWalk = 1.0, pS = 0.0;
+			if( lamp.gloss && gloss ){
+				if( !( aD > 0.0 ) ) return;		// (path.cc: shared only with a diffuse)
+				const double Eo = lampCoat( m, R, std::max( 1e-4, si ), linear, settings.shadingPhong, pS );
+				const double wS = mean3( gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * Eo, wD = aD * ( 1.0 - Eo );
+				pWalk = wax > 0.0 ? std::min( 0.85, wax * wD / ( wS + wD ) ) : 0.0;
+			}
+			if( wax > 0.0 && ( !lamp.gloss || randDouble() < pWalk ) ){
 				// mrt-173: through the wax, and where the light comes out joined to the camera. The
 				//  camera's path has two bounces here (into the wax, and the white matt one at p) and
 				//  one vertex more
@@ -408,6 +430,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( !sssWalk( s, p, G, albedo, m->getSubsurfaceRadius(), time, x, nx, T, &e ) ) return;
 				// (N: the camera's walk would leave at p with its normal turned inward)
 				if( !e.ok || dot( N, e.in ) >= 0.0 ) return;
+				const auto join = [&](){
 				gmVector3 c = toG( lamp.cam.eye ) - x;
 				const double dist = c.length();
 				c = c / dist;
@@ -427,9 +450,61 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
 				const gmVector3 e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
 					* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * r / ( 1.0 + r ) );
-				const double rgb[3] = { e1[0], e1[1], e1[2] };
+				const double rgb[3] = { e1[0] / pWalk, e1[1] / pWalk, e1[2] / pWalk };
 				out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
-				return;
+				};
+				join();
+				if( !lamp.gloss ) return;
+				// mrt-176: and on from there, evenly about the true face as from a matt surface
+				matt += 2;
+				v++;
+				const double cosS = dot( e.out, nx ), cosG = dot( e.out, e.face );
+				if( matt >= most || !( cosS > 0.0 && cosG > 0.0 ) ) return;
+				d = cosineAbout( e.face );
+				if( dot( d, nx ) <= 0.0 ) return;
+				double unused;
+				const double Eo = lampCoat( m, R, std::max( 1e-4, dot( d, nx ) ), linear, settings.shadingPhong, unused );
+				const gmVector3 w = mul( T, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
+					* ( si / ( gi * ( 1.0 - pMirror ) * pWalk ) * wax * ( 1.0 - Eo ) * cosS / cosG );
+				const double live = std::min( 1.0, max3( w ) );
+				if( !( live > 0.0 ) || randDouble() >= live ) return;
+				beta = mul( beta, w ) / live;
+				ray.set_origin( x );
+				ray.set_dir( d );
+				continue;
+			}
+			if( lamp.gloss && gloss ){		// mrt-176
+				if( ++matt >= most ) return;
+				const double sA = m->getSpecAlpha();
+				gmVector3 tX = cross( fabs( N[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), N );
+				tX.normalize();
+				const gmVector3 tY = cross( N, tX );
+				gmVector3 wiL( -dot( d, tX ), -dot( d, tY ), si );		// toward the light
+				if( wiL[2] < 1e-4 ){ wiL[2] = 1e-4;  wiL.normalize(); }
+				gmVector3 o;
+				if( pS > 0.0 && randDouble() < pS ){
+					const double u1 = randDouble(), u2 = randDouble();
+					const gmVector3 wm = ggx::sampleVNDF( wiL, sA, sA, u1, u2 );
+					const gmVector3 oL = wm * ( 2.0 * dot( wiL, wm ) ) - wiL;
+					o = tX * oL[0] + tY * oL[1] + N * oL[2];
+					o.normalize();
+				}
+				else o = cosineAbout( G );
+				const double oN = dot( o, N ), oG = dot( o, G );
+				if( !( oN > 0.0 && oG > 0.0 ) ) return;
+				const gmVector3 oL( dot( o, tX ), dot( o, tY ), oN );
+				const double pdf = ( 1.0 - pMirror ) * ( 1.0 - pWalk )
+					* ( ( 1.0 - pS ) * oG / M_PI + ( pS > 0.0 ? pS * ggx::pdfVNDF( wiL, oL, sA, sA ) : 0.0 ) );
+				if( !( pdf > 0.0 ) ) return;
+				double unused;
+				const gmVector3 w = glossyF( m, kd, R, N, o, -d, linear, settings.shadingPhong, unused ) * ( oG / ( gi * pdf ) );
+				const double live = std::min( 1.0, max3( w ) );
+				if( !( live > 0.0 ) || randDouble() >= live ) return;
+				beta = mul( beta, w ) / live;
+				d = o;
+				ray.set_origin( p );
+				ray.set_dir( d );
+				continue;
 			}
 			if( !matte || !( aD > 0.0 ) || ++matt >= most ) return;
 			const double live = std::min( 1.0, max3( kd ) );
