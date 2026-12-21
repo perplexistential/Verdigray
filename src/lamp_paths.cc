@@ -192,13 +192,10 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	}
 	lamp.top = top;
 	lamp.on = true;
-	lamp.noSolver = lamp.allGlass && !mneeGlassObjs.empty() && !lamp.lights.empty();
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)" << endl;
 	if( !lamp.balls.empty() )
 		cerr << "glass join: to the camera through " << lamp.balls.size() << " glass ball(s) too" << endl;
-	if( lamp.noSolver )
-		cerr << "caustics: the light of " << lamp.lights.size() << " light(s) through glass is left to the lamp paths and the bounces" << endl;
 }
 
 // mrt-170 (gpu/shared/glass_join.h): the camera's specular paths to p, vertex v of a lamp path,
