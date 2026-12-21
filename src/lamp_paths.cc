@@ -418,6 +418,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( !( aD > 0.0 ) ) return;		// (path.cc: shared only with a diffuse)
 				const double Eo = lampCoat( m, R, std::max( 1e-4, si ), linear, settings.shadingPhong, pS );
 				const double wS = mean3( gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * Eo, wD = aD * ( 1.0 - Eo );
+				if( pS > 0.0 ) pS = mrt::lamp::specPick( mean3( gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * Eo, wD );	// (by the texture's colour, not the material's)
 				pWalk = wax > 0.0 ? std::min( 0.85, wax * wD / ( wS + wD ) ) : 0.0;
 			}
 			if( wax > 0.0 && ( !lamp.gloss || randDouble() < pWalk ) ){

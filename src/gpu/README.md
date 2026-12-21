@@ -198,7 +198,10 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
   camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
   and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
-  and any with the switch off, runs the IR it ran before, byte for byte.
+  and any with the switch off, runs the IR it ran before, byte for byte. On from glossy and waxy surfaces
+  (`gloss_lamp_paths`, off by default) is one more such compile (`MRT_LAMP_GLOSS`, with the wax's code in it),
+  loaded with the switch on for a scene that has such a surface. Past the first vertex the camera's path
+  passes its weight on there as at a matt surface, with nothing more to evaluate.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
   taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu

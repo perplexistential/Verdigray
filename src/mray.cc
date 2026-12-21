@@ -1667,10 +1667,6 @@ int main( int argc, char* argv[] )
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGlossLampPaths >= 0 )	rs.glossLampPaths = cliGlossLampPaths == 1;
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
-		if( rs.glossLampPaths && useGpu ){		// (its weights would not match the GPU's lamp paths)
-			cerr << "gloss_lamp_paths: on the CPU only, off here" << endl;
-			rs.glossLampPaths = false;
-		}
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
