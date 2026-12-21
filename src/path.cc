@@ -965,8 +965,6 @@ bool Scene::lampLayered( material* m, const gmVector3& albedo, const gmVector3& 
 
 bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
 	if( from.all ) return true;
-	// mrt-169: a lamp the lamp paths start from (lamp.on: its list is filled before they are ruled out)
-	if( lamp.on && lamp.noSolver && lampDensity( light ) > 0.0 ) return false;
 	return mn::solverTakes( toD( from.p ), toD( from.ns ), toD( y ), toD( mneeGlassCentres[j] ), (float)mneeGlassRadii[j],
 		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f );
 }
