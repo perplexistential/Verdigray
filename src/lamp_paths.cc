@@ -58,9 +58,10 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 	return true;
 }
 
-// the GGX highlight's albedo toward the camera (cosO: against the shading normal), which the
-//  diffuse and the walk under it lose, as tracePath's Eo; pS: its pick there, from the
-//  material's own colour as path.cc's lampPS. 0: no such highlight
+// mrt-173: the GGX highlight's albedo toward the camera (cosO: against the shading normal), which
+//  the walk under it loses, as tracePath's Eo; pS: its pick there, from the material's own colour
+//  as path.cc's lampPS. 0: no such highlight. (glossyF has the same two inline: sharing this
+//  function changes how the compiler rounds there, and so the last bit of its light)
 static double lampCoat( material* m, const gmVector3& R, double cosO, bool linear, bool shadingPhong, double& pS ){
 	pS = 0.0;
 	const double ks = m->getSpecularStrength();
@@ -98,9 +99,11 @@ static gmVector3 glossyF( material* m, const gmVector3& kd, const gmVector3& R, 
 	gmVector3 woL( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
 	if( woL[2] < 1e-4 ){ woL[2] = 1e-4;  woL.normalize(); }
 	const gmVector3 wiL( dot( wi, tX ), dot( wi, tY ), ci );
-	double pS;
-	const double Eo = lampCoat( m, R, woL[2], linear, shadingPhong, pS );
+	const double Eo = ksG * m->specAlbedo( woL[2] );
 	const double coupling = ( 1.0 - Eo ) * ( 1.0 - ksG * m->specAlbedo( ci ) ) / ( 1.0 - ksG * m->getSpecEavg() );
+	const gmVector3 base = linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor();
+	const double pS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+		mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
 	dens = mrt::lamp::glossySeen( 1.0, pS, ci, ggx::pdfVNDF( woL, wiL, sA, sA ) );
 	return kd * ( dShare * ci / M_PI * coupling ) + mul( kS, ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), woL, wiL, sA, sA ) );
 }
