@@ -3,6 +3,7 @@
 #include "scene.h"
 #include "lamp_paths.h"
 #include "photon.h"
+#include "traced_camera.h"
 #include "functions.h"
 #include "rng.h"
 #include "sampler.h"
@@ -171,6 +172,14 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.aimsAt( s ); } );
 	lamp.cam = cam;
 	lamp.lens = lens;
+	if( cam.lens == mrt::lamp::LENS_TRACED ){		// here, not sooner: it takes a tenth of a second
+		double r;
+		if( !lampLensSetup( *lens, cam.ru * cam.rv * cam.filmScale * cam.filmScale, r, lamp.cam.gain, lamp.cam.dens ) ){
+			cerr << "lamp paths: off (not with a lens this wide)" << endl;
+			return;
+		}
+		lamp.cam.radius = r / lens->mmPerUnit;
+	}
 	lamp.top = top;
 	lamp.on = true;
 	lamp.noSolver = lamp.allGlass && !mneeGlassObjs.empty() && !lamp.lights.empty();
