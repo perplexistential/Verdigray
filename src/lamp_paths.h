@@ -62,6 +62,7 @@ struct LampTracer {
 	//  a lamp path tries one of them at each vertex. ballObjs: their surfaces
 	std::vector<JoinBall> balls;
 	std::vector<surface_t*> ballObjs;
+	std::vector<char> ballEmpty;		// nothing else in it: its inside needs no shadow ray
 	int ballOf( const surface_t* s ) const {
 		for( size_t i = 0; i < ballObjs.size(); i++ ) if( ballObjs[i] == s ) return (int)i;
 		return -1;
