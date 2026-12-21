@@ -1499,7 +1499,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	auto lampSeenAt = [&]( const gmVector3& p, const gmVector3& n ){
 		double fx, fy;
 		if( lt.first ) return mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( n ), fx, fy );
-		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.joinOneIn(), toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
+		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.ballOneIn[lt.ball], toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
 	};
 	lt.first = lamp.on;
 	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)

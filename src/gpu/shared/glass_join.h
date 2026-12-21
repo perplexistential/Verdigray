@@ -206,7 +206,7 @@ MRT_LP R density( const lamp::Cam<V, R>& cam, const Ball<V, R>& q, R K, const V&
 }
 
 // the share of the picture's pixels a ball covers, about (all of it, also what is off the
-//  picture); 0: the camera does not see it, or is in it
+//  picture); 0: it is off the picture or behind the camera, or the camera is in it
 template<class V, class R>
 MRT_LP R covers( const lamp::Cam<V, R>& c, const Ball<V, R>& q ){
 	const V v = q.c - c.eye;
@@ -215,6 +215,7 @@ MRT_LP R covers( const lamp::Cam<V, R>& c, const Ball<V, R>& q ){
 	const R u1 = c.llu + R( c.w ) * c.ru, v1 = c.llv + R( c.h ) * c.rv;
 	const V z = c.W * c.wr, e[4] = { c.U * c.llu + c.Vv * c.llv + z, c.U * u1 + c.Vv * c.llv + z,
 		c.U * u1 + c.Vv * v1 + z, c.U * c.llu + c.Vv * v1 + z }, mid = e[0] + e[2];
+	if( dot( v, z ) < -q.r * lamp::root( dot( z, z ) ) ) return R( 0 );
 	for( int i = 0; i < 4; i++ ){		// beyond one of the picture's four sides, seen from the eye
 		const V n = cross( e[i], e[( i + 1 ) & 3] );
 		const R side = dot( n, mid ) > R( 0 ) ? R( 1 ) : R( -1 );
