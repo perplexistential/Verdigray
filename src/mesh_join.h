@@ -49,6 +49,7 @@ enum { MAX_LEN = 12, GRID = 512 };		// surfaces in a chain; grid cells across th
 //  lamp past a weaker chain is as bright as one at the floor, and ever rarer)
 const double WEAKEST = 0.003;
 const double SOLVED = 1e-5, SAME = 1e-4;	// pixels: Newton's last step; one film point
+const double OFF = 1e-4;		// how far D may lie off the surface the chain lands on, over its size: the rounding of a float hit point
 
 // which surfaces, and which way at each: bit i of bits is 1 where surface i reflects
 struct Chain { uint64_t key = 0;  uint32_t bits = 0;  int len = 0; };
