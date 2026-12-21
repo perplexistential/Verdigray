@@ -5,7 +5,7 @@
 //          floats). Both tracers must give the same path the same weight, or light is
 //          lost or counted twice.
 //
-// A path that both can make: eye, x1 (matt, seen directly), ..., glass, y on a lamp.
+// A path that both can make: eye, x1 (matt, seen directly; or glossy: glossySeen), ..., glass, y on a lamp.
 // Every vertex between is matt, a sharp mirror or smooth glass. With N pixels and as many
 // lamp paths as camera samples, the expected numbers of it are
 //   from the eye:   Pc(x1)  q(x1)  prod (cos / pi at each matt vertex)  prod (picks)
@@ -121,6 +121,25 @@ template<class R>
 MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 	if( !( seen > R( 0 ) && cosL > R( 0 ) ) ) return R( 0 );
 	return pixels * pA * pw * R( 3.141592653589793 ) / ( cosL * seen );
+}
+
+// mrt-169, a glossy x1 (the Phong highlight's GGX lobe over a coupled diffuse, path.cc ggxSpec):
+//  the camera's bounce there is not cos / pi but (1 - pS) cos / pi + pS D(wi), so its density
+//  of the path, in the place of seen above, is Pc times that over cos / pi. Both sides of a tracer
+//  call this with the same arguments: pS from specPick() below on the material's own colour, not
+//  its texture, so that it is one function of the path on both sides. dGgx: the lobe's pdf of
+//  wi (visible normals, Heitz 2018), cosI: wi against the shading normal
+template<class R>
+MRT_LP R glossySeen( R Pc, R pS, R cosI, R dGgx ){
+	if( !( cosI > R( 0 ) ) ) return R( 0 );
+	return Pc * ( ( R( 1 ) - pS ) + pS * R( 3.141592653589793 ) * dGgx / cosI );
+}
+// path.cc's pick of the GGX lobe: its albedo toward wo (wS) against the diffuse's (wD)
+template<class R>
+MRT_LP R specPick( R wS, R wD ){
+	if( !( wD > R( 0 ) ) ) return R( 1 );
+	const R p = wS / ( wS + wD );
+	return p < R( 0.15 ) ? R( 0.15 ) : p > R( 0.85 ) ? R( 0.85 ) : p;
 }
 
 }	// namespace lamp
