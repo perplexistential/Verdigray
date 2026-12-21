@@ -27,6 +27,9 @@
 #include "shared/sss.h"
 #include "shared/sss_walk.h"
 #include "shared/glass.h"
+#ifdef MRT_GLASS_SPLIT
+#include "shared/glass_split.h"
+#endif
 #include "shared/texture.h"
 #include "shared/photon.h"
 #include "shared/spectral_gpu.h"
@@ -1628,7 +1631,92 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
 
+#ifdef MRT_GLASS_SPLIT
+	// mrt-168, both ways at glass (glass_split.h, path.cc): the branches left to follow, each
+	//  from before any matt or glossy bounce
+	struct Branch {
+		float3 o, d, pPrev, beta, betX[3];
+		RayDiffG rd;
+		float lambda, tShell;
+		int nS, depth, shellHops, splitDone, causticLooked;
+		unsigned long long name;
+	};
+	// in a buffer, one list per pixel of the launch (a thread takes its samples one by one). On
+	//  the stack the list's 1.4 KB made every scene 2 to 3 times slower, branches or not
+	static_assert( sizeof( Branch ) == split::BRANCH_BYTES, "gpu_host.cc sizes splitPool by it" );
+	const uint3 at = optixGetLaunchIndex();
+	Branch* const waiting = (Branch*)params.splitPool + (size_t)split::MAX_WAITING * ( (size_t)at.y * params.cam.numX + at.x );
+	int numWaiting = 0;
+	bool splitting = false;		// this path has come to glass that way
+	// camSplit sums, over the branches, the radiance gathered before each one's first dispersive
+	//  refraction: L there, less L when that branch began (in memory, not in registers)
+	if( camSplit ) *camSplit = f3( 0 );
+	ps.branch = 0;
+	auto branchNow = [&]( Branch& b, int depth ){
+		b.o = o;  b.d = d;  b.pPrev = pPrev;  b.beta = beta;  b.rd = rd;
+		for( int j = 0; j < 3; j++ ) b.betX[j] = betX[j];
+		b.lambda = lambda;  b.tShell = tShell;  b.nS = nS;  b.depth = depth;
+		b.shellHops = shellHops;  b.splitDone = splitDone;  b.name = ps.branch;
+		b.causticLooked = causticLooked;
+	};
+	auto take = [&]( const Branch& b ){
+		o = b.o;  d = b.d;  pPrev = b.pPrev;  beta = b.beta;  rd = b.rd;
+		for( int j = 0; j < 3; j++ ) betX[j] = b.betX[j];
+		lambda = b.lambda;  tShell = b.tShell;  nS = b.nS;
+		shellHops = b.shellHops;  splitDone = b.splitDone != 0;  ps.branch = b.name;
+		causticLooked = b.causticLooked != 0;
+	};
+	// swaps the path's state with b's
+	auto trade = [&]( Branch& b ){
+		auto sw = []( auto& x, auto& y ){ const auto t = x;  x = y;  y = t; };
+		sw( o, b.o );  sw( d, b.d );  sw( pPrev, b.pPrev );  sw( beta, b.beta );  sw( rd, b.rd );
+		for( int j = 0; j < 3; j++ ) sw( betX[j], b.betX[j] );
+		sw( lambda, b.lambda );  sw( tShell, b.tShell );  sw( nS, b.nS );  sw( shellHops, b.shellHops );
+		sw( ps.branch, b.name );
+		int t = splitDone;  splitDone = b.splitDone != 0;  b.splitDone = t;
+		t = causticLooked;  causticLooked = b.causticLooked != 0;  b.causticLooked = t;
+	};
+	// the lanes' mean throughput
+	auto meanBeta = [&]() -> float3 {
+		if( nS == 0 ) return beta;
+		float cs = cw0;
+		for( int j = 0; j < nS; j++ ) cs += cwX[j];
+		return betaSum() / cs;
+	};
+	// both ways at a reflectance R: each one's part of the throughput (0: it ends here), both:
+	//  both go on, and reflectLast: the reflection is the weaker, followed now (or the only one)
+	struct Both { float3 r, t;  bool both = false, reflectLast = false; };
+	auto bothWays = [&]( float3 R, float c, float c2, Both& w ) -> bool {
+		const float3 T = f3( 1 ) - R, b = meanBeta();
+		const float wR = max3( mul( b, R ) ), wT = max3( mul( b, T ) );
+		const float kR = split::keep( wR, c ), kT = split::keep( wT, c2 );
+		w.r = R * kR;  w.t = T * kT;
+		w.both = kR > 0.0f && kT > 0.0f;
+		w.reflectLast = w.both ? wR <= wT : kR > 0.0f;
+		return kR > 0.0f || kT > 0.0f;
+	};
+	auto takeShare = [&]( bool reflected, const Both& w, int depth ){
+		const float3 f = reflected ? w.r : w.t;
+		beta = mul( beta, f );
+		mulX( f );
+		if( reflected ) ps.branch = split::name( ps.branch, depth );
+	};
+	// a branch that has made no matt bounce ends by the floor, not by roulette (path.cc ends)
+	auto floorEnds = [&]( float c2 ) -> bool {
+		const float k = split::keep( max3( meanBeta() ), c2 );
+		if( k != 1.0f ){ beta = beta * k;  scaleX( k ); }
+		return k <= 0.0f;
+	};
+
+	// one loop for every branch: when one ends, the next goes on in the same loop, so a GPU
+	//  thread with a branch left traces along with the others. A `break` ends the branch, and a
+	//  `continue` (after over = false) goes on with it
 	for( int depth = 0; ; depth++ ){
+		bool over = true;
+		do{
+#else
+	for( int depth = 0; ; depth++ ){
+#endif
 		// the depth without the sheets crossed: what the camera sees through a bubble
 		//  is still seen directly
 		int rdepth = depth - shellHops;
@@ -1733,6 +1821,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					beta = beta / ( 1.0f - q );
 					for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 				}
+#ifdef MRT_GLASS_SPLIT
+				over = false;
+#endif
 				continue;
 			}
 		}
@@ -1895,6 +1986,62 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			float u, v, c, c2;
 			ps.sample2D( depth, PSLOT_BSDF, u, v );
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+#ifdef MRT_GLASS_SPLIT
+			if( bounces == 0 ) splitting = true;
+			const bool two = splitting && bounces == 0 && numWaiting < split::MAX_WAITING;
+			Both w;
+			if( two && !bothWays( Fc, c, c2, w ) ) break;
+			if( two && w.both ) branchNow( waiting[numWaiting], depth );		// as it is now: the way followed now starts here
+			bool lost = false;
+			for( int way = two && w.both ? 0 : 1; way < 2; way++ ){		// 0: the one that waits
+				const bool reflected = two ? ( way == 0 ) != w.reflectLast : c < F;
+				if( mneeTrack ){		// mrt-108: a sheet's reflection is a mirror chain's (path.cc)
+					if( reflected && mneeLen == 0 && m.mneeMirror ){ mneeLen = 1;  mneeR = true; }
+					else mneeTrack = false;
+				}
+				if( two ) takeShare( reflected, w, depth );
+				else{
+					beta = reflected ? mul( beta, Fc ) / F : mul( beta, f3( 1 ) - Fc ) / ( 1.0f - F );
+					for( int j = 0; j < nS; j++ )		// mrt-102: Fc is lambda-free
+						betX[j] = reflected ? mul( betX[j], Fc ) / F : mul( betX[j], f3( 1 ) - Fc ) / ( 1.0f - F );
+				}
+				if( reflected ){
+					const float3 wi = d + nn * ( 2.0f * cosI );
+					lost = length( wi ) <= 1e-10f;
+					if( !lost ){
+						rd = tfTransfer( rd, th, p, nn, entering ? 1.0f : -1.0f,
+							[]( float3 dd, float3 nv, float3& out ){
+								out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
+								return true;
+							} );
+						specular = true;
+						pdfPrev = 0.0f;
+						pPrev = p;
+						tShell = 0.0f;
+						o = leave( p, gn, wi );
+						d = wi;
+					}
+				}
+				else{
+					// straight through: not a vertex for MIS; only the distance and the
+					//  vertex count are noted
+					lost = false;
+					tShell += tHit;
+					shellHops++;
+					o = leave( p, gn, d );
+				}
+				if( way == 0 ){		// it waits, and the path goes back to how it was (from memory: no
+					if( lost ) take( waiting[numWaiting] );		//  second copy in registers)
+					else trade( waiting[numWaiting++] );
+				}
+			}
+			if( lost ) break;
+			// Russian roulette after bounce 3
+			if( splitting && bounces == 0 ){
+				if( !two && floorEnds( c2 ) ) break;
+			}
+			else if( depth >= 3 ){
+#else
 			const bool reflected = c < F;
 			if( mneeTrack ){		// mrt-108: a sheet's reflection is a mirror chain's (path.cc)
 				if( reflected && mneeLen == 0 && m.mneeMirror ){ mneeLen = 1;  mneeR = true; }
@@ -1927,6 +2074,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
+#endif
 				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
@@ -1940,6 +2088,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			bool deadX = true;		// mrt-102: a dead hero does not end live secondaries
 			for( int j = 0; j < nS; j++ ) if( max3( betX[j] ) > 0.0f ) deadX = false;
 			if( max3( beta ) <= 0.0f && deadX ) break;
+#ifdef MRT_GLASS_SPLIT
+			over = false;
+#endif
 			continue;
 		}
 
@@ -1966,7 +2117,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;
 			float ior = m.glass.ior;
 			if( m.glass.abbe > 0.0f ){
+#ifdef MRT_GLASS_SPLIT
+				if( camSplit && !splitDone ){ *camSplit += L;  splitDone = true; }
+#else
 				if( camSplit && !splitDone ){ *camSplit = L;  splitDone = true; }
+#endif
 				terminateSecondary();		// mrt-102: the refraction depends on the wavelength
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
@@ -1982,6 +2137,91 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			float u, v, c, c2;
 			ps.sample2D( depth, PSLOT_BSDF, u, v );
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
+#ifdef MRT_GLASS_SPLIT
+			// blur: a rough GGX dielectric (mrt-95), unless `gloss_cone on`
+			const bool roughGlass = m.glass.blur > 0.0f && !params.glossCone;
+			// the ray goes on as the reflection or the refraction, by pick; false: it is lost
+			auto goOn = [&]( float pick ) -> bool {
+				float3 wi;
+				bool reflected;
+				if( roughGlass ){
+					float gw;
+					if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, pick, wi, reflected, gw ) )
+						return false;
+					beta = beta * gw;
+					scaleX( gw );
+				}
+				else if( !glassScatter( d, n, ior, m.glass.blur, u, v, pick, wi, reflected ) )
+					return false;
+				{
+					// texture filtering: a clear bounce carries the differentials (path.cc)
+					const bool entering = dot( d, n ) < 0.0f;
+					const float3 nn = entering ? n : -n;
+					const float sg = entering ? 1.0f : -1.0f;
+					if( roughGlass )
+						rd = noDiff();		// none through a rough surface (path.cc)
+					else if( reflected )
+						rd = tfTransfer( rd, th, p, nn, sg, []( float3 dd, float3 nv, float3& out ){
+							out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
+							return true;
+						} );
+					else if( m.glass.blur <= 0.0f ){
+						const float eta = entering ? 1.0f / ior : ior;
+						rd = tfTransfer( rd, th, p, nn, sg, [eta]( float3 dd, float3 nv, float3& out ){
+							const float ci = fminf_( 1.0f, -dot( dd, nv ) );
+							const float s2 = eta * eta * fmaxf_( 0.0f, 1.0f - ci * ci );
+							if( s2 >= 1.0f ) return false;
+							out = dd * eta + nv * ( eta * ci - sqrtf( 1.0f - s2 ) );
+							return true;
+						} );
+					}
+					else
+						rd = noDiff();
+				}
+				if( causticCovered && !m.causticCaster )
+					causticCovered = false;		// photons don't come this way
+				if( m.photonFallback ) causticFb = true;
+				if( mneeTrack ){
+					if( !reflected && m.mneeGlass && mneeLen < mn::MAXV && !mneeR ){
+						if( mneeLen++ == 0 ) mneeSurf = surf;
+					}
+					else mneeTrack = false;
+				}
+				specular = true;
+				pdfPrev = 0.0f;
+				pPrev = p;
+				tShell = 0.0f;
+				prevFog = false;
+				d = normalize( wi );
+				o = leave( p, gn, d );
+				return true;
+			};
+			if( bounces == 0 ) splitting = true;
+			bool two = false;			// follow both ways (path.cc)
+			Both w;
+			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING ){
+				const float F = glassReflectance( d, n, ior, roughGlass, m.glass.blur, u, v );
+				two = F < 1.0f;
+				if( two && !bothWays( f3( F ), c, c2, w ) ) break;
+			}
+			if( two && w.both ) branchNow( waiting[numWaiting], depth );		// as it is now: the way followed now starts here
+			bool lost = false;
+			for( int way = two && w.both ? 0 : 1; way < 2; way++ ){		// 0: the one that waits
+				const bool r = ( way == 0 ) != w.reflectLast;
+				if( two ) takeShare( r, w, depth );
+				lost = !goOn( !two ? c : r ? -1.0f : 2.0f );
+				if( way == 0 ){		// it waits, and the path goes back to how it was (from memory: no
+					if( lost ) take( waiting[numWaiting] );		//  second copy in registers)
+					else trade( waiting[numWaiting++] );
+				}
+			}
+			if( lost ) break;
+			// Russian roulette after bounce 3
+			if( splitting && bounces == 0 ){
+				if( !two && floorEnds( c2 ) ) break;
+			}
+			else if( depth >= 3 ){
+#else
 			float3 wi;
 			bool reflected;
 			// blur: a rough GGX dielectric (mrt-95), unless `gloss_cone on`
@@ -2038,6 +2278,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			o = leave( p, gn, d );
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
+#endif
 				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
@@ -2048,6 +2289,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				beta = beta / ( 1.0f - q );
 				for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 			}
+#ifdef MRT_GLASS_SPLIT
+			over = false;
+#endif
 			continue;
 		}
 
@@ -2414,7 +2658,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		o = leave( p, gn, b.wi );
 		d = b.wi;
 		// Russian roulette after bounce 3
+#ifdef MRT_GLASS_SPLIT
+		if( splitting && bounces == 0 ){		// mirrors and glass only so far
+			if( floorEnds( c2 ) ) break;
+		}
+		else if( depth >= 3 && nS > 0 ){
+#else
 		if( depth >= 3 && nS > 0 ){
+#endif
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
@@ -2428,8 +2679,33 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}
+#ifdef MRT_GLASS_SPLIT
+		over = false;
+		} while( false );
+		if( !over ) continue;
+		if( camSplit && !splitDone ) *camSplit += L;
+		if( numWaiting == 0 ) break;
+		// the next branch, from the glass where it was left (path.cc)
+		const Branch& next = waiting[--numWaiting];
+		take( next );
+		depth = next.depth;
+		if( camSplit && !splitDone ) *camSplit = *camSplit - L;
+		bounces = 0;
+		specular = true;
+		pdfPrev = 0.0f;
+		prevFog = false;
+		skip = -1;
+		causticCovered = causticFb = false;
+		mneeTrack = mneeR = false;
+		mneeLen = 0;
+		lampFirst = lampGl = false;
+		lampQ = 0.0f;
+	}
+	ps.branch = 0;
+#else
 	}
 	if( camSplit && !splitDone ) *camSplit = L;
+#endif
 	return L;
 }
 

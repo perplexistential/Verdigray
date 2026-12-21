@@ -196,6 +196,12 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   64-bit integers (24 bytes a pixel), so the order the threads finish in does not change it, and the host
   adds it at readback. The host decides on or off for both renderers (Scene::buildLampPaths); off, the
   raygen never runs.
+- **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
+  takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
+  taken, glass goes back to picking one way. The code is a second compile of programs.cu (`MRT_GLASS_SPLIT`),
+  loaded only for a path-traced scene with glass; every other scene runs the IR without it. The branches (176
+  bytes each) are in a buffer, one list per pixel of a launch, and such a scene is traced in launches of at
+  most 262144 pixels: 352 MiB. On the thread's stack they made every scene 2 to 3 times slower.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
