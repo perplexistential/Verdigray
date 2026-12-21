@@ -69,6 +69,8 @@ extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH
 extern "C" unsigned int mrt_programs_motion_ir_len;
 extern "C" unsigned char mrt_programs_wax_ir[], mrt_programs_motion_wax_ir[];		// both with MRT_LAMP_WAX
 extern "C" unsigned int mrt_programs_wax_ir_len, mrt_programs_motion_wax_ir_len;
+extern "C" unsigned char mrt_programs_wax_lens_ir[], mrt_programs_motion_wax_lens_ir[];		// and with MRT_LAMP_LENS
+extern "C" unsigned int mrt_programs_wax_lens_ir_len, mrt_programs_motion_wax_lens_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -213,6 +215,7 @@ class GpuSceneBuilder {
 		// mrt-160: the paths from the lamps (Scene::buildLampPaths); lamps.on == 0: none
 		GpuLamps                         lamps;
 		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
+		lamp::LensCam<float3, float>     lampCam = {};		// mrt-171: they join this lens (PipeSet::lens); lens 0: none
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -795,6 +798,10 @@ void GpuSceneBuilder::build( Scene& scene ){
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
+		static_cast<lamp::Cam<float3, float>&>( lampCam ) = lamps.cam;
+		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
+		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
+		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		int li = 0;
@@ -1016,7 +1023,7 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 //  to the host, CausticMap::build balances them (the CPU's own kd-tree), and they go
 //  back up for the gather (photon.h). P.caustics.n stays 0 if there are none.
 static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams& P, OptixPipeline pipeline,
-		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
+		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, size_t paramsSize, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
 	// traced: SMS instead, but for the casters it cannot solve (mrt-108,
 	//  Scene::causticFallbackOn: caustic_photons of them, or CAUSTIC_FALLBACK_PHOTONS)
@@ -1075,7 +1082,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 			const unsigned n = (unsigned)std::min( (unsigned long long)batch, (unsigned long long)perSource - first );
 			CUDA_CHECK( cudaMemcpy( dParams.p, &P, sizeof( P ), cudaMemcpyHostToDevice ) );
 			const auto l0 = std::chrono::steady_clock::now();
-			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, n, 1, 1 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, n, 1, 1 ) );
 			CUDA_CHECK( cudaDeviceSynchronize() );
 			const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - l0 ).count();
 			unsigned now = 0;
@@ -1141,6 +1148,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 struct PipeSet {
 	bool motion = false, curves = false;
 	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
+	bool lens = false;		// mrt-171: lamp paths join a camera with a lens (MRT_LAMP_LENS)
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
@@ -1233,9 +1241,13 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  the IR without that code, so a scene without motion runs exactly the code it ran
 	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
 	// mrt-173: the same again with the lamp paths' walk through wax, for the pictures that have one
-	const unsigned char* ir = P.wax ? ( P.motion ? mrt_programs_motion_wax_ir : mrt_programs_wax_ir )
+	// mrt-171: and with their join to a lens. One program does with and without wax, so that a
+	//  switch more does not double the programs again
+	const unsigned char* ir = P.lens ? ( P.motion ? mrt_programs_motion_wax_lens_ir : mrt_programs_wax_lens_ir )
+		: P.wax ? ( P.motion ? mrt_programs_motion_wax_ir : mrt_programs_wax_ir )
 		: P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
-	const size_t irLen = P.wax ? ( P.motion ? mrt_programs_motion_wax_ir_len : mrt_programs_wax_ir_len )
+	const size_t irLen = P.lens ? ( P.motion ? mrt_programs_motion_wax_lens_ir_len : mrt_programs_wax_lens_ir_len )
+		: P.wax ? ( P.motion ? mrt_programs_motion_wax_ir_len : mrt_programs_wax_ir_len )
 		: P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
 	char log[4096];
 	size_t logSize = sizeof( log );
@@ -1795,12 +1807,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	PipeSet* ps = nullptr;
 	// mrt-92: the glare raygens only with glare (a GpuCamera::glare table to read)
 	const bool glare = camIn.glareF > 0.0 && camIn.glare && camIn.glare->n > 0;
+	const bool lampLens = B.lampCam.lens != 0, wax = B.throughWax && !lampLens;
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.wax == B.throughWax ) ps = &w;
+				&& w.glare == glare && w.wax == wax && w.lens == lampLens ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.wax = B.throughWax;
+		ownPipe.glare = glare;  ownPipe.wax = wax;  ownPipe.lens = lampLens;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1958,7 +1971,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	const size_t numPix = (size_t)camIn.numX * camIn.numY;
 	if( !dAccum.alloc( numPix * sizeof( float4 ) ) || !dAlb.alloc( numPix * sizeof( float4 ) )
-			|| !dNor.alloc( numPix * sizeof( float4 ) ) || !dParams.alloc( sizeof( LaunchParams ) ) ){
+			|| !dNor.alloc( numPix * sizeof( float4 ) ) || !dParams.alloc( sizeof( LensLaunchParams ) ) ){
 		cerr << "gpu: out of device memory (image)" << endl;
 		return false;
 	}
@@ -2165,6 +2178,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.lamp.targets = dLampTargets.as<GpuLampTarget>();  P.lamp.numTargets = (int)B.lampTargets.size();
 		P.lamp.out = dLampOut.as<long long>();
 	}
+	// mrt-171: the lens, behind the parameters every program reads (the launches rewrite only those)
+	if( lampLens ){
+		LensLaunchParams Q;
+		Q.lampCam = B.lampCam;
+		const size_t at = (const char*)&Q.lampCam - (const char*)&Q;
+		CUDA_CHECK( cudaMemcpy( (char*)dParams.p + at, &Q.lampCam, sizeof( Q.lampCam ), cudaMemcpyHostToDevice ) );
+	}
+	const size_t paramsSize = lampLens ? sizeof( LensLaunchParams ) : sizeof( LaunchParams );
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
@@ -2190,7 +2211,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
 	DevBuf dPhotons;
 	stage( "launch parameters set" );
-	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, dPhotons ) )
+	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, paramsSize, dPhotons ) )
 		return false;
 	stage( "caustics done" );
 
@@ -2232,7 +2253,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			float launchMs = 0.0f;
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaEventRecord( e0 ) );
-			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, (unsigned)w, 1, 1 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
 			CUDA_CHECK( cudaEventRecord( e1 ) );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
@@ -2289,7 +2310,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				L.rowCount = std::min( band, camIn.numY - row );
 				CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 				CUDA_CHECK( cudaEventRecord( e0 ) );
-				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, camIn.numX, L.rowCount, 1 ) );
+				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
 				CUDA_CHECK( cudaEventRecord( e1 ) );
 				CUDA_CHECK( cudaEventSynchronize( e1 ) );
 				float launchMs = 0.0f;

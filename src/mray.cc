@@ -1388,7 +1388,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliWaxLampPaths = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1466,6 +1466,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliLampPaths = 0;
 			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
 		}
+		else if( a == "--lamp-lens" && i+1 < argc ){		// mrt-171
+			string m = argv[++i];
+			if( m == "on" )			cliLampLens = 1;
+			else if( m == "off" )	cliLampLens = 0;
+			else { cerr << "--lamp-lens: on or off" << endl; return 1; }
+		}
 		else if( a == "--wax-lamp-paths" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliWaxLampPaths = 1;
@@ -1531,7 +1537,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--wax-lamp-paths on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1652,6 +1658,7 @@ int main( int argc, char* argv[] )
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
+		if( cliLampLens >= 0 )		rs.lampLens = cliLampLens == 1;
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
@@ -1822,12 +1829,24 @@ int main( int argc, char* argv[] )
 		nSqrd = n*n;
 		sampling_size = 1.0/n;
 
-		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
-		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
+		// paths from the lamps through glass (mrt-160): joined to a pinhole camera or (mrt-171) a lens
+		LampCam lampCam = { { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
 			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY,
-			std::max( 0.125, sampling_size ) };
-		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
-			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			std::max( 0.125, sampling_size ) }, mrt::lamp::LENS_NONE, 0, 0, 0, 0, 0, 0, 0 };
+		const char* lensWhyNot = nullptr;
+		if( cam.traced ){
+			lampCam.lens = mrt::lamp::LENS_TRACED;
+			lampCam.filmScale = cam.filmScale;
+			if( !rs.lampLens ) lensWhyNot = "a traced lens";		// (radius, gain, dens: buildLampPaths)
+		}
+		else if( cam.aperture > 0.0 ){
+			lampCam.lens = mrt::lamp::LENS_THIN;
+			lampCam.radius = cam.aperture;  lampCam.focus = cam.focusDist;
+			lampCam.blades = cam.blades;  lampCam.bladeRot = cam.bladeRot;
+			lensWhyNot = !rs.lampLens ? "an aperture" : cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : nullptr;
+		}
+		scene.buildLampPaths( lampCam, cam.traced ? &tracedLens.L : nullptr, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : lensWhyNot ? lensWhyNot
+			: cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );

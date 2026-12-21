@@ -198,7 +198,9 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
   camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
   and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
-  and any with the switch off, runs the IR it ran before, byte for byte.
+  and any with the switch off, runs the IR it ran before, byte for byte. The join to a camera with a lens
+  (`lamp_lens`, `PipeSet::lens`) is another two (`MRT_LAMP_LENS`, always with `MRT_LAMP_WAX`); the lens itself
+  is behind the other launch parameters (`LensLaunchParams`), so their layout stays.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames

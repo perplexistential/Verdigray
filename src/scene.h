@@ -216,6 +216,8 @@ typedef list<surface_t*> surfaceList;
 //     terms exist only as light samples, so brute force has none of them
 //   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
 //     a lamp through glass is also traced from the lamp, where the scene has both
+//   lamp_lens on|off   (mrt-171) on (the default): with a thin or traced lens too;
+//     off: no lamp paths in a view with a lens
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
@@ -292,6 +294,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
+	bool       lampLens = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
@@ -477,7 +481,8 @@ class Scene{
 		void pathReport( void );		// paths the safety limit cut, if any
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
-		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
+		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot );
+		void lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w, LampSeen& at, double& dist );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }

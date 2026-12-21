@@ -94,6 +94,12 @@ struct TracedLens {
 bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		double aspect, int blades, double bladeRot, TracedLens& out, std::string& err );
 
+// For the lamp paths (gpu/shared/lamp_lens.h): the disc on the entrance pupil's plane that the
+//  lens's rays cross (radius, mm), and for film points spread over pixelMm2 the light a pixel
+//  gets (gain) and the camera's density at the film's centre (dens), both over cos / area.
+//  false: no such disc (a fisheye's rays run along the plane)
+bool lampLensSetup( const optics::LensSystem& L, double pixelMm2, double& radius, double& gain, double& dens );
+
 // The aperture's Fraunhofer PSF as a sampling table (camera_optics.h samplePsf).
 struct PsfTable {
 	int   n = 0;				// n x n cells

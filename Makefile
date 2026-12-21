@@ -74,7 +74,8 @@ ifeq ($(GPU),1)
 endif
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
-  OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o build/gpu/programs_wax_ir.o build/gpu/programs_motion_wax_ir.o
+  OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o build/gpu/programs_wax_ir.o build/gpu/programs_motion_wax_ir.o \
+    build/gpu/programs_wax_lens_ir.o build/gpu/programs_motion_wax_lens_ir.o
 endif
 
 # switching EMBREE on/off rebuilds everything; switching OIDN, just denoise.o
@@ -119,9 +120,10 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 # mrt-173: programs.cu with MRT_LAMP_WAX, for the pictures whose lamp paths walk through wax; all
 #  others keep the IRs above, without that code (gpu_host.cc makePipeline). The words of a name
 #  are its defines: another switch that gets its own IR joins with a word here and its names below
-WAX_IR := programs_wax programs_motion_wax
+# (_lens, mrt-171: the join to a camera with a lens, always with _wax)
+WAX_IR := programs_wax programs_motion_wax programs_wax_lens programs_motion_wax_lens
 $(WAX_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
-	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)#define MRT_LAMP_WAX 1\n#include "programs.cu"\n' \
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)#define MRT_LAMP_WAX 1\n$(if $(findstring _lens,$*),#define MRT_LAMP_LENS 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 $(WAX_IR:%=build/gpu/%_ir.c): build/gpu/%_ir.c: build/gpu/%.optixir

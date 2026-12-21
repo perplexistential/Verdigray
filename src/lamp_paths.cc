@@ -3,6 +3,7 @@
 #include "scene.h"
 #include "lamp_paths.h"
 #include "photon.h"
+#include "traced_camera.h"
 #include "functions.h"
 #include "rng.h"
 #include "sampler.h"
@@ -125,7 +126,7 @@ double Scene::lampDensity( surface_t* s ){
 		? mean3( s->getMaterial()->getEmission() ) / lamp.total : 0.0;
 }
 
-void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
+void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot ){
 	lamp = LampTracer();
 	if( settings.integrator != INTEGRATOR_PATH || !settings.lampPaths ) return;
 	std::list<surface_t*> glass;
@@ -194,13 +195,57 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.aimsAt( s ); } );
 	lamp.cam = cam;
+	lamp.lens = lens;
+	if( cam.lens == mrt::lamp::LENS_TRACED ){		// here, not sooner: it takes a tenth of a second
+		double r;
+		if( !lampLensSetup( *lens, cam.ru * cam.rv * cam.filmScale * cam.filmScale, r, lamp.cam.gain, lamp.cam.dens ) ){
+			cerr << "lamp paths: off (not with a lens this wide)" << endl;
+			return;
+		}
+		lamp.cam.radius = r / lens->mmPerUnit;
+	}
 	lamp.top = top;
 	lamp.on = true;
 	const size_t wax = settings.waxLampPaths ? std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax ) : 0;
 	lamp.wax = wax > 0;
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
-		<< " through " << all.size() << " glass object(s)" << endl;
+		<< " through " << all.size() << " glass object(s)"
+		<< ( cam.lens == mrt::lamp::LENS_THIN ? ", joined to the thin lens" : cam.lens ? ", joined through the traced lens" : "" ) << endl;
+}
+
+// mrt-171: the film points that see p by way of the lens point q, w the unit direction to it,
+//  and their colours (the pinhole and the thin lens: one, white). dist: to where the camera's
+//  rays start, the eye or q, or a traced lens's front glass
+void Scene::lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w, LampSeen& at, double& dist ){
+	const LampCam& cam = lamp.cam;
+	at.n = 0;
+	auto put = [&]( double fx, double fy, const gmVector3& c ){
+		if( !( fx >= 0.0 && fy >= 0.0 && fx < cam.w && fy < cam.h ) ) return;
+		at.fx[at.n] = fx;  at.fy[at.n] = fy;  at.c[at.n++] = c;
+	};
+	double fx, fy;
+	if( cam.lens != mrt::lamp::LENS_TRACED ){
+		if( cam.lens == mrt::lamp::LENS_THIN ) mrt::lamp::thinFilm( cam, toD( q ), toD( p ), fx, fy );
+		else if( !( mrt::lamp::pixelDensity( cam, toD( p ), toD( w ), fx, fy ) > 0.0 ) ) return;
+		put( fx, fy, gmVector3( 1, 1, 1 ) );
+		return;
+	}
+	const optics::LensSystem& L = *lamp.lens;
+	const gmVector3 e = q - toG( cam.eye );
+	const optics::V3<double> ql = optics::v3<double>( dot( e, toG( cam.U ) ) * L.mmPerUnit, dot( e, toG( cam.Vv ) ) * L.mmPerUnit, L.pupilZ );
+	const optics::V3<double> d = optics::v3<double>( dot( w, toG( cam.U ) ), dot( w, toG( cam.Vv ) ), dot( w, toG( cam.W ) ) );
+	double back;
+	if( !( d.z > 0.0 ) || !optics::lampFront<double>( L, ql, d, back ) ) return;
+	dist -= back / L.mmPerUnit;
+	if( !( dist > 0.0 ) ) return;		// inside the lens
+	const double u = randDouble();
+	for( int k = 0; k < optics::HERO_N; k++ ){
+		gmVector3 c;
+		const double lam = cameraWavelength( optics::heroU( u, k ), c );
+		if( !optics::lampFilm<double>( L, ql, d, lam, fx, fy ) ) continue;
+		put( ( -fx / cam.filmScale - cam.llu ) / cam.ru, ( -fy / cam.filmScale - cam.llv ) / cam.rv, c * ( 1.0 / optics::HERO_N ) );
+	}
 }
 
 // Lamp path number `index` of the seed's picture, its light added to `out`
@@ -330,13 +375,26 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 
 		// joined to the camera
 		if( ( matte || gloss || layer ) && matt < most ){
-			gmVector3 c = toG( lamp.cam.eye ) - p;
-			const double dist = c.length();
+			const LampCam& cam = lamp.cam;
+			gmVector3 q = toG( cam.eye );		// mrt-171: or a point on the lens
+			if( cam.lens ){
+				const double u = randDouble(), w = randDouble();
+				q = toG( mrt::lamp::lensPoint( cam, u, w ) );
+			}
+			gmVector3 c = q - p;
+			double dist = c.length();
 			c = c / dist;
 			double fx, fy;
 			if( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 ){
-				const double Pc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( face ), fx, fy );
-				if( Pc > 0.0 && fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ){
+				// Pc: the camera's density, for the weight; gain: a pixel's light over it (1 but for a traced lens)
+				double Pc = cam.lens ? mrt::lamp::lensDensity( cam, toD( q ), toD( p ), toD( face ) )
+					: mrt::lamp::pixelDensity( cam, toD( p ), toD( face ), fx, fy );
+				double gain = 1.0;
+				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
+				LampSeen at;
+				if( Pc > 0.0 ) lampSees( p, q, c, at, dist );
+				if( at.n > 0 ){
+					fx = at.fx[0];  fy = at.fy[0];
 					ray_t sr;
 					sr.set_origin( p );
 					sr.set_dir( c );
@@ -345,11 +403,12 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					bool flat = even;
 					if( texfilter::enabled ){
 						ray_t cr;
-						cr.set_origin( toG( lamp.cam.eye ) );
+						cr.set_origin( cam.lens == mrt::lamp::LENS_TRACED ? p + c * dist : q );
 						cr.set_dir( -c );
 						cr.set_p( dist );
 						mrt::mnee::D3 dx, dy;
-						mrt::lamp::pixelRays( lamp.cam, fx, fy, dx, dy );
+						if( cam.lens ) mrt::lamp::lensRays( cam, fx, fy, toD( cr.get_origin() ), toD( -c ), dx, dy );
+						else mrt::lamp::pixelRays( cam, fx, fy, dx, dy );
 						cr.diff.ox = cr.diff.oy = cr.get_origin();
 						cr.diff.dx = toG( dx );
 						cr.diff.dy = toG( dy );
@@ -380,8 +439,10 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 							const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc * dens );
 							e = mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0 + r ) ) );
 						}
-						const double rgb[3] = { e[0], e[1], e[2] };
-						out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
+						for( int k = 0; k < at.n; k++ ){
+							const double rgb[3] = { e[0] * at.c[k][0] * gain, e[1] * at.c[k][1] * gain, e[2] * at.c[k][2] * gain };
+							out.add( (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w, rgb, lamp.unit );
+						}
 					}
 				}
 			}
@@ -408,13 +469,24 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( !sssWalk( s, p, G, albedo, m->getSubsurfaceRadius(), time, x, nx, T, &e ) ) return;
 				// (N: the camera's walk would leave at p with its normal turned inward)
 				if( !e.ok || dot( N, e.in ) >= 0.0 ) return;
-				gmVector3 c = toG( lamp.cam.eye ) - x;
-				const double dist = c.length();
+				const LampCam& cam = lamp.cam;
+				gmVector3 q = toG( cam.eye );		// mrt-171: or a point on the lens, as above
+				if( cam.lens ){
+					const double u1 = randDouble(), u2 = randDouble();
+					q = toG( mrt::lamp::lensPoint( cam, u1, u2 ) );
+				}
+				gmVector3 c = q - x;
+				double dist = c.length();
 				c = c / dist;
 				if( !( dot( c, e.face ) > 0.0 && dot( c, nx ) > 0.0 ) ) return;
-				double fx, fy, pS;
-				const double Pc = mrt::lamp::pixelDensity( lamp.cam, toD( x ), toD( e.face ), fx, fy );
-				if( !( Pc > 0.0 && fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ) ) return;
+				double fx, fy, pS, gain = 1.0;
+				double Pc = cam.lens ? mrt::lamp::lensDensity( cam, toD( q ), toD( x ), toD( e.face ) )
+					: mrt::lamp::pixelDensity( cam, toD( x ), toD( e.face ), fx, fy );
+				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
+				if( !( Pc > 0.0 ) ) return;
+				LampSeen at;
+				lampSees( x, q, c, at, dist );
+				if( !at.n ) return;
 				const double k = m->getSubsurfaceStrength(), Eo = lampCoat( m, R, std::max( 1e-4, dot( c, nx ) ), linear, settings.shadingPhong, pS );
 				const double cosS = dot( e.out, nx ), cosG = dot( e.out, e.face );
 				const double seenW = mrt::lamp::walkSeen( Pc, k * ( 1.0 - pS ), cosS, cosG );
@@ -427,8 +499,10 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
 				const gmVector3 e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
 					* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * r / ( 1.0 + r ) );
-				const double rgb[3] = { e1[0], e1[1], e1[2] };
-				out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
+				for( int j = 0; j < at.n; j++ ){
+					const double rgb[3] = { e1[0] * at.c[j][0] * gain, e1[1] * at.c[j][1] * gain, e1[2] * at.c[j][2] * gain };
+					out.add( (size_t)at.fx[j] + (size_t)at.fy[j] * cam.w, rgb, lamp.unit );
+				}
 				return;
 			}
 			if( !matte || !( aD > 0.0 ) || ++matt >= most ) return;

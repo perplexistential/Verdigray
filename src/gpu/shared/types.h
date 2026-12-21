@@ -16,6 +16,7 @@
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 #include "lamp.h"			// mrt-160: paths from the lamps
+#include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -492,6 +493,10 @@ struct LaunchParams {
 	const float3*        deformVerts;
 	const float3*        deformNormals;
 	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
+};
+// mrt-171: the programs with MRT_LAMP_LENS read these; the others' parameters end before lampCam
+struct LensLaunchParams : LaunchParams {
+	lamp::LensCam<float3, float> lampCam;		// (its Cam is lamp.cam's)
 };
 
 } // namespace mrt
