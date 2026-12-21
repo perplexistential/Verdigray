@@ -14,6 +14,7 @@
 #include <vector>
 #include <gm.h>
 #include "lamp_paths.h"
+#include "mesh_join.h"
 #include "surfaces.h"
 #include "accel.h"
 #include "bloom.h"
@@ -218,6 +219,8 @@ typedef list<surface_t*> surfaceList;
 //     a lamp through glass is also traced from the lamp, where the scene has both
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
+//   mesh_join on|off   (path only, CPU, a trial; mrt-174, mesh_join.h) on: the lamp paths also
+//     reach surfaces the camera sees through glass or mirrored in it; off (the default): not
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
 //     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
@@ -299,6 +302,10 @@ struct RenderSettings {
 	bool       waxLampPaths = true;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
+	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h; a
+	//  CPU trial). meshJoinOften: how often against the default (buildMeshJoin)
+	bool       meshJoin = false;
+	double     meshJoinOften = 1.0;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -484,6 +491,8 @@ class Scene{
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
 		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
 		bool lampPathsOn( void ) const { return lamp.on; }
+		void buildMeshJoin( void );		// after buildLampPaths
+		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
@@ -629,7 +638,8 @@ class Scene{
 		//  as no bounce follows, or it would not carry the same light. rdepth: tracePath's
 		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
 		//  of a vertex such a path can come from; zero: none
-		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; };
+		//  shared: asks whether they do share it, where only a lookup tells (mesh_join.h); null: they do
+		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; const std::function<bool()>* shared = nullptr; };
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
 		bool mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j );
@@ -640,6 +650,13 @@ class Scene{
 		LampTracer lamp;
 		double lampDensity( Light* l );
 		double lampDensity( surface_t* s );
+		// joined to the camera through glass (mesh_join.cc)
+		meshjoin::Table meshJoin;
+		bool meshJoinable( surface_t* s );
+		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o );
+		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );
+		void meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const meshjoin::Land&, double, double )>& add );
+		double meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		bool causticFallback = false;
