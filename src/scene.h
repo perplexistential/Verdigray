@@ -216,6 +216,8 @@ typedef list<surface_t*> surfaceList;
 //     terms exist only as light samples, so brute force has none of them
 //   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
 //     a lamp through glass is also traced from the lamp, where the scene has both
+//   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
+//     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -283,6 +285,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
+	bool       glassSplit = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;

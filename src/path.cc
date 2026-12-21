@@ -32,8 +32,9 @@
 //       a Charlie sheen; sampled as one mixture (lobe picked by albedo), MIS with
 //       the lights as metal. Such a material has no Phong highlight, mirror lobe,
 //       subsurface or caustic-map lookup here.
-//   dielectric (refract_index + refract_extinct)  smooth glass: Fresnel picks
-//       reflection or refraction, Beer absorption inside, `blur` makes it a
+//   dielectric (refract_index + refract_extinct)  smooth glass: until the path's
+//       first matt or glossy surface it follows both the reflection and the refraction
+//       (`glass_split`, gpu/shared/glass_split.h); after it Fresnel picks one. Beer absorption inside, `blur` makes it a
 //       rough GGX dielectric (microfacet.h; `gloss_cone on`: jitters the refracted ray). Delta lobes: no light sampling through them.
 //       `dispersion ABBE`: the first such surface a path meets picks one
 //       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
@@ -139,6 +140,7 @@
 #include "texfilter.h"
 #include "camera_optics.h"
 #include "gpu/shared/mnee.h"
+#include "gpu/shared/glass_split.h"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -1334,16 +1336,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		for( int k = 0; k < nA; k++ ) if( max3( bet[k] ) > 0.0 ) return false;
 		return true;
 	};
-	// Russian roulette on the lanes' mean throughput; true: the path ends
+	// the lanes' mean throughput
+	auto meanBeta = [&]() -> gmVector3 {
+		if( nA == 1 ) return beta;
+		double w = 0.0;
+		for( int k = 0; k < nA; k++ ) w += cw[k];
+		return betaSum() / w;
+	};
+	// Russian roulette on it; true: the path ends
 	auto roulette = [&]( double c2 ){
-		double mx;
-		if( nA == 1 ) mx = max3( beta );
-		else{
-			gmVector3 b = betaSum();
-			double w = 0.0;
-			for( int k = 0; k < nA; k++ ) w += cw[k];
-			mx = max3( b / w );
-		}
+		const double mx = max3( meanBeta() );
 		const double q = std::max( 0.05, 1.0 - mx );
 		if( c2 < q ) return true;
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
@@ -1440,6 +1442,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  depends on the wavelength (a dispersive refraction): up to there the camera's
 	//  four wavelengths share the path, after it only the hero holds
 	bool splitDone = false;
+	gmVector3 shared, branchL;	// that radiance, over the branches (below); L when this one began
 	if( camDirect ) *camDirect = gmVector3();
 	if( camDirectPdf ) *camDirectPdf = 0.0;
 	if( camLanes && camLanes->n > 1 ){		// the traced camera's, several (mrt-102)
@@ -1478,7 +1481,46 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	hairSkip::clear();
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
 
-	for( int depth = 0; ; depth++ ){
+	// mrt-168, both ways at glass (gpu/shared/glass_split.h): the branches left to follow. Each
+	//  was left before any matt or glossy bounce, so this is all that sets it apart from a new
+	//  path (causticLooked: a part-mirror on the way reads the caustic map for its matt part)
+	struct Branch {
+		ray_t ray;
+		gmVector3 bet[PathLanes::N], pPrev;
+		double lambda, tShell;
+		int nA, depth, shellHops;
+		bool splitDone, causticLooked;
+		uint64_t name;
+	};
+	static thread_local Branch waiting[mrt::split::MAX_WAITING];
+	int numWaiting = 0, firstDepth = 0;
+	bool splitting = false;		// this path has come to glass that way
+	pixSamp.branch = 0;
+	auto branchNow = [&]( int depth ) -> Branch {
+		Branch b;
+		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;
+		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
+		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
+		for( int k = 0; k < nA; k++ ) b.bet[k] = bet[k];
+		return b;
+	};
+	auto take = [&]( const Branch& b ){
+		ray = b.ray;  pPrev = b.pPrev;  lambda = b.lambda;  tShell = b.tShell;
+		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
+		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
+		for( int k = 0; k < nA; k++ ) bet[k] = b.bet[k];
+	};
+	// may the path end here? Russian roulette after bounce 3; a branch that has made no
+	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
+	auto ends = [&]( double c2, int depth ) -> bool {
+		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
+		const double k = mrt::split::keep( max3( meanBeta() ), c2 );
+		if( k != 1.0 ) scaleAll( k );
+		return k <= 0.0;
+	};
+
+	for( ;; ){		// a branch of the path
+	for( int depth = firstDepth; ; depth++ ){
 		// the depth without the thin-walled sheets crossed (thin_film.h): what the
 		//  camera sees through a bubble is still seen directly
 		int rdepth = depth - shellHops;
@@ -1776,7 +1818,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				break;
 			double ior = m->getRefractIndex();
 			if( m->isDispersive() && !sheet ){
-				if( camSplit && !splitDone ){ *camSplit = L;  splitDone = true; }
+				if( !splitDone ){ shared += L - branchL;  splitDone = true; }
 				terminateSecondary();		// mrt-102: the refraction depends on the wavelength
 				// the first dispersive surface picks the path's wavelength (stratified over
 				//  the pixel's samples); its RGB weight / pdf goes into the throughput
@@ -1831,81 +1873,111 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( !rough )
 				sample2D( depth, PSLOT_BSDF, u, v );
 			sample2D( depth, PSLOT_CHOICE, c, c2 );
-			gmVector3 wi;
-			const bool reflected = c < F;
-			if( mneeTrack ){
-				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
-					if( mneeLen++ == 0 ) mneeSurf = s;
+			// the ray goes on as the reflection or the refraction; false: it is lost. share:
+			//  this way's part of the throughput; NULL: Fresnel picked it, and cancels
+			auto goOn = [&]( bool reflected, const gmVector3* share ) -> bool {
+				gmVector3 wi;
+				RayDiff out;
+				if( mneeTrack ){
+					if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
+						if( mneeLen++ == 0 ) mneeSurf = s;
+					}
+					else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }	// mrt-108
+					else mneeTrack = false;
 				}
-				else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true; }	// mrt-108
-				else mneeTrack = false;
-			}
-			if( coloured )
-				for( int k = 0; k < nA; k++ )
-					bet[k] = reflected ? mul( bet[k], Fc ) / F : mul( bet[k], gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
-			if( rough ){
-				// no ray differentials through a rough surface (as the cone had none)
-				wi = reflected ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
-				const double w = ggx::roughWeight( d, wi, nn, roughA, !reflected );
-				if( w <= 0.0 ) break;		// scattered to the wrong side: lost
-				scaleAll( w );
-			}
-			else if( reflected ){
-				wi = d + nn * ( 2.0 * cosI );
-				outDiff = specDiff( nn, entering ? 1.0 : -1.0,
-					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
-						out = dd + nv * ( 2.0 * std::min( 1.0, -dot( dd, nv ) ) );
-						return true;
-					} );
-			}
-			else if( sheet ){
-				// straight through: not a vertex for MIS (see the top); only the
-				//  distance and the vertex count are noted
-				tShell += tHit;
-				shellHops++;
+				if( share ){
+					mulAll( *share );
+					if( reflected ) pixSamp.branch = mrt::split::name( pixSamp.branch, depth );
+				}
+				else if( coloured )
+					for( int k = 0; k < nA; k++ )
+						bet[k] = reflected ? mul( bet[k], Fc ) / F : mul( bet[k], gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
+				if( rough ){
+					// no ray differentials through a rough surface (as the cone had none)
+					wi = reflected ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
+					const double w = ggx::roughWeight( d, wi, nn, roughA, !reflected );
+					if( w <= 0.0 ) return false;		// scattered to the wrong side
+					scaleAll( w );
+				}
+				else if( reflected ){
+					wi = d + nn * ( 2.0 * cosI );
+					out = specDiff( nn, entering ? 1.0 : -1.0,
+						[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
+							out = dd + nv * ( 2.0 * std::min( 1.0, -dot( dd, nv ) ) );
+							return true;
+						} );
+				}
+				else if( sheet ){
+					// straight through: not a vertex for MIS (see the top); only the
+					//  distance and the vertex count are noted
+					tShell += tHit;
+					shellHops++;
+					ray.set_origin( p );
+					pixSamp.primary = false;
+					return true;
+				}
+				else{
+					wi = d * eta + nn * ( eta * cosI - cosT );
+					double blur = m->getBlur();
+					if( blur <= 0.0 )
+						out = specDiff( nn, entering ? 1.0 : -1.0,
+							[eta]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
+								const double ci = std::min( 1.0, -dot( dd, nv ) );
+								const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+								if( s2 >= 1.0 ) return false;
+								out = dd * eta + nv * ( eta * ci - sqrt( 1.0 - s2 ) );
+								return true;
+							} );
+					if( blur > 0.0 ){
+						gmVector3 a, b;
+						wi.normalize();
+						frameAround( wi, a, b );
+						wi = wi + a * ( blur * ( u - 0.5 ) ) + b * ( blur * ( v - 0.5 ) );
+					}
+				}
+				if( wi.length() <= gmEPSILON )
+					return false;
+				if( causticCovered && !isCausticCaster( m ) )
+					causticCovered = false;		// photons don't come this way
+				if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
+				specular = true;
+				pdfPrev = 0.0;
+				pPrev = p;
+				tShell = 0.0;
+				prevFog = false;
 				ray.set_origin( p );
+				ray.set_dir( wi );
+				ray.diff = out;
 				pixSamp.primary = false;
-				if( depth >= 3 && roulette( c2 ) )
+				return true;
+			};
+			if( settings.glassSplit && bounces == 0 ) splitting = true;
+			if( splitting && bounces == 0 && ( sheet || sin2T < 1.0 ) && numWaiting < mrt::split::MAX_WAITING ){
+				// both ways (glass_split.h): the stronger one waits
+				const gmVector3 one( 1, 1, 1 ), fR = coloured ? Fc : one * F, fT = one - fR, b = meanBeta();
+				const double wR = max3( mul( b, fR ) ), wT = max3( mul( b, fT ) );
+				const double kR = mrt::split::keep( wR, c ), kT = mrt::split::keep( wT, c2 );
+				const gmVector3 sR = fR * kR, sT = fT * kT;
+				bool reflected = kR > 0.0;
+				if( !reflected && kT <= 0.0 )
 					break;
-				if( deadAll() )
+				if( reflected && kT > 0.0 ){
+					reflected = wR <= wT;
+					const Branch here = branchNow( depth );
+					if( goOn( !reflected, reflected ? &sT : &sR ) )
+						waiting[numWaiting++] = branchNow( depth );
+					take( here );
+				}
+				if( !goOn( reflected, reflected ? &sR : &sT ) )
 					break;
 				continue;
 			}
-			else{
-				wi = d * eta + nn * ( eta * cosI - cosT );
-				double blur = m->getBlur();
-				if( blur <= 0.0 )
-					outDiff = specDiff( nn, entering ? 1.0 : -1.0,
-						[eta]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
-							const double ci = std::min( 1.0, -dot( dd, nv ) );
-							const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
-							if( s2 >= 1.0 ) return false;
-							out = dd * eta + nv * ( eta * ci - sqrt( 1.0 - s2 ) );
-							return true;
-						} );
-				if( blur > 0.0 ){
-					gmVector3 a, b;
-					wi.normalize();
-					frameAround( wi, a, b );
-					wi = wi + a * ( blur * ( u - 0.5 ) ) + b * ( blur * ( v - 0.5 ) );
-				}
-			}
-			if( wi.length() <= gmEPSILON )
+			const bool through = sheet && !( c < F );
+			if( !goOn( c < F, NULL ) )
 				break;
-			if( causticCovered && !isCausticCaster( m ) )
-				causticCovered = false;		// photons don't come this way
-			if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
-			specular = true;
-			pdfPrev = 0.0;
-			pPrev = p;
-			tShell = 0.0;
-			prevFog = false;
-			ray.set_origin( p );
-			ray.set_dir( wi );
-			ray.diff = outDiff;
-			pixSamp.primary = false;
-			// Russian roulette after bounce 3
-			if( depth >= 3 && roulette( c2 ) )
+			if( ends( c2, depth ) )
+				break;
+			if( through && deadAll() )
 				break;
 			continue;
 		}
@@ -2638,17 +2710,41 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2 ) )
 				break;
 		}
-		else if( depth >= 3 && roulette( c2 ) )
+		else if( ends( c2, depth ) )
 			break;
 	}
-	if( camSplit && !splitDone ) *camSplit = L;
+	if( !splitDone ) shared += L - branchL;
 	// mrt-118: each noted bounce's incident radiance, Li = (what came back after it) / (the
 	//  throughput after it), recorded as Li / pdf (Mueller et al. 2017). Scalar (the mean
 	//  of RGB): it only shapes the guide, whose pdf stays exact whatever it learns
-	if( gRec )
+	if( gRec ){
 		for( const GVert& g : gv ){
 			const double li = std::max( 0.0, mean3( L - g.L ) ) / g.thr;
 			guide->record( g.p, g.w, li / g.pdf );
 		}
+		gv.clear();
+	}
+	if( !numWaiting )
+		break;
+	// the next branch, from the glass where it was left. It has made no matt bounce: what
+	//  the one before noted about its own starts afresh
+	const Branch& next = waiting[--numWaiting];
+	take( next );
+	firstDepth = next.depth + 1;
+	branchL = L;
+	bounces = 0;
+	specular = true;
+	pdfPrev = 0.0;
+	prevFog = false;
+	causticCovered = causticFb = false;
+	mneeTrack = mneeR = false;
+	mneeLen = 0;
+	lt = LampTrack();
+	lt.first = false;
+	pixSamp.primary = false;
+	hairSkip::clear();
+	}
+	pixSamp.branch = 0;
+	if( camSplit ) *camSplit = shared;
 	return L;
 }
