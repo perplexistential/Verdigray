@@ -3544,7 +3544,7 @@ extern "C" __global__ void __raygen__lamps(){
 #ifdef MRT_LAMP_LENS
 				LensJoin at;
 				if( !lensJoin( x, gx, nx, ps.rng, at ) ) return;
-				const float3 c = at.c, eye = at.q;
+				const float3 c = at.c;
 				const float Pc = at.Pc;
 				float pS;
 #else
@@ -3553,8 +3553,6 @@ extern "C" __global__ void __raygen__lamps(){
 				float fx, fy, pS;
 				const float Pc = lamp::pixelDensity( P.cam, x, gx, fx, fy );
 				if( !( Pc > 0.0f && fx >= 0.0f && fy >= 0.0f && fx < (float)P.cam.w && fy < (float)P.cam.h ) ) return;
-				const float3 eye = P.cam.eye;
-				const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
 #endif
 				const float Eo = lampCoat( m, albedo, x, nx, c, pS );
 				const float cosS = dot( e.out, nx ), cosG = dot( e.out, gx );
@@ -3562,10 +3560,18 @@ extern "C" __global__ void __raygen__lamps(){
 				if( !( seen > 0.0f ) ) return;
 				const float3 from = leave( x, gx, c );
 				float3 ws;
-				const float far = shadowToward( from, eye, ws );
+#ifdef MRT_LAMP_LENS
+				const float far = shadowToward( from, at.q, ws );
+#else
+				const float far = shadowToward( from, P.cam.eye, ws );
+#endif
 				if( !( far > 0.0f && mneeVisible( from, ws, far, time ) ) ) return;
 				const float r = lamp::ratio( pixels, pA, pw, cosL, seen );
+#ifdef MRT_LAMP_LENS
 				lampAdd( at, mul( mul( beta, T ), f3( 1 ) - R )
+#else
+				lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx, mul( mul( beta, T ), f3( 1 ) - R )
+#endif
 					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * ( r / ( 1.0f + r ) ) ) );
 				return;
 			}
