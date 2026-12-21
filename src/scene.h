@@ -478,6 +478,11 @@ class Scene{
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
+		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
+		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
+		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it
+		bool lampLayered( material* m, const gmVector3& albedo, const gmVector3& p, const gmVector3& ns,
+			const gmVector3& wo, const gmVector3& wi, gmVector3& fCos, double& pdf );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 

@@ -160,6 +160,32 @@ struct LwFilm {
 };
 inline mrt::lw::V3<double> toLw( const gmVector3& v ){ return mrt::lw::v3( v[0], v[1], v[2] ); }
 inline gmVector3 fromLw( const mrt::lw::V3<double>& v ){ return gmVector3( v.x, v.y, v.z ); }
+
+// the traced layers at a vertex, seen from woL (the metal frame): tracePath's tlay, and the
+//  lamp paths' join at a layered surface (Scene::lampLayered), from this one place
+void makeCoated( mrt::lw::Coated<double, LwFilm>& t, const layer_params& L, bool isMetal, const gmVector3& albedo,
+		const gmVector3& f0, double ax, double ay, const gmVector3& woL, const LwFilm* fl0 ){
+	const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0;
+	t.wo = toLw( woL );
+	t.W = L.coat;
+	t.coat.top = { 1.5, L.coatAlpha, L.coatAlpha, coat ? fl0 : nullptr };
+	t.coat.bottom = { isMetal, toLw( albedo ), toLw( f0 ), ax, ay };
+	t.base = isMetal ? mrt::lw::BASE_METAL : plastic ? mrt::lw::BASE_PLASTIC : mrt::lw::BASE_LAMBERT;
+	t.plastic.top = { L.ior, ax, ay, coat ? nullptr : fl0 };
+	t.plastic.bottom = { false, toLw( albedo ), toLw( f0 ), ax, ay };
+	t.kd = toLw( albedo );
+	t.f0 = toLw( f0 );
+	t.ax = ax;  t.ay = ay;
+	t.metalFilm = coat ? nullptr : fl0;
+	// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
+	const double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
+	const gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
+	gmVector3 cs = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
+	for( int ch = 0; ch < 3; ch++ ) cs[ch] = std::max( 0.0, cs[ch] );
+	t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
+	t.Es = L.sheen > 0.0 ? L.sheen * std::min( 1.0, std::max( cs[0], std::max( cs[1], cs[2] ) ) ) * L.sheenAlbedo( woL[2] ) : 0.0;
+	t.finish();
+}
 }
 
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
@@ -910,6 +936,31 @@ void Scene::mneeReport( void ){
 	cerr << "caustics: " << smsEstimates << " SMS estimates, " << (double)smsTrials / smsEstimates
 		<< " trials each on average, " << smsCapped << " (" << 100.0 * smsCapped / smsEstimates
 		<< "%) stopped at the cap of " << SMS_MAX_TRIALS << " (counted short: the only bias)" << endl;
+}
+
+// mrt-169: see scene.h. The same metal frame, f0, layers and pdf as tracePath's vertex
+bool Scene::lampLayered( material* m, const gmVector3& albedo, const gmVector3& p, const gmVector3& ns,
+		const gmVector3& wo, const gmVector3& wi, gmVector3& fCos, double& pdf ){
+	fCos = gmVector3();
+	pdf = 0.0;
+	if( m->hasThinFilm() || ( m->isLayered() && settings.layersWeighted ) ) return false;
+	metal_params* mp = m->getMetal();
+	const gmVector3 f0 = settings.tonemap != TONEMAP_NONE ? tonemap::srgbDecode( mp->f0 ) : mp->f0;
+	const gmVector3 tX = metalTangent( *mp, p, ns ), tY = cross( ns, tX );
+	gmVector3 woL( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
+	if( woL[2] < 1e-4 ){ woL[2] = 1e-4;  woL.normalize(); }
+	const gmVector3 wiL( dot( wi, tX ), dot( wi, tY ), dot( wi, ns ) );
+	if( !m->isLayered() ){
+		fCos = ggx::evalCos( f0, woL, wiL, mp->ax, mp->ay );
+		pdf = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
+	}
+	else{
+		mrt::lw::Coated<double, LwFilm> t;
+		makeCoated( t, *m->getLayers(), m->isMetal(), albedo, f0, mp->ax, mp->ay, woL, nullptr );
+		fCos = fromLw( t.evalCos( toLw( wiL ) ) );
+		pdf = t.pdf( toLw( wiL ) );
+	}
+	return true;
 }
 
 bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
@@ -2059,30 +2110,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		std::optional<mrt::lw::Coated<double, LwFilm>> tlay;
 		LwFilm lwFilm{ film ? &*film : nullptr };
 		if( layered && !settings.layersWeighted ){
-			const layer_params& L = *m->getLayers();
-			const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0;
-			const LwFilm* fl0 = film ? &lwFilm : nullptr;
 			tlay.emplace();
-			mrt::lw::Coated<double, LwFilm>& t = *tlay;
-			t.wo = toLw( woL );
-			t.W = L.coat;
-			t.coat.top = { 1.5, L.coatAlpha, L.coatAlpha, coat ? fl0 : nullptr };
-			t.coat.bottom = { isMetal, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
-			t.base = isMetal ? mrt::lw::BASE_METAL : plastic ? mrt::lw::BASE_PLASTIC : mrt::lw::BASE_LAMBERT;
-			t.plastic.top = { L.ior, mp->ax, mp->ay, coat ? nullptr : fl0 };
-			t.plastic.bottom = { false, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
-			t.kd = toLw( albedo );
-			t.f0 = toLw( f0 );
-			t.ax = mp->ax;  t.ay = mp->ay;
-			t.metalFilm = coat ? nullptr : fl0;
-			// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
-			const double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
-			const gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
-			gmVector3 cs = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
-			for( int ch = 0; ch < 3; ch++ ) cs[ch] = std::max( 0.0, cs[ch] );
-			t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
-			t.Es = L.sheen > 0.0 ? L.sheen * std::min( 1.0, max3( cs ) ) * L.sheenAlbedo( woL[2] ) : 0.0;
-			t.finish();
+			makeCoated( *tlay, *m->getLayers(), isMetal, albedo, f0, mp->ax, mp->ay, woL, film ? &lwFilm : nullptr );
 		}
 
 		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
@@ -2361,7 +2390,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
-		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && !isMetal && !layered && !onHair && !walkExit && !relief;
+		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
+		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && ( lt.first || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
 		gmVector3 lampG;
 		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
 		if( lampOk ){
@@ -2369,7 +2399,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lampOk = dot( lampG, wo ) > 0.0;
 		}
 		double lampQ = 0.0;
-		if( lampOk && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
+		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
 			double fx, fy;
 			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
 		}
@@ -2377,10 +2407,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
 		//  weight takes the bounce's density toward wi (lamp::glossySeen, after the bounce), its
 		//  lobe pick from the material's own colour: lampPc, lampPS. Not the profile's subsurface,
-		//  whose bounce carries the whole albedo while its light samples carry 1 - sss
-		bool lampGloss = false;
+		//  whose bounce carries the whole albedo while its light samples carry 1 - sss. A metal or
+		//  layered surface (no thin film): its own f and the bounce's whole pdf (Scene::lampLayered),
+		//  lampPS 1 with lampBsdf
+		bool lampGloss = false, lampBsdf = false;
 		double lampPc = 0.0, lampPS = 0.0;
-		if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+		if( lampOk && lt.first && ( isMetal || layered ) && !m->hasThinFilm() ){
+			double fx, fy;
+			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampGloss = lampBsdf = lampPc > 0.0;
+			lampPS = 1.0;
+		}
+		else if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
 			double fx, fy;
 			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
 			lampGloss = lampPc > 0.0;
@@ -2645,7 +2683,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
 			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex, and its exit ends it)
 				const double ci = dot( ns, wi );
-				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
 			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;

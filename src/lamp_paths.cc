@@ -271,7 +271,10 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			ray.set_dir( d );
 			continue;
 		}
-		if( v == 1 || m->isMetal() || m->isLayered() ) return;
+		if( v == 1 ) return;
+		// mrt-169: a metal or layered surface is joined to the camera with its own f, and ends the path
+		const bool layer = m->isMetal() || m->isLayered();
+		if( m->isLayered() && settings.layersWeighted ) return;		// (`layers weighted`: the path tracer's alone)
 
 		// matt and mirror, as tracePath picks between them
 		hit_t seen = hit;
@@ -284,22 +287,22 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		};
 		gmVector3 albedo;
 		const bool even = look( ray, hit, albedo );
-		gmVector3 R = m->isReflective() ? m->getReflect() : gmVector3();
+		gmVector3 R = !layer && m->isReflective() ? m->getReflect() : gmVector3();		// (path.cc: none on a metal or layers)
 		for( int c = 0; c < 3; c++ ) R[c] = std::min( 1.0, std::max( 0.0, R[c] ) );
 		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aD = mean3( kd ), aR = mean3( R );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
-		const bool matte = m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
+		const bool matte = !layer && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
 		// mrt-169: glossy or waxy, joined to the camera with its whole f (the path tracer's
 		//  evalF: the GGX highlight over the coupled diffuse, a random walk's share left out of
 		//  the diffuse; the walk itself is the path tracer's); a path does not go on from it as
 		//  matt. Not the profile's subsurface (path.cc lampGloss)
-		const bool gloss = !matte && ( !m->hasSubsurface() || m->subsurfaceWalk() );
+		const bool gloss = !layer && !matte && ( !m->hasSubsurface() || m->subsurfaceWalk() );
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( ( matte || gloss ) && matt < most ){
+		if( ( matte || gloss || layer ) && matt < most ){
 			gmVector3 c = toG( lamp.cam.eye ) - p;
 			const double dist = c.length();
 			c = c / dist;
@@ -329,11 +332,20 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 						kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 					}
 					// (a glossy surface with no diffuse: path.cc keeps all its light, aD > 0)
-					if( flat && ( matte || mean3( kdSeen ) > 0.0 ) && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
+					if( flat && ( matte || layer || mean3( kdSeen ) > 0.0 ) && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
 						gmVector3 e;
 						if( matte ){
 							const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
 							e = mul( beta, kdSeen ) * ( si / ( gi * M_PI ) * Pc * r / ( 1.0 + r ) );
+						}
+						else if( layer ){		// (kdSeen: the albedo as the camera sees it, R is 0)
+							gmVector3 fc;
+							double pdf;
+							if( lampLayered( m, kdSeen, p, N, c, -d, fc, pdf ) ){
+								const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL,
+									Pc * mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf ) );
+								e = mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0 + r ) ) );
+							}
 						}
 						else{
 							double dens;
@@ -349,7 +361,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		}
 
 		// on
-		if( !even ) return;
+		if( layer || !even ) return;
 		if( randDouble() < pMirror ){
 			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
 			if( matt == 0 ) most = settings.bounceLimit() - 1;
