@@ -17,7 +17,12 @@
 //   - between: smooth glass, sharp mirrors, matt surfaces;
 //   - the surface the camera sees, directly: matt; or (mrt-169) glossy or waxy, the Phong
 //     highlight's GGX lobe and a random walk's share: joined with its whole f, but no path
-//     goes on from it as matt, and the walk itself stays the path tracer's.
+//     goes on from it as matt;
+//   - or (mrt-173, `wax_lamp_paths`) a waxy one the light walked through: a lamp path that
+//     lands on wax walks as the camera's does (Scene::sssWalk), and where it comes out is
+//     joined to the camera. The walk is the same both ways (lamp::walkSeen) as long as the wax
+//     has one colour: a texture's is read where the camera's walk goes in, which a lamp path
+//     does not know at its start, so textured wax stays the path tracer's.
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.
@@ -45,7 +50,7 @@ class hit_t;
 class material;
 class Light;
 
-typedef mrt::lamp::Cam<mrt::mnee::D3, double> LampCam;
+typedef mrt::lamp::LensCam<mrt::mnee::D3, double> LampCam;
 typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
 
 struct LampTracer {
@@ -58,6 +63,7 @@ struct LampTracer {
 	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
+	bool wax = false;					// mrt-173: lampWax() surfaces let them through
 	double top = 0.0;					// the brightest lamp's radiance
 	double unit = 1.0;					// one step of the integer picture: start()
 	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
@@ -94,6 +100,8 @@ struct LampSeen { int n = 0;  double fx[optics::HERO_N], fy[optics::HERO_N];  gm
 
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );
+// mrt-173: still wax of one colour (`subsurface_method random_walk`) that a lamp path walks through
+bool lampWax( surface_t* s );
 // the true face normal at a hit, turned to the side of n, the (perhaps interpolated)
 //  normal; false: not handled (it moves)
 bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face );
