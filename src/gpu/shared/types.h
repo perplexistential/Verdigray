@@ -322,6 +322,7 @@ struct GpuLamps {
 	int   numLights, numTargets;
 	const GpuLampBall* balls;		// mrt-170: joined to the camera through them (glass_join.h)
 	int   numBalls;
+	float joinShare, joinOneIn;		// LampTracer's
 	float emitShare;			// the emitters' part of all the lamps' power
 	float unit;					// one step of the integer picture
 	long long* out;				// the picture: 3 sums a pixel
