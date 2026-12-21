@@ -2402,8 +2402,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 		double lampQ = 0.0;
 		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
-			double fx, fy;
-			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
+			lampQ = lt.first ? mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( lampG ) ) : lt.q;
 		}
 		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
 		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
@@ -2415,14 +2414,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		bool lampGloss = false, lampBsdf = false;
 		double lampPc = 0.0, lampPS = 0.0;
 		if( lampOk && lt.first && ( isMetal || layered ) && !m->hasThinFilm() ){
-			double fx, fy;
-			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampPc = mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( lampG ) );
 			lampGloss = lampBsdf = lampPc > 0.0;
 			lampPS = 1.0;
 		}
 		else if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
-			double fx, fy;
-			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampPc = mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( lampG ) );
 			lampGloss = lampPc > 0.0;
 			if( lampGloss && ggxSpec )
 				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
