@@ -325,18 +325,27 @@ struct MneeIn {
 	int glass;		// mrt-156: the solver takes the picked glass object (mneeTakes)
 	float3 lampG;	// mrt-160 (path.cc MneeFrom::lampG): chains the lamp paths share are not its; zero: none
 	int lampK;		// and of them those of at most this many glass vertices
+#ifdef MRT_MESH_JOIN
+	bool lampAsk;	// mrt-174: whether they do share them only a lookup tells: it stops at the first and says so (MneeOut::ask)
+#endif
 };
 // what it found: up to one chain per kind (glass, mirror), each as its direction at x0
 //  and f Pi(1 - F or R) Beer Le dw0/dA_y / p(y) / p(seed) without the f
 struct MneeOut {
 	int n;
 	float3 wi[2], w[2];
+#ifdef MRT_MESH_JOIN
+	bool ask;
+#endif
 };
 
 // the light li at x0 through glass and caustic mirrors (path.cc Scene::mneeDirect, one
 //  light). rng: the sample's stream, for the SMS trials
 extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng* rng, MneeOut* out ){
 	out->n = 0;
+#ifdef MRT_MESH_JOIN
+	out->ask = false;
+#endif
 	const GpuSpectral& S = params.spectral;
 	const GpuLight& Lt = params.lights[in->li];
 	const float lambda = in->lambda;
@@ -502,7 +511,17 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 			if( !( sum3( w ) > 0.0f ) ) break;
 			// mrt-160: shared by the path tracer and the lamp paths (tracePath's lampQ)
 			if( dot( in->lampG, in->lampG ) > 0.0f && dot( wi, in->lampG ) > 0.0f && kk <= in->lampK && ( params.lamp.surf[t.surf[kk - 1]].bits & LAMP_AIMED )
-					&& ( kk < 2 || ( params.lamp.surf[t.surf[0]].bits & LAMP_GLASS ) ) ) break;
+					&& ( kk < 2 || ( params.lamp.surf[t.surf[0]].bits & LAMP_GLASS ) ) )
+#ifdef MRT_MESH_JOIN
+			{
+				if( !in->lampAsk ) break;
+				out->n = 0;
+				out->ask = true;
+				return;
+			}
+#else
+				break;
+#endif
 			have = true;
 			for( int i = 0; i < kk; i++ ) vx[i] = wx[i];
 			k = kk;

@@ -1,7 +1,7 @@
 // *****************************************************************************
 //    file: mesh_join.h
 // purpose: Joins a lamp path's vertex to the camera through glass meshes (mrt-174, `mesh_join`,
-//          a CPU trial, off by default): a surface lit through glass and seen through (or
+//          off by default; the GPU's side: gpu/mesh_join.cuh): a surface lit through glass and seen through (or
 //          mirrored in) glass. A straight ray joins lamp paths to the camera only where nothing
 //          is in the way (lamp.h), so this light is left to the camera's bounces, which find it
 //          by chance: bright dots in bottles and glasses. Joining sub-paths through specular
@@ -36,6 +36,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 #include <gmVec3.h>
 
@@ -69,6 +70,7 @@ struct Land {
 	double keep = 1.0;			// camera paths that follow it, expected, for one that sets out
 	double area = 0.0;			// |dp[0] x dp[1]|: the surface's area for one pixel of film
 	bool more = false;			// it did not land: glass again after the chain's last surface
+	surface_t* via[MAX_LEN];	// the chain's surfaces
 };
 
 // a start: from film point (fx, fy) the chain lands on p of s. It answers for the grid cell whose
@@ -83,6 +85,7 @@ struct Table {
 	std::vector<Start> starts;	// by cell: cell c's are first[c] .. first[c + 1] - 1
 	std::vector<int> first, order;
 	std::vector<Node> nodes;
+	std::unordered_map<uint64_t, std::vector<surface_t*> > via;	// by chain key, its surfaces (for the GPU, which numbers them)
 	void build( void );			// the tree over the places the starts' cells land on
 	// may start w's cell hold a film point (a, b), pixels from the start's own, that lands on D?
 	bool about( const Start& w, const gmVector3& D, double& a, double& b ) const;

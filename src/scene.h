@@ -302,8 +302,8 @@ struct RenderSettings {
 	bool       waxLampPaths = true;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
-	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h; a
-	//  CPU trial). meshJoinOften: how often against the default (buildMeshJoin)
+	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).
+	//  meshJoinOften: how often against the default (buildMeshJoin)
 	bool       meshJoin = false;
 	double     meshJoinOften = 1.0;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples

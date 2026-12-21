@@ -242,6 +242,7 @@ bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time
 		}
 		else o.keep *= share;
 		o.chain.key = meshjoin::nextKey( o.chain.key, s, reflected );
+		o.via[i] = s;
 		gmVector3 wi, dw[2];
 		for( int a = 0; a < 2; a++ ){
 			const gmVector3 da = dn[a] * sgn;
@@ -359,6 +360,13 @@ void Scene::buildMeshJoin( void ){
 	meshJoin = Table();
 	if( !settings.meshJoin || !lamp.on ) return;
 	const auto t0 = std::chrono::steady_clock::now();
+	// with --gpu no picture is traced here, so there is no tree yet: one for the grid alone
+	struct Own {
+		Accel*& a;
+		bool made;
+		~Own(){ if( made ){ delete a;  a = NULL; } }
+	} own = { accel, !accel };
+	if( own.made ) accel = makeAccel( defaultAccelName(), *getSurfaceList() );
 	const LampCam& c = lamp.cam;
 	const double cell = meshJoin.cell = std::max( c.w, c.h ) / (double)meshjoin::GRID;
 	const int nx = meshJoin.nx = (int)ceil( c.w / cell - 1e-9 ), ny = meshJoin.ny = (int)ceil( c.h / cell - 1e-9 );
@@ -376,8 +384,11 @@ void Scene::buildMeshJoin( void ){
 			Land o;
 			if( meshChain( fx, fy, q.bits, q.len, 0.5, o ) ){
 				if( !q.len ) plain.push_back( o.area );
-				else if( max3( o.T ) >= meshjoin::WEAKEST )
+				else if( max3( o.T ) >= meshjoin::WEAKEST ){
+					std::vector<surface_t*>& via = meshJoin.via[o.chain.key];
+					if( via.empty() ) via.assign( o.via, o.via + q.len );
 					at[(size_t)j * nx + i].push_back( { o.p, { o.dp[0], o.dp[1] }, fx, fy, { 0.0, 0.0 }, max3( o.T ) / o.area, o.chain, o.s } );
+				}
 				continue;
 			}
 			// it went as asked, and met more glass? (o.T: the light up to where it stopped)
