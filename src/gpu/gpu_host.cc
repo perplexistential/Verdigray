@@ -787,7 +787,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( scene.lamp.on ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
-		lamps.allGlass = T.allGlass;
+		lamps.allGlass = T.allGlass;  lamps.noSolver = T.noSolver;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };

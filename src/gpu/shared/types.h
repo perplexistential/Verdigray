@@ -311,7 +311,7 @@ struct GpuLampLight { int light;  float upTo, pA; };	// LampTracer::lightPower, 
 typedef lamp::Target<float3, float> GpuLampTarget;
 struct GpuLamps {
 	int   on;
-	int   allGlass;				// LampTracer::allGlass
+	int   allGlass, noSolver;	// LampTracer's
 	lamp::Cam<float3, float> cam;
 	const GpuLampSurf*   surf;		// per surface
 	const float*         lightPA;	// per light: Scene::lampDensity( light )

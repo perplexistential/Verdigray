@@ -296,13 +296,15 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 	return isfinite( c.x + c.y + c.z ) ? c : zero;
 }
 
-// mrt-156: path.cc MneeFrom and mneeTakes: glass object j's chains from there to y on the
-//  light are the solver's; else the bounce's. Moving glass: never the solver's (mneeHitD)
+// mrt-156: path.cc MneeFrom and mneeTakes: glass object j's chains from there to y on
+//  light li are the solver's; else the bounce's. Moving glass: never the solver's (mneeHitD)
 struct MneeFrom { float3 p, ns; bool all; int rdepth; };
-static __forceinline__ __device__ bool mneeTakes( const GpuLight& Lt, const MneeFrom& from, float3 y, int j ){
+static __forceinline__ __device__ bool mneeTakes( int li, const MneeFrom& from, float3 y, int j ){
+	const GpuLight& Lt = params.lights[li];
 	const GpuMneeGlass& G = params.mneeGlass[j];
 	if( params.materials[G.surf].motion >= 0 ) return false;
 	if( from.all ) return true;
+	if( params.lamp.on && params.lamp.noSolver && params.lamp.lightPA[li] > 0.0f ) return false;	// mrt-169
 	return mn::solverTakes( from.p, from.ns, y, G.c, G.r, params.numMneeGlass, Lt.traced ? lightSampleArea( Lt ) : 0.0f );
 }
 
