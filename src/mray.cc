@@ -1531,7 +1531,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1830,11 +1830,7 @@ int main( int argc, char* argv[] )
 		if( cam.traced ){
 			lampCam.lens = mrt::lamp::LENS_TRACED;
 			lampCam.filmScale = cam.filmScale;
-			double r = 0.0;
-			if( !rs.lampLens ) lensWhyNot = "a traced lens";
-			else if( rs.lampPaths && !lampLensSetup( tracedLens.L, cam.ru * cam.rv * cam.filmScale * cam.filmScale, r, lampCam.gain, lampCam.dens ) )
-				lensWhyNot = "a lens this wide";
-			lampCam.radius = r / tracedLens.L.mmPerUnit;
+			if( !rs.lampLens ) lensWhyNot = "a traced lens";		// (radius, gain, dens: buildLampPaths)
 		}
 		else if( cam.aperture > 0.0 ){
 			lampCam.lens = mrt::lamp::LENS_THIN;
