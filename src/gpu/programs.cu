@@ -1520,6 +1520,29 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	for( int j = 0; j < 3; j++ ) out->directX[j] = directX[j];
 }
 
+// mrt-169: the density of a glossy vertex's bounce toward wi, over a matt one's cos / pi
+//  (lamp::glossySeen): bs seen from the camera. A Phong surface's lobe pick is its own colour's,
+//  not its texture's (path.cc lampPS), so tracePath and __raygen__lamps get the same weight
+static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi ){
+	const float c = dot( bs.ns, wi );
+	if( bs.kind != MAT_PHONG ) return lamp::glossySeen( 1.0f, 1.0f, c, bs.pdf( wi ) );
+	if( !bs.ggxSpec ) return lamp::glossySeen( 1.0f, 0.0f, c, 0.0f );
+	const float pS = lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
+		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
+	return lamp::glossySeen( 1.0f, pS, c, ggx::pdfVNDF( bs.woL, bs.toLocal( wi ), bs.sA, bs.sA ) );
+}
+
+// Scene::lampPath's glossyF and Scene::lampLayered: f cos of a surface the camera sees along c,
+//  lit from wi, as tracePath's evalF (a random walk's share left out: that light is the path
+//  tracer's); dens: lampSeen. albedo: decoded, as the camera sees it
+static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 albedo, float3 p, float3 ns,
+		float3 c, float3 wi, float& dens ){
+	Bsdf bs;
+	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	dens = lampSeen( m, bs, wi );
+	return bs.evalF( wi, m.kind == MAT_PHONG && m.sss > 0.0f ? 1.0f - m.sss : 1.0f );
+}
+
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
 static __device__ __noinline__ float lampWeight( float3 y, float3 ny, float3 d, float pA, float q ){
@@ -2219,14 +2242,18 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  true normal on the camera's side; lampOn: lampQ if it goes on as matt
 		float3 lampG = f3( 0 );
 		bool lampOk = false;
-		float lampOn = 0.0f;
+		//  mrt-169: lampPc: seen directly and glossy, waxy, metal or traced layers: a lamp path
+		//  joins here too, with the whole f; its weight takes the bounce's density (lampSeen)
+		float lampOn = 0.0f, lampPc = 0.0f;
 		if( lampFirst || lampQ > 0.0f ){
 			const int bits = params.lamp.surf[surf].bits;
 			lampG = ngFront ? gn : -gn;
-			lampOk = ( bits & LAMP_BASE ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
+			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
 			float fx, fy;
 			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
 				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy ) : lampQ;
+			else if( lampOk && lampFirst && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
+				lampPc = lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy );
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -2260,7 +2287,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				in.li = li;
 				in.glass = 0;
 				// mrt-160: what the lamp paths share is not the solver's: on a flat surface, all of it
-				const bool lampShares = lampOn > 0.0f && bounces < maxBounces && params.lamp.lightPA[li] > 0.0f;
+				const bool lampShares = ( lampOn > 0.0f || lampPc > 0.0f ) && bounces < maxBounces && params.lamp.lightPA[li] > 0.0f;
 				in.lampG = lampShares ? lampG : f3( 0 );
 				in.lampK = maxVertices - depth - 2;		// glass vertices both still have room for
 				if( params.numMneeGlass > 0 && !( lampShares && in.lampK >= 2 && params.lamp.allGlass && dot( lampG, bs.ns ) > 0.999999f ) ){		// mrt-156: the callable's light point and glass pick
@@ -2377,7 +2404,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
 		if( lampFirst || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
-			if( !b.specular ) lampQ = lampOn;
+			if( !b.specular ) lampQ = lampPc > 0.0f ? lampPc * lampSeen( m, bs, b.wi ) : lampOn;
 			else if( lampFirst || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
 			lampFirst = lampGl = false;
@@ -3266,7 +3293,7 @@ extern "C" __global__ void __raygen__lamps(){
 		bool front;
 		if( params.numTraced > 0 && nearestTracedLight( params, o, d, 0.0f, h.t, tl, front ) >= 0 ) return;
 		const int surf = hitSurface( h ), bits = P.surf[surf].bits;
-		if( !( bits & ( v == 1 ? LAMP_AIMED : LAMP_GLASS | LAMP_BASE ) ) ) return;
+		if( !( bits & ( v == 1 ? LAMP_AIMED : LAMP_GLASS | LAMP_BASE | LAMP_GLOSSY ) ) ) return;
 		const Shade sh = decodeHit( h, o, d );
 		const float3 p = sh.p, n = sh.n, face = sh.gn;
 		const GpuMaterial& m = params.materials[surf];
@@ -3300,14 +3327,14 @@ extern "C" __global__ void __raygen__lamps(){
 		float3 nb = n;
 		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, sh.th, nb ) : m.color;
 		const bool even = nb.x == n.x && nb.y == n.y && nb.z == n.z;		// no relief
-		const float3 R = clamp01( m.reflect ), kd = mul( toLinear( color ), f3( 1 ) - R );
+		const float3 R = m.kind == MAT_PHONG ? clamp01( m.reflect ) : f3( 0 ), kd = mul( toLinear( color ), f3( 1 ) - R );
 		const float aD = mean3( kd ), aR = mean3( R );
 		const float pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
 		const float3 N = dot( d, n ) < 0.0f ? n : -n, G = dot( d, face ) < 0.0f ? face : -face;
 		if( dot( N, G ) <= 0.0f ) return;		// lit on one side by the face, on the other by its smooth normal
 
 		// joined to the camera
-		if( ( bits & LAMP_MATT ) && matt < most ){
+		if( ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
 			const float3 c = normalize( P.cam.eye - p );
 			float fx, fy;
 			if( dot( c, G ) > 0.0f && dot( c, N ) > 0.0f ){
@@ -3317,7 +3344,7 @@ extern "C" __global__ void __raygen__lamps(){
 					float3 ws;
 					const float far = shadowToward( from, P.cam.eye, ws );
 					// the colour as the camera's path sees it: filtered over its pixel, and so the relief
-					float3 kdSeen = kd;
+					float3 seen = toLinear( color ), kdSeen = kd;
 					bool flat = even;
 					if( params.texFilter && hasTexture( m ) ){
 						RayDiffG rd;
@@ -3327,20 +3354,31 @@ extern "C" __global__ void __raygen__lamps(){
 						TexHit th = sh.th;
 						tfFootprint( th, rd, p );
 						float3 ns = n;
-						kdSeen = mul( toLinear( surfaceAlbedo( m, params.images, params.procTex, th, ns ) ), f3( 1 ) - R );
+						seen = toLinear( surfaceAlbedo( m, params.images, params.procTex, th, ns ) );
+						kdSeen = mul( seen, f3( 1 ) - R );
 						flat = ns.x == n.x && ns.y == n.y && ns.z == n.z;
 					}
-					if( flat && far > 0.0f && mneeVisible( from, ws, far, time ) ){
-						const float r = lamp::ratio( pixels, pA, pw, cosL, Pc );
-						lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
-							mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
+					// (a glossy Phong surface with no diffuse: the path tracer keeps all its light)
+					const bool joins = ( bits & LAMP_MATT ) || m.kind != MAT_PHONG || mean3( kdSeen ) > 0.0f;
+					if( flat && joins && far > 0.0f && mneeVisible( from, ws, far, time ) ){
+						const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
+						if( bits & LAMP_MATT ){
+							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc );
+							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
+						}
+						else{		// mrt-169
+							float dens;
+							const float3 fc = lampGlossyF( m, seen, p, N, c, -d, dens );
+							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * dens );
+							lampAdd( at, mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0f + r ) ) ) );
+						}
 					}
 				}
 			}
 		}
 
-		// on
-		if( !even ) return;
+		// on (not from a metal or layers)
+		if( !even || !( bits & LAMP_BASE ) ) return;
 		if( rng.uniform() < pMirror ){
 			if( m.gloss > 0.0f || m.photonFallback ) return;
 			if( matt == 0 ) most = maxBounces - 1;
