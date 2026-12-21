@@ -567,6 +567,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lampPaths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_paths: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "wax_lamp_paths" ){
+		ins >> v;
+		if( v == "on" )			rs.waxLampPaths = true;
+		else if( v == "off" )	rs.waxLampPaths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": wax_lamp_paths: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "guiding" ){
 		ins >> v;
 		if( v == "on" )			rs.guiding = true;
@@ -1187,7 +1193,7 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 // thick one hides what is behind it.
 bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
 		const gmVector3& albedo, const gmVector3& d, double time,
-		gmVector3& pi, gmVector3& ni, gmVector3& T){
+		gmVector3& pi, gmVector3& ni, gmVector3& T, SssEnds* ends){
 	double sigT[3], alpha[3], Tc[3];
 	for( int c = 0; c < 3; c++ )
 		sssw::coefficients( albedo[c], d[c], sigT[c], alpha[c], Tc[c] );
@@ -1209,6 +1215,7 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 	gmVector3 dir = a * x + b * y + in * z;
 	dir.normalize();
 	gmVector3 pos = po + in * step;
+	if( ends ) ends->in = dir;
 
 	ray_t r;
 	hit_t h;
@@ -1235,6 +1242,10 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 			ni.normalize();
 			if( dot( ni, dir ) < 0.0 )
 				ni = -ni;
+			if( ends ){
+				ends->out = dir;
+				ends->ok = lampFace( surface, h, ni, ends->face );
+			}
 			T = gmVector3( Tc[0], Tc[1], Tc[2] );
 			return Tc[0] + Tc[1] + Tc[2] > 0.0;
 		}

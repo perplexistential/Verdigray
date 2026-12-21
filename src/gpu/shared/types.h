@@ -304,6 +304,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_AIMED = 2,			// one of the glass objects they aim at (and LAMP_GLASS)
 	LAMP_BASE = 4,			// a still Lambertian surface and / or mirror: a path goes on there
 	LAMP_MATT = 8,			// and nothing more (no highlight, no subsurface): its matt share may be shared
+	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA; };		// pA: Scene::lampDensity( surface )
