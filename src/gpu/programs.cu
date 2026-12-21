@@ -619,10 +619,20 @@ static __forceinline__ __device__ float sssStep( const Hit& hh, float3 at, float
 //  traces its own triangles alone (mask 8); a moving polygon or a sphere traces the scene,
 //  stepping past other surfaces and finding its own faces behind coincident ones (a brute
 //  loop over its triangles, slow on a big mesh). False: absorbed
-//  or lost. The walk's randoms come from the path's stream, as the CPU's from randDouble.
-//  dirIn, dirOut: its first and last directions (the CPU's SssEnds, mrt-173)
+//  or lost. The walk's randoms come from the pixel's stream (ps.rng), as the CPU's
+//  from randDouble
+#ifdef MRT_LAMP_WAX
+// mrt-173: programs.cu is compiled twice more with MRT_LAMP_WAX (Makefile), for a picture whose
+//  lamp paths walk through wax: all other pictures run the code without it (gpu README).
+//  sssWalk's ends, as the CPU's SssEnds: its first and last directions
+struct SssEnds { float3 in, out; };
+#endif
 static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry, float3 po, float3 nOut,
-		float3 albedo, Rng& rng, float time, float3& pi, float3& ni, float3& gi, float3& T, float3& dirIn, float3& dirOut ){
+		float3 albedo, PixelSampler& ps, float3& pi, float3& ni, float3& gi, float3& T
+#ifdef MRT_LAMP_WAX
+		, SssEnds* ends = nullptr
+#endif
+		){
 	const float3 d = m.sssRadius;
 	float sigT[3], alpha[3], Tc[3];
 	for( int c = 0; c < 3; c++ )
@@ -638,19 +648,21 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 	frameAround( in, a, b );
 	float x, y, z;
 	{
-		const float u = rng.uniform(), v = rng.uniform();
+		const float u = ps.rng.uniform(), v = ps.rng.uniform();
 		sssw::cosineHemisphere( u, v, x, y, z );
 	}
 	float3 dir = normalize( a * x + b * y + in * z );
 	float3 pos = entry.kind == HIT_SPHERE ? po + in * sssStep( entry, po, in, -in, dMin )
 		: offsetRay( po + in * fmaxf_( 1e-6f, 1e-4f * dMin ), in );
-	dirIn = dir;
+#ifdef MRT_LAMP_WAX
+	if( ends ) ends->in = dir;
+#endif
 
 	for( int i = 0; i < sssw::MAX_STEPS; i++ ){
 		float w[3];
-		const int ch = sssw::pickChannel( Tc, rng.uniform(), w );
+		const int ch = sssw::pickChannel( Tc, ps.rng.uniform(), w );
 		if( ch < 0 ) return false;
-		const float t = sssw::distance( sigT[ch], rng.uniform() );
+		const float t = sssw::distance( sigT[ch], ps.rng.uniform() );
 		// the nearest hit on this surface within t, as the CPU's checkIntersectionsOn:
 		//  only this surface bounds the medium. OptiX has no per-surface query here (the
 		//  triangles run no any-hit), so a hit on another surface (inside, or coincident
@@ -665,7 +677,7 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 			//  that overlap) are stepped past. Hit::prim is the scene's triangle index
 			float tmin = 0.0f;
 			for( int guard = 0; guard < 64 && tmin < t; guard++ ){
-				const Hit hh = traceMask( pos, dir, tmin, t, -1, 8, time );
+				const Hit hh = traceMask( pos, dir, tmin, t, -1, 8, ps.time );
 				if( hh.kind == HIT_MISS ) break;
 				if( hitSurface( hh ) != surf ){ tmin = pastHit( hh.t );  continue; }
 				const float3 at = pos + dir * hh.t;
@@ -681,7 +693,7 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 			left = 0.0f;		// skips the scene-trace loop below
 		}
 		for( int guard = 0; guard < 32 && left > 0.0f; guard++ ){
-			Hit hh = traceClosest( from, dir, 0.0f, left, -1, time );
+			Hit hh = traceClosest( from, dir, 0.0f, left, -1, ps.time );
 			if( hh.kind == HIT_MISS ) break;
 			float3 at = from + dir * hh.t;
 			float3 gn2, n2, t2;
@@ -691,7 +703,7 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 				step = sssStep( hh, at, dir, n2, dMin );
 				Hit own;
 				if( m.w.triCount > 0
-				 && ownFaceNearest( surf, from, dir, 0.0f, fminf_( left, hh.t + step ), time, own ) ){
+				 && ownFaceNearest( surf, from, dir, 0.0f, fminf_( left, hh.t + step ), ps.time, own ) ){
 					hh = own;
 					at = from + dir * hh.t;
 					hs = hitGeometry( hh, at, dir, gn2, n2, t2 );
@@ -713,14 +725,16 @@ static __device__ bool sssWalk( const GpuMaterial& m, int surf, const Hit& entry
 			sssw::leave( Tc, w, sigT, travelled );
 			if( dot( gi, dir ) < 0.0f ) gi = -gi;
 			if( dot( ni, gi ) < 0.0f ) ni = -ni;
-			dirOut = dir;
+#ifdef MRT_LAMP_WAX
+			if( ends ) ends->out = dir;
+#endif
 			T = f3( Tc[0], Tc[1], Tc[2] );
 			return Tc[0] + Tc[1] + Tc[2] > 0.0f;
 		}
 		pos = pos + dir * t;
 		sssw::scatter( Tc, w, sigT, alpha, t );
 		if( fmaxf_( Tc[0], fmaxf_( Tc[1], Tc[2] ) ) < (float)sssw::MIN_T ) return false;
-		const float u = rng.uniform(), v = rng.uniform();
+		const float u = ps.rng.uniform(), v = ps.rng.uniform();
 		sssw::uniformSphere( u, v, x, y, z );
 		dir = f3( x, y, z );
 	}
@@ -768,8 +782,8 @@ static __device__ float3 calcSubsurface( const GpuMaterial& m, int surf, float3 
 	if( m.sssWalk ){
 		const float3 nOut = dot( ns, dir ) > 0.0f ? -ns : ns;		// the side the light comes in from
 		for( int k = 0; k < N; k++ ){
-			float3 pi, ni, gi, T, dIn, dOut;
-			if( !sssWalk( m, surf, entry, po, nOut, albedo, ps.rng, ps.time, pi, ni, gi, T, dIn, dOut ) ) continue;
+			float3 pi, ni, gi, T;
+			if( !sssWalk( m, surf, entry, po, nOut, albedo, ps, pi, ni, gi, T ) ) continue;
 			const float3 E = directIrradiance( pi, ni, st.lightOff >= 0 ? st.lightOff + st.s * N + k : -1, ps );
 			sum += mul( T, E );
 		}
@@ -1525,21 +1539,18 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 // mrt-169: the density of a glossy vertex's bounce toward wi, over a matt one's cos / pi
 //  (lamp::glossySeen): bs seen from the camera. A Phong surface's lobe pick is its own colour's,
 //  not its texture's (path.cc lampPS), so tracePath and __raygen__lamps get the same weight
-static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bsdf& bs ){
-	if( !bs.ggxSpec ) return 0.0f;
-	return lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
-		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
-}
 static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi ){
 	const float c = dot( bs.ns, wi );
 	if( bs.kind != MAT_PHONG ) return lamp::glossySeen( 1.0f, 1.0f, c, bs.pdf( wi ) );
 	if( !bs.ggxSpec ) return lamp::glossySeen( 1.0f, 0.0f, c, 0.0f );
-	const float pS = lampPick( m, bs );
+	const float pS = lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
+		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
 	return lamp::glossySeen( 1.0f, pS, c, ggx::pdfVNDF( bs.woL, bs.toLocal( wi ), bs.sA, bs.sA ) );
 }
 
 // Scene::lampPath's glossyF and Scene::lampLayered: f cos of a surface the camera sees along c,
-//  lit from wi, as tracePath's evalF (a random walk's share left out: it is lampWalk's); dens: lampSeen. albedo: decoded, as the camera sees it
+//  lit from wi, as tracePath's evalF (a random walk's share left out: that light is the path
+//  tracer's); dens: lampSeen. albedo: decoded, as the camera sees it
 static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 albedo, float3 p, float3 ns,
 		float3 c, float3 wi, float& dens ){
 	Bsdf bs;
@@ -1548,6 +1559,13 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 	return bs.evalF( wi, m.kind == MAT_PHONG && m.sss > 0.0f ? 1.0f - m.sss : 1.0f );
 }
 
+#ifdef MRT_LAMP_WAX
+// lampSeen's pS (written twice: sharing it would change the code of pictures without wax)
+static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bsdf& bs ){
+	if( !bs.ggxSpec ) return 0.0f;
+	return lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
+		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
+}
 // lamp_paths.cc lampCoat: the highlight's albedo toward the camera along c, and its pick there
 static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albedo, float3 p, float3 ns, float3 c, float& pS ){
 	Bsdf bs;
@@ -1555,6 +1573,7 @@ static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albe
 	pS = lampPick( m, bs );
 	return bs.ggxSpec ? bs.Eo : 0.0f;
 }
+#endif
 
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
@@ -1682,8 +1701,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  is still seen directly
 		int rdepth = depth - shellHops;
 		bool walkExit = false;		// shading where a subsurface walk left (see the bounce)
+#ifdef MRT_LAMP_WAX
 		float walkQ = 0.0f;			// mrt-173 (path.cc): there, lampQ past its matt bounce, and the true face
 		float3 walkG = f3( 0 );
+#endif
 		const Hit h = traceClosest( o, d, 0.0f, INF, skip, ps.time );
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
@@ -2340,13 +2361,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( sssShare > 0.0f && m.sssWalk && bs.kind != MAT_METAL && c >= bs.pMirror && !bs.specPicked( c )
 				&& ps.rng.uniform() < sssShare ){
 			terminateSecondary();		// mrt-102: the walk depends on the albedo
-			float3 pi, ni, gi, T, dIn, dOut;
-			if( !sssWalk( m, surf, h, p, ngs, albedo, ps.rng, ps.time, pi, ni, gi, T, dIn, dOut ) )
+			float3 pi, ni, gi, T;
+#ifdef MRT_LAMP_WAX
+			SssEnds e;
+			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T, &e ) )
 				break;		// absorbed inside
 			if( lampPc > 0.0f && ( params.lamp.surf[surf].bits & LAMP_WAX ) ){		// mrt-173: a lamp path may bring this light too
-				walkQ = lamp::walkSeen( lampPc, sssShare * ( 1.0f - lampPick( m, bs ) ), -dot( dIn, ngs ), -dot( dIn, lampG ) );
+				walkQ = lamp::walkSeen( lampPc, sssShare * ( 1.0f - lampPick( m, bs ) ), -dot( e.in, ngs ), -dot( e.in, lampG ) );
 				walkG = gi;
 			}
+#else
+			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
+				break;		// absorbed inside
+#endif
 			// T stands in for albedo in bs.kd: the walk gets the (1 - R) the mirror
 			//  leaves, and a fluorescent dye's 1 - a(lambda), as kd (path.cc)
 			float3 kR = f3( 1 ) - bs.R;
@@ -2422,11 +2449,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
+#ifdef MRT_LAMP_WAX
 		if( walkQ > 0.0f ){		// mrt-173: the matt bounce where a walk came out
 			lampQ = dot( b.wi, walkG ) > 0.0f ? walkQ : 0.0f;
 			lampFirst = lampGl = false;
 		}
-		else if( lampFirst || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
+		else
+#endif
+		if( lampFirst || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			if( !b.specular ) lampQ = lampPc > 0.0f ? lampPc * lampSeen( m, bs, b.wi ) : lampOn;
 			else if( lampFirst || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
@@ -3410,20 +3440,24 @@ extern "C" __global__ void __raygen__lamps(){
 			beta = mul( beta, R ) * ( fabsf( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
+#ifdef MRT_LAMP_WAX
 			if( ( bits & LAMP_WAX ) && aD > 0.0f ){
 				// mrt-173 (Scene::lampPath): through the wax, and where the light comes out joined to
-				//  the camera (sssWalk turns ni to gi's side, both along dOut)
+				//  the camera (sssWalk turns ni to gi's side, both along e.out)
 				if( matt + 1 >= most || v + 1 >= maxVertices ) return;
-				float3 x, nx, gx, T, dIn, dOut;
+				float3 x, nx, gx, T;
+				SssEnds e;
+				PixelSampler ps;		// (the walk reads only these two; the path ends here)
+				ps.rng = rng;  ps.time = time;
 				const float3 albedo = toLinear( color );
-				if( !sssWalk( m, surf, h, p, G, albedo, rng, time, x, nx, gx, T, dIn, dOut ) ) return;
+				if( !sssWalk( m, surf, h, p, G, albedo, ps, x, nx, gx, T, &e ) ) return;
 				const float3 c = normalize( P.cam.eye - x );
 				if( !( dot( c, gx ) > 0.0f && dot( c, nx ) > 0.0f ) ) return;
 				float fx, fy, pS;
 				const float Pc = lamp::pixelDensity( P.cam, x, gx, fx, fy );
 				if( !( Pc > 0.0f && fx >= 0.0f && fy >= 0.0f && fx < (float)P.cam.w && fy < (float)P.cam.h ) ) return;
 				const float Eo = lampCoat( m, albedo, x, nx, c, pS );
-				const float cosS = dot( dOut, nx ), cosG = dot( dOut, gx );
+				const float cosS = dot( e.out, nx ), cosG = dot( e.out, gx );
 				const float seen = lamp::walkSeen( Pc, m.sss * ( 1.0f - pS ), cosS, cosG );
 				if( !( seen > 0.0f ) ) return;
 				const float3 from = leave( x, gx, c );
@@ -3435,6 +3469,7 @@ extern "C" __global__ void __raygen__lamps(){
 					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * ( r / ( 1.0f + r ) ) ) );
 				return;
 			}
+#endif
 			if( !( bits & LAMP_MATT ) || !( aD > 0.0f ) || ++matt >= most ) return;
 			const float live = fminf_( 1.0f, max3( kd ) );
 			if( rng.uniform() >= live ) return;

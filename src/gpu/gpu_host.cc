@@ -67,6 +67,8 @@ extern "C" unsigned char mrt_programs_ir[];
 extern "C" unsigned int mrt_programs_ir_len;
 extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
 extern "C" unsigned int mrt_programs_motion_ir_len;
+extern "C" unsigned char mrt_programs_wax_ir[], mrt_programs_motion_wax_ir[];		// both with MRT_LAMP_WAX
+extern "C" unsigned int mrt_programs_wax_ir_len, mrt_programs_motion_wax_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -210,6 +212,7 @@ class GpuSceneBuilder {
 		std::vector<GpuMneeGlass>        mneeGlass;
 		// mrt-160: the paths from the lamps (Scene::buildLampPaths); lamps.on == 0: none
 		GpuLamps                         lamps;
+		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -787,6 +790,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( scene.lamp.on ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
+		throughWax = T.wax;
 		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
@@ -1136,6 +1140,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	unsigned depth = 1;
@@ -1227,8 +1232,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  meshes with vertex keys, mesh.h motion_file, and tangents that move); the static one
 	//  the IR without that code, so a scene without motion runs exactly the code it ran
 	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
-	const unsigned char* ir = P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
-	const size_t irLen = P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
+	// mrt-173: the same again with the lamp paths' walk through wax, for the pictures that have one
+	const unsigned char* ir = P.wax ? ( P.motion ? mrt_programs_motion_wax_ir : mrt_programs_wax_ir )
+		: P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
+	const size_t irLen = P.wax ? ( P.motion ? mrt_programs_motion_wax_ir_len : mrt_programs_wax_ir_len )
+		: P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1789,10 +1797,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const bool glare = camIn.glareF > 0.0 && camIn.glare && camIn.glare->n > 0;
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare ) ps = &w;
+				&& w.glare == glare && w.wax == B.throughWax ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;
+		ownPipe.glare = glare;  ownPipe.wax = B.throughWax;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
