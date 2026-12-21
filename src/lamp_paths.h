@@ -15,7 +15,9 @@
 //   - the lamp: traced sphere and rectangle lights without a spot, still `emission` surfaces;
 //   - next to the lamp: one of the aimed-at glass objects;
 //   - between: smooth glass, sharp mirrors, matt surfaces;
-//   - the surface the camera sees, directly: matt.
+//   - the surface the camera sees, directly: matt; or (mrt-169) glossy or waxy, the Phong
+//     highlight's GGX lobe and a random walk's share: joined with its whole f, but no path
+//     goes on from it as matt, and the walk itself stays the path tracer's.
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.

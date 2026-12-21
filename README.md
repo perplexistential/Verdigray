@@ -59,9 +59,9 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--accel brute\|bvh\|embree` | how rays find what they hit (also written `--accel=NAME`). `embree` is the default, `bvh` (mine) when built without Embree, `brute` tests every object. All three give the same image |
 | `--denoise` | run Open Image Denoise on the image (a scene can ask with `denoise on`). In a build without it, `--denoise` stops with an error; `denoise on` renders undenoised, with a warning |
 | `--no-denoise` | don't denoise, whatever the scene says |
-| `--integrator whitted\|path` | `whitted` (default) is the original ray tracer; `path` is the path tracer. Overrides the scene |
-| `--max-bounces N` | path: diffuse and glossy bounces, 0 to 64 (default 4). Overrides the scene |
-| `--clamp-indirect X` | path: cap on light found after the first hit (default 10, 0 = off). Overrides the scene |
+| `--integrator whitted\|path` | `path` (default) is the path tracer; `whitted` is the original ray tracer. Overrides the scene |
+| `--max-bounces N` | path: cut paths after N diffuse and glossy bounces, which loses light (default -1: no limit, paths end by Russian roulette). Overrides the scene |
+| `--clamp-indirect X` | path: cap on light found after the first hit (default 0 = off; a cap removes light). Overrides the scene |
 | `--tonemap none\|aces\|agx` | tone curve (default `none`). Overrides the scene |
 | `--exposure EV` | exposure in stops. Overrides the scene |
 | `--bloom S` | glow around bright pixels (default 0 = off). Overrides the scene |
@@ -80,7 +80,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 
 ## Features
 
-Each name links to its wiki page: pictures, how it works, and for most of them the scene-file words. Two integrators matter here: `whitted`, the original and still the default, and `path` (`integrator path` in the scene), which most of the 2026 light and material effects need.
+Each name links to its wiki page: pictures, how it works, and for most of them the scene-file words. Two integrators matter here: `whitted`, the original (`integrator whitted` in the scene), and `path`, the default (`integrator path` in the scene), which most of the 2026 light and material effects need.
 
 ### Engraving and drawn looks
 

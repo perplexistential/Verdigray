@@ -1338,9 +1338,9 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  --no-denoise overrides the scene. If mray was built without it,
 //                  --denoise is an error, and a scene's `denoise on` a warning (the
 //                  image is written as rendered)
-//   --integrator   whitted (default) or path: path tracing (path.cc); overrides
+//   --integrator   path (default): path tracing (path.cc), or whitted; overrides
 //                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
-//                  --clamp-indirect X: its `clamp_indirect` (0 = off);
+//                  --clamp-indirect X: its `clamp_indirect` (0 = off, the default);
 //                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
@@ -1388,7 +1388,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -1, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliGlassSplit = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliGlassSplit = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1480,7 +1480,7 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--guiding-train" && i+1 < argc )	cliGuidingTrain = std::max( 0, atoi( argv[++i] ) );
 		else if( a == "--guiding-spatial" && i+1 < argc )	cliGuidingSpatial = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( 0, std::min( atoi( argv[++i] ), 64 ) );
+		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( -1, std::min( atoi( argv[++i] ), RenderSettings::PATH_SAFETY ) );
 		else if( a == "--tonemap" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "none" )		cliTonemap = TONEMAP_NONE;
@@ -1648,7 +1648,7 @@ int main( int argc, char* argv[] )
 		scene.prepareLights( view.getCoi(), view.getEye() );
 		RenderSettings& rs = scene.settings;
 		if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
-		if( cliMaxBounces >= 0 )	rs.maxBounces = cliMaxBounces;
+		if( cliMaxBounces >= -1 )	rs.maxBounces = cliMaxBounces;		// -1: no limit
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
@@ -1673,7 +1673,10 @@ int main( int argc, char* argv[] )
 		if( !rs.textureFilter )
 			cerr << "texture_filter: off (point samples, as before)" << endl;
 		if( rs.integrator == INTEGRATOR_PATH ){
-			cerr << "integrator: path, max_bounces " << rs.maxBounces << ", clamp_indirect " << rs.clampIndirect << endl;
+			cerr << "integrator: path, max_bounces " << ( rs.maxBounces < 0 ? string( "none (roulette)" ) : to_string( rs.maxBounces ) ) << ", clamp_indirect " << rs.clampIndirect << endl;
+			if( rs.clampIndirect > 0.0 )
+				cerr << "warning: clamp_indirect " << rs.clampIndirect
+					<< " removes light: whatever is found brighter than that after the first hit is cut (0 = off, the default)" << endl;
 			scene.buildEmitters();
 			scene.buildFog();
 			scene.buildEnvironment();
@@ -1932,6 +1935,7 @@ int main( int argc, char* argv[] )
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
 		scene.mneeReport();
+		scene.pathReport();
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)
 		if( printMean ){

@@ -241,11 +241,19 @@ struct PathLanes {
 enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
 enum CausticsMode { CAUSTICS_TRACED = 0, CAUSTICS_PHOTONS = 1 };
 struct RenderSettings {
-	Integrator integrator = INTEGRATOR_WHITTED;	// default: the original renderer
-	int        maxBounces = 4;					// path: diffuse/glossy bounces
+	Integrator integrator = INTEGRATOR_PATH;		// default; `integrator whitted`: the original renderer
+	int        maxBounces = -1;					// path: diffuse/glossy bounces; -1: no limit, the roulette ends paths
+	// without max_bounces, a guard against an endless loop and not a setting. The roulette
+	//  ends at least 5% of the paths at every vertex after the third, so none gets here
+	//  (from the 16th while a path follows both ways at glass, gpu/shared/glass_split.h);
+	//  a guided bounce's (path.cc adrrs) may let all go on, so with `guiding on` some can.
+	//  What the guard cuts is counted and reported (Scene::pathReport)
+	static constexpr int PATH_SAFETY = 1024;
+	int bounceLimit( void ) const { return maxBounces < 0 ? PATH_SAFETY : maxBounces; }
+	int vertexLimit( void ) const { return maxBounces < 0 ? PATH_SAFETY : maxBounces + 8; }
 	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
-	double     clampIndirect = 10.0;			// path: brightest light found after the first hit (0 = off)
+	double     clampIndirect = 0.0;				// path: cap on light found after the first hit (0 = none; a cap removes light)
 	int        spectralLanes = 4;				// path, spectral scenes: wavelengths per path (1 or 4)
 	// path: a homogeneous fog filling the scene's bounding box (path.cc)
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
@@ -467,6 +475,7 @@ class Scene{
 		enum { CAUSTIC_FALLBACK_PHOTONS = 2000000 };	// the fallback map's photons, unless caustic_photons
 		// after the render: how many SMS estimates hit the trial cap (their bias)
 		void mneeReport( void );
+		void pathReport( void );		// paths the safety limit cut, if any
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
 		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
@@ -474,6 +483,11 @@ class Scene{
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
+		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
+		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
+		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it
+		bool lampLayered( material* m, const gmVector3& albedo, const gmVector3& p, const gmVector3& ns,
+			const gmVector3& wo, const gmVector3& wi, gmVector3& fCos, double& pdf );
 		// load settings.envPath (env.h); after read(). Off (NULL) without one
 		void buildEnvironment( void );
 
@@ -580,7 +594,7 @@ class Scene{
 		bool   fogSpan( const gmVector3& o, const gmVector3& d, double tMax, double& t0, double& t1 );
 		double fogTr( const gmVector3& o, const gmVector3& d, double tMax );
 		// nl wavelengths lam[] (nm; 0 = RGB) -> out[0..nl-1]
-		void fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time,
+		void fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, bool last, double time,
 				int nl, const double* lam, gmVector3* out );
 		// bounded uneven media (volume.h): delta tracking for collisions, ratio
 		//  tracking for the light through them. mediaTr = fog x volumes

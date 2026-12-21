@@ -5,6 +5,7 @@
 # a solid checker cut by a sphere, and bumped stone (noise used as a bump map).
 # The patterns live in each object's own frame, so they stick to it in a movie.
 begin_frame
+  integrator whitted
 
   begin_scene
     background .55 .6 .7

@@ -2,8 +2,8 @@
 //    file: path.cc
 // purpose: `integrator path`: a unidirectional path tracer over the scene's
 //          physically based materials, so light bounces (colour bleeding, soft
-//          ambient fill, lit ceilings). The default `integrator whitted` never
-//          comes here, so old scenes render exactly as before.
+//          ambient fill, lit ceilings). The default; `integrator whitted`, the
+//          original renderer, never comes here.
 //
 // The estimator is the standard one (Veach 1997, ch. 9-10; pbrt-v4 section 13.4,
 // "Improving the sampling of light"): at every vertex, next-event estimation
@@ -76,9 +76,10 @@
 // shaded colours and the background are decoded from sRGB first, and show up as
 // written. Light colours and `emission` are intensities, used as written.
 //
-// Bounces: `max_bounces N` (default 4) counts diffuse and glossy bounces;
-// mirror and glass bounces are free up to N + 8 in total, so light gets through
-// a glass with wine in it (six interfaces).
+// Bounces: paths end by Russian roulette, which loses no light. `max_bounces N`
+// cuts them after N diffuse and glossy bounces, which does; mirror and glass
+// bounces are then free up to N + 8 in total, so light gets through a glass with
+// wine in it (six interfaces).
 //
 // Samples come from the per-pixel Sobol points of sampler.h: each bounce and each
 // decision has its own dimension, stratified over the pixel's samples (padded
@@ -141,6 +142,7 @@
 #include "camera_optics.h"
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/glass_split.h"
+#include <mutex>
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -160,6 +162,32 @@ struct LwFilm {
 };
 inline mrt::lw::V3<double> toLw( const gmVector3& v ){ return mrt::lw::v3( v[0], v[1], v[2] ); }
 inline gmVector3 fromLw( const mrt::lw::V3<double>& v ){ return gmVector3( v.x, v.y, v.z ); }
+
+// the traced layers at a vertex, seen from woL (the metal frame): tracePath's tlay, and the
+//  lamp paths' join at a layered surface (Scene::lampLayered), from this one place
+void makeCoated( mrt::lw::Coated<double, LwFilm>& t, const layer_params& L, bool isMetal, const gmVector3& albedo,
+		const gmVector3& f0, double ax, double ay, const gmVector3& woL, const LwFilm* fl0 ){
+	const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0;
+	t.wo = toLw( woL );
+	t.W = L.coat;
+	t.coat.top = { 1.5, L.coatAlpha, L.coatAlpha, coat ? fl0 : nullptr };
+	t.coat.bottom = { isMetal, toLw( albedo ), toLw( f0 ), ax, ay };
+	t.base = isMetal ? mrt::lw::BASE_METAL : plastic ? mrt::lw::BASE_PLASTIC : mrt::lw::BASE_LAMBERT;
+	t.plastic.top = { L.ior, ax, ay, coat ? nullptr : fl0 };
+	t.plastic.bottom = { false, toLw( albedo ), toLw( f0 ), ax, ay };
+	t.kd = toLw( albedo );
+	t.f0 = toLw( f0 );
+	t.ax = ax;  t.ay = ay;
+	t.metalFilm = coat ? nullptr : fl0;
+	// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
+	const double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
+	const gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
+	gmVector3 cs = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
+	for( int ch = 0; ch < 3; ch++ ) cs[ch] = std::max( 0.0, cs[ch] );
+	t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
+	t.Es = L.sheen > 0.0 ? L.sheen * std::min( 1.0, std::max( cs[0], std::max( cs[1], cs[2] ) ) ) * L.sheenAlbedo( woL[2] ) : 0.0;
+	t.finish();
+}
 }
 
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
@@ -168,11 +196,9 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
 
-// `clamp_indirect X` (default 10, 0 = off): a contribution found after the first
-// vertex is scaled down to at most X in its brightest channel. Rare paths (a
-// caustic through the glass, a diffuse bounce onto a small bright light) are
-// fireflies the denoiser cannot remove. Biased, on purpose; X = 10 is about
-// 5.8 stops over mid grey, past AgX's white.
+// `clamp_indirect X` (default 0 = off): a contribution found after the first
+// vertex is scaled down to at most X in its brightest channel. It removes real
+// light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
 static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
 	if( !( c[0] == c[0] && c[1] == c[1] && c[2] == c[2] ) )
 		return;		// NaN
@@ -552,10 +578,11 @@ double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
 
 // next-event estimation at a point p in the fog, the ray having come along d:
 //  light from the lights and emitters scattered toward -d (phase x Le x Tr),
-//  before the albedo and the path's throughput. MIS with the phase-sampled bounce.
+//  before the albedo and the path's throughput. MIS with the phase-sampled bounce;
+//  last: a bounce limit ends the path here, so no bounce shares the light (weight 1).
 //  nl wavelengths lam[] (mrt-102; the lights' colours differ by lane, all else is
 //  shared): out[k] for lam[k]
-void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, double time,
+void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, bool last, double time,
 		int nl, const double* lam, gmVector3* out ){
 	const double inf = std::numeric_limits<double>::infinity();
 	for( int k = 0; k < nl; k++ ) out[k] = gmVector3();
@@ -607,7 +634,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 		if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
 		const double sa = M_PI / light->solidAngle( p );
 		double f = phaseHG( dot( d, wi ), g );
-		double w = pl / ( pl + f );
+		double w = last ? 1.0 : pl / ( pl + f );
 		const double kf = f * mediaTr( p, wi, dist ) * w / pl;
 		for( int k = 0; k < nl; k++ ) out[k] += ( C[k] * sa ) * kf;
 	}
@@ -629,7 +656,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 				if( !occluded( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ){
 					double pe = pA * dist * dist / cosY;
 					double f = phaseHG( dot( d, wi ), g );
-					double w = pe / ( pe + f );
+					double w = last ? 1.0 : pe / ( pe + f );
 					const gmVector3 e = E * ( f * mediaTr( p, wi, dist ) * w / pe );
 					for( int k = 0; k < nl; k++ ) out[k] += e;
 				}
@@ -646,7 +673,7 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 			shadowRay.set_dir( wi );
 			if( !occluded( shadowRay, gmEPSILON, inf, time ) ){
 				double f = phaseHG( dot( d, wi ), g );
-				double w = pe / ( pe + f );
+				double w = last ? 1.0 : pe / ( pe + f );
 				const gmVector3 e = Le * ( f * mediaTr( p, wi, inf ) * w / pe );
 				for( int k = 0; k < nl; k++ ) out[k] += e;
 			}
@@ -890,6 +917,22 @@ void Scene::buildMnee( void ){
 		<< " mirror prims, " << lights << " lights" << endl;
 }
 
+// paths that reached RenderSettings::PATH_SAFETY, and the throughput they still had
+static std::mutex cutLock;
+static long cutPaths = 0;
+static double cutLeft = 0.0;
+static void countCut( double left ){
+	std::lock_guard<std::mutex> g( cutLock );
+	cutPaths++;  cutLeft += left;
+}
+
+void Scene::pathReport( void ){
+	if( cutPaths )
+		cerr << "warning: " << cutPaths << " paths were cut at the safety limit of " << RenderSettings::PATH_SAFETY
+			<< " vertices; they still carried a throughput of " << cutLeft / cutPaths << " on average, and where they are part of the picture that light is missing" << endl;
+	cutPaths = 0;  cutLeft = 0.0;
+}
+
 void Scene::mneeReport( void ){
 	if( !mneeOn || !smsEstimates ) return;
 	cerr << "caustics: " << smsEstimates << " SMS estimates, " << (double)smsTrials / smsEstimates
@@ -897,12 +940,35 @@ void Scene::mneeReport( void ){
 		<< "%) stopped at the cap of " << SMS_MAX_TRIALS << " (counted short: the only bias)" << endl;
 }
 
+// mrt-169: see scene.h. The same metal frame, f0, layers and pdf as tracePath's vertex
+bool Scene::lampLayered( material* m, const gmVector3& albedo, const gmVector3& p, const gmVector3& ns,
+		const gmVector3& wo, const gmVector3& wi, gmVector3& fCos, double& pdf ){
+	fCos = gmVector3();
+	pdf = 0.0;
+	if( m->hasThinFilm() || ( m->isLayered() && settings.layersWeighted ) ) return false;
+	metal_params* mp = m->getMetal();
+	const gmVector3 f0 = settings.tonemap != TONEMAP_NONE ? tonemap::srgbDecode( mp->f0 ) : mp->f0;
+	const gmVector3 tX = metalTangent( *mp, p, ns ), tY = cross( ns, tX );
+	gmVector3 woL( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
+	if( woL[2] < 1e-4 ){ woL[2] = 1e-4;  woL.normalize(); }
+	const gmVector3 wiL( dot( wi, tX ), dot( wi, tY ), dot( wi, ns ) );
+	if( !m->isLayered() ){
+		fCos = ggx::evalCos( f0, woL, wiL, mp->ax, mp->ay );
+		pdf = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
+	}
+	else{
+		mrt::lw::Coated<double, LwFilm> t;
+		makeCoated( t, *m->getLayers(), m->isMetal(), albedo, f0, mp->ax, mp->ay, woL, nullptr );
+		fCos = fromLw( t.evalCos( toLw( wiL ) ) );
+		pdf = t.pdf( toLw( wiL ) );
+	}
+	return true;
+}
+
 bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j ){
 	if( from.all ) return true;
-	const double clamp = from.rdepth > 0 ? settings.clampIndirect : 0.0;
-	const bool sizeTest = clamp <= 0.0 || max3( light->getColor() ) * M_PI <= clamp * light->solidAngle( from.p );
 	return mn::solverTakes( toD( from.p ), toD( from.ns ), toD( y ), toD( mneeGlassCentres[j] ), (float)mneeGlassRadii[j],
-		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f, sizeTest );
+		(int)mneeGlassObjs.size(), light->isTraced() ? (float)light->sampleArea() : 0.0f );
 }
 
 gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
@@ -1077,7 +1143,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		if( !( scale > gmEPSILON ) ) continue;
 		const double same = 1e-5 * scale;
 		const bool lampShares = dot( from.lampG, from.lampG ) > 0.0 && lampDensity( light ) > 0.0;
-		const int lampK = settings.maxBounces + 8 - depth - 2;	// glass vertices both still have room for
+		const int lampK = settings.vertexLimit() - depth - 2;	// glass vertices both still have room for
 
 		// a solved chain's contribution, without the seed's 1/p
 		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
@@ -1297,7 +1363,8 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
 		gmVector3* camDirect, double* camDirectPdf, const PathLanes* camLanes ){
 	const double inf = std::numeric_limits<double>::infinity();
-	const int maxBounces = settings.maxBounces, maxVertices = settings.maxBounces + 8;
+	const int maxBounces = settings.bounceLimit(), maxVertices = settings.vertexLimit();
+	int bounces = 0;			// diffuse and glossy bounces so far
 	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
 
 	gmVector3 L;
@@ -1343,6 +1410,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		for( int k = 0; k < nA; k++ ) w += cw[k];
 		return betaSum() / w;
 	};
+	// a limit ends the path at this vertex: its light samples take full weight, as no
+	//  bounce follows to find the rest
+	auto endsAt = [&]( int depth ){ return bounces >= maxBounces || depth + 1 >= maxVertices; };
+	// no vertex left after this one; where only the safety limit says so, it is counted
+	auto lastVertex = [&]( int depth ){
+		if( depth + 1 < maxVertices ) return false;
+		if( settings.maxBounces < 0 ) countCut( max3( betaSum() ) );
+		return true;
+	};
 	// Russian roulette on it; true: the path ends
 	auto roulette = [&]( double c2 ){
 		const double mx = max3( meanBeta() );
@@ -1386,7 +1462,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return false;
 	};
 	ray_t ray = camRay;
-	int bounces = 0;			// diffuse and glossy bounces so far
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
 	gmVector3 pPrev = ray.get_origin();
@@ -1514,7 +1589,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
 		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
-		const double k = mrt::split::keep( max3( meanBeta() ), c2 );
+		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );
 		return k <= 0.0;
 	};
@@ -1605,10 +1680,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					pixSamp.normal = gmVector3();
 				}
 				gmVector3 fogS[PathLanes::N];
-				fogInScatter( pm, d, g, depth, time, nA, lam, fogS );
+				fogInScatter( pm, d, g, depth, endsAt( depth ), time, nA, lam, fogS );
 				addLanes( [&]( int k ){ return mul( bet[k], fogS[k] ); }, depth );
 				pixSamp.primary = false;
-				if( bounces >= maxBounces || depth + 1 >= maxVertices || deadAll() )
+				if( bounces >= maxBounces || deadAll() || lastVertex( depth ) )
 					break;
 				double u, v, c, c2;
 				sample2D( depth, PSLOT_BSDF, u, v );
@@ -1814,7 +1889,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					for( int k = 0; k < nA; k++ )
 						bet[k] = bet[k] * exp( -m->getAbsorption()->at( lam[k] ) * tHit );
 			}
-			if( depth + 1 >= maxVertices )
+			if( lastVertex( depth ) )
 				break;
 			double ior = m->getRefractIndex();
 			if( m->isDispersive() && !sheet ){
@@ -1956,7 +2031,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				// both ways (glass_split.h): the stronger one waits
 				const gmVector3 one( 1, 1, 1 ), fR = coloured ? Fc : one * F, fT = one - fR, b = meanBeta();
 				const double wR = max3( mul( b, fR ) ), wT = max3( mul( b, fT ) );
-				const double kR = mrt::split::keep( wR, c ), kT = mrt::split::keep( wT, c2 );
+				const double kR = mrt::split::keep( wR, c, depth ), kT = mrt::split::keep( wT, c2, depth );
 				const gmVector3 sR = fR * kR, sT = fT * kT;
 				bool reflected = kR > 0.0;
 				if( !reflected && kT <= 0.0 )
@@ -2107,30 +2182,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		std::optional<mrt::lw::Coated<double, LwFilm>> tlay;
 		LwFilm lwFilm{ film ? &*film : nullptr };
 		if( layered && !settings.layersWeighted ){
-			const layer_params& L = *m->getLayers();
-			const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0;
-			const LwFilm* fl0 = film ? &lwFilm : nullptr;
 			tlay.emplace();
-			mrt::lw::Coated<double, LwFilm>& t = *tlay;
-			t.wo = toLw( woL );
-			t.W = L.coat;
-			t.coat.top = { 1.5, L.coatAlpha, L.coatAlpha, coat ? fl0 : nullptr };
-			t.coat.bottom = { isMetal, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
-			t.base = isMetal ? mrt::lw::BASE_METAL : plastic ? mrt::lw::BASE_PLASTIC : mrt::lw::BASE_LAMBERT;
-			t.plastic.top = { L.ior, mp->ax, mp->ay, coat ? nullptr : fl0 };
-			t.plastic.bottom = { false, toLw( albedo ), toLw( f0 ), mp->ax, mp->ay };
-			t.kd = toLw( albedo );
-			t.f0 = toLw( f0 );
-			t.ax = mp->ax;  t.ay = mp->ay;
-			t.metalFilm = coat ? nullptr : fl0;
-			// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
-			const double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
-			const gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
-			gmVector3 cs = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
-			for( int ch = 0; ch < 3; ch++ ) cs[ch] = std::max( 0.0, cs[ch] );
-			t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
-			t.Es = L.sheen > 0.0 ? L.sheen * std::min( 1.0, max3( cs ) ) * L.sheenAlbedo( woL[2] ) : 0.0;
-			t.finish();
+			makeCoated( *tlay, *m->getLayers(), isMetal, albedo, f0, mp->ax, mp->ay, woL, film ? &lwFilm : nullptr );
 		}
 
 		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
@@ -2220,7 +2273,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
 				+ guiding::ALPHA * ( 1.0 - pMirror ) * gSamp->pdf( gLeaf, wi );
 		};
-		auto pdfL = [&]( const gmVector3& wi ) -> double { return guided ? pdfMix( wi ) : pdfB( wi ); };
+		const bool last = endsAt( depth );
+		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : guided ? pdfMix( wi ) : pdfB( wi ); };
 
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
@@ -2267,7 +2321,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( !evalLanes( wi, h ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
-				if( !shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ) continue;
+				if( !shadowThrough( shadowRay, gmEPSILON, lightDist - gmEPSILON, time, tr ) ) continue;	// to the lamp, not past it
 				// through the fog and volumes to the light (or the fog's side)
 				const double mt = mediaOn ? mediaTr( p, wi, lightDist ) : 1.0;
 				for( int k = 0; k < nA; k++ ){
@@ -2408,7 +2462,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
-		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && !isMetal && !layered && !onHair && !walkExit && !relief;
+		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
+		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && ( lt.first || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
 		gmVector3 lampG;
 		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
 		if( lampOk ){
@@ -2416,9 +2471,32 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lampOk = dot( lampG, wo ) > 0.0;
 		}
 		double lampQ = 0.0;
-		if( lampOk && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
+		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
 			double fx, fy;
 			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
+		}
+		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
+		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
+		//  weight takes the bounce's density toward wi (lamp::glossySeen, after the bounce), its
+		//  lobe pick from the material's own colour: lampPc, lampPS. Not the profile's subsurface,
+		//  whose bounce carries the whole albedo while its light samples carry 1 - sss. A metal or
+		//  layered surface (no thin film): its own f and the bounce's whole pdf (Scene::lampLayered),
+		//  lampPS 1 with lampBsdf
+		bool lampGloss = false, lampBsdf = false;
+		double lampPc = 0.0, lampPS = 0.0;
+		if( lampOk && lt.first && ( isMetal || layered ) && !m->hasThinFilm() ){
+			double fx, fy;
+			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampGloss = lampBsdf = lampPc > 0.0;
+			lampPS = 1.0;
+		}
+		else if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			double fx, fy;
+			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+			lampGloss = lampPc > 0.0;
+			if( lampGloss && ggxSpec )
+				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -2427,7 +2505,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			mneeFrom.p = p;  mneeFrom.ns = ns;  mneeFrom.rdepth = rdepth;
 			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
 			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
-			mneeFrom.lampG = lampQ > 0.0 && bounces < maxBounces ? lampG : gmVector3();
+			mneeFrom.lampG = ( lampQ > 0.0 || lampGloss ) && bounces < maxBounces ? lampG : gmVector3();
 			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
 			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
 				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
@@ -2438,7 +2516,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		pixSamp.primary = false;	// from here on, not the camera ray's first hit
 
 		////////// the bounce //////////
-		if( bounces >= maxBounces || depth + 1 >= maxVertices )
+		if( bounces >= maxBounces || lastVertex( depth ) )
 			break;
 		double u, v, c, c2;
 		sample2D( depth, PSLOT_BSDF, u, v );
@@ -2674,7 +2752,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
-			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 ) ) lt.q = 0.0;
+			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
+			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex, and its exit ends it)
+				const double ci = dot( ns, wi );
+				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
 			lt.first = lt.glass = false;

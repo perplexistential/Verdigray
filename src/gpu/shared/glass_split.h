@@ -15,6 +15,11 @@
 // FLOOR sets noise and time, never the light. 0.01 always follows the plain reflection
 // off glass (0.04) and water (0.02).
 //
+// Total reflection and mirrors can keep a branch over the floor for ever. From its vertex
+// LONG on, at least 5% of the branches end at each one, as in the path tracer's roulette, so
+// none gets to the limit where light is cut (RenderSettings::PATH_SAFETY). That roulette
+// starts at vertex 3; here it would bring back some of the noise the splitting removes.
+//
 // The weaker of the two is followed first, which keeps the list of waiting branches short:
 // where the two shares add up to the whole (a colourless reflectance), a path with k
 // waiting carries at most 2^-k. Coloured films and branches that survive at the floor can
@@ -38,13 +43,14 @@
 namespace mrt {
 namespace split {
 
-enum { MAX_WAITING = 8, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
+enum { MAX_WAITING = 8, LONG = 16, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
 
 // what a branch of throughput w (its brightest channel) is multiplied by to go on; 0: it
-//  ends. u: a random number in [0, 1)
-template<class R> MRT_GS R keep( R w, R u ){
-	const R FLOOR = R( 0.01 );
-	return w >= FLOOR ? R( 1 ) : u * FLOOR < w ? FLOOR / w : R( 0 );
+//  ends. u: a random number in [0, 1); depth: of this vertex
+template<class R> MRT_GS R keep( R w, R u, int depth ){
+	const R FLOOR = R( 0.01 ), most = depth < LONG ? R( 1 ) : R( 0.95 );
+	const R p = w < most * FLOOR ? w / FLOOR : most;		// it goes on with probability p
+	return u < p ? R( 1 ) / p : R( 0 );
 }
 
 // the reflection's name at this depth of the branch called parent (the refraction keeps the

@@ -3,6 +3,7 @@
 # Sabine: T = 0.161 V / (S a) = 1.22 s; Eyring: 0.161 V / (-S ln(1-a) + 4mV) = 1.13 s at 1 kHz.
 #   ../mray --threads 4 --impulse-response shoebox.wav < acoustics_shoebox.ray
 begin_frame
+  integrator whitted
   begin_view
     coi 0 1.5 0
     eye 3.5 1.6 2.2

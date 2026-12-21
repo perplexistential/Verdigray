@@ -6,6 +6,7 @@
 # Image (from scenes/):  ../mray --threads 4 < acoustics_wooden_room.ray | magick - -flip out.png
 # Sound:                 ../mray --threads 4 --impulse-response wood_ir.wav < acoustics_wooden_room.ray
 begin_frame
+  integrator whitted
   begin_view
     coi 0 1.4 -1
     eye 0 1.6 2.2
