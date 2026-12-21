@@ -171,14 +171,20 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.aimsAt( s ); } );
 	lamp.cam = cam;
 	double covered = 0.0;
+	std::vector<double> covers;
 	if( settings.glassJoin ) for( surface_t* s : lamp.objects ){
 		if( strcmp( s->name(), "sphere" ) ) continue;
 		sphere* b = (sphere*)s;
 		const JoinBall q = { toD( b->getCenter() ), b->getRadius(), s->getMaterial()->getRefractIndex() };
 		const double seen = q.r > 0.0 && q.n > 1.000001 ? mrt::glassjoin::covers( cam, q ) : 0.0;
-		if( seen > 0.0 ){ lamp.balls.push_back( q );  lamp.ballObjs.push_back( s );  covered += seen; }
+		if( seen > 0.0 ){ lamp.balls.push_back( q );  lamp.ballObjs.push_back( s );  covers.push_back( std::min( 1.0, seen ) );  covered += covers.back(); }
 	}
-	lamp.joinShare = covered > 0.0 ? std::min( 1.0, covered ) : 1.0;
+	uint64_t upTo = 0;
+	for( double c : covers ){		// each at least 1 in 2^32, all together no more than 2^32
+		const uint64_t share = 1 + (uint64_t)( c / std::max( 1.0, covered ) * ( 4294967296.0 - covers.size() ) );
+		lamp.ballUpTo.push_back( upTo += share );
+		lamp.ballOneIn.push_back( 4294967296.0 / share );
+	}
 	if( !lamp.balls.empty() ){
 		std::vector<AccelPrim> all, edges;
 		gatherAccelPrims( surfacesInScene, all, edges );
@@ -198,7 +204,7 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)" << endl;
 	if( !lamp.balls.empty() )
-		cerr << "glass join: to the camera through " << lamp.balls.size() << " glass ball(s) too, " << 100.0 * lamp.joinShare << "% of the time" << endl;
+		cerr << "glass join: to the camera through " << lamp.balls.size() << " glass ball(s) too, " << 100.0 * lamp.ballUpTo.back() / 4294967296.0 << "% of the time" << endl;
 }
 
 // mrt-170 (gpu/shared/glass_join.h): the camera's specular paths to p, vertex v of a lamp path,
@@ -232,7 +238,7 @@ void Scene::joinBall( int b, const gmVector3& p, int v, const gmVector3& N, cons
 			double fx, fy;
 			if( !( mrt::lamp::pixelDensity( lamp.cam, toD( x[1] ), toD( w ), fx, fy ) > 0.0 )
 				|| !( fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ) ) continue;
-			const double Pc = gj::density( lamp.cam, q, lamp.joinOneIn(), toD( p ), toD( w ), in, dot( c, G ) );
+			const double Pc = gj::density( lamp.cam, q, lamp.ballOneIn[b], toD( p ), toD( w ), in, dot( c, G ) );
 			if( !( Pc > 0.0 ) ) continue;
 			bool clear = true;
 			for( int j = 0; j <= in + 1 && clear; j++ ){
@@ -473,10 +479,10 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			}
 		}
 
-		// mrt-170: joined to the camera through a glass ball (one of them, picked evenly)
-		if( ( matte || gloss || layer ) && matt < most && !lamp.balls.empty() && randDouble() < lamp.joinShare ){
-			const int K = (int)lamp.balls.size(), b = K > 1 ? std::min( K - 1, (int)( randDouble() * K ) ) : 0;
-			joinBall( b, p, v, N, G, time, [&]( const gmVector3& c, double Pc, const gmVector3& through, ray_t* cr, size_t pixel ){
+		// mrt-170: joined to the camera through a glass ball, or not (LampTracer::pickBall)
+		const int ball = ( matte || gloss || layer ) && matt < most && !lamp.balls.empty() ? lamp.pickBall( randDouble() ) : -1;
+		if( ball >= 0 ){
+			joinBall( ball, p, v, N, G, time, [&]( const gmVector3& c, double Pc, const gmVector3& through, ray_t* cr, size_t pixel ){
 				gmVector3 kdSeen = kd;
 				bool flat = even;
 				if( cr ){		// the colour filtered over the camera's pixel, as above

@@ -788,14 +788,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( scene.lamp.on ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
-		lamps.allGlass = T.allGlass;  lamps.joinShare = (float)T.joinShare;  lamps.joinOneIn = (float)T.joinOneIn();
+		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		for( size_t b = 0; b < T.balls.size(); b++ )
-			lampBalls.push_back( { { f( T.balls[b].c ), (float)T.balls[b].r, (float)T.balls[b].n }, -1, T.ballEmpty[b] && !scene.hasTracedLights() } );
+			lampBalls.push_back( { { f( T.balls[b].c ), (float)T.balls[b].r, (float)T.balls[b].n }, -1, T.ballEmpty[b] && !scene.hasTracedLights(), (float)T.ballOneIn[b], T.ballUpTo[b] } );
 		int li = 0;
 		for( Light* l : *scene.getLightList() ){
 			lampLightPA.push_back( (float)scene.lampDensity( l ) );

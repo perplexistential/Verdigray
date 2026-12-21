@@ -1546,7 +1546,7 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 // mrt-170 (path.cc lampSeenAt): the density at p of the camera's paths that left the eye along w
 //  and went `in` segments through glass ball b (glass_join.h)
 static __device__ __noinline__ float lampBallDensity( int b, float3 p, float3 w, int in, float cosD ){
-	return glassjoin::density( params.lamp.cam, params.lamp.balls[b].q, params.lamp.joinOneIn, p, w, in, cosD );
+	return glassjoin::density( params.lamp.cam, params.lamp.balls[b].q, params.lamp.balls[b].oneIn, p, w, in, cosD );
 }
 
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
@@ -3295,7 +3295,7 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 			float fx, fy;
 			if( !( lamp::pixelDensity( L.cam, x[1], w, fx, fy ) > 0.0f )
 				|| !( fx >= 0.0f && fy >= 0.0f && fx < (float)L.cam.w && fy < (float)L.cam.h ) ) continue;
-			const float Pc = gj::density( L.cam, B.q, L.joinOneIn, J.p, w, in, dot( c, J.G ) );
+			const float Pc = gj::density( L.cam, B.q, B.oneIn, J.p, w, in, dot( c, J.G ) );
 			if( !( Pc > 0.0f ) ) continue;
 			// each segment, from the side of the surface it runs on; the ball's own points 1e-4 of
 			//  its radius clear of it, which a float ray needs near grazing (the CPU: 1e-6)
@@ -3381,15 +3381,17 @@ extern "C" __global__ void __raygen__lamps(){
 	rng.seed( params.seed ^ 0x1A3B5C7D9E0F2143ULL, P.first + optixGetLaunchIndex().x, 1 );
 	const int maxBounces = params.maxBounces, maxVertices = params.maxVertices;		// tracePath's
 	const float pixels = (float)P.cam.w * P.cam.h;
-	// mrt-170: does this path join the camera through the glass balls? P.joinShare of them do,
-	//  by whole blocks of 32 neighbours: the card runs those together, and one that joins makes
-	//  the others wait (the CPU decides at each vertex). Spread evenly over the blocks from a
-	//  random start, so each path has the same chance and the number that join hardly varies
-	bool ballJoins = P.numBalls > 0;
-	if( ballJoins && P.joinShare < 1.0f ){
+	// mrt-170: the glass ball this path joins the camera through, or none (LampTracer::pickBall):
+	//  one choice for a whole block of 32 neighbours, as the card runs those together and one that
+	//  joins makes the others wait (the CPU chooses at each vertex). Spread evenly over the blocks
+	//  from a random start: each path has the same chance, and the number that join hardly varies
+	int ball = -1;
+	if( P.numBalls > 0 ){
 		uint64_t h = params.seed ^ 0x5E2D58D8B3BCDF1AULL;
 		const unsigned block = (unsigned)( ( P.first + optixGetLaunchIndex().x ) >> 5 );
-		ballJoins = (float)( ( block * 2654435769u + (unsigned)splitmix64( h ) ) >> 8 ) < P.joinShare * 16777216.0f;
+		const unsigned u = block * 2654435769u + (unsigned)splitmix64( h );
+		for( ball = 0; ball < P.numBalls && u >= P.balls[ball].upTo; ) ball++;
+		if( ball == P.numBalls ) ball = -1;
 	}
 
 	// a point on a lamp, by power; its radiance; the direction into a glass object's sphere
@@ -3515,11 +3517,10 @@ extern "C" __global__ void __raygen__lamps(){
 			}
 		}
 
-		// mrt-170: joined to the camera through a glass ball (one of them, picked evenly)
-		if( ballJoins && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
-			const int b = P.numBalls > 1 ? min( P.numBalls - 1, (int)( rng.uniform() * P.numBalls ) ) : 0;
+		// mrt-170: joined to the camera through this path's glass ball
+		if( ball >= 0 && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
 			const LampJoin J = { p, d, N, G, face, beta, color, R, pA, pw, cosL, gi, si, time, v, surf, even };
-			joinBall( b, J, sh.th );
+			joinBall( ball, J, sh.th );
 		}
 
 		// on (not from a metal or layers)
