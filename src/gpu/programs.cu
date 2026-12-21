@@ -1543,6 +1543,12 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 	return bs.evalF( wi, m.kind == MAT_PHONG && m.sss > 0.0f ? 1.0f - m.sss : 1.0f );
 }
 
+// mrt-170 (path.cc lampSeenAt): the density at p of the camera's paths that left the eye along w
+//  and went `in` segments through glass ball b (glass_join.h)
+static __device__ __noinline__ float lampBallDensity( int b, float3 p, float3 w, int in, float cosD ){
+	return glassjoin::density( params.lamp.cam, params.lamp.balls[b].q, params.lamp.numBalls, p, w, in, cosD );
+}
+
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
 static __device__ __noinline__ float lampWeight( float3 y, float3 ny, float3 d, float pA, float q ){
@@ -1625,6 +1631,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  far; first: no vertex yet; glass: the last vertex is glass they aim at
 	bool lampFirst = params.lamp.on != 0, lampGl = false;
 	float lampQ = 0.0f;
+	// mrt-170 (LampTrack): or seen in a glass ball: which, segments inside it, still inside, the camera ray
+	int lampBall = -1, lampIn = 0;
+	bool lampOpen = false;
+	float3 lampD0 = f3( 0 );
 	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
 	//  as w(lambda) / pdf x k x W(lambda)
@@ -1982,6 +1992,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		////////// glass: Fresnel picks reflection or refraction (path.cc) //////////
 		if( m.glass.on && m.kind != MAT_HAIR ){		// path.cc: !onHair (photon.cc refracts at hair too: tracePhoton keeps glass.on)
 			const bool entering = dot( d, n ) < 0.0f;
+			const int ballHere = lampFirst && entering ? params.lamp.surf[surf].ball : -1;
 			lampFirst = false;
 			if( lampQ > 0.0f ){		// mrt-160
 				const int bits = params.lamp.surf[surf].bits;
@@ -2031,6 +2042,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
 				break;
+			// mrt-170 (path.cc): by way of one glass ball, off it or through it
+			if( ballHere >= 0 ){ lampBall = ballHere;  lampIn = reflected ? 0 : 1;  lampOpen = !reflected;  lampD0 = d; }
+			else if( lampBall >= 0 ){
+				if( !lampOpen || entering || params.lamp.balls[lampBall].surf != surf || ( reflected && ++lampIn > glassjoin::MAX_IN ) ) lampBall = -1;
+				else lampOpen = reflected;
+			}
 			{
 				// texture filtering: a clear bounce carries the differentials (path.cc)
 				const bool entering = dot( d, n ) < 0.0f;
@@ -2245,15 +2262,18 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  mrt-169: lampPc: seen directly and glossy, waxy, metal or traced layers: a lamp path
 		//  joins here too, with the whole f; its weight takes the bounce's density (lampSeen)
 		float lampOn = 0.0f, lampPc = 0.0f;
-		if( lampFirst || lampQ > 0.0f ){
+		const bool lampSeenHere = lampFirst || ( lampBall >= 0 && !lampOpen );		// directly or in a glass ball
+		if( lampSeenHere || lampQ > 0.0f ){
 			const int bits = params.lamp.surf[surf].bits;
 			lampG = ngFront ? gn : -gn;
 			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
 			float fx, fy;
 			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
-				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy ) : lampQ;
-			else if( lampOk && lampFirst && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
-				lampPc = lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy );
+				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
+					: lampSeenHere ? lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) ) : lampQ;
+			else if( lampOk && lampSeenHere && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
+				lampPc = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
+					: lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) );
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -2403,11 +2423,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
-		if( lampFirst || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
+		if( lampSeenHere || lampQ > 0.0f ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			if( !b.specular ) lampQ = lampPc > 0.0f ? lampPc * lampSeen( m, bs, b.wi ) : lampOn;
-			else if( lampFirst || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
+			else if( lampSeenHere || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
 			lampFirst = lampGl = false;
+			lampBall = -1;
 		}
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
 			if( mneeTrack ){
@@ -3245,6 +3266,108 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 	}
 }
 
+// Scene::joinBall and lampPath's shared(): a lamp path's vertex p (number v, lit along d by beta;
+//  N, G its shading and true normal on the lit side) joined to the camera through glass ball b.
+//  pA, pw, cosL: lamp::ratio's
+struct LampJoin { float3 p, d, N, G, face, beta, color, R;  float pA, pw, cosL, gi, si, time;  int v, surf;  bool even; };
+static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const TexHit& at ){
+	namespace gj = glassjoin;
+	const GpuLamps& L = params.lamp;
+	const GpuLampBall& B = L.balls[b];
+	const GpuMaterial& m = params.materials[J.surf];
+	const int bits = L.surf[J.surf].bits;
+	const float pixels = (float)L.cam.w * L.cam.h;
+	gj::Pair<float3, float> P;
+	if( !gj::pairOf( B.q, L.cam.eye, J.p, P ) ) return;
+	for( int in = 0; in <= gj::MAX_IN; in++ ){
+		if( J.v + in + 1 >= params.maxVertices ) break;		// the camera's path has these too
+		float t[gj::MAX_WAYS];
+		int way[gj::MAX_WAYS];
+		const int k = gj::ways( P, B.q.n, in, t, way );
+		for( int i = 0; i < k; i++ ){
+			const float s = sinf( t[i] );
+			float3 x[gj::MAX_IN + 3];		// the eye, the ball's points, p
+			x[0] = L.cam.eye;
+			for( int j = 0; j <= in; j++ ) x[j + 1] = gj::vertex( B.q, P, way[i], t[i], s, j );
+			x[in + 2] = J.p;
+			const float3 c = normalize( x[in + 1] - J.p ), w = normalize( x[1] - x[0] );
+			if( !( dot( c, J.G ) > 0.0f && dot( c, J.N ) > 0.0f ) ) continue;
+			float fx, fy;
+			if( !( lamp::pixelDensity( L.cam, x[1], w, fx, fy ) > 0.0f )
+				|| !( fx >= 0.0f && fy >= 0.0f && fx < (float)L.cam.w && fy < (float)L.cam.h ) ) continue;
+			const float Pc = gj::density( L.cam, B.q, L.numBalls, J.p, w, in, dot( c, J.G ) );
+			if( !( Pc > 0.0f ) ) continue;
+			// each segment, from the side of the surface it runs on; the ball's own points 1e-4 of
+			//  its radius clear of it, which a float ray needs near grazing (the CPU: 1e-6)
+			bool clear = true;
+			for( int j = 0; j <= in + 1 && clear; j++ ){
+				const float3 along = normalize( x[j + 1] - x[j] );
+				float3 a = x[j], z = x[j + 1];
+				const float side = j > 0 && j <= in ? -1e-4f : 1e-4f;		// inside the ball or outside
+				if( j > 0 ) a = a + ( a - B.q.c ) * side;
+				if( j <= in ) z = z + ( z - B.q.c ) * side;
+				else z = leave( z, J.face, -along );
+				float3 e;
+				const float len = shadowToward( a, z, e );
+				clear = len > 0.0f && mneeVisible( a, e, len, J.time );
+				// a `geometry off` light stops a bounce (tracePath; not the camera's own ray)
+				float tl;
+				if( j && clear ) for( int q = 0; q < params.numLights; q++ ){
+					const GpuLight& Lt = params.lights[q];
+					if( !Lt.traced && lightHitBy( Lt, x[j], along, tl ) && tl < length( x[j + 1] - x[j] ) && lightEmitsToward( Lt, x[j] ) ) clear = false;
+				}
+			}
+			if( !clear ) continue;
+			// the colour as the camera's path sees it: its differentials carried through the ball
+			float3 seen = toLinear( J.color );
+			bool flat = J.even;
+			if( params.texFilter && hasTexture( m ) ){
+				RayDiffG rd;
+				rd.valid = 1;
+				rd.ox = rd.oy = L.cam.eye;
+				lamp::pixelRays( L.cam, fx, fy, rd.dx, rd.dy );
+				for( int j = 1; j <= in + 1; j++ ){
+					TexHit h = {};
+					h.p = x[j];
+					h.n = normalize( x[j] - B.q.c );
+					h.sphere = true;  h.center = h.fc = B.q.c;  h.radius = h.fr = B.q.r;
+					tfFootprint( h, rd, x[j] );
+					const float eta = in == 0 || ( j > 1 && j <= in ) ? 0.0f : j == 1 ? 1.0f / B.q.n : B.q.n;		// 0: reflected
+					const float sg = j == 1 ? 1.0f : -1.0f;		// turned against the ray
+					rd = tfTransfer( rd, h, x[j], h.n * sg, sg, [eta]( float3 dd, float3 nv, float3& out ){
+						const float ci = fminf_( 1.0f, -dot( dd, nv ) );
+						if( eta <= 0.0f ){ out = dd + nv * ( 2.0f * ci );  return true; }
+						const float s2 = eta * eta * fmaxf_( 0.0f, 1.0f - ci * ci );
+						if( s2 >= 1.0f ) return false;
+						out = dd * eta + nv * ( eta * ci - sqrtf( 1.0f - s2 ) );
+						return true;
+					} );
+				}
+				TexHit th = at;
+				tfFootprint( th, rd, J.p );
+				float3 ns = at.n;
+				seen = toLinear( surfaceAlbedo( m, params.images, params.procTex, th, ns ) );
+				flat = ns.x == at.n.x && ns.y == at.n.y && ns.z == at.n.z;
+			}
+			const float3 kdSeen = mul( seen, f3( 1 ) - J.R );
+			if( !flat || !( ( bits & LAMP_MATT ) || m.kind != MAT_PHONG || mean3( kdSeen ) > 0.0f ) ) continue;
+			float3 e;
+			if( bits & LAMP_MATT ){
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc );
+				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * r / ( 1.0f + r ) );
+			}
+			else{
+				float dens;
+				const float3 fc = lampGlossyF( m, seen, J.p, J.N, c, -J.d, dens );
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens );
+				e = mul( J.beta, fc ) * ( Pc * r / ( J.gi * ( 1.0f + r ) ) );
+			}
+			lampAdd( (unsigned long long)(unsigned)fy * L.cam.w + (unsigned)fx,
+				mul( e, beer( params.materials[B.surf].glass.ext, gj::inside( B.q.n, B.q.r, in, s ) ) ) );
+		}
+	}
+}
+
 // Scene::lampPath: path number params.lamp.first + x, its light added to the pixels that
 //  see the matt surfaces it lands on
 extern "C" __global__ void __raygen__lamps(){
@@ -3375,6 +3498,13 @@ extern "C" __global__ void __raygen__lamps(){
 					}
 				}
 			}
+		}
+
+		// mrt-170: joined to the camera through a glass ball (one of them, picked evenly)
+		if( P.numBalls > 0 && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
+			const int b = P.numBalls > 1 ? min( P.numBalls - 1, (int)( rng.uniform() * P.numBalls ) ) : 0;
+			const LampJoin J = { p, d, N, G, face, beta, color, R, pA, pw, cosL, gi, si, time, v, surf, even };
+			joinBall( b, J, sh.th );
 		}
 
 		// on (not from a metal or layers)

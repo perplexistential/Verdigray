@@ -15,7 +15,7 @@
 //   - the lamp: traced sphere and rectangle lights without a spot, still `emission` surfaces;
 //   - next to the lamp: one of the aimed-at glass objects;
 //   - between: smooth glass, sharp mirrors, matt surfaces;
-//   - the surface the camera sees, directly: matt; or (mrt-169) glossy or waxy, the Phong
+//   - the surface the camera sees, directly or (mrt-170) in one clear glass ball: matt; or (mrt-169) glossy or waxy, the Phong
 //     highlight's GGX lobe and a random walk's share: joined with its whole f, but no path
 //     goes on from it as matt, and the walk itself stays the path tracer's.
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
@@ -34,6 +34,7 @@
 #include <vector>
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
+#include "gpu/shared/glass_join.h"
 
 class surface_t;
 class hit_t;
@@ -42,6 +43,7 @@ class Light;
 
 typedef mrt::lamp::Cam<mrt::mnee::D3, double> LampCam;
 typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
+typedef mrt::glassjoin::Ball<mrt::mnee::D3, double> JoinBall;
 
 struct LampTracer {
 	bool on = false;
@@ -56,6 +58,14 @@ struct LampTracer {
 	//  paths, wherever a bounce follows (Scene::mneeTakes). It keeps the lamps they do not start
 	//  from (`geometry off`, point and spot lamps: no bounce brings the first two), and mirrors
 	bool noSolver = false;
+	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
+	//  a lamp path tries one of them at each vertex. ballObjs: their surfaces
+	std::vector<JoinBall> balls;
+	std::vector<surface_t*> ballObjs;
+	int ballOf( const surface_t* s ) const {
+		for( size_t i = 0; i < ballObjs.size(); i++ ) if( ballObjs[i] == s ) return (int)i;
+		return -1;
+	}
 	double top = 0.0;					// the brightest lamp's radiance
 	double unit = 1.0;					// one step of the integer picture: start()
 	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's

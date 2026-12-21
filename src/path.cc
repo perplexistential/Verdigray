@@ -1492,7 +1492,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// mrt-160, paths from the lamps (lamp_paths.h): may one make this path too, so far?
 	//  q > 0: yes: the density of its first vertex, seen directly, which scattered
 	//  as matt; glass: the last vertex is glass they aim at. first: no vertex yet
-	struct LampTrack { bool first = true, glass = false;  double q = 0.0; } lt;
+	//  mrt-170, or seen in a glass ball: ball (its number, -1: none), in: segments inside it so
+	//  far, open: still inside, d0: the camera ray
+	struct LampTrack { bool first = true, glass = false;  double q = 0.0;
+		int ball = -1, in = 0;  bool open = false;  gmVector3 d0;
+		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
+	// where lt.seen(): the density of the camera's paths at p, true normal n on their side
+	auto lampSeenAt = [&]( const gmVector3& p, const gmVector3& n ){
+		double fx, fy;
+		if( lt.first ) return mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( n ), fx, fy );
+		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], (int)lamp.balls.size(), toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
+	};
 	lt.first = lamp.on;
 	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)
 	auto lampShared = [&](){ return lt.q > 0.0 && lt.glass && specular; };
@@ -1835,6 +1845,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( !onHair && m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			const bool entering = dot( d, n ) < 0.0;
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
+			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
 			if( lt.q > 0.0 ){
 				if( lampGlass( s ) ) lt.glass = lamp.aimsAt( s );
@@ -1910,6 +1921,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			sample2D( depth, PSLOT_CHOICE, c, c2 );
 			gmVector3 wi;
 			const bool reflected = c < F;
+			// mrt-170: but by way of one glass ball, off it or through it
+			if( ballHere >= 0 ){ lt.ball = ballHere;  lt.in = reflected ? 0 : 1;  lt.open = !reflected;  lt.d0 = d; }
+			else if( lt.ball >= 0 ){
+				if( !lt.open || entering || lamp.ballObjs[lt.ball] != s || ( reflected && ++lt.in > mrt::glassjoin::MAX_IN ) ) lt.ball = -1;
+				else lt.open = reflected;
+			}
 			if( mneeTrack ){
 				if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
 					if( mneeLen++ == 0 ) mneeSurf = s;
@@ -2393,7 +2410,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
-		const bool lampSmooth = ( lt.first || lt.q > 0.0 ) && ( lt.first || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
+		const bool lampSeen = lt.seen();		// seen directly or in a glass ball
+		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
 		gmVector3 lampG;
 		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
 		if( lampOk ){
@@ -2402,8 +2420,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 		double lampQ = 0.0;
 		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
-			double fx, fy;
-			lampQ = lt.first ? mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy ) : lt.q;
+			lampQ = lampSeen ? lampSeenAt( p, lampG ) : lt.q;
 		}
 		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
 		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
@@ -2414,15 +2431,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  lampPS 1 with lampBsdf
 		bool lampGloss = false, lampBsdf = false;
 		double lampPc = 0.0, lampPS = 0.0;
-		if( lampOk && lt.first && ( isMetal || layered ) && !m->hasThinFilm() ){
-			double fx, fy;
-			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+		if( lampOk && lampSeen && ( isMetal || layered ) && !m->hasThinFilm() ){
+			lampPc = lampSeenAt( p, lampG );
 			lampGloss = lampBsdf = lampPc > 0.0;
 			lampPS = 1.0;
 		}
-		else if( lampOk && lt.first && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
-			double fx, fy;
-			lampPc = mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( lampG ), fx, fy );
+		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			lampPc = lampSeenAt( p, lampG );
 			lampGloss = lampPc > 0.0;
 			if( lampGloss && ggxSpec )
 				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
@@ -2681,8 +2696,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			causticFb = false;
 			bounces++;
 		}
-		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
-			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
+		if( lampSeen || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
+			if( specular ? lampSeen || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
 			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex, and its exit ends it)
 				const double ci = dot( ns, wi );
 				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
@@ -2691,6 +2706,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
 			lt.first = lt.glass = false;
 		}
+		lt.ball = -1;
 		if( !specular ){		// a new start for a manifold chain (or none)
 			mneeTrack = mneeHere;
 			mneeLen = 0;
