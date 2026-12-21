@@ -3,6 +3,7 @@
 # object's own frame (begin_stipple, src/stipple_set.h); the shaded tone, soft
 # shadow included, sets how many there are and how big.
 begin_frame
+  integrator whitted
 
   begin_scene
     background 1 1 1

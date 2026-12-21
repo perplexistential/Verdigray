@@ -816,7 +816,11 @@ void GpuSceneBuilder::build( Scene& scene ){
 			o.pA = (float)scene.lampDensity( s );
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
-				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT : 0 );
+				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
+					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 );
+			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
+					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
+				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
 		}
 	}
 
@@ -2037,7 +2041,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.numTraced = 0;
 	for( const GpuLight& g : B.lights ) P.numTraced += g.traced ? 1 : 0;
 	P.lightSampling = scene.settings.lightSampling;
-	P.maxBounces = scene.settings.maxBounces;
+	P.maxBounces = scene.settings.bounceLimit();
+	P.maxVertices = scene.settings.vertexLimit();
+	DevBuf dCut;		// the paths the safety limit cut: their number (unsigned), their throughput (float)
+	P.cutPaths = nullptr;  P.cutLeft = nullptr;
+	if( !whitted && scene.settings.maxBounces < 0 ){
+		if( !dCut.alloc( 8 ) ){ cerr << "gpu: out of device memory (path count)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dCut.p, 0, dCut.bytes ) );
+		P.cutPaths = dCut.as<unsigned>();  P.cutLeft = dCut.as<float>() + 1;
+	}
 	P.clampIndirect = (float)scene.settings.clampIndirect;
 	P.linear = scene.settings.tonemap != TONEMAP_NONE;
 	P.bgBottom = F3( scene.backgroundToward( gmVector3( 0, -1, 0 ) ) );
@@ -2319,6 +2331,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( P.adaptive )
 		cerr << "gpu: " << refined << " of " << numPix << " pixels (" << ( 100.0 * refined / numPix ) << "%) took all "
 			<< P.sampleCount << " samples" << endl;
+
+	if( P.cutPaths ){
+		struct { unsigned paths; float left; } cut = { 0, 0.0f };
+		CUDA_CHECK( cudaMemcpy( &cut, dCut.p, dCut.bytes, cudaMemcpyDeviceToHost ) );
+		if( cut.paths )
+			cerr << "gpu: warning: " << cut.paths << " paths were cut at the safety limit of " << RenderSettings::PATH_SAFETY
+				<< " vertices; they still carried a throughput of " << cut.left / cut.paths << " on average, and where they are part of the picture that light is missing" << endl;
+	}
 
 	// back into mray's buffers
 	std::vector<float4> acc( numPix ), alb, nor;

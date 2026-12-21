@@ -2,6 +2,7 @@
 # (look 'copperink' of make_copper_looks.py). The soft shadow's gradient sets the line
 # thickness: through the penumbra the lines swell gradually into the umbra.
 begin_frame
+  integrator whitted
 
   begin_scene
     background 0.96 0.9 0.8

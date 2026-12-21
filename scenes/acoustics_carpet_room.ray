@@ -9,6 +9,7 @@
 # Image (from scenes/):  ../mray --threads 4 < acoustics_carpet_room.ray | magick - -flip out.png
 # Sound:                 ../mray --threads 4 --impulse-response carpet_ir.wav < acoustics_carpet_room.ray
 begin_frame
+  integrator whitted
   begin_view
     coi 0 1.2 -0.2
     eye 0 1.6 1.5

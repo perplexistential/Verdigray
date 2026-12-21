@@ -18,6 +18,7 @@ begin_animation
 end_animation
 
 begin_frame
+  integrator whitted
 
   begin_scene
     background .55 .68 .85
