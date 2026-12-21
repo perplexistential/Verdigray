@@ -40,6 +40,13 @@ bool lampGlass( surface_t* s ){
 		&& m->getBlur() <= 0.0 && !m->isDispersive() && reliefFree( m ) && !s->movesWithTime() && !whittedShades( m );
 }
 
+bool lampWax( surface_t* s ){
+	material* m = s->getMaterial();
+	return m->hasSubsurface() && m->subsurfaceWalk() && !m->isMetal() && !m->isLayered() && !m->isHair()
+		&& !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && !m->isTextureMapped() && !m->usesUVs()
+		&& !m->hasProcTexture() && !s->movesWithTime() && !whittedShades( m );
+}
+
 bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 	if( s->movesWithTime() ) return false;
 	face = n;
@@ -49,6 +56,23 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 	face.normalize();
 	if( dot( face, n ) < 0.0 ) face = -face;
 	return true;
+}
+
+// mrt-173: the GGX highlight's albedo toward the camera (cosO: against the shading normal), which
+//  the walk under it loses, as tracePath's Eo; pS: its pick there, from the material's own colour
+//  as path.cc's lampPS. 0: no such highlight. (glossyF has the same two inline: sharing this
+//  function changes how the compiler rounds there, and so the last bit of its light)
+static double lampCoat( material* m, const gmVector3& R, double cosO, bool linear, bool shadingPhong, double& pS ){
+	pS = 0.0;
+	const double ks = m->getSpecularStrength();
+	if( !( ks > 0.0 ) || shadingPhong ) return 0.0;
+	const double ksG = std::min( 1.0, ks );
+	const gmVector3 kS = gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) * ksG;
+	const double Eo = ksG * m->specAlbedo( cosO );
+	const gmVector3 base = linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor();
+	pS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( cosO ),
+		mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+	return Eo;
 }
 
 // mrt-169: a glossy or waxy surface's f cos toward wi, seen from wo (unit vectors; ns the shading
@@ -172,6 +196,9 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	lamp.cam = cam;
 	lamp.top = top;
 	lamp.on = true;
+	const size_t wax = settings.waxLampPaths ? std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax ) : 0;
+	lamp.wax = wax > 0;
+	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< " through " << all.size() << " glass object(s)" << endl;
 }
@@ -295,7 +322,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		const bool matte = !layer && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
 		// mrt-169: glossy or waxy, joined to the camera with its whole f (the path tracer's
 		//  evalF: the GGX highlight over the coupled diffuse, a random walk's share left out of
-		//  the diffuse; the walk itself is the path tracer's); a path does not go on from it as
+		//  the diffuse; the walk's light comes below); a path does not go on from it as
 		//  matt. Not the profile's subsurface (path.cc lampGloss)
 		const bool gloss = !layer && !matte && ( !m->hasSubsurface() || m->subsurfaceWalk() );
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
@@ -371,6 +398,39 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
+			if( gloss && lamp.wax && aD > 0.0 && lampWax( s ) ){
+				// mrt-173: through the wax, and where the light comes out joined to the camera. The
+				//  camera's path has two bounces here (into the wax, and the white matt one at p) and
+				//  one vertex more
+				if( matt + 1 >= most || v + 1 >= maxVertices ) return;
+				SssEnds e;
+				gmVector3 x, nx, T;
+				if( !sssWalk( s, p, G, albedo, m->getSubsurfaceRadius(), time, x, nx, T, &e ) ) return;
+				// (N: the camera's walk would leave at p with its normal turned inward)
+				if( !e.ok || dot( N, e.in ) >= 0.0 ) return;
+				gmVector3 c = toG( lamp.cam.eye ) - x;
+				const double dist = c.length();
+				c = c / dist;
+				if( !( dot( c, e.face ) > 0.0 && dot( c, nx ) > 0.0 ) ) return;
+				double fx, fy, pS;
+				const double Pc = mrt::lamp::pixelDensity( lamp.cam, toD( x ), toD( e.face ), fx, fy );
+				if( !( Pc > 0.0 && fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ) ) return;
+				const double k = m->getSubsurfaceStrength(), Eo = lampCoat( m, R, std::max( 1e-4, dot( c, nx ) ), linear, settings.shadingPhong, pS );
+				const double cosS = dot( e.out, nx ), cosG = dot( e.out, e.face );
+				const double seenW = mrt::lamp::walkSeen( Pc, k * ( 1.0 - pS ), cosS, cosG );
+				if( !( seenW > 0.0 ) ) return;
+				ray_t sr;
+				sr.set_origin( x );
+				sr.set_dir( c );
+				if( occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ) return;
+				const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, seenW );
+				// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
+				const gmVector3 e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
+					* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * r / ( 1.0 + r ) );
+				const double rgb[3] = { e1[0], e1[1], e1[2] };
+				out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
+				return;
+			}
 			if( !matte || !( aD > 0.0 ) || ++matt >= most ) return;
 			const double live = std::min( 1.0, max3( kd ) );
 			if( randDouble() >= live ) return;

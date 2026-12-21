@@ -216,6 +216,8 @@ typedef list<surface_t*> surfaceList;
 //     terms exist only as light samples, so brute force has none of them
 //   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
 //     a lamp through glass is also traced from the lamp, where the scene has both
+//   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
+//     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -290,6 +292,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// ... and through wax to the camera (mrt-173)
+	bool       waxLampPaths = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -520,10 +524,13 @@ class Scene{
 		//  po (nOut: its outward normal there), walks inside the medium of colour
 		//  albedo and profile width d, and leaves at pi (ni: the normal facing out
 		//  of the surface there). T: the throughput (it tends to the albedo on a
-		//  thick, flat part). False: the walk was absorbed or lost.
+		//  thick, flat part). False: the walk was absorbed or lost. ends: for the lamp
+		//  paths (mrt-173), its first and last directions and the true face where it
+		//  leaves, on ni's side (ok: lampFace has one)
+		struct SssEnds { gmVector3 in, out, face; bool ok = false; };
 		bool sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
 				const gmVector3& albedo, const gmVector3& d, double time,
-				gmVector3& pi, gmVector3& ni, gmVector3& T);
+				gmVector3& pi, gmVector3& ni, gmVector3& T, SssEnds* ends = nullptr);
 
 		// direct light reaching point p with normal n: sum over the lights
 		//  of color * max(0, n.l) * visibility, ONE shadow ray per light
