@@ -279,10 +279,14 @@ void GpuSceneBuilder::buildJoin( Scene& scene ){
 			(float)w.often, w.chain.bits, w.chain.len, number[w.s] } );
 	}
 	for( const meshjoin::Node& n : T.nodes ){
-		// boxes a little wider, for the rounding
+		// boxes wider by what a float hit point is off its surface, by the size of all its
+		//  coordinates: a box over a flat floor is as thin as nothing, and the card's hit points
+		//  lie up to a few 1e-6 off it (on the card they then missed 1 in 80 such lookups)
 		float lo[3], hi[3];
+		double big = 1.0;
+		for( int k = 0; k < 3; k++ ) big = std::max( big, std::max( fabs( n.lo[k] ), fabs( n.hi[k] ) ) );
 		for( int k = 0; k < 3; k++ ){
-			const double e = 1e-6 * ( 1.0 + std::max( fabs( n.lo[k] ), fabs( n.hi[k] ) ) );
+			const double e = 1e-4 * big;
 			lo[k] = (float)( n.lo[k] - e );  hi[k] = (float)( n.hi[k] + e );
 		}
 		joinNodes.push_back( { make_float3( lo[0], lo[1], lo[2] ), make_float3( hi[0], hi[1], hi[2] ), (float)n.often, n.left, n.count } );

@@ -16,6 +16,8 @@
 //  landing point; and the same as a distance on the surface, where a pixel covers next to none of it
 #define JOIN_SAME 0.05f
 #define JOIN_SAME_AT 4e-6f
+// how far a lamp path's float point may lie off the surface it is on, over its size (meshjoin::OFF)
+#define JOIN_OFF 1e-4
 
 // what a start is asked. film: 1: only an answer at film point (fx, fy) counts
 struct JoinIn { float3 D;  int surf, start, film;  float time, fx, fy; };
@@ -37,8 +39,8 @@ static __forceinline__ __device__ bool joinInPlane( const mn::D3& u, const mn::D
 static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 D ){
 	const float3 u = w.dp0, v = w.dp1, e = D - w.p;
 	const float uu = dot( u, u ), uv = dot( u, v ), vv = dot( v, v ), det = uu * vv - uv * uv;
-	if( !( det > 0.0f ) ) return false;
-	const float eu = dot( e, u ), ev = dot( e, v ), c = params.join.cell * 1.001f;
+	if( !( det > 1e-3f * uu * vv ) ) return det == det;		// (too narrow to tell in floats: the callable decides)
+	const float eu = dot( e, u ), ev = dot( e, v ), c = params.join.cell * 1.02f;
 	return fabsf( ( vv * eu - uv * ev ) / det - w.offx ) <= c && fabsf( ( uu * ev - uv * eu ) / det - w.offy ) <= c;
 }
 
@@ -51,6 +53,9 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 	const double cell = params.join.cell, mx = (double)w.fx + w.offx, my = (double)w.fy + w.offy;		// its cell's middle
 	double gx = w.fx, gy = w.fy, sx, sy, err = mn::len( D - mnD( w.p ) );
 	if( !joinInPlane( mnD( w.dp0 ), mnD( w.dp1 ), D - mnD( w.p ), sx, sy ) ) return 0;
+	// Table::about, so that both sides ask the same: the walk's float test (joinAbout) only
+	//  narrows which starts are tried, and is a little wider
+	if( !( fabs( sx - w.offx ) <= cell && fabs( sy - w.offy ) <= cell ) ) return 0;
 	for( int traced = 0; traced < 12; traced++ ){
 		const double x = gx + sx, y = gy + sy;
 		if( !( fabs( x - mx ) <= 3.0 * cell && fabs( y - my ) <= 3.0 * cell ) ) return 0;
@@ -141,7 +146,9 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 		if( on ) on = joinInPlane( df0, df1, D - p, a, b );
 		if( on ) e = mn::len( D - p );
 		if( on && fabs( a ) < 1e-5 && fabs( b ) < 1e-5 ){		// meshjoin::SOLVED
-			if( !( e < 1e-5 * ( 1.0 + mn::len( D ) ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell ) ) return 0;
+			// e: how far D is off the surface the chain lands on, which is mostly the rounding of D
+			//  itself (on the card up to 1e-5 of its size); on the film the answer is exact
+			if( !( e < JOIN_OFF * ( 1.0 + mn::len( D ) ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell ) ) return 0;
 			if( in->film ){
 				const float ex = (float)( x - in->fx ), ey = (float)( y - in->fy );
 				if( !( fabsf( ex ) < JOIN_SAME && fabsf( ey ) < JOIN_SAME )

@@ -38,10 +38,15 @@ static bool inPlane( const gmVector3& u, const gmVector3& v, const gmVector3& e,
 
 ////////// the tree //////////
 
+// where a lamp path's point may land on q, and wider by how far a hit point can lie off its surface
+//  (its rounding, by the size of all its coordinates: over a flat floor the box is otherwise as
+//  thin as nothing, and on the card 1 in 80 lookups there missed it, mrt-174)
 static void neighbourhood( const Start& q, double cell, double lo[3], double hi[3] ){
+	double big = 1.0;
+	for( int k = 0; k < 3; k++ ) big = std::max( big, fabs( q.p[k] ) );
 	for( int k = 0; k < 3; k++ ){
 		const double m = q.p[k] + q.dp[0][k] * q.off[0] + q.dp[1][k] * q.off[1];
-		const double r = cell * ( fabs( q.dp[0][k] ) + fabs( q.dp[1][k] ) ) * 1.05 + 1e-9;
+		const double r = cell * ( fabs( q.dp[0][k] ) + fabs( q.dp[1][k] ) ) * 1.05 + 1e-4 * big;
 		lo[k] = m - r;
 		hi[k] = m + r;
 	}
@@ -284,7 +289,7 @@ bool Scene::meshSolve( const Start& w, const gmVector3& D, surface_t* s, double 
 			&& inPlane( o.dp[0], o.dp[1], D - o.p, a, b );
 		if( on ) e = ( D - o.p ).length();
 		if( on && fabs( a ) < meshjoin::SOLVED && fabs( b ) < meshjoin::SOLVED ){
-			ok = e < 1e-5 * ( 1.0 + D.length() ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell;
+			ok = e < meshjoin::OFF * ( 1.0 + D.length() ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell;
 			break;
 		}
 		if( !on || !( e < err ) ){		// too far: half of it
