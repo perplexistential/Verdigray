@@ -52,10 +52,6 @@ struct LampTracer {
 	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
-	// mrt-169: ... so it leaves these lamps' light through glass to the bounces and to these
-	//  paths, wherever a bounce follows (Scene::mneeTakes). It keeps the lamps they do not start
-	//  from (`geometry off`, point and spot lamps: no bounce brings the first two), and mirrors
-	bool noSolver = false;
 	double top = 0.0;					// the brightest lamp's radiance
 	double unit = 1.0;					// one step of the integer picture: start()
 	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
