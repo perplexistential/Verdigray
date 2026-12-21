@@ -2024,7 +2024,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 #ifdef MRT_GLASS_SPLIT
 			if( bounces == 0 ) splitting = true;
-			const bool two = splitting && bounces == 0 && numWaiting < split::MAX_WAITING;
+			const bool two = splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG;
 			Both w;
 			if( two && !bothWays( Fc, c, c2, depth, w ) ) break;
 			if( two && w.both ) branchNow( waiting[numWaiting], depth );		// as it is now: the way followed now starts here
@@ -2235,7 +2235,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( bounces == 0 ) splitting = true;
 			bool two = false;			// follow both ways (path.cc)
 			Both w;
-			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING ){
+			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG ){
 				const float F = glassReflectance( d, n, ior, roughGlass, m.glass.blur, u, v );
 				two = F < 1.0f;
 				if( two && !bothWays( f3( F ), c, c2, depth, w ) ) break;

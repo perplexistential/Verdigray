@@ -15,10 +15,11 @@
 // FLOOR sets noise and time, never the light. 0.01 always follows the plain reflection
 // off glass (0.04) and water (0.02).
 //
-// Total reflection and mirrors can keep a branch over the floor for ever. From its vertex
-// LONG on, at least 5% of the branches end at each one, as in the path tracer's roulette, so
-// none gets to the limit where light is cut (RenderSettings::PATH_SAFETY). That roulette
-// starts at vertex 3; here it would bring back some of the noise the splitting removes.
+// Total reflection and mirrors can keep a branch over the floor for ever, and in a closed
+// room of them up to 1 / FLOOR branches would go on at once. So from its vertex LONG on a
+// branch goes back to the pick, and at least 5% end at each vertex, as in the path tracer's
+// roulette: none gets to the limit where light is cut (RenderSettings::PATH_SAFETY). That
+// roulette starts at vertex 3; here it would bring back noise that the splitting removes.
 //
 // The weaker of the two is followed first, which keeps the list of waiting branches short:
 // where the two shares add up to the whole (a colourless reflectance), a path with k
