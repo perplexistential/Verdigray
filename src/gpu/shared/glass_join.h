@@ -190,19 +190,38 @@ MRT_LP R pixelRate( const lamp::Cam<V, R>& c, const V& w ){
 
 // lamp::pixelDensity through the ball: the density at D, per unit area of a surface whose
 //  normal makes cosD with the path, of the camera paths that left the eye along w and went
-//  `in` segments through ball q, one of K that a lamp path picks from (a lamp path that picks
-//  one in K is a K-th as likely, the same as K times as many camera paths). For both tracers:
+//  `in` segments through ball q, where a lamp path tries this ball one time in K (a lamp path
+//  is then a K-th as likely, the same as K times as many camera paths). For both tracers:
 //  the camera's knows w and `in`, the lamp's found them by ways()
 template<class V, class R>
-MRT_LP R density( const lamp::Cam<V, R>& cam, const Ball<V, R>& q, int K, const V& D, const V& w, int in, R cosD ){
+MRT_LP R density( const lamp::Cam<V, R>& cam, const Ball<V, R>& q, R K, const V& D, const V& w, int in, R cosD ){
 	Pair<V, R> P;
 	if( !pairOf( q, cam.eye, D, P ) ) return R( 0 );
 	const V x = cross( P.uE, w );
 	const R s = P.a * lamp::root( dot( x, x ) );
 	if( !( s < R( 1 ) ) ) return R( 0 );
 	const R c = lamp::root( R( 1 ) - s * s );
-	const R v = R( K ) * pixelRate( cam, w ) * spread( P.a, P.b, q.n, q.r, in, P.sinG, s, c ) * picks( q.n, in, s, c ) * (R)fabs( cosD );
+	const R v = K * pixelRate( cam, w ) * spread( P.a, P.b, q.n, q.r, in, P.sinG, s, c ) * picks( q.n, in, s, c ) * (R)fabs( cosD );
 	return v < R( 1e30 ) ? v : R( 0 );		// (on a focus of the eye's rays, or not a number)
+}
+
+// the share of the picture's pixels a ball covers, about (all of it, also what is off the
+//  picture); 0: the camera does not see it, or is in it
+template<class V, class R>
+MRT_LP R covers( const lamp::Cam<V, R>& c, const Ball<V, R>& q ){
+	const V v = q.c - c.eye;
+	const R d2 = dot( v, v ), s2 = q.r * q.r / d2;
+	if( !( s2 < R( 1 ) ) ) return R( 0 );
+	const R u1 = c.llu + R( c.w ) * c.ru, v1 = c.llv + R( c.h ) * c.rv;
+	const V z = c.W * c.wr, e[4] = { c.U * c.llu + c.Vv * c.llv + z, c.U * u1 + c.Vv * c.llv + z,
+		c.U * u1 + c.Vv * v1 + z, c.U * c.llu + c.Vv * v1 + z }, mid = e[0] + e[2];
+	for( int i = 0; i < 4; i++ ){		// beyond one of the picture's four sides, seen from the eye
+		const V n = cross( e[i], e[( i + 1 ) & 3] );
+		const R side = dot( n, mid ) > R( 0 ) ? R( 1 ) : R( -1 );
+		if( dot( n, v ) * side < -q.r * lamp::root( dot( n, n ) ) ) return R( 0 );
+	}
+	const R sr = R( 6.283185307179586 ) * s2 / ( R( 1 ) + lamp::root( R( 1 ) - s2 ) );
+	return sr * pixelRate( c, v * ( R( 1 ) / lamp::root( d2 ) ) ) / ( R( c.w ) * R( c.h ) );
 }
 
 }	// namespace glassjoin

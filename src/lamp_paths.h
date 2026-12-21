@@ -55,8 +55,12 @@ struct LampTracer {
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
-	//  a lamp path tries one of them at each vertex. ballObjs: their surfaces
+	//  a lamp path tries one of them at each vertex, joinShare of the time: the share of the
+	//  picture they cover, so that a pixel there gets about as many joined paths as any other
+	//  pixel. More would cost time and clean only the balls. ballObjs: their surfaces
 	std::vector<JoinBall> balls;
+	double joinShare = 1.0;
+	double joinOneIn( void ) const { return balls.size() / joinShare; }		// glassjoin::density's K
 	std::vector<surface_t*> ballObjs;
 	std::vector<char> ballEmpty;		// nothing else in it: its inside needs no shadow ray
 	int ballOf( const surface_t* s ) const {
