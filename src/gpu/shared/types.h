@@ -486,6 +486,12 @@ struct LaunchParams {
 	const float3*        deformVerts;
 	const float3*        deformNormals;
 	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
+	// mrt-168: glass_split.h's waiting branches, MAX_WAITING of BRANCH_BYTES per pixel of the
+	//  launch. Only the MRT_GLASS_SPLIT IR and the host have it: the other IRs stay as they
+	//  were, and get the struct up to here (gpu_host.cc paramsSize)
+#if !defined( __CUDACC__ ) || defined( MRT_GLASS_SPLIT )
+	void*                splitPool;
+#endif
 };
 
 } // namespace mrt

@@ -74,7 +74,7 @@ ifeq ($(GPU),1)
 endif
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
-  OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o
+  OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o build/gpu/programs_split_ir.o build/gpu/programs_motion_split_ir.o
 endif
 
 # switching EMBREE on/off rebuilds everything; switching OIDN, just denoise.o
@@ -114,6 +114,25 @@ build/gpu/programs_motion.optixir: build/gpu/programs.optixir
 build/gpu/programs_motion_ir.c: build/gpu/programs_motion.optixir
 	cd build/gpu && xxd -i -n mrt_programs_motion_ir programs_motion.optixir > programs_motion_ir.c
 build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
+	$(CC) -c -o $@ $<
+# mrt-168: both ways at glass (glass_split.h), programs.cu with MRT_GLASS_SPLIT, alone and with
+#  MRT_MESH_KEYS; gpu_host.cc loads them only for a scene with glass and `glass_split on`, so any
+#  other scene runs the IR above, main's code (topics/gpu-byte-identity-merged-branch-codegen)
+build/gpu/programs_split.optixir: build/gpu/programs.optixir
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '#define MRT_GLASS_SPLIT 1\n#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
+		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs_split.cu
+	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_programs_split.cu
+build/gpu/programs_split_ir.c: build/gpu/programs_split.optixir
+	cd build/gpu && xxd -i -n mrt_programs_split_ir programs_split.optixir > programs_split_ir.c
+build/gpu/programs_split_ir.o: build/gpu/programs_split_ir.c
+	$(CC) -c -o $@ $<
+build/gpu/programs_motion_split.optixir: build/gpu/programs.optixir
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '#define MRT_MESH_KEYS 1\n#define MRT_GLASS_SPLIT 1\n#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
+		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs_motion_split.cu
+	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_programs_motion_split.cu
+build/gpu/programs_motion_split_ir.c: build/gpu/programs_motion_split.optixir
+	cd build/gpu && xxd -i -n mrt_programs_motion_split_ir programs_motion_split.optixir > programs_motion_split_ir.c
+build/gpu/programs_motion_split_ir.o: build/gpu/programs_motion_split_ir.c
 	$(CC) -c -o $@ $<
 
 build/%.o: %.cc

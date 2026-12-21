@@ -20,10 +20,12 @@
 
 #include "gpu_render.h"
 #include "shared/types.h"
+#include "shared/glass_split.h"
 #include "shared/hd.h"
 #include "shared/glass.h"
 #include "shared/photon.h"
 
+#include <cstddef>
 #include <cuda_runtime.h>
 #include <optix.h>
 #include <optix_stubs.h>
@@ -67,6 +69,10 @@ extern "C" unsigned char mrt_programs_ir[];
 extern "C" unsigned int mrt_programs_ir_len;
 extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
 extern "C" unsigned int mrt_programs_motion_ir_len;
+extern "C" unsigned char mrt_programs_split_ir[];		// programs.cu with MRT_GLASS_SPLIT (mrt-168)
+extern "C" unsigned int mrt_programs_split_ir_len;
+extern "C" unsigned char mrt_programs_motion_split_ir[];	// with both
+extern "C" unsigned int mrt_programs_motion_split_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -1007,7 +1013,7 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 //  to the host, CausticMap::build balances them (the CPU's own kd-tree), and they go
 //  back up for the gather (photon.h). P.caustics.n stays 0 if there are none.
 static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams& P, OptixPipeline pipeline,
-		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, DevBuf& dPhotons ){
+		OptixShaderBindingTable sbt, const DevBuf& dRgPhotons, DevBuf& dParams, size_t paramsSize, DevBuf& dPhotons ){
 	const RenderSettings& rs = scene.settings;
 	// traced: SMS instead, but for the casters it cannot solve (mrt-108,
 	//  Scene::causticFallbackOn: caustic_photons of them, or CAUSTIC_FALLBACK_PHOTONS)
@@ -1066,7 +1072,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 			const unsigned n = (unsigned)std::min( (unsigned long long)batch, (unsigned long long)perSource - first );
 			CUDA_CHECK( cudaMemcpy( dParams.p, &P, sizeof( P ), cudaMemcpyHostToDevice ) );
 			const auto l0 = std::chrono::steady_clock::now();
-			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, n, 1, 1 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, n, 1, 1 ) );
 			CUDA_CHECK( cudaDeviceSynchronize() );
 			const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - l0 ).count();
 			unsigned now = 0;
@@ -1133,6 +1139,7 @@ struct PipeSet {
 	bool motion = false, curves = false;
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
+	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[15] = {};
@@ -1222,8 +1229,12 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  meshes with vertex keys, mesh.h motion_file, and tangents that move); the static one
 	//  the IR without that code, so a scene without motion runs exactly the code it ran
 	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
-	const unsigned char* ir = P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
-	const size_t irLen = P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
+	// mrt-168: the IR with MRT_GLASS_SPLIT only for a path-traced scene with glass and
+	//  `glass_split on`; every other scene runs main's code (makePipeline's callers)
+	const unsigned char* ir = P.split ? ( P.motion ? mrt_programs_motion_split_ir : mrt_programs_split_ir )
+		: P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
+	const size_t irLen = P.split ? ( P.motion ? mrt_programs_motion_split_ir_len : mrt_programs_split_ir_len )
+		: P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1782,12 +1793,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	PipeSet* ps = nullptr;
 	// mrt-92: the glare raygens only with glare (a GpuCamera::glare table to read)
 	const bool glare = camIn.glareF > 0.0 && camIn.glare && camIn.glare->n > 0;
+	// mrt-168: both ways at glass, when the path tracer meets glass or a thin-walled sheet
+	bool bothWays = false;
+	if( !whitted && scene.settings.glassSplit )
+		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) bothWays = true;
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare ) ps = &w;
+				&& w.glare == glare && w.split == bothWays ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1956,6 +1971,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	LaunchParams P;
 	memset( &P, 0, sizeof( P ) );
 	P.accum = dAccum.as<float4>();  P.aovAlbedo = dAlb.as<float4>();  P.aovNormal = dNor.as<float4>();
+	// mrt-168: the waiting branches' buffer, for launches of at most POOL_PIXELS pixels (8 rows
+	//  at least). An IR without it has a shorter LaunchParams, and OptiX wants that one's size
+	const unsigned maxBand = !bothWays ? camIn.numY
+		: std::min( camIn.numY, std::max( 8u, (unsigned)split::POOL_PIXELS / std::max( 1u, camIn.numX ) ) );
+	const size_t paramsSize = bothWays ? sizeof( LaunchParams ) : offsetof( LaunchParams, splitPool );
+	DevBuf dSplit;
+	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * split::BRANCH_BYTES ) ){
+		cerr << "gpu: out of device memory (glass_split)" << endl;
+		return false;
+	}
+	P.splitPool = dSplit.p;
 	P.sampleCount = std::max( 1, opt.samples );
 	P.seed = opt.seed;
 	P.stratify = opt.stratify;
@@ -2169,7 +2195,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// the caustic photon map: photons traced here, balanced on the host (CausticMap::build)
 	DevBuf dPhotons;
 	stage( "launch parameters set" );
-	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, dPhotons ) )
+	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, paramsSize, dPhotons ) )
 		return false;
 	stage( "caustics done" );
 
@@ -2190,7 +2216,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// one launch per camera sample, in bands of rows short enough for the watchdog
 	const auto tRender = clock::now();
 	// the first launch is small (a long first launch could already trip the watchdog)
-	unsigned band = std::min( camIn.numY, std::max( 8u, 32768u / std::max( 1u, camIn.numX ) ) );
+	unsigned band = std::min( maxBand, std::max( 8u, 32768u / std::max( 1u, camIn.numX ) ) );
 	cudaEvent_t e0, e1;
 	CUDA_CHECK( cudaEventCreate( &e0 ) );
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
@@ -2211,7 +2237,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			float launchMs = 0.0f;
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaEventRecord( e0 ) );
-			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, (unsigned)w, 1, 1 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
 			CUDA_CHECK( cudaEventRecord( e1 ) );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
@@ -2268,7 +2294,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				L.rowCount = std::min( band, camIn.numY - row );
 				CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 				CUDA_CHECK( cudaEventRecord( e0 ) );
-				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), sizeof( LaunchParams ), &sbt, camIn.numX, L.rowCount, 1 ) );
+				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
 				CUDA_CHECK( cudaEventRecord( e1 ) );
 				CUDA_CHECK( cudaEventSynchronize( e1 ) );
 				float launchMs = 0.0f;
@@ -2276,8 +2302,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				row += L.rowCount;
 				if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
 					band = std::max( 8u, band / 2 );
-				else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < camIn.numY )
-					band = std::min( camIn.numY, band * 2 );
+				else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < maxBand )
+					band = std::min( maxBand, band * 2 );
 			}
 		}
 		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
