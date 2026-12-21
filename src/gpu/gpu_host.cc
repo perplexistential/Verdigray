@@ -223,6 +223,7 @@ class GpuSceneBuilder {
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
 		std::vector<GpuLampTarget>       lampTargets;
+		std::vector<GpuLampBall>         lampBalls;
 
 		void build( Scene& scene );
 
@@ -803,6 +804,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
+		for( size_t b = 0; b < T.balls.size(); b++ )
+			lampBalls.push_back( { { f( T.balls[b].c ), (float)T.balls[b].r, (float)T.balls[b].n }, -1, T.ballEmpty[b] && !scene.hasTracedLights(), (float)T.ballOneIn[b], T.ballUpTo[b] } );
 		int li = 0;
 		for( Light* l : *scene.getLightList() ){
 			lampLightPA.push_back( (float)scene.lampDensity( l ) );
@@ -811,13 +814,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 			li++;
 		}
 		std::sort( lampLights.begin(), lampLights.end(), []( const GpuLampLight& a, const GpuLampLight& b ){ return a.upTo < b.upTo; } );
-		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f } );		// (an edge shell: none)
+		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f, -1 } );		// (an edge shell: none)
 		size_t i = 0;
 		for( surface_t* s : *scene.getSurfaceList() ){
 			::material* m = s->getMaterial();
 			const GpuMaterial& g = materials[i];
 			GpuLampSurf& o = lampSurf[i++];
 			o.pA = (float)scene.lampDensity( s );
+			if( ( o.ball = T.ballOf( s ) ) >= 0 ) lampBalls[o.ball].surf = (int)i - 1;
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
@@ -2177,12 +2181,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.mneeRough = scene.mneeRoughGlass() ? 1 : 0;
 	}
 	// paths from the lamps (mrt-160, programs.cu __raygen__lamps): on as the CPU decided
-	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets;
+	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets, dLampBalls;
 	DevBuf dLampOut;
 	P.lamp = B.lamps;
 	if( P.lamp.on ){
 		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
-				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
+				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !put( dLampBalls, "LampBalls", B.lampBalls ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
 			cerr << "gpu: out of device memory (lamp paths)" << endl;
 			return false;
 		}
@@ -2190,6 +2194,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.lamp.lightPA = dLampPA.as<float>();
 		P.lamp.lights = dLampLights.as<GpuLampLight>();  P.lamp.numLights = (int)B.lampLights.size();
 		P.lamp.targets = dLampTargets.as<GpuLampTarget>();  P.lamp.numTargets = (int)B.lampTargets.size();
+		P.lamp.balls = dLampBalls.as<GpuLampBall>();  P.lamp.numBalls = (int)B.lampBalls.size();
 		P.lamp.out = dLampOut.as<long long>();
 	}
 	P.hasShells = B.shellBase < (int)B.triangles.size();
