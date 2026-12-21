@@ -69,10 +69,12 @@ extern "C" unsigned char mrt_programs_ir[];
 extern "C" unsigned int mrt_programs_ir_len;
 extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
 extern "C" unsigned int mrt_programs_motion_ir_len;
-extern "C" unsigned char mrt_programs_split_ir[];		// programs.cu with MRT_GLASS_SPLIT (mrt-168)
-extern "C" unsigned int mrt_programs_split_ir_len;
-extern "C" unsigned char mrt_programs_motion_split_ir[];	// with both
-extern "C" unsigned int mrt_programs_motion_split_ir_len;
+// ... and with the code of a switch, for the pictures that use it: MRT_GLASS_SPLIT (mrt-168),
+//  MRT_LAMP_WAX (mrt-173), or both
+extern "C" unsigned char mrt_programs_split_ir[], mrt_programs_motion_split_ir[], mrt_programs_wax_ir[],
+	mrt_programs_motion_wax_ir[], mrt_programs_split_wax_ir[], mrt_programs_motion_split_wax_ir[];
+extern "C" unsigned int mrt_programs_split_ir_len, mrt_programs_motion_split_ir_len, mrt_programs_wax_ir_len,
+	mrt_programs_motion_wax_ir_len, mrt_programs_split_wax_ir_len, mrt_programs_motion_split_wax_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -216,6 +218,7 @@ class GpuSceneBuilder {
 		std::vector<GpuMneeGlass>        mneeGlass;
 		// mrt-160: the paths from the lamps (Scene::buildLampPaths); lamps.on == 0: none
 		GpuLamps                         lamps;
+		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -793,6 +796,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 	if( scene.lamp.on ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
+		throughWax = T.wax;
 		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
@@ -817,7 +821,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
-					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 );
+					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
+					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
@@ -1141,6 +1146,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
@@ -1233,12 +1239,16 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  meshes with vertex keys, mesh.h motion_file, and tangents that move); the static one
 	//  the IR without that code, so a scene without motion runs exactly the code it ran
 	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
-	// mrt-168: the IR with MRT_GLASS_SPLIT only for a path-traced scene with glass and
-	//  `glass_split on`; every other scene runs main's code (makePipeline's callers)
-	const unsigned char* ir = P.split ? ( P.motion ? mrt_programs_motion_split_ir : mrt_programs_split_ir )
-		: P.motion ? mrt_programs_motion_ir : mrt_programs_ir;
-	const size_t irLen = P.split ? ( P.motion ? mrt_programs_motion_split_ir_len : mrt_programs_split_ir_len )
-		: P.motion ? mrt_programs_motion_ir_len : mrt_programs_ir_len;
+	// the same again for both ways at glass (mrt-168: a path-traced scene with glass) and for the
+	//  lamp paths' walk through wax (mrt-173), alone and together: every other scene runs the IR
+	//  without them
+	const struct { const unsigned char* ir; size_t len; } irs[2][2][2] = {		// [split][wax][motion]
+		{ { { mrt_programs_ir, mrt_programs_ir_len }, { mrt_programs_motion_ir, mrt_programs_motion_ir_len } },
+		  { { mrt_programs_wax_ir, mrt_programs_wax_ir_len }, { mrt_programs_motion_wax_ir, mrt_programs_motion_wax_ir_len } } },
+		{ { { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } },
+		  { { mrt_programs_split_wax_ir, mrt_programs_split_wax_ir_len }, { mrt_programs_motion_split_wax_ir, mrt_programs_motion_split_wax_ir_len } } } };
+	const unsigned char* ir = irs[P.split][P.wax][P.motion].ir;
+	const size_t irLen = irs[P.split][P.wax][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1803,10 +1813,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) bothWays = true;
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.wax == B.throughWax ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.wax = B.throughWax;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;

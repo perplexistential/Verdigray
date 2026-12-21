@@ -142,6 +142,18 @@ MRT_LP R specPick( R wS, R wD ){
 	return p < R( 0.15 ) ? R( 0.15 ) : p > R( 0.85 ) ? R( 0.85 ) : p;
 }
 
+// mrt-173, a waxy x1 whose light walked through it from x2 (sss_walk.h): the walk takes the place
+//  of x1's bounce, and x2 is matt. The walk goes in with cos / pi, scatters evenly and comes out
+//  through a white matt boundary, so its density from x1 to x2 is the one from x2 to x1 (of one
+//  colour channel; for three nearly, and any number both tracers compute alike will do): it
+//  cancels in ratio(). What stays, in the place of seen: Pc times the camera's pick of the walk
+//  (past the mirror's, which both have), and, where normals are smooth, the camera's cosine
+//  going in at x1 (cosS, about the shading normal) over the lamp path's coming out (cosG, the face's)
+template<class R>
+MRT_LP R walkSeen( R Pc, R pick, R cosS, R cosG ){
+	return cosS > R( 0 ) && cosG > R( 0 ) ? Pc * pick * cosS / cosG : R( 0 );
+}
+
 }	// namespace lamp
 }	// namespace mrt
 

@@ -195,11 +195,15 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   one path a camera sample, sized so that a launch stays under the watchdog. Their picture is summed in
   64-bit integers (24 bytes a pixel), so the order the threads finish in does not change it, and the host
   adds it at readback. The host decides on or off for both renderers (Scene::buildLampPaths); off, the
-  raygen never runs.
+  raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
+  camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
+  and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
+  and any with the switch off, runs the IR it ran before, byte for byte.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
-  taken, glass goes back to picking one way. The code is a second compile of programs.cu (`MRT_GLASS_SPLIT`),
-  loaded only for a path-traced scene with glass; every other scene runs the IR without it. The branches (176
+  taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu
+  of its own (`MRT_GLASS_SPLIT`, `PipeSet::split`), loaded only for a path-traced scene with glass; every other
+  scene runs the IR without it. A picture with such glass and wax loads the one with both. The branches (176
   bytes each) are in a buffer, one list per pixel of a launch, and such a scene is traced in launches of at
   most 262144 pixels: 352 MiB. On the thread's stack they made every scene 2 to 3 times slower.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
