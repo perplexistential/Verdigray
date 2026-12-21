@@ -48,6 +48,9 @@ template<class V, class R> struct Cam {
 	R llu, llv, ru, rv, wr;
 	int w, h;
 	R ds;			// its texture filter's width in pixels (mray.cc: max(1/8, 1/n))
+};
+// mrt-171: and with a lens (apart from Cam, whose layout the programs without a lens read)
+template<class V, class R> struct LensCam : Cam<V, R> {
 	int lens;		// LENS_*; the rest is for a lens only
 	R radius;		// of the lens, or of the disc that holds a traced lens's entrance pupil
 	R focus;		// thin: the focus plane's distance
@@ -69,7 +72,7 @@ MRT_LP void pixelRays( const Cam<V, R>& c, R fx, R fy, V& dx, V& dy ){
 }
 // the same for a camera with a lens: rays from a, the first one along unit w (mray.cc `aimed`)
 template<class V, class R>
-MRT_LP void lensRays( const Cam<V, R>& c, R fx, R fy, const V& a, const V& w, V& dx, V& dy ){
+MRT_LP void lensRays( const LensCam<V, R>& c, R fx, R fy, const V& a, const V& w, V& dx, V& dy ){
 	pixelRays( c, fx, fy, dx, dy );
 	if( c.lens == LENS_THIN ){
 		const R s = -c.focus / c.wr;
@@ -104,7 +107,7 @@ MRT_LP R pixelDensity( const Cam<V, R>& c, const V& x, const V& n, R& fx, R& fy 
 
 // a point on the lens, evenly: a disc, or the thin lens's polygon (mray.cc lensPoint)
 template<class V, class R>
-MRT_LP V lensPoint( const Cam<V, R>& c, R u, R v ){
+MRT_LP V lensPoint( const LensCam<V, R>& c, R u, R v ){
 	const R pi2 = R( 6.283185307179586 );
 	R x, y;
 	if( c.lens == LENS_THIN && c.blades >= 3 ){
@@ -126,7 +129,7 @@ MRT_LP V lensPoint( const Cam<V, R>& c, R u, R v ){
 // a camera with a lens, through its point q: the density of one pixel's rays at x, per unit
 //  area of a surface with normal n. A traced lens: cos / distance^2 alone, times gain or dens
 template<class V, class R>
-MRT_LP R lensDensity( const Cam<V, R>& c, const V& q, const V& x, const V& n ){
+MRT_LP R lensDensity( const LensCam<V, R>& c, const V& q, const V& x, const V& n ){
 	const V v = x - q;
 	const R d2 = dot( v, v ), d = root( d2 ), cf = -dot( v, c.W ) / d;
 	if( !( cf > R( 0 ) ) ) return R( 0 );
@@ -137,7 +140,7 @@ MRT_LP R lensDensity( const Cam<V, R>& c, const V& q, const V& x, const V& n ){
 
 // thin: the film point that sees x through q
 template<class V, class R>
-MRT_LP void thinFilm( const Cam<V, R>& c, const V& q, const V& x, R& fx, R& fy ){
+MRT_LP void thinFilm( const LensCam<V, R>& c, const V& q, const V& x, R& fx, R& fy ){
 	const V v = x - q, f = ( q - c.eye ) + v * ( -c.focus / dot( v, c.W ) );		// on the focus plane
 	const R s = -c.wr / c.focus;
 	fx = ( dot( f, c.U ) * s - c.llu ) / c.ru;
@@ -147,7 +150,7 @@ MRT_LP void thinFilm( const Cam<V, R>& c, const V& q, const V& x, R& fx, R& fy )
 // the camera's side of the weight: `seen` of ratio() for the camera ray from o that hit x.
 //  0: no lamp path can make it (past a traced lens's disc), so it stays the camera's
 template<class V, class R>
-MRT_LP R seenFrom( const Cam<V, R>& c, const V& o, const V& x, const V& n ){
+MRT_LP R seenFrom( const LensCam<V, R>& c, const V& o, const V& x, const V& n ){
 	if( c.lens == LENS_NONE ){
 		R fx, fy;
 		return pixelDensity( c, x, n, fx, fy );
@@ -228,6 +231,18 @@ MRT_LP R specPick( R wS, R wD ){
 	if( !( wD > R( 0 ) ) ) return R( 1 );
 	const R p = wS / ( wS + wD );
 	return p < R( 0.15 ) ? R( 0.15 ) : p > R( 0.85 ) ? R( 0.85 ) : p;
+}
+
+// mrt-173, a waxy x1 whose light walked through it from x2 (sss_walk.h): the walk takes the place
+//  of x1's bounce, and x2 is matt. The walk goes in with cos / pi, scatters evenly and comes out
+//  through a white matt boundary, so its density from x1 to x2 is the one from x2 to x1 (of one
+//  colour channel; for three nearly, and any number both tracers compute alike will do): it
+//  cancels in ratio(). What stays, in the place of seen: Pc times the camera's pick of the walk
+//  (past the mirror's, which both have), and, where normals are smooth, the camera's cosine
+//  going in at x1 (cosS, about the shading normal) over the lamp path's coming out (cosG, the face's)
+template<class R>
+MRT_LP R walkSeen( R Pc, R pick, R cosS, R cosG ){
+	return cosS > R( 0 ) && cosG > R( 0 ) ? Pc * pick * cosS / cosG : R( 0 );
 }
 
 }	// namespace lamp

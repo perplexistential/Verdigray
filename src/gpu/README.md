@@ -195,7 +195,12 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   one path a camera sample, sized so that a launch stays under the watchdog. Their picture is summed in
   64-bit integers (24 bytes a pixel), so the order the threads finish in does not change it, and the host
   adds it at readback. The host decides on or off for both renderers (Scene::buildLampPaths); off, the
-  raygen never runs.
+  raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
+  camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
+  and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
+  and any with the switch off, runs the IR it ran before, byte for byte. The join to a camera with a lens
+  (`lamp_lens`, `PipeSet::lens`) is another two (`MRT_LAMP_LENS`, always with `MRT_LAMP_WAX`); the lens itself
+  is behind the other launch parameters (`LensLaunchParams`), so their layout stays.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
