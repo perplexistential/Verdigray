@@ -2027,7 +2027,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				return true;
 			};
 			if( settings.glassSplit && bounces == 0 ) splitting = true;
-			if( splitting && bounces == 0 && ( sheet || sin2T < 1.0 ) && numWaiting < mrt::split::MAX_WAITING ){
+			if( splitting && bounces == 0 && ( sheet || sin2T < 1.0 ) && numWaiting < mrt::split::MAX_WAITING && depth < mrt::split::LONG ){
 				// both ways (glass_split.h): the stronger one waits
 				const gmVector3 one( 1, 1, 1 ), fR = coloured ? Fc : one * F, fT = one - fR, b = meanBeta();
 				const double wR = max3( mul( b, fR ) ), wT = max3( mul( b, fT ) );
