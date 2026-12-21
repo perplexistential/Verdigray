@@ -1577,6 +1577,43 @@ static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albe
 	return bs.ggxSpec ? bs.Eo : 0.0f;
 }
 #endif
+#ifdef MRT_LAMP_GLOSS
+// mrt-176 (Scene::lampPath): a lamp path at a glossy or waxy surface, where it came along d (N, G: the
+//  shading and the true normal on its side): through the wax (walk) with chance pWalk, or on along
+//  `out`, by the highlight's lobe or the diffuse, its light times w. The surface seen from the light:
+//  f is the same both ways. false: it ends
+static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 albedo, float3 p, float3 N, float3 G, float3 d,
+		bool wax, float pMirror, Rng& rng, bool& walk, float& pWalk, float3& out, float3& w ){
+	Bsdf bs;
+	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	const float pS = bs.ggxSpec ? bs.pS : 0.0f, Eo = bs.ggxSpec ? bs.Eo : 0.0f;
+	const float wS = mean3( f3( 1 ) - bs.R ) * Eo, wD = bs.aD * ( 1.0f - Eo );
+	pWalk = wax ? fminf_( 0.85f, m.sss * wD / ( wS + wD ) ) : 0.0f;
+	walk = pWalk > 0.0f && rng.uniform() < pWalk;
+	if( walk ) return true;
+	const bool lobe = pS > 0.0f && rng.uniform() < pS;
+	const float u = rng.uniform(), v = rng.uniform();
+	if( lobe ){
+		const float3 wm = ggx::sampleVNDF( bs.woL, bs.sA, bs.sA, u, v ), o = wm * ( 2.0f * dot( bs.woL, wm ) ) - bs.woL;
+		out = normalize( bs.tX * o.x + bs.tY * o.y + N * o.z );
+	}
+	else{
+		float x, y, z;
+		sssw::cosineHemisphere( u, v, x, y, z );
+		float3 a, b;
+		frameAround( G, a, b );
+		out = normalize( a * x + b * y + G * z );
+	}
+	const float oN = dot( out, N ), oG = dot( out, G );
+	if( !( oN > 1e-6f && oG > 1e-6f ) ) return false;
+	const float pdf = ( 1.0f - pMirror ) * ( 1.0f - pWalk )
+		* ( ( 1.0f - pS ) * oG * INV_PI + ( pS > 0.0f ? pS * ggx::pdfVNDF( bs.woL, bs.toLocal( out ), bs.sA, bs.sA ) : 0.0f ) );
+	if( !( pdf > 0.0f ) ) return false;
+	w = bs.evalF( out, m.sss > 0.0f ? 1.0f - m.sss : 1.0f )
+		* ( fabsf( dot( d, N ) ) * oG / ( oN * fabsf( dot( d, G ) ) * pdf ) );
+	return true;
+}
+#endif
 
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
@@ -2530,6 +2567,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			lampG = ngFront ? gn : -gn;
 			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
 			float fx, fy;
+#ifdef MRT_LAMP_GLOSS
+			// mrt-176: past the first vertex a glossy or waxy one passes lampQ on, as a matt one
+			if( lampOk && !lampFirst && ( bits & LAMP_BASE ) && ( bits & LAMP_GLOSSY ) && !fl && bs.aD > 0.0f )
+				lampOn = lampQ;
+			else
+#endif
 			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
 				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy ) : lampQ;
 			else if( lampOk && lampFirst && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
@@ -2614,6 +2657,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				walkQ = lamp::walkSeen( lampPc, sssShare * ( 1.0f - lampPick( m, bs ) ), -dot( e.in, ngs ), -dot( e.in, lampG ) );
 				walkG = gi;
 			}
+#ifdef MRT_LAMP_GLOSS
+			else if( lampOn > 0.0f && ( params.lamp.surf[surf].bits & LAMP_WAX )
+					&& dot( e.in, ngs ) < 0.0f && dot( e.in, lampG ) < 0.0f ){		// mrt-176
+				walkQ = lampOn;
+				walkG = gi;
+			}
+#endif
 #else
 			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
 				break;		// absorbed inside
@@ -3716,7 +3766,68 @@ extern "C" __global__ void __raygen__lamps(){
 			beta = mul( beta, R ) * ( fabsf( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
 		else{
-#ifdef MRT_LAMP_WAX
+#ifdef MRT_LAMP_GLOSS
+			if( bits & LAMP_GLOSSY ){		// mrt-176
+				if( !( aD > 0.0f ) ) return;		// (tracePath: shared only with a diffuse)
+				const float3 albedo = toLinear( color );
+				bool walk;
+				float pWalk;
+				float3 out, w;
+				if( !lampGlossOn( m, albedo, p, N, G, d, ( bits & LAMP_WAX ) != 0, pMirror, rng, walk, pWalk, out, w ) ) return;
+				if( !walk ){
+					if( ++matt >= most ) return;
+					o = leave( p, face, out );
+				}
+				else{
+					if( matt + 1 >= most || v + 1 >= maxVertices ) return;
+					float3 x, nx, gx, T;
+					SssEnds e;
+					PixelSampler ps;		// (the walk reads only these two)
+					ps.rng = rng;  ps.time = time;
+					if( !sssWalk( m, surf, h, p, G, albedo, ps, x, nx, gx, T, &e ) ) return;
+					rng = ps.rng;
+					const float cosS = dot( e.out, nx ), cosG = dot( e.out, gx );
+					if( !( cosS > 0.0f && cosG > 0.0f ) ) return;
+					const float3 out0 = mul( T, f3( 1 ) - R ) * ( si / ( gi * ( 1.0f - pMirror ) * pWalk ) * m.sss * ( cosS / cosG ) );
+					// joined to the camera where it comes out, as below
+					const float3 c = normalize( P.cam.eye - x );
+					float fx, fy, pS;
+					if( dot( c, gx ) > 0.0f && dot( c, nx ) > 0.0f ){
+						const float Pc = lamp::pixelDensity( P.cam, x, gx, fx, fy );
+						if( Pc > 0.0f && fx >= 0.0f && fy >= 0.0f && fx < (float)P.cam.w && fy < (float)P.cam.h ){
+							const float Eo = lampCoat( m, albedo, x, nx, c, pS );
+							const float seen = lamp::walkSeen( Pc, m.sss * ( 1.0f - pS ), cosS, cosG );
+							const float3 from = leave( x, gx, c );
+							float3 ws;
+							const float far = shadowToward( from, P.cam.eye, ws );
+							if( seen > 0.0f && far > 0.0f && mneeVisible( from, ws, far, time ) ){
+								const float r = lamp::ratio( pixels, pA, pw, cosL, seen );
+								lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
+									mul( beta, out0 ) * ( ( 1.0f - Eo ) * INV_PI * Pc * ( r / ( 1.0f + r ) ) ) );
+							}
+						}
+					}
+					// and on from there, evenly about the true face as from a matt surface
+					matt += 2;
+					v++;
+					if( matt >= most ) return;
+					const float u1 = rng.uniform(), u2 = rng.uniform();
+					float lx, ly, lz;
+					sssw::cosineHemisphere( u1, u2, lx, ly, lz );
+					float3 e1, e2;
+					frameAround( gx, e1, e2 );
+					out = normalize( e1 * lx + e2 * ly + gx * lz );
+					if( dot( out, nx ) <= 0.0f ) return;
+					w = out0 * ( 1.0f - lampCoat( m, albedo, x, nx, out, pS ) );
+					o = leave( x, gx, out );
+				}
+				const float live = fminf_( 1.0f, max3( w ) );
+				if( !( live > 0.0f ) || rng.uniform() >= live ) return;
+				beta = mul( beta, w ) / live;
+				d = out;
+				continue;
+			}
+#elif defined( MRT_LAMP_WAX )
 			if( ( bits & LAMP_WAX ) && aD > 0.0f ){
 				// mrt-173 (Scene::lampPath): through the wax, and where the light comes out joined to
 				//  the camera (sssWalk turns ni to gi's side, both along e.out)

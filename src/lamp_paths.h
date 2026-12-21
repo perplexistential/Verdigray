@@ -23,11 +23,12 @@
 //     joined to the camera. The walk is the same both ways (lamp::walkSeen) as long as the wax
 //     has one colour: a texture's is read where the camera's walk goes in, which a lamp path
 //     does not know at its start, so textured wax stays the path tracer's;
-//   - between, too, with `gloss_lamp_paths` (mrt-176, CPU): glossy surfaces and wax. A lamp path
+//   - between, too, with `gloss_lamp_paths` (mrt-176): glossy surfaces and wax. A lamp path
 //     goes on from a glossy one by its highlight's lobe or its diffuse, from wax also by the walk,
 //     where it comes out. Its density there is not quite the camera's read the other way (the
-//     visible normals' and the lobe pick's side), and the weight leaves that out: any
-//     weight is right that both tracers compute alike, and these factors are bounded.
+//     visible normals', the lobe pick's side, smooth normals'), and the weight leaves that out: any
+//     weight is right that both tracers compute alike (it only costs noise, most at the
+//     outline of a smooth-normal mesh, as at a matt one).
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.

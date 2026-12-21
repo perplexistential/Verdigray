@@ -218,7 +218,7 @@ typedef list<surface_t*> surfaceList;
 //     a lamp through glass is also traced from the lamp, where the scene has both
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
-//   gloss_lamp_paths on|off   (path only, CPU; mrt-176, a trial) on: those paths also go on from
+//   gloss_lamp_paths on|off   (path only; mrt-176) on: those paths also go on from
 //     a glossy or waxy surface to the next one; off (the default): they end there
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
 //     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
@@ -299,7 +299,7 @@ struct RenderSettings {
 	bool       lampPaths = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
-	// ... and on from glossy and waxy surfaces (mrt-176: a trial, CPU only)
+	// ... and on from glossy and waxy surfaces (mrt-176)
 	bool       glossLampPaths = false;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
