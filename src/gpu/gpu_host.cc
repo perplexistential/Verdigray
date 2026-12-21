@@ -811,7 +811,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
-					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 );
+					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
+					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)

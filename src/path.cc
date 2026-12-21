@@ -1560,6 +1560,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  camera sees through a bubble is still seen directly
 		int rdepth = depth - shellHops;
 		bool walkExit = false;		// shading where a subsurface walk left (see the bounce)
+		double walkQ = 0.0;			// mrt-173: there, LampTrack::q past its matt bounce, and the true face
+		gmVector3 walkG;
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
@@ -2618,8 +2620,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( sss > 0.0 && m->subsurfaceWalk() && randDouble() < sss ){
 				terminateSecondary();		// mrt-102: the walk depends on the albedo
 				gmVector3 pi, ni, T;
-				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), time, pi, ni, T ) )
+				// mrt-173: seen directly, a lamp path may bring this light too (Scene::lampPath)
+				const bool lampWalk = lamp.wax && lampGloss && !lampBsdf && lampWax( s );
+				SssEnds ends;
+				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), time, pi, ni, T, lampWalk ? &ends : nullptr ) )
 					break;		// absorbed inside
+				if( lampWalk && ends.ok && dot( ends.out, ends.face ) > 0.0 ){
+					walkQ = mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), -dot( ends.in, ngs ), -dot( ends.in, lampG ) );
+					walkG = ends.face;
+				}
 				// T stands in for albedo in the diffuse lobe's kd: the walk gets the
 				//  (1 - R) the mirror leaves, and a fluorescent dye's 1 - a(lambda), as kd
 				gmVector3 kR( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] );
@@ -2681,9 +2690,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			causticFb = false;
 			bounces++;
 		}
-		if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
+		if( walkQ > 0.0 ){		// mrt-173: the matt bounce where a walk came out
+			lt.q = dot( wi, walkG ) > 0.0 ? walkQ : 0.0;
+			lt.first = lt.glass = false;
+		}
+		else if( lt.first || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			if( specular ? lt.first || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
-			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex, and its exit ends it)
+			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex: walkQ)
 				const double ci = dot( ns, wi );
 				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
 			}
