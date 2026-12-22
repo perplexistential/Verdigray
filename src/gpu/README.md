@@ -28,6 +28,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
 | `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
 | `shared/lamp.h` | lamp paths (mrt-160): the aim into a glass object's sphere and its pdf, the camera's pixel density at a point, and the balance heuristic's ratio; one copy for CPU and GPU |
+| `lamp_here.cuh` | a piece of `tracePath`: can a lamp path come to this vertex, and with what density; included before the light samples with `MRT_LAMP_ALL`, after them in every other program |
 | `whitted.cuh` | group D: the Whitted integrator (scene.cc castRay / calcPointColor) as OptiX ray type 1, recursing from `__closesthit__whitted`: Phong, metal, reflection with gloss, refraction, shadows through `occluded()`, and the NPR materials (tone shading, edges, hatching with its ink AOV, copper ink, stippling). Included by programs.cu |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
@@ -202,6 +203,11 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`gloss_lamp_paths`) is one more such compile (`MRT_LAMP_GLOSS`, with the wax's code in it),
   loaded for a scene that has such a surface. Past the first vertex the camera's path
   passes its weight on there as at a matt surface, with nothing more to evaluate.
+- **Lamp paths towards everything** (`lamp_paths_everywhere`, mrt-180): one compile more (`MRT_LAMP_ALL`,
+  `PipeSet::all`, with and without `MRT_MESH_KEYS`), with the code of all the switches above and below in it;
+  `LaunchParams::lampAll` says which of them the picture has on. There the light samples ask for the lamp paths'
+  share too, so tracePath works it out before them (lamp_here.cuh, included in one of two places). Every other
+  picture runs the programs it did.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
   taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu
