@@ -1421,9 +1421,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return true;
 	};
 	// Russian roulette on it; true: the path ends
-	auto roulette = [&]( double c2 ){
+	auto roulette = [&]( double c2, double least = 0.05 ){		// least: of the paths that end (at glass and mirrors none, glass_split.h)
 		const double mx = max3( meanBeta() );
-		const double q = std::max( 0.05, 1.0 - mx );
+		const double q = std::max( least, 1.0 - mx );
 		if( c2 < q ) return true;
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
 		return false;
@@ -1624,7 +1624,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
-		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
+		const double least = specular ? mrt::split::least<double>( depth ) : 0.05;
+		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2, least );
 		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );
 		return k <= 0.0;
@@ -2006,7 +2007,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( eyeLen >= 0 ){
 					const double part = reflected ? F : 1.0 - F;
-					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen ) : eyeK * part;
+					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen )
+						: mrt::split::alongOne( eyeK, part, max3( meanBeta() ), eyeLen );
 				}
 				if( eyeLen >= 0 ){ eyeLen++;  eyeKey = meshjoin::nextKey( eyeKey, s, reflected ); }
 				if( mneeTrack ){
