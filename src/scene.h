@@ -317,6 +317,8 @@ struct RenderSettings {
 	double     meshJoinOften = 1.0;
 	// path: aim the bounces whose light no lamp path shares by the lamp paths (mrt-179, lamp_paths.h)
 	bool       lampAim = false;
+	//  meshJoinFill: as many starts a grid cell as it needs (mrt-179)
+	bool       meshJoinFill = false;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -505,7 +507,7 @@ class Scene{
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
 		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
 		bool lampPathsOn( void ) const { return lamp.on; }
-		void buildMeshJoin( void );		// after buildLampPaths
+		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
@@ -668,6 +670,9 @@ class Scene{
 		double lampDensity( surface_t* s );
 		// joined to the camera through glass (mesh_join.cc)
 		meshjoin::Table meshJoin;
+		bool meshStarts( double fx, double fy, std::vector<meshjoin::Start>& out, double* plain = nullptr );
+		void fillCell( int i, int j, double one, std::vector<meshjoin::Start>& all );
+		bool meshOwns( int i, const gmVector3& D, surface_t* s, double time, const meshjoin::Land& f );
 		bool meshJoinable( surface_t* s );
 		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o );
 		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );

@@ -591,6 +591,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lampAim = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_aim: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "mesh_join_fill" ){
+		ins >> v;
+		if( v == "on" )			rs.meshJoinFill = true;
+		else if( v == "off" )	rs.meshJoinFill = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": mesh_join_fill: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "wax_lamp_paths" ){
 		ins >> v;
 		if( v == "on" )			rs.waxLampPaths = true;

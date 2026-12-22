@@ -29,6 +29,13 @@
 // asks the one start of its cell and chain: if that finds this very path it takes 1 / (1 + r),
 // else all of its light. So a chain the starts miss (a second one in a cell, across a mesh's
 // crease, past MAX_LEN surfaces, too weak for the grid) costs noise, never light.
+//
+// `mesh_join_fill` (mrt-179, off by default): that noise is bright dots where glass is thick. In the
+// foot of a wine glass light goes round by total reflection, land() is another map from one mesh
+// face to the next, and a cell holds several film points that land on one D; one start a cell left
+// 36% of this light to chance. With it a cell gets as many starts as it needs (fillCell): fixed
+// points of the cell are tested, and one whose own path no start finds becomes a start. More than
+// one start may then find a path: it is the first one's, by the cell's order, for both sides.
 // *****************************************************************************
 
 #ifndef MESH_JOIN_H
@@ -44,7 +51,12 @@ class surface_t;
 
 namespace meshjoin {
 
-enum { MAX_LEN = 12, GRID = 512 };		// surfaces in a chain; grid cells across the picture
+enum { MAX_LEN = 12, FILL_LEN = 32, GRID = 512 };		// surfaces in a chain (with mesh_join_fill); grid cells across the picture
+// mesh_join_fill: a cell with glass is tested at 4, 16 .. 4^FILL_EVEN points, and about a point where
+//  a start was missing down to quarters of quarters, FILL_DEEP deep. A start whose `often` is under
+//  FILL_OFTEN of what the point's own would be does not count: the light found by it would be weighted down
+enum { FILL_EVEN = 3, FILL_DEEP = 3 };
+const double FILL_OFTEN = 0.25;
 // the grid follows a chain down to this throughput (glass_split.h's floor is 0.01: a hit on the
 //  lamp past a weaker chain is as bright as one at the floor, and ever rarer)
 const double WEAKEST = 0.003;
@@ -71,7 +83,7 @@ struct Land {
 	double keep = 1.0;			// camera paths that follow it, expected, for one that sets out
 	double area = 0.0;			// |dp[0] x dp[1]|: the surface's area for one pixel of film
 	bool more = false;			// it did not land: glass again after the chain's last surface
-	surface_t* via[MAX_LEN];	// the chain's surfaces
+	surface_t* via[FILL_LEN];	// the chain's surfaces
 };
 
 // a start: from film point (fx, fy) the chain lands on p of s. It answers for the grid cell whose
@@ -82,6 +94,7 @@ struct Node { double lo[3], hi[3], often;  int left, count; };	// often: the mos
 struct Table {
 	bool on = false;
 	double cell = 1.0;			// a grid cell's side, pixels
+	int maxLen = MAX_LEN;		// surfaces in a chain
 	int nx = 0, ny = 0;
 	std::vector<Start> starts;	// by cell: cell c's are first[c] .. first[c + 1] - 1
 	std::vector<int> first, order;

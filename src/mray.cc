@@ -1417,7 +1417,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliLampAim = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1510,6 +1510,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliLampAim = 0;
 			else { cerr << "--lamp-aim: on or off" << endl; return 1; }
 		}
+		else if( a == "--mesh-join-fill" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliMeshJoinFill = 1;
+			else if( m == "off" )	cliMeshJoinFill = 0;
+			else { cerr << "--mesh-join-fill: on or off" << endl; return 1; }
+		}
 		else if( a == "--glass-split" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliGlassSplit = 1;
@@ -1593,7 +1599,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--lamp-aim on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1720,6 +1726,7 @@ int main( int argc, char* argv[] )
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
 		if( cliLampAim >= 0 )		rs.lampAim = cliLampAim == 1;
+		if( cliMeshJoinFill >= 0 )	rs.meshJoinFill = cliMeshJoinFill == 1;
 		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
@@ -1898,7 +1905,7 @@ int main( int argc, char* argv[] )
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
-		else scene.buildMeshJoin();
+		else scene.buildMeshJoin( numThreads );
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle

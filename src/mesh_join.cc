@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <thread>
 
 using std::cerr;
 using std::endl;
@@ -358,6 +359,21 @@ bool Scene::meshSolve( const Start& w, const gmVector3& D, surface_t* s, double 
 //  a lamp path looks for `often` of the time
 static double farDensity( const Land& f, double often ){ return f.keep / ( f.area * often ); }
 
+// is what start number i found at D its own: does no start before it in its cell find it too?
+//  (without mesh_join_fill a cell has one start a chain)
+bool Scene::meshOwns( int i, const gmVector3& D, surface_t* s, double time, const Land& f ){
+	if( !settings.meshJoinFill ) return true;
+	const Start& w = meshJoin.starts[i];
+	const size_t at = (size_t)floor( ( w.fy + w.off[1] ) / meshJoin.cell ) * meshJoin.nx + (size_t)floor( ( w.fx + w.off[0] ) / meshJoin.cell );
+	Land g;
+	for( int k = meshJoin.first[at]; k < i; k++ ){
+		const Start& q = meshJoin.starts[k];
+		if( q.chain.key == w.chain.key && q.chain.len == w.chain.len && meshSolve( q, D, s, time, g )
+			&& fabs( g.fx - f.fx ) < meshjoin::SAME && fabs( g.fy - f.fy ) < meshjoin::SAME ) return false;
+	}
+	return true;
+}
+
 // a lamp path's vertex D on s: each chain found from there to the camera, given to add() with its
 //  chance and that density
 void Scene::meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const Land&, double, double )>& add ){
@@ -367,7 +383,7 @@ void Scene::meshFind( const gmVector3& D, surface_t* s, double time, const std::
 	Land f;
 	for( int i : near ){
 		const Start& w = meshJoin.starts[i];
-		if( !meshSolve( w, D, s, time, f ) ) continue;
+		if( !meshSolve( w, D, s, time, f ) || !meshOwns( i, D, s, time, f ) ) continue;
 		answers++;
 		add( f, w.often, farDensity( f, w.often ) );
 	}
@@ -388,15 +404,19 @@ double Scene::meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDi
 	if( i < 0 || j < 0 || i >= meshJoin.nx || j >= meshJoin.ny ) return 0.0;
 	const size_t at = (size_t)j * meshJoin.nx + i;
 	Land f;
+	bool any = false, solved = false;
 	for( int k = meshJoin.first[at]; k < meshJoin.first[at + 1]; k++ ){
 		const Start& w = meshJoin.starts[k];
 		if( w.chain.key != key || w.chain.len != len ) continue;
-		if( !meshSolve( w, D, s, time, f ) ){ counts.unsolved.fetch_add( 1, std::memory_order_relaxed );  return 0.0; }
-		if( !( fabs( f.fx - fx ) < meshjoin::SAME && fabs( f.fy - fy ) < meshjoin::SAME ) ) return 0.0;
+		any = true;
+		if( !meshSolve( w, D, s, time, f ) ) continue;
+		solved = true;
+		if( !( fabs( f.fx - fx ) < meshjoin::SAME && fabs( f.fy - fy ) < meshjoin::SAME ) ) continue;
 		counts.shared.fetch_add( 1, std::memory_order_relaxed );
 		return farDensity( f, w.often );
 	}
-	counts.noStart.fetch_add( 1, std::memory_order_relaxed );
+	if( !any ) counts.noStart.fetch_add( 1, std::memory_order_relaxed );
+	else if( !solved ) counts.unsolved.fetch_add( 1, std::memory_order_relaxed );
 	return 0.0;
 }
 
@@ -412,8 +432,79 @@ void Scene::meshJoinReport( void ){
 
 ////////// the grid //////////
 
-void Scene::buildMeshJoin( void ){
+// every chain from film point (fx, fy), both ways at every surface, depth first. False: the camera's
+//  ray there meets no glass. plain: the surface a pixel covers there where nothing is in the way
+bool Scene::meshStarts( double fx, double fy, std::vector<Start>& out, double* plain ){
+	struct Try { uint32_t bits; int len; };
+	Try todo[2 * meshjoin::FILL_LEN + 4];
+	int n = 0;
+	bool glass = false;
+	todo[n++] = { 0u, 0 };
+	while( n ){
+		const Try q = todo[--n];
+		Land o;
+		if( meshChain( fx, fy, q.bits, q.len, 0.5, o ) ){
+			if( !q.len ){ if( plain ) *plain = o.area; }
+			else if( max3( o.T ) >= meshjoin::WEAKEST && !lamp.ballTakes( o.via, q.len ) )
+				out.push_back( { o.p, { o.dp[0], o.dp[1] }, fx, fy, { 0.0, 0.0 }, max3( o.T ) / o.area, o.chain, o.s } );
+			continue;
+		}
+		// it went as asked, and met more glass? (o.T: the light up to where it stopped)
+		if( o.more ) glass = true;
+		if( !o.more || q.len >= meshJoin.maxLen || max3( o.T ) < meshjoin::WEAKEST ) continue;
+		todo[n++] = { q.bits, q.len + 1 };
+		todo[n++] = { q.bits | 1u << q.len, q.len + 1 };
+	}
+	return glass;
+}
+
+// mesh_join_fill: more starts for cell (i, j), until the test points about every start that was
+//  missing are found. The points are fixed: the middles of the cell's quarters, of theirs, and so on.
+//  one: buildMeshJoin's. The cell's starts are kept with the most often wanted first, as that one
+//  owns a path that several find
+void Scene::fillCell( int i, int j, double one, std::vector<Start>& all ){
+	const double cell = meshJoin.cell, mx = ( i + 0.5 ) * cell, my = ( j + 0.5 ) * cell;
+	auto before = []( const Start& a, const Start& b ){ return a.often > b.often; };
+	std::stable_sort( all.begin(), all.end(), before );
+	std::vector<Start> here;
+	// does a start of the cell find q's own path, asked for q's landing point? Its number, or -1
+	auto ownerOf = [&]( const Start& q ){
+		Land f;
+		for( size_t k = 0; k < all.size(); k++ )
+			if( all[k].chain.key == q.chain.key && all[k].chain.len == q.chain.len && meshSolve( all[k], q.p, q.s, 0.5, f )
+				&& fabs( f.fx - q.fx ) < meshjoin::SAME && fabs( f.fy - q.fy ) < meshjoin::SAME ) return (int)k;
+		return -1;
+	};
+	bool glass = !all.empty();
+	for( int c = 0; c < 4 && !glass; c++ ) glass = meshStarts( mx + ( c & 1 ? 0.25 : -0.25 ) * cell, my + ( c & 2 ? 0.25 : -0.25 ) * cell, here );
+	if( !glass ) return;
+	struct Piece { double x, y, h; int level; };		// its middle, half its side
+	std::vector<Piece> todo( 1, { mx, my, 0.5 * cell, 0 } );
+	while( !todo.empty() ){
+		const Piece q = todo.back();
+		todo.pop_back();
+		for( int c = 0; c < 4; c++ ){
+			const Piece k = { q.x + ( c & 1 ? 0.5 : -0.5 ) * q.h, q.y + ( c & 2 ? 0.5 : -0.5 ) * q.h, 0.5 * q.h, q.level + 1 };
+			here.clear();
+			meshStarts( k.x, k.y, here );
+			bool missed = false;
+			for( Start& w : here ){
+				w.often = std::min( 1.0, w.often * one );
+				w.off[0] = mx - w.fx;
+				w.off[1] = my - w.fy;
+				const int o = ownerOf( w );
+				if( o >= 0 && all[o].often >= meshjoin::FILL_OFTEN * w.often ) continue;
+				all.insert( std::upper_bound( all.begin(), all.end(), w, before ), w );
+				missed = true;
+			}
+			if( k.level < ( missed ? (int)meshjoin::FILL_DEEP : (int)meshjoin::FILL_EVEN ) ) todo.push_back( k );
+		}
+	}
+}
+
+void Scene::buildMeshJoin( int threads ){
 	meshJoin = Table();
+	if( settings.meshJoinFill ) meshJoin.maxLen = meshjoin::FILL_LEN;
 	if( !settings.meshJoin || !lamp.on ) return;
 	const auto t0 = std::chrono::steady_clock::now();
 	// with --gpu no picture is traced here, so there is no tree yet: one for the grid alone
@@ -430,28 +521,9 @@ void Scene::buildMeshJoin( void ){
 	std::vector<double> plain;		// surface a pixel covers where nothing is in the way
 	for( int j = 0; j < ny; j++ ) for( int i = 0; i < nx; i++ ){
 		const double fx = ( i + 0.5 ) * cell, fy = ( j + 0.5 ) * cell;
-		// both ways at every surface, depth first
-		struct Try { uint32_t bits; int len; };
-		Try todo[2 * meshjoin::MAX_LEN + 4];
-		int n = 0;
-		todo[n++] = { 0u, 0 };
-		while( n ){
-			const Try q = todo[--n];
-			Land o;
-			if( meshChain( fx, fy, q.bits, q.len, 0.5, o ) ){
-				if( !q.len ) plain.push_back( o.area );
-				else if( max3( o.T ) >= meshjoin::WEAKEST && !lamp.ballTakes( o.via, q.len ) ){
-					std::vector<surface_t*>& via = meshJoin.via[o.chain.key];
-					if( via.empty() ) via.assign( o.via, o.via + q.len );
-					at[(size_t)j * nx + i].push_back( { o.p, { o.dp[0], o.dp[1] }, fx, fy, { 0.0, 0.0 }, max3( o.T ) / o.area, o.chain, o.s } );
-				}
-				continue;
-			}
-			// it went as asked, and met more glass? (o.T: the light up to where it stopped)
-			if( !o.more || q.len >= meshjoin::MAX_LEN || max3( o.T ) < meshjoin::WEAKEST ) continue;
-			todo[n++] = { q.bits, q.len + 1 };
-			todo[n++] = { q.bits | 1u << q.len, q.len + 1 };
-		}
+		double area = 0.0;
+		meshStarts( fx, fy, at[(size_t)j * nx + i], &area );
+		if( area > 0.0 ) plain.push_back( area );
 	}
 	// A pixel gets a chain's light from as many lamp vertices as lie on the surface it covers. With
 	//  the chance (surface a plain pixel covers) x (light let through) / (surface covered here) that
@@ -463,9 +535,10 @@ void Scene::buildMeshJoin( void ){
 	}
 	one *= settings.meshJoinOften;
 	size_t cells = 0;
-	meshJoin.first.push_back( 0 );
-	for( int j = 0; j < ny; j++ ) for( int i = 0; i < nx; i++ ){
-		std::vector<Start> all = at[(size_t)j * nx + i];
+	std::vector<std::vector<Start> > full( (size_t)nx * ny );
+	auto cellStarts = [&]( int i, int j ){
+		std::vector<Start>& all = full[(size_t)j * nx + i];
+		all = at[(size_t)j * nx + i];
 		// the chains of the cells around that its own middle does not take, the nearest's first
 		static const int by[8][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } };
 		for( const int* b : by ){
@@ -480,10 +553,30 @@ void Scene::buildMeshJoin( void ){
 				all.back().off[1] = -b[1] * cell;
 			}
 		}
-		for( Start& w : all ){ w.often = std::min( 1.0, w.often * one );  meshJoin.starts.push_back( w ); }
+		for( Start& w : all ) w.often = std::min( 1.0, w.often * one );
+		if( settings.meshJoinFill ) fillCell( i, j, one, all );
+	};
+	{
+		std::atomic<int> row{ 0 };
+		auto work = [&](){ for( int j; ( j = row++ ) < ny; ) for( int i = 0; i < nx; i++ ) cellStarts( i, j ); };
+		std::vector<std::thread> th;
+		if( settings.meshJoinFill ) for( int t = 1; t < threads; t++ ) th.emplace_back( work );
+		work();
+		for( std::thread& t : th ) t.join();
+	}
+	meshJoin.first.push_back( 0 );
+	for( std::vector<Start>& all : full ){
+		meshJoin.starts.insert( meshJoin.starts.end(), all.begin(), all.end() );
 		meshJoin.first.push_back( (int)meshJoin.starts.size() );
 		if( !all.empty() ) cells++;
+		std::vector<Start>().swap( all );
 	}
+	for( const Start& w : meshJoin.starts ){		// each chain's surfaces
+		std::vector<surface_t*>& via = meshJoin.via[w.chain.key];
+		Land o;
+		if( via.empty() && meshChain( w.fx, w.fy, w.chain.bits, w.chain.len, 0.5, o ) ) via.assign( o.via, o.via + w.chain.len );
+	}
+	counts.tried = 0;  counts.traced = 0;		// (the tests')
 	if( meshJoin.starts.empty() ) return;
 	meshJoin.build();
 	meshJoin.on = true;
