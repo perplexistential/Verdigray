@@ -139,7 +139,7 @@ void Scene::glassWays( double fx, double fy, double time, const std::function<vo
 				b.T = b.T * share;
 				b.p = lampimage::share( max3( b.T ) );
 				if( !( q ? 1.0 - u < b.p / was.p : u < b.p / was.p ) || !( w > 0.0 ) ) continue;
-				b.k = settings.glassSplit ? mrt::split::along( was.k, share, w, was.len ) : was.k * share;
+				b.k = settings.glassSplit ? mrt::split::along( was.k, share, w, was.len ) : mrt::split::alongOne( was.k, share, w, was.len );
 				b.d = reflected ? d + nn * ( 2.0 * ci ) : d * eta + nn * ( eta * ci - ct );
 				const double l = b.d.length();
 				if( !( l > gmEPSILON ) || !( b.k > 0.0 ) ) continue;

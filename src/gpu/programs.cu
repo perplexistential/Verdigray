@@ -27,9 +27,7 @@
 #include "shared/sss.h"
 #include "shared/sss_walk.h"
 #include "shared/glass.h"
-#ifdef MRT_GLASS_SPLIT
 #include "shared/glass_split.h"
-#endif
 #include "shared/texture.h"
 #include "shared/photon.h"
 #include "shared/spectral_gpu.h"
@@ -2252,11 +2250,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				float q = fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+					q = fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2482,11 +2480,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+				float q = fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+					q = fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2952,13 +2950,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
-			const float q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / w ) );
+			const float q = fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( betaSum() / w ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 		}
 		else if( depth >= 3 ){
-			const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+			const float q = fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( beta ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}

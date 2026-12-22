@@ -258,8 +258,8 @@ struct RenderSettings {
 	Integrator integrator = INTEGRATOR_PATH;		// default; `integrator whitted`: the original renderer
 	int        maxBounces = -1;					// path: diffuse/glossy bounces; -1: no limit, the roulette ends paths
 	// without max_bounces, a guard against an endless loop and not a setting. The roulette
-	//  ends at least 5% of the paths at every vertex after the third, so none gets here
-	//  (from the 16th while a path follows both ways at glass, gpu/shared/glass_split.h);
+	//  ends at least 5% of the paths at every vertex after the third, at glass and mirrors
+	//  from the 512th on (gpu/shared/glass_split.h: ROUND), so none gets here;
 	//  a guided bounce's (path.cc adrrs) may let all go on, so with `guiding on` some can.
 	//  What the guard cuts is counted and reported (Scene::pathReport)
 	static constexpr int PATH_SAFETY = 1024;
