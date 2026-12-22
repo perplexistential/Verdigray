@@ -48,6 +48,7 @@ using namespace std;
 #include "bloom.h"
 #include "lens.h"
 #include "traced_camera.h"
+#include "glare_aim.h"
 #include "film_grains.h"
 #include "gpu/shared/pixel_plan.h"
 #include "acoustics.h"
@@ -157,6 +158,11 @@ static PsfTable   psfTable;		// cam.diffract
 static int        psfBlades = -1;	// the table's blades and rotation, kept from frame to frame
 static double     psfRot = 0;
 static GlareTable glareTable;	// cam.glareF > 0, built once
+// mrt-186 `glare_aimed` (glare_aim.h): the light by direction, from glareFirstPass; empty: off
+static std::vector<float> aimMap;
+// a first pass's camera ray: where it went and what it found (samplePixel); null: a picture's sample
+struct AimRay { bool outside = false, found = false; gmVector3 w; double light = 0.0; };
+static thread_local AimRay* aimRay = nullptr;
 
 // mrt-76 noise-target sampling (see renderNoiseTarget): `noise_target T` in the frame
 //  or --noise-target T; up to `max_samples` / --max-samples (default 1024)
@@ -358,6 +364,49 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 }
 
 static inline optics::V3<double> v3d( const gmVector3& a ){ return optics::v3<double>( a[0], a[1], a[2] ); }
+
+// mrt-186: a scattered camera ray's direction about w0, by (u, v), and its weight: the pattern's
+//  density over the density it was drawn with (glare_aim.h)
+struct AimNode { int l, x, y; double w, upTo; };		// upTo: the running sum of the weights w
+static thread_local std::vector<AimNode> aimNodes;
+static optics::V3<double> glareAimed( const optics::V3<double>& w0, double u, double v, double& weight ){
+	const optics::GlareView G = glareTable.view();
+	const optics::AimView A = { aimMap.data() };
+	const int N = 1 << optics::AIM_LEVELS, bin = optics::aimNearBin( G );
+	const double m = G.cdf[bin], share = GLARE_AIM_SHARE;
+	double total = 0.0, g;
+	aimNodes.clear();
+	optics::aimCut<double>( A, w0, [&]( int l, int x, int y, double w ){ aimNodes.push_back( { l, x, y, w, total += w } ); } );
+	weight = 1.0;
+	if( aimNodes.empty() ) return optics::glareScatter<double>( G, w0, u, v, g );
+	optics::V3<double> w;
+	const AimNode* node = nullptr;		// the one w is in
+	int cx, cy;
+	const double far = ( u - m ) / ( 1.0 - m );
+	if( u >= m && far < share ){		// aimed
+		const double t = far / share * total;
+		const size_t i = std::upper_bound( aimNodes.begin(), aimNodes.end(), t, []( double a, const AimNode& n ){ return a < n.upTo; } ) - aimNodes.begin();
+		node = &aimNodes[std::min( i, aimNodes.size() - 1 )];
+		u = std::min( std::max( 0.0, ( t - ( node->upTo - node->w ) ) / node->w ), 1.0 - 1e-12 );
+		cx = node->x;  cy = node->y;
+		optics::aimDescend<double>( A, node->l, cx, cy, u, v );
+		w = optics::aimDir<double>( ( cx + u ) / N, ( cy + v ) / N );
+	}
+	else{								// by the pattern: u runs from the near part outwards
+		w = optics::glareScatter<double>( G, w0, u < m ? u : m + ( far - share ) / ( 1.0 - share ) * ( 1.0 - m ), v, g );
+		double sx, sy;
+		optics::aimSquare<double>( w, sx, sy );
+		cx = optics::aimClamp( (int)( sx * N ), N );  cy = optics::aimClamp( (int)( sy * N ), N );
+		for( const AimNode& e : aimNodes ){
+			const int k = optics::AIM_LEVELS - e.l;
+			if( cx >> k == e.x && cy >> k == e.y ){ node = &e;  break; }
+		}
+	}
+	const double hv = optics::glareHav<double>( w0, w ), p = node ? optics::aimPdf<double>( A, node->l, node->x, node->y, node->w / total, cx, cy ) : 0.0;
+	g = optics::glarePdf<double>( G, hv );
+	weight = g / ( ( hv < G.h[bin] ? 1.0 : 1.0 - share ) * g + share * ( 1.0 - m ) * p );
+	return w;
+}
 
 // mrt-92: the veiling glare's direct light. The glare is F x the PSF wings' integral of
 //  the radiance about the camera ray's unscattered direction w0; its lamps are taken here,
@@ -628,6 +677,37 @@ static bool inkSample( double x, double y, const gmVector3& o, gmVector3 d, doub
 	return true;
 }
 
+// mrt-186: a first pass's ray, from the lens as a picture's sample leaves it. Outside: turned by
+//  a draw from the pattern, and only if that is out of the frame. Its light is what a scattered
+//  ray would bring there: without the lamps it hits, where glareDirect has them.
+static void aimSample( ray_t& r, double time, double lambda, const gmVector3& lbeta ){
+	gmVector3 w = r.get_dir();
+	w.normalize();
+	if( aimRay->outside ){
+		double g;
+		const double u = randDouble(), v = randDouble();
+		const optics::V3<double> d = optics::glareScatter<double>( glareTable.view(), v3d( w ), u, v, g );
+		w = gmVector3( d.x, d.y, d.z );
+		const double z = dot( w, cam.W ) / cam.wr;
+		if( z > 0.0 ){
+			const double x = ( dot( w, cam.U ) / z - cam.llu ) / cam.ru, y = ( dot( w, cam.V ) / z - cam.llv ) / cam.rv;
+			if( x >= 0.0 && x < cam.numX && y >= 0.0 && y < cam.numY ) return;
+		}
+		r.set_dir( w );
+		r.diff.valid = false;
+	}
+	const gmVector3 one( 1, 1, 1 );
+	gmVector3 pre, direct;
+	double dPdf = 0.0;
+	gmVector3 c = !cam.pickLambda ? scene.tracePath( r, time, 0.0, nullptr, nullptr, &direct, &dPdf )
+		: cam.hero ? scene.tracePath( r, time, lambda, &one, &pre, &direct, &dPdf )
+		: scene.tracePath( r, time, lambda, &lbeta );
+	if( cam.glareNee ) c = c - direct;
+	aimRay->w = w;
+	aimRay->light = std::max( c[0], std::max( c[1], c[2] ) );
+	aimRay->found = std::isfinite( aimRay->light );
+}
+
 // Sample number k of a pixel: cell `cell` of the n x n grid, shutter slice `slice`.
 static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int k, uint64_t sd = seed ){
 	// every sample draws from its own stream, so the image does not depend on
@@ -709,7 +789,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	//  glare, so other scenes draw exactly the numbers they did.
 	bool glScat = false;
 	double glU = 0.0, glV = 0.0;
-	if( cam.glareF > 0.0 ){
+	if( cam.glareF > 0.0 && !aimRay ){
 		double uSel;
 		if( stratify ) stratified2D( DIM_GLARE, 0, 1, uSel, glV );
 		else{ uSel = randDouble();  glV = randDouble(); }
@@ -718,7 +798,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	}
 	// the stars' camera-side sampling is for unscattered samples only (a scattered
 	//  sample's camera ray takes the whole PSF itself)
-	const bool starsHere = cam.stars && !glScat;
+	const bool starsHere = cam.stars && !glScat && !aimRay;
 	double su = 0.0, sv = 0.0;		// the diffraction draw
 	if( cam.diffract ){
 		if( stratify ) stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
@@ -811,6 +891,12 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		thisRay.diff.valid = true;
 	}
 
+	// mrt-186, the first pass of `glare_aimed`: only how bright the scene is that way
+	if( aimRay ){
+		aimSample( thisRay, time, lambda, lbeta );
+		return gmVector3();
+	}
+
 	// ink lines (mrt-72): an ink sample is the line's colour, nothing else
 	if( inkAny ){
 		gmVector3 c;
@@ -821,13 +907,16 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	//  from the scatter PSF's wings (camera_optics.h glareScatter), its differentials
 	//  with it; and the lamps seen through the wings are taken from w0 (glareDirect)
 	gmVector3 glNee;
+	double glW = 1.0;			// glare_aimed: the scattered ray's weight
 	if( cam.glareF > 0.0 ){
 		gmVector3 w0 = thisRay.get_dir();
 		w0.normalize();
 		if( cam.glareNee ) glNee = glareDirect( thisRay.get_origin(), w0, cam.hero ? lambda : 0.0, time );
 		if( glScat ){
 			double pg;
-			const optics::V3<double> w = optics::glareScatter<double>( glareTable.view(), v3d( w0 ), glU, glV, pg );
+			const optics::V3<double> w = aimMap.empty() ? optics::glareScatter<double>( glareTable.view(), v3d( w0 ), glU, glV, pg )
+				: glareAimed( v3d( w0 ), glU, glV, glW );
+			if( !( glW > 0.0 ) ) return mul( wMis, glNee );		// past the pattern's end
 			const gmVector3 wg( w.x, w.y, w.z );
 			thisRay.set_dir( wg );
 			if( thisRay.diff.valid ){
@@ -857,9 +946,9 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 					pl.beta[k] = gmVector3( lbs[3 * k], lbs[3 * k + 1], lbs[3 * k + 2] );
 					pl.cw[k] = wLane[k] / camWeight;
 				}
-				return scene.tracePath( thisRay, time, lambda, &lbeta, nullptr, nullptr, nullptr, &pl ) * camWeight;
+				return scene.tracePath( thisRay, time, lambda, &lbeta, nullptr, nullptr, nullptr, &pl ) * ( camWeight * glW );
 			}
-			return scene.tracePath( thisRay, time, lambda, &lbeta ) * camWeight;
+			return scene.tracePath( thisRay, time, lambda, &lbeta ) * ( camWeight * glW );
 		}
 		// mrt-85: radiance the four wavelengths share takes wMis, what only the hero's
 		//  path could carry (after a dispersive glass) wHero
@@ -870,8 +959,8 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			const gmVector3 c = scene.tracePath( thisRay, time, lambda, &one, &pre,
 					starsHere || glMis ? &direct : nullptr, glMis ? &dPdf : nullptr );
 			if( glMis )		// (a non-null dPdf has tracePath report the traced lights too)
-				return mul( wMis, pre - direct + glNee ) + mul( wHero, c - pre );
-			return mul( wMis, pre + glNee ) - mul( wSkip, direct ) + mul( wHero, c - pre ) + stars;
+				return mul( wMis, ( pre - direct ) * glW + glNee ) + mul( wHero, c - pre ) * glW;
+			return mul( wMis, pre * glW + glNee ) - mul( wSkip, direct ) + mul( wHero, c - pre ) * glW + stars;
 		}
 		return mul( wMis, castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 ) );
 	}
@@ -880,9 +969,9 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 			gmVector3 direct;
 			double dPdf = 0.0;
 			const gmVector3 c = scene.tracePath( thisRay, time, 0.0, nullptr, nullptr, &direct, &dPdf );
-			return c - direct + glNee;
+			return ( c - direct ) * glW + glNee;
 		}
-		return scene.tracePath( thisRay, time ) + glNee;
+		return scene.tracePath( thisRay, time ) * glW + glNee;
 	}
 	return castRay( thisRay, 0, std::numeric_limits<double>::infinity(), time, 0 );
 }
@@ -1233,6 +1322,89 @@ static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
 		<< tree.leaves() << " spatial leaves (C " << tree.spatialCValue() << "), " << tree.sampleNodes() << " directional nodes" << endl;
 }
 
+// mrt-186, `glare_aimed`: the first pass. Its rays have their own seed and only make the map
+//  (glare_aim.h): none is added to the picture, so the picture's mean does not depend on it.
+//  AIM_PASS of the picture's samples; one in four (one in two, if there are two) looks outside
+//  the frame. S of a cell is pooled over the 3 x 3 cells about it, of the finest level where
+//  AIM_POOL rays fell in those.
+static const int AIM_PASS = 16, AIM_POOL = 32;
+struct AimHit { int cell; float sq; };
+static std::vector<std::vector<AimHit>> aimHits;		// a tile's
+static int aimPerPixel = 0;
+static void aimTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE, N = 1 << optics::AIM_LEVELS;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	const uint64_t sd = seed ^ 0x6D72742D313836ULL;
+	for( unsigned py = y0; py < y1; py++ )
+		for( unsigned px = x0; px < x1; px++ )
+			for( int k = 0; k < aimPerPixel; k++ ){
+				int row, cell, slice;		// as guideTile: a random stratum each
+				samplePlan( px, py, k % nSqrd, row, cell, sd );
+				samplePlan( px, py, k % nSqrd, row, slice, ~sd );
+				AimRay r;
+				r.outside = k % 4 == 1;
+				aimRay = &r;
+				samplePixel( px, py, cell, slice, k, sd );
+				aimRay = nullptr;
+				if( !r.found ) continue;
+				double sx, sy;
+				optics::aimSquare<double>( v3d( r.w ), sx, sy );
+				aimHits[tile].push_back( { optics::aimClamp( (int)( sy * N ), N ) * N + optics::aimClamp( (int)( sx * N ), N ),
+					(float)( r.light * r.light ) } );
+			}
+}
+static void glareFirstPass( int numThreads, int numTiles ){
+	aimMap.clear();			// samplePixel: off until the new one is made
+	if( !scene.settings.glareAimed ) return;
+	if( !( cam.glareF > 0.0 ) || scene.settings.integrator != INTEGRATOR_PATH ){
+		cerr << "glare_aimed: ignored (it needs a traced `bloom` and `integrator path`)" << endl;
+		return;
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	aimPerPixel = std::max( 2, ( noiseMode ? noiseMax : nSqrd ) / AIM_PASS );
+	aimHits.assign( numTiles, {} );
+	runTiles( numThreads, numTiles, "glare's first pass", aimTile );
+	// rays and squares a node, every level
+	const int L = optics::AIM_LEVELS;
+	std::vector<double> cnt( optics::aimLevelStart( L + 1 ), 0.0 ), sq( cnt.size(), 0.0 );
+	size_t rays = 0;
+	for( const std::vector<AimHit>& t : aimHits )
+		for( const AimHit& h : t ){ cnt[optics::aimLevelStart( L ) + h.cell] += 1.0;  sq[optics::aimLevelStart( L ) + h.cell] += h.sq;  rays++; }
+	aimHits.clear();
+	auto up = [&]( auto& a ){
+		for( int l = L - 1; l >= 0; l-- )
+			for( int y = 0; y < 1 << l; y++ )
+				for( int x = 0; x < 1 << l; x++ ){
+					const size_t c = optics::aimLevelStart( l + 1 ) + ( (size_t)( 2 * y ) << ( l + 1 ) ) + 2 * x, d = (size_t)2 << l;
+					a[optics::aimLevelStart( l ) + ( y << l ) + x] = a[c] + a[c + 1] + a[c + d] + a[c + d + 1];
+				}
+	};
+	up( cnt );  up( sq );
+	std::vector<float> map( cnt.size(), 0.0f );
+	const int N = 1 << L;
+	for( int y = 0; y < N; y++ )
+		for( int x = 0; x < N; x++ )
+			for( int l = L; l >= 0; l-- ){
+				double c = 0.0, s = 0.0;
+				const int n = 1 << l, cx = x >> ( L - l ), cy = y >> ( L - l );
+				for( int j = std::max( 0, cy - 1 ); j <= std::min( n - 1, cy + 1 ); j++ )
+					for( int i = std::max( 0, cx - 1 ); i <= std::min( n - 1, cx + 1 ); i++ ){
+						c += cnt[optics::aimLevelStart( l ) + ( j << l ) + i];
+						s += sq[optics::aimLevelStart( l ) + ( j << l ) + i];
+					}
+				if( c < AIM_POOL && l > 0 ) continue;
+				map[optics::aimLevelStart( L ) + ( y << L ) + x] = c > 0.0 ? (float)sqrt( s / c ) : 0.0f;
+				break;
+			}
+	up( map );
+	aimMap.swap( map );
+	size_t nodes = 0;
+	optics::aimCut<double>( { aimMap.data() }, v3d( -cam.W ), [&]( int, int, int, double ){ nodes++; } );
+	cerr << "glare_aimed: " << rays << " rays kept of " << (size_t)aimPerPixel * cam.numX * cam.numY << ", " << nodes
+		<< " nodes for the middle pixel, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
+}
+
 // The lamp paths' picture (mrt-160, lamp_paths.h): as many paths as the picture has camera
 //  samples, added to it
 static inline mrt::mnee::D3 toLampD( const gmVector3& v ){ return mrt::mnee::d3( v[0], v[1], v[2] ); }
@@ -1389,7 +1561,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlassJoin = -1, cliMeshJoin = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlassJoin = -1, cliMeshJoin = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1488,6 +1660,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliGlossLightSamples = 0;
 			else { cerr << "--gloss-light-samples: on or off" << endl; return 1; }
 		}
+		else if( a == "--glare-aimed" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGlareAimed = 1;
+			else if( m == "off" )	cliGlareAimed = 0;
+			else { cerr << "--glare-aimed: on or off" << endl; return 1; }
+		}
 		else if( a == "--even-light-samples" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliEvenLightSamples = 1;
@@ -1571,7 +1749,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glass-join on|off] [--mesh-join on|off|X]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glass-join on|off] [--mesh-join on|off|X]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1697,6 +1875,7 @@ int main( int argc, char* argv[] )
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
 		if( cliGlossLightSamples >= 0 )	rs.glossLightSamples = cliGlossLightSamples == 1;
 		if( cliEvenLightSamples >= 0 )	rs.evenLightSamples = cliEvenLightSamples == 1;
+		if( cliGlareAimed >= 0 )	rs.glareAimed = cliGlareAimed == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
 		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
@@ -1961,6 +2140,7 @@ int main( int argc, char* argv[] )
 		scene.guidePixel = nullptr;
 		scene.guidePixels = 0;
 		guideN = 0;
+		glareFirstPass( numThreads, numTiles );		// mrt-186 (before the guide's passes, which scatter too)
 		if( rs.guiding ){
 			if( rs.integrator == INTEGRATOR_PATH ) trainGuide( guideTree, numThreads, numTiles );
 			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
