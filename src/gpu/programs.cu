@@ -2563,13 +2563,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const int bits = params.lamp.surf[surf].bits;
 			lampG = ngFront ? gn : -gn;
 			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
-			float fx, fy;
-			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
 #ifdef MRT_LAMP_LENS		// (no glass balls with a lens: buildLampPaths)
+			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
 				lampOn = lampFirst ? lamp::seenFrom( params.lampCam, o, p, lampG ) : lampQ;
 			else if( lampOk && lampFirst && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
 				lampPc = lamp::seenFrom( params.lampCam, o, p, lampG );
 #else
+			float fx, fy;
+			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
 				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
 					: lampSeenHere ? lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) ) : lampQ;
 			else if( lampOk && lampSeenHere && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )

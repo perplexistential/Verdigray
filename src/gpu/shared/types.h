@@ -19,6 +19,7 @@
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
+#include <cstddef>				// offsetof
 
 namespace mrt {
 
@@ -509,8 +510,11 @@ struct LaunchParams {
 struct LensLaunchParams : LaunchParams {
 	lamp::LensCam<float3, float> lampCam;		// (its Cam is lamp.cam's)
 };
-static_assert( sizeof( LensLaunchParams ) >= sizeof( LaunchParams ) + sizeof( lamp::LensCam<float3, float> ),
-	"lampCam in LaunchParams' padding: the launches rewrite all of LaunchParams" );
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS )
+// the host and these programs must agree on where lampCam stands: right after splitPool, with no
+//  padding before it (that is LaunchParams', which every launch rewrites). Without splitPool: no compile
+static_assert( offsetof( LaunchParams, splitPool ) + sizeof( void* ) == sizeof( LaunchParams ), "lampCam must follow splitPool" );
+#endif
 
 } // namespace mrt
 
