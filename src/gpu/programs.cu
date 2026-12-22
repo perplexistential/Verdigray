@@ -3793,12 +3793,18 @@ static __device__ __forceinline__ void renderSample(){
 	else
 		accumulate( pixel, c * r.weight, aov );
 }
+// each of these four is the whole path tracer, and OptiX compiles every one that is in the IR, used or not. The biggest
+//  IR (MRT_LAMP_ALL) has the plain one alone, and the other three are in one of their own (MRT_CAMERA_LENS, mrt-179)
+#ifndef MRT_CAMERA_LENS
 extern "C" __global__ void __raygen__render(){ renderSample<false, false>(); }
+#endif
+#if !defined( MRT_LAMP_ALL ) || defined( MRT_CAMERA_LENS )
 // mrt-85: the traced camera with diffraction sampling the lamps (GpuCamera::stars)
 extern "C" __global__ void __raygen__renderStars(){ renderSample<true, false>(); }
 // mrt-92: the veiling glare (GpuCamera::glareF > 0), without and with the stars
 extern "C" __global__ void __raygen__renderGlare(){ renderSample<false, true>(); }
 extern "C" __global__ void __raygen__renderStarsGlare(){ renderSample<true, true>(); }
+#endif
 
 //////////// caustic photons (photon.cc, on the GPU) ////////////
 
