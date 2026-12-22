@@ -1243,6 +1243,7 @@ static size_t noiseRound( double target ){
 }
 
 static void runTiles( int numThreads, int numTiles, const char* what, void (*work)( int ) );
+static bool tilesQuiet = false;		// no progress lines (mrt-193: a picture of many short passes)
 
 // mrt-118 path guiding (guiding.h): the training passes before the frame. Pass k takes
 //  2^k samples per pixel from its own seed (never the image's, nor the pilot's); tracePath
@@ -1429,6 +1430,71 @@ static void teachLampAim( guiding::SDTree& tree, int numThreads ){
 	cerr << "lamp aim: " << aimFrom << " lamp paths, " << tree.leaves() << " places, " << tree.sampleNodes() << " nodes of directions, "
 		<< std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
 }
+// mrt-193 (merge.h): the picture a pass at a time. A pass: its share of the lamp paths, whose hits
+//  are kept; then one camera sample of every pixel, which merges with them where it sees a surface
+//  through glass. The same lamp paths and camera samples as without, in another order
+static double mergeStart = 0.0;		// --merge X: rad at the first pass, in pixel widths (0: off)
+static std::string mergeTagsOut;	// --merge-tags F: a pixel's light of merge::TAGS kinds, floats, rows top to bottom
+static int mergePass = 0;
+static uint64_t mergeEach = 0;		// lamp paths a pass
+static void mergeLampChunk( int chunk ){
+	merge::sink = scene.merges.on ? &scene.merges.byChunk[chunk] : nullptr;
+	const uint64_t first = (uint64_t)mergePass * mergeEach, from = first + chunk * LAMP_CHUNK;
+	for( uint64_t i = from; i < std::min( first + mergeEach, from + LAMP_CHUNK ); i++ ) scene.lampPath( seed, i, lampPicture );
+	merge::sink = nullptr;
+}
+static void mergeTile( int tile ){
+	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
+	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
+	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
+	for( unsigned py = y0; py < y1; py++ ){
+		for( unsigned px = x0; px < x1; px++ ){
+			const size_t i = px + (size_t)py*cam.numX;
+			int cell, slice;
+			samplePlan( px, py, mergePass, cell, slice );
+			finalImage[i] += filmSample( px, py, cell, slice, mergePass );
+			if( wantAov ){ aovAlbedo[i] += pixSamp.albedo;  aovNormal[i] += pixSamp.normal;  aovInk[i] += pixSamp.ink; }
+		}
+	}
+}
+// the camera's samples and the lamp paths of a picture of nSqrd samples a pixel; lampPixel() is added after
+static void renderMerged( int numThreads, int numTiles ){
+	const uint64_t size = finalImage.size();
+	lampPicture.reset( size );
+	mergeEach = size * scene.lampPathsEach();
+	lampCount = (uint64_t)nSqrd * mergeEach;
+	lampUnit = scene.lampUnit( (double)lampCount );
+	const int chunks = (int)( ( mergeEach + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
+	finalImage.assign( size, gmVector3() );
+	tilesQuiet = true;
+	const auto t0 = std::chrono::steady_clock::now();
+	double tLamp = 0.0, tGrid = 0.0;
+	for( mergePass = 0; mergePass < nSqrd; mergePass++ ){
+		const auto a = std::chrono::steady_clock::now();
+		scene.merges.begin( mergePass, chunks, (double)mergeEach );
+		runTiles( std::min( numThreads, chunks ), chunks, "lamp paths", mergeLampChunk );
+		const auto b = std::chrono::steady_clock::now();
+		scene.merges.build();
+		const auto c = std::chrono::steady_clock::now();
+		runTiles( numThreads, numTiles, "render", mergeTile );
+		tLamp += std::chrono::duration<double>( b - a ).count();
+		tGrid += std::chrono::duration<double>( c - b ).count();
+		if( ( mergePass + 1 ) * 4 / nSqrd != mergePass * 4 / nSqrd ) cerr << "merge: pass " << mergePass + 1 << " of " << nSqrd << endl;
+	}
+	tilesQuiet = false;
+	for( size_t i = 0; i < size; i++ ){
+		finalImage[i] = guideN ? ( finalImage[i] + guideSum[i] ) / (double)( nSqrd + guideN ) : finalImage[i] / (double)nSqrd;
+		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / (double)nSqrd;  aovNormal[i] = aovNormal[i] / (double)nSqrd;  aovInk[i] = aovInk[i] / nSqrd; }
+	}
+	const merge::Store& m = scene.merges;
+	const double all = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count(), n = (double)size * nSqrd;
+	cerr << "merge: rad " << mergeStart << " pixel widths at the first pass, " << mergeStart * std::pow( (double)nSqrd, -1.0 / 6.0 ) << " at the last; "
+		<< (double)m.kept / nSqrd << " lamp hits kept a pass, " << (double)m.asked / n << " of the camera's samples looked, "
+		<< ( m.asked ? (double)m.taken / (double)m.asked : 0.0 ) << " hits taken a look" << endl;
+	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
+	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << ", merged " << m.byMerge / n << endl;
+	scene.merges.on = false;
+}
 static gmVector3 lampPixel( size_t i ){
 	return gmVector3( lampPicture.at( i, 0 ), lampPicture.at( i, 1 ), lampPicture.at( i, 2 ) )
 		* ( lampUnit / (double)lampCount );
@@ -1512,6 +1578,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 	while( tilesDone < numTiles ){
 		tileFinished.wait( lock );
 		int pct = 100 * tilesDone / numTiles;
+		if( tilesQuiet ) continue;
 		if( tty ? pct != lastShown : ( pct / 25 != lastShown / 25 ) ){
 			cerr << ( tty ? "\r" : "" ) << what << ": " << pct << "%" << ( tty ? "  " : "\n" ) << flush;
 			lastShown = pct;
@@ -1520,7 +1587,7 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 	lock.unlock();
 	for( auto& w : workers )
 		w.join();
-	cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
+	if( !tilesQuiet ) cerr << ( tty ? "\r" : "" ) << what << ": 100%" << endl;
 }
 
 /*****************************************************************************/
@@ -1691,6 +1758,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliMeshJoinFill = 0;
 			else { cerr << "--mesh-join-fill: on or off" << endl; return 1; }
 		}
+		else if( a == "--merge" && i+1 < argc ){		// mrt-193: X: rad at the first pass, in pixel widths; off
+			string m = argv[++i];
+			mergeStart = m == "off" ? 0.0 : atof( m.c_str() );
+			if( !( mergeStart >= 0.0 ) || ( mergeStart == 0.0 && m != "off" && m != "0" ) ){ cerr << "--merge: off, or the first pass's radius in pixel widths" << endl; return 1; }
+		}
+		else if( a == "--merge-tags" && i+1 < argc ) mergeTagsOut = argv[++i];
 		else if( a == "--lamp-images" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliLampImages = 1;
@@ -1986,6 +2059,7 @@ int main( int argc, char* argv[] )
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
 		if( cliLampAim >= 0 )		rs.lampAim = cliLampAim == 1;
+		if( mergeStart > 0.0 ) rs.meshJoin = rs.glassJoin = false;		// mrt-193: merging has their paths
 		if( cliMeshJoinFill >= 0 )	rs.meshJoinFill = cliMeshJoinFill == 1;
 		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
 		if( cliLampImages >= 0 )	rs.lampImages = cliLampImages > 0;
@@ -2044,6 +2118,7 @@ int main( int argc, char* argv[] )
 
 		// --gpu renders the image on the GPU, which builds its own accelerator
 		const bool gpuImage = useGpu && ir.path.empty();
+		bool merged = false;		// mrt-193: this picture is made a pass at a time (renderMerged)
 
 		// build the ray-query accelerator over the scene's surfaces
 		Accel* accel = NULL;
@@ -2287,11 +2362,28 @@ int main( int argc, char* argv[] )
 		scene.guidePixels = 0;
 		guideN = 0;
 		glareFirstPass( numThreads, numTiles );		// mrt-186 (before the guide's passes, which scatter too)
+		if( !mergeTagsOut.empty() ){
+			scene.merges.tagPixels = finalImage.size();
+			scene.merges.tags = std::vector<std::atomic<double> >( finalImage.size() * merge::TAGS );
+			for( std::atomic<double>& v : scene.merges.tags ) v = 0.0;
+		}
 		if( rs.guiding ){
 			if( rs.integrator == INTEGRATOR_PATH ) trainGuide( guideTree, numThreads, numTiles );
 			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
 		}
 
+		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
+		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
+		if( mergeStart > 0.0 && !merged ) cerr << "merge: off (it needs lamp paths, `integrator path` and fixed sampling)" << endl;
+		if( merged ){
+			// a pixel's width at distance 1 (the film's middle); the grid's cells: rad at the distance looked at
+			scene.merges.c0 = mergeStart;
+			scene.merges.pix = sqrt( cam.ru * cam.rv ) / fabs( cam.wr );
+			scene.merges.ref = ( view.getCoi() - view.getEye() ).length();
+			scene.merges.on = true;
+			renderMerged( numThreads, numTiles );
+		}
+		else
 		if( noiseMode )
 			renderNoiseTarget( numThreads, numTiles );
 		else
@@ -2306,7 +2398,7 @@ int main( int argc, char* argv[] )
 		}
 		}
 		if( scene.lampPathsOn() && !gpuImage ){
-			traceLampPaths( nSqrd, numThreads );
+			if( !merged ) traceLampPaths( nSqrd, numThreads );
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 			if( lampCheck.on ){
 				const double c = 1.0 / (double)lampCount, n = scene.lampPathsEach();		// a pixel's mean
@@ -2322,6 +2414,15 @@ int main( int argc, char* argv[] )
 		scene.mneeReport();
 		if( !gpuImage ){ scene.meshJoinReport();  scene.lampImageReport(); }
 		scene.pathReport();
+		// --merge-tags (mrt-193): each pixel's light of merge::TAGS kinds
+		if( !mergeTagsOut.empty() && !gpuImage ){
+			std::vector<float> t( finalImage.size() * merge::TAGS );
+			for( size_t i = 0; i < t.size(); i++ )
+				t[i] = (float)( scene.merges.tags[i] / ( i % merge::TAGS == merge::TAG_MESH ? (double)std::max<uint64_t>( 1, lampCount ) : (double)nSqrd ) );
+			FILE* f = fopen( mergeTagsOut.c_str(), "wb" );
+			if( !f || fwrite( t.data(), sizeof( float ), t.size(), f ) != t.size() ) cerr << "--merge-tags: cannot write " << mergeTagsOut << endl;
+			if( f ) fclose( f );
+		}
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)
 		if( printMean ){

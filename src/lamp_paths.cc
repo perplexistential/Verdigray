@@ -42,6 +42,7 @@ bool lampGlass( surface_t* s ){
 }
 
 LampCheck lampCheck;
+thread_local std::vector<merge::Hit>* merge::sink = nullptr;
 
 bool LampTracer::startsAt( surface_t* s ) const { return everywhere ? lampGlass( s ) : aimsAt( s ); }
 
@@ -491,6 +492,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		if( lampCheck.on && r > 0.0 ) LampCheck::add( lampCheck.lamp[sX > 0.0 ? 0 : 1], mean3( e ) * ( 1.0 + sX + r ) / r ); };
 	double F = 1.0;			// mrt-180: the product of lamp::tilt so far; Fx: with this surface's own
 	int matt = 0;			// matt vertices the path has bounced off
+	bool onlyGlass = true;	// (mrt-193, the tags) nothing but glass between the lamp and here
 	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
@@ -713,11 +715,26 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( r > 0.0 ) meshjoin::addTo( meshjoin::counts.byLamp, mean3( e ) * ( 1.0 + sX + r ) / r );
 				check( e, r );
 				const double rgb[3] = { e[0], e[1], e[2] };
+				merges.tag( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, merge::TAG_MESH, mean3( e ) );
 				out.add( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, rgb, lamp.unit );
 			} );
 
+		// mrt-193: kept for the camera's paths that see this point through glass (merge.h): what the
+		//  joins above cannot reach. The same hits the camera is joined to, with what their weight needs
+		if( merge::sink && !learns && !straight && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && Fx > 0.0 ){
+			merge::Hit h;
+			for( int c = 0; c < 3; c++ ){ h.p[c] = p[c];  h.wi[c] = (float)-d[c];  h.power[c] = (float)( beta[c] / gi ); }
+			h.kF = (float)( pA * pw * M_PI / ( cosL * Fx ) );
+			h.sX = (float)sX;
+			h.s = s;
+			h.v = (uint16_t)std::min( v, 65535 );
+			h.glass = onlyGlass;
+			merge::sink->push_back( h );
+		}
+
 		// on
 		if( layer || !even ) return;
+		onlyGlass = false;
 		if( randDouble() < pMirror ){
 			if( m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) ) return;
 			if( matt == 0 ) most = settings.bounceLimit() - 1;

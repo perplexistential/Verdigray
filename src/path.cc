@@ -1871,7 +1871,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  lt.q lacks the density of the camera's paths at D, which a lookup gives (0: a lamp path does
 	//  not find this one), made only when the lamp is met
 	//  (and for lamp_image.h: the lamp itself, seen so)
-	int eyeLen = meshJoin.on || lampImages.on ? 0 : -1;
+	int eyeLen = meshJoin.on || lampImages.on || merges.on || merges.tagPixels ? 0 : -1;
+	// mrt-193 (merge.h): eyeDist: the path's length through that glass, up to its last surface;
+	//  behind: the first surface that is no glass was seen through glass (the tags)
+	double eyeDist = 0.0;
+	bool behind = false;
 	uint64_t eyeKey = 0;
 	double eyeK = 1.0;		// camera paths that keep to it, expected (glass_split.h along)
 	struct FarSeen { bool on = false, asked = false;  gmVector3 D;  surface_t* s = nullptr;  uint64_t key = 0;  int len = 0;  double seen = 0.0; } far;
@@ -1884,7 +1888,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return far.seen;
 	};
 	std::function<bool()> farShared;
-	if( meshJoin.on ) farShared = [&](){ return farSeen() > 0.0; };
+	if( meshJoin.on || merges.on ) farShared = [&](){ return farSeen() > 0.0; };
 	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)
 	auto lampShared = [&](){ return lt.q > 0.0 && ( specular ? lt.glass : lt.deep ) && ( !far.on || farSeen() > 0.0 ); };
 	auto lampWeight = [&]( const gmVector3& y, const gmVector3& ny, double pA ){
@@ -1973,7 +1977,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		bool splitDone, causticLooked, open;
 		uint64_t name, eyeKey;
 		int eyeLen;
-		double eyeK;
+		double eyeK, eyeDist;
 	};
 	static thread_local Branch waiting[mrt::split::MAX_WAITING];
 	int numWaiting = 0, firstDepth = 0;
@@ -1995,7 +1999,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
 		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
 		b.ball = lt.ball;  b.in = lt.in;  b.open = lt.open;
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;
+		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;
 		for( int k = 0; k < nA; k++ ) b.bet[k] = bet[k];
 		return b;
 	};
@@ -2004,7 +2008,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
 		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
 		lt.ball = b.ball;  lt.in = b.in;  lt.open = b.open;
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
+		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;
 		for( int k = 0; k < nA; k++ ) bet[k] = b.bet[k];
 	};
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
@@ -2203,9 +2207,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					w = specular ? lampWeight( y, ny, lampPA ) : lampWeight3( y, ny, lampPA, hl->pdfToward( pPrev, d, tShell + tl ), w );
 					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), LeK[0] ) ) );
 					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
+					if( merges.on && far.on && specular && bounces == 1 ) merge::Store::add( merges.byBounce, mean3( mul( betaSum(), LeK[0] ) ) );
 				}
 				if( lampImages.on && eyeLen > 0 && hl->isTraced() )		// mrt-182: by glass alone
 					w = lampImageWeight( camRay.get_dir_norm(), eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), LeK[0] ) ) );
+				if( behind && specular && bounces == 1 ) merges.tag( pixSamp.pixel, merge::TAG_BOUNCE, mean3( mul( betaSum(), LeK[0] ) ) * w );
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 				break;
 			}
@@ -2316,9 +2322,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					: lampWeight3( p, face, pA, emitterPdfArea( s ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w );
 				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), m->getEmission() ) ) );
 				if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), m->getEmission() ) ) );
+				if( merges.on && far.on && pA > 0.0 && specular && bounces == 1 ) merge::Store::add( merges.byBounce, mean3( mul( betaSum(), m->getEmission() ) ) );
 			}
 			if( depth == 0 && lensLamps.on && dot( ng, wo ) > 0.0 && lampFace( s, hit, ng, face ) && dot( face, wo ) > 0.0 )		// mrt-181, as above
 				w = lensLampShare( lensLamps.of( s ), camRay.get_origin(), d, p, face );
+			if( behind && specular && bounces == 1 ) merges.tag( pixSamp.pixel, merge::TAG_BOUNCE, mean3( mul( betaSum(), m->getEmission() ) ) * w );
 			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){
@@ -2339,7 +2347,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
 			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
-			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
+			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !lampGlass( s ) ) ){ eyeLen = -1;  behind = false; }	// (but by mrt-174)
 			if( lt.q > 0.0 ){
 				if( lampGlass( s ) ) lt.glass = lamp.startsAt( s );
 				else lt.q = 0.0;
@@ -2428,7 +2436,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen )
 						: mrt::split::alongOne( eyeK, part, max3( meanBeta() ), eyeLen );
 				}
-				if( eyeLen >= 0 ){ eyeLen++;  eyeKey = meshjoin::nextKey( eyeKey, s, reflected ); }
+				if( eyeLen >= 0 ){ eyeLen++;  eyeDist += tHit;  eyeKey = meshjoin::nextKey( eyeKey, s, reflected ); }
 				if( mneeTrack ){
 					if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
 						if( mneeLen++ == 0 ) mneeSurf = s;
@@ -2799,7 +2807,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
 		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
-		const bool lampFar = meshJoin.on && eyeLen > 0 && eyeLen <= meshJoin.maxLen && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
+		// mrt-193: seen through glass, any number of surfaces: the lamp paths' hits near here are merged (below)
+		const bool lampMerged = merges.on && eyeLen > 0 && !lampBall && !walkExit;
+		const bool lampFar = lampMerged || ( meshJoin.on && eyeLen > 0 && eyeLen <= meshJoin.maxLen && !lampBall && !walkExit && meshJoinable( s ) );		// mrt-174: seen through glass
+		if( eyeLen >= 0 ) behind = eyeLen > 0;
 		eyeLen = -1;
 		const bool lampSeen = lt.seen() || lampFar;
 		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
@@ -2843,6 +2854,40 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( lampFar ){
 			far.on = true;  far.asked = false;
 			far.D = p;  far.s = s;  far.key = eyeKey;  far.len = depth;
+		}
+		// mrt-193 (merge.h): every lamp path's hit within rad of here stands for a lamp path that came
+		//  here: its light toward the camera, weighed as a joined one's with 1 / (pi rad^2) in the place
+		//  of the pixel's density. That number is all the camera's other makers of the path need
+		//  (farSeen), so no lookup is made for them. The hit must lie on this surface, lit from the
+		//  side seen, and the whole path be one the camera's bounces could make (vertices)
+		if( lampMerged ){
+			const double rad = merges.coef * ( eyeDist + tHit );
+			far.asked = true;
+			far.seen = rad > 0.0 ? 1.0 / ( M_PI * rad * rad ) : 0.0;
+			if( far.seen > 0.0 && lampOk && ( lampQ > 0.0 || lampGloss ) ){
+				const double at[3] = { p[0], p[1], p[2] }, norm = far.seen / merges.paths;
+				uint64_t took = 0;
+				merges.each( at, rad, [&]( const merge::Hit& h ){
+					if( h.s != s || h.v + depth >= maxVertices ) return;
+					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
+					const double ci = dot( ns, wi );
+					if( !( ci > 0.0 && dot( wi, lampG ) > 0.0 ) ) return;
+					const double dens = lampQ > 0.0 ? 1.0
+						: mrt::lamp::glossySeen( 1.0, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+					if( !( dens > 0.0 ) ) return;
+					const double r = lamp.paths() * h.kF / ( far.seen * dens );
+					if( !( r > 0.0 ) ) return;
+					const double w = mrt::lamp::share( r, lamp.everywhere ? 1.0 + (double)h.sX : 1.0 );		// (lampPath: part)
+					const gmVector3 P( h.power[0], h.power[1], h.power[2] );
+					took++;
+					const double all = mean3( mul( bet[0], mul( evalF( wi, 1.0 - sss, 0 ), P ) ) ) * norm;
+					if( h.glass ) merge::Store::add( merges.byMerge, all );
+					merges.tag( pixSamp.pixel, h.glass ? merge::TAG_MERGED : merge::TAG_MERGED_MORE, all * w );
+					addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm ); }, rdepth );
+				} );
+				merges.asked.fetch_add( 1, std::memory_order_relaxed );
+				merges.taken.fetch_add( took, std::memory_order_relaxed );
+			}
 		}
 
 		// mrt-179, lamp aim (lamp_paths.h): light that no lamp path shares is the bounce's alone, and a
