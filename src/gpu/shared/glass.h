@@ -122,6 +122,22 @@ MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float 
 	return length( wi ) > 1e-10f;
 }
 
+#ifdef MRT_GLASS_SPLIT
+// the reflectance either of them picks by, for a path that follows both ways
+//  (glass_split.h): then c = -1 asks them for the reflection, 2 for the refraction. 1:
+//  total reflection, or a rough glass's microfacet that faces away. rough: glassScatterRough's
+MRT_HD float glassReflectance( float3 d, float3 n, float ior, bool rough, float blur, float u, float v ){
+	const bool entering = dot( d, n ) < 0.0f;
+	const float eta = entering ? 1.0f / ior : ior;
+	const float3 nn = entering ? n : -n;
+	const float3 nm = rough ? ggx::sampleRoughNormal( d, nn, ggx::blurAlpha( blur, ior ), u, v ) : nn;
+	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
+	if( cosI <= 0.0f ) return 1.0f;
+	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
+	return sin2T < 1.0f ? fresnelDielectric( cosI, sqrtf( 1.0f - sin2T ), eta ) : 1.0f;
+}
+#endif
+
 } // namespace mrt
 
 #endif

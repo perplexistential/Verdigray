@@ -199,8 +199,16 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
   and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
   and any with the switch off, runs the IR it ran before, byte for byte. The join to a camera with a lens
-  (`lamp_lens`, `PipeSet::lens`) is another two (`MRT_LAMP_LENS`, always with `MRT_LAMP_WAX`); the lens itself
-  is behind the other launch parameters (`LensLaunchParams`), so their layout stays.
+  (`lamp_lens`, `PipeSet::lens`) is another four (`MRT_LAMP_LENS`, always with `MRT_LAMP_WAX`, with and without
+  `MRT_GLASS_SPLIT` and `MRT_MESH_KEYS`); the lens itself is behind the other launch parameters
+  (`LensLaunchParams`), so their layout stays.
+- **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
+  takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
+  taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu
+  of its own (`MRT_GLASS_SPLIT`, `PipeSet::split`), loaded only for a path-traced scene with glass; every other
+  scene runs the IR without it. A picture with such glass and wax loads the one with both. The branches (176
+  bytes each) are in a buffer, one list per pixel of a launch, and such a scene is traced in launches of at
+  most 262144 pixels: 352 MiB. On the thread's stack they made every scene 2 to 3 times slower.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames

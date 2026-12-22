@@ -85,6 +85,9 @@ struct PixelSampler {
 	bool     stratify = true;
 	uint64_t seed = 0, pixel = 0;
 	int      k = 0, count = 1;
+#ifdef MRT_GLASS_SPLIT
+	uint64_t branch = 0;		// which branch of the path (glass_split.h); 0: the path itself
+#endif
 	Rng      rng;
 	float    time = 0.0f;		// this camera sample's shutter time (every trace carries it)
 
@@ -115,11 +118,20 @@ struct PixelSampler {
 		return ( st + r ) / P;
 	}
 
+#ifdef MRT_GLASS_SPLIT
+	// 64 bits hashed from (seed, pixel, dim), and the path's branch
+	MRT_HD uint64_t hash( int dim ) const {
+		uint64_t x = seed ^ 0x5851f42d4c957f2dULL;
+		x = splitmix64( x ) ^ ( pixel * 0xd6e8feb86659fd93ULL );
+		x = splitmix64( x ) ^ ( (uint64_t)dim * 0xa0761d6478bd642fULL );
+		if( branch ) x = splitmix64( x ) ^ branch;
+#else
 	// 64 bits hashed from (seed, pixel, dim)
 	MRT_HD uint64_t hash( int dim ) const {
 		uint64_t x = seed ^ 0x5851f42d4c957f2dULL;
 		x = splitmix64( x ) ^ ( pixel * 0xd6e8feb86659fd93ULL );
 		x = splitmix64( x ) ^ ( (uint64_t)dim * 0xa0761d6478bd642fULL );
+#endif
 		return splitmix64( x );
 	}
 	static MRT_HD void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
