@@ -219,6 +219,11 @@ typedef list<surface_t*> surfaceList;
 //     terms exist only as light samples, so brute force has none of them
 //   lamp_paths on|off   (path only; mrt-160, lamp_paths.h) on (the default): light from
 //     a lamp through glass is also traced from the lamp, where the scene has both
+//   lamp_lens on|off   (mrt-171) on (the default): with a thin or traced lens too;
+//     off: no lamp paths in a view with a lens
+//   lens_lamps on|off   (path only; mrt-181, gpu/shared/lens_lamps.h) on (the default): with a
+//     thin or traced lens, a lamp seen through it, sharp or blurred, is also joined to its
+//     pixels from the lamp; off: only the camera rays that happen to hit it show it
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
@@ -329,6 +334,8 @@ struct RenderSettings {
 	bool       lightSampling = true;
 	// path: trace paths from the lamps through glass too (mrt-160, lamp_paths.h)
 	bool       lampPaths = true;
+	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
+	bool       lampLens = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
 	// ... and on from glossy and waxy surfaces (mrt-176)
@@ -339,6 +346,8 @@ struct RenderSettings {
 	bool       glowAlongRay = false;
 	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)
 	bool       aimAtGlow = false;
+	// path: join the lamps the camera sees through its lens to their pixels (mrt-181, gpu/shared/lens_lamps.h)
+	bool       lensLamps = true;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: light samples for rough mirrors, `gloss` (mrt-184, path.cc roughMirror)
@@ -552,7 +561,17 @@ class Scene{
 		void pathReport( void );		// paths the safety limit cut, if any
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
-		void buildLampPaths( const LampCam& cam, const char* cameraWhyNot );
+		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot );
+		void lampSees( const LampCam& cam, const optics::LensSystem* lens, const gmVector3& p, const gmVector3& q, const gmVector3& w,
+			LampSeen& at, double& dist, const double* uLambda = nullptr );
+		// mrt-181 (lamp_paths.h LensLamps): the lamps seen through the lens; after buildEmitters.
+		//  focus: the focus plane's distance (<= 0: infinity)
+		void buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, double focus, const char* cameraWhyNot );
+		bool lensLampsOn( void ) const { return lensLamps.on; }
+		uint64_t lensLampJoins( uint64_t samples ) const { return (uint64_t)std::ceil( lensLamps.perPixel * samples ); }
+		double lensLampUnit( double joins ){ lensLamps.start( joins );  return lensLamps.unit; }
+		void lensLampShift( uint64_t seed, unsigned long long* shift ) const;	// the picture's: one a coordinate
+		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
@@ -729,6 +748,9 @@ class Scene{
 		// paths from the lamps (lamp_paths.cc): a point's density on a lamp, per unit area
 		//  (0: not a lamp they start from)
 		LampTracer lamp;
+		LensLamps lensLamps;
+		// the camera ray's share of lamp number i's light, met at y (unit normal ny, on its side) along w from o
+		double lensLampShare( int i, const gmVector3& o, const gmVector3& w, const gmVector3& y, const gmVector3& ny ) const;
 		double lampDensity( Light* l );
 		double lampDensity( surface_t* s );
 		// joined to the camera through glass (mesh_join.cc)

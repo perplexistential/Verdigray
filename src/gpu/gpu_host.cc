@@ -106,6 +106,9 @@ extern "C" unsigned int mrt_programs_split_rough_ir_len, mrt_programs_motion_spl
 // ... and MRT_CAMERA_AIM (mrt-186), with MRT_GLASS_SPLIT
 extern "C" unsigned char mrt_programs_split_aim_ir[], mrt_programs_motion_split_aim_ir[], mrt_programs_split_rough_aim_ir[], mrt_programs_motion_split_rough_aim_ir[];
 extern "C" unsigned int mrt_programs_split_aim_ir_len, mrt_programs_motion_split_aim_ir_len, mrt_programs_split_rough_aim_ir_len, mrt_programs_motion_split_rough_aim_ir_len;
+// ... and MRT_LAMP_LENS (mrt-171, 181), with split, wax and gloss
+extern "C" unsigned char mrt_programs_split_wax_gloss_eye_ir[], mrt_programs_motion_split_wax_gloss_eye_ir[], mrt_programs_split_wax_gloss_eye_lens_ir[], mrt_programs_motion_split_wax_gloss_eye_lens_ir[];
+extern "C" unsigned int mrt_programs_split_wax_gloss_eye_ir_len, mrt_programs_motion_split_wax_gloss_eye_ir_len, mrt_programs_split_wax_gloss_eye_lens_ir_len, mrt_programs_motion_split_wax_gloss_eye_lens_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 // MRT_GPU_LAUNCH_MS (environment, mrt-179): that limit in milliseconds, at most 1200. Every launch waits for its longest path, so where
@@ -261,6 +264,11 @@ class GpuSceneBuilder {
 		bool onFromGloss = false;		// mrt-176: they go on from glossy and waxy surfaces (PipeSet::gloss)
 		bool everywhere = false;		// mrt-180: they are sent towards everything (PipeSet::all), and how
 		GpuLampAll lampAll = { 1.0f, 0, 0, 0, 1.0f };
+		lamp::LensCam<float3, float>     lampCam = {};		// mrt-171: they join this lens (PipeSet::lens); lens 0: none
+		GpuLensLamps                     lensLamps = {};	// mrt-181 (Scene::buildLensLamps): they need PipeSet::lens too
+		std::vector<GpuLensLamp>         lensLamp;
+		std::vector<lenslamps::Pick>     lensPick;
+		std::vector<int>                 lensOfSurf, lensOfLight;
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -894,6 +902,10 @@ void GpuSceneBuilder::build( Scene& scene ){
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
 			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };
+		static_cast<lamp::Cam<float3, float>&>( lampCam ) = lamps.cam;
+		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
+		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
+		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		for( size_t b = 0; b < T.balls.size(); b++ )
@@ -929,6 +941,36 @@ void GpuSceneBuilder::build( Scene& scene ){
 		if( scene.meshJoin.on ) buildJoin( scene );
 		if( scene.lampAim ) scene.lampAim->flat( aimPlaces, aimNodes, aimRoots, aimLo, aimExt );
 		lampImages = scene.lampImages;
+	}
+
+	if( scene.lensLamps.on ){		// mrt-181
+		const LensLamps& T = scene.lensLamps;
+		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
+		static_cast<lamp::Cam<float3, float>&>( lampCam ) = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
+			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };		// (the lamp paths' own, if they are on)
+		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
+		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
+		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
+		lensLamps.on = 1;
+		lensPick = T.picks;
+		lensLamps.numPicks = (int)T.picks.size();
+		lensLamps.perPixel = (float)T.perPixel;
+		for( size_t i = 0; i < T.lamps.size(); i++ ){
+			const LensLamps::Lamp& l = T.lamps[i];
+			lensLamp.push_back( { -1, -1, F3( l.c ), F3( l.Le ), (float)l.r, (float)l.area, (float)l.p } );
+		}
+		lensOfSurf.assign( materials.size(), -1 );		// (an edge shell: none)
+		size_t i = 0;
+		for( surface_t* s : *scene.getSurfaceList() ){
+			const int k = T.of( s );
+			if( k >= 0 ) lensLamp[k].surf = (int)i;
+			lensOfSurf[i++] = k;
+		}
+		for( Light* l : *scene.getLightList() ){
+			const int k = T.of( l );
+			if( k >= 0 ) lensLamp[k].light = (int)lensOfLight.size();
+			lensOfLight.push_back( k );
+		}
 	}
 
 	// the emitters exactly as Scene::buildEmitters chose them
@@ -1261,6 +1303,7 @@ struct PipeSet {
 	bool motion = false, curves = false;
 	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
 	bool gloss = false;		// mrt-176: and on from glossy and waxy surfaces (MRT_LAMP_GLOSS)
+	bool lens = false;		// mrt-171: lamp paths join a camera with a lens (MRT_LAMP_LENS), without `all`
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
@@ -1476,6 +1519,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		  { mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_all_lens_ir, mrt_programs_split_wax_gloss_join_all_lens_ir_len },
 		  { mrt_programs_motion_split_wax_gloss_join_all_lens_ir, mrt_programs_motion_split_wax_gloss_join_all_lens_ir_len } } };
+	const struct { const unsigned char* ir; size_t len; } eyeIrs[2][2] = {		// [stars or glare][motion]
+		{ { mrt_programs_split_wax_gloss_eye_ir, mrt_programs_split_wax_gloss_eye_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_ir, mrt_programs_motion_split_wax_gloss_eye_ir_len } },
+		{ { mrt_programs_split_wax_gloss_eye_lens_ir, mrt_programs_split_wax_gloss_eye_lens_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_lens_ir, mrt_programs_motion_split_wax_gloss_eye_lens_ir_len } } };
 	const bool lens = P.stars || P.glare || P.aim;
 	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
 	const struct { const unsigned char* ir; size_t len; } roughIrs[2][2][2] = {		// [join][gloss][motion], all with split
@@ -1486,8 +1532,8 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	const struct { const unsigned char* ir; size_t len; } aimIrs[2][2] = {		// [rough][motion], all with split
 		{ { mrt_programs_split_aim_ir, mrt_programs_split_aim_ir_len }, { mrt_programs_motion_split_aim_ir, mrt_programs_motion_split_aim_ir_len } },
 		{ { mrt_programs_split_rough_aim_ir, mrt_programs_split_rough_aim_ir_len }, { mrt_programs_motion_split_rough_aim_ir, mrt_programs_motion_split_rough_aim_ir_len } } };
-	const unsigned char* ir = P.all ? allIrs[lens][P.motion].ir : P.aim ? aimIrs[P.rough][P.motion].ir : P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.all ? allIrs[lens][P.motion].len : P.aim ? aimIrs[P.rough][P.motion].len : P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	const unsigned char* ir = P.all ? allIrs[lens][P.motion].ir : P.lens ? eyeIrs[lens][P.motion].ir : P.aim ? aimIrs[P.rough][P.motion].ir : P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.all ? allIrs[lens][P.motion].len : P.lens ? eyeIrs[lens][P.motion].len : P.aim ? aimIrs[P.rough][P.motion].len : P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( compileModule( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1512,7 +1558,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	OptixProgramGroupDesc desc[18] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
-	desc[0].raygen.entryFunctionName = P.glare || ( P.all && P.aim ) ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
+	desc[0].raygen.entryFunctionName = P.glare || ( ( P.all || P.lens ) && P.aim ) ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
 		: P.stars ? "__raygen__renderStars" : "__raygen__render";
 	desc[1].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
 	desc[1].miss.module = P.module;  desc[1].miss.entryFunctionName = "__miss__radiance";
@@ -2055,6 +2101,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	PipeSet* ps = nullptr;
 	// mrt-92: the glare raygens only with glare (a GpuCamera::glare table to read)
 	const bool glare = camIn.glareF > 0.0 && camIn.glare && camIn.glare->n > 0;
+	// mrt-171, 181: lamp paths and lamps joined to a camera with a lens; the program of `everywhere` has it too
+	const bool lampLens = B.lampCam.lens != 0 && !B.everywhere;
+	const bool wax = B.throughWax && !lampLens, gloss = B.onFromGloss && !lampLens;		// (makePipeline: a lens's program has them)
 	// mrt-168: both ways at glass, when the path tracer meets glass or a thin-walled sheet
 	bool bothWays = false;
 	if( !whitted && scene.settings.glassSplit )
@@ -2065,13 +2114,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const bool everywhere = B.everywhere;
 	const bool joinCode = joining || everywhere;
 	// mrt-184: light samples for rough mirrors, when the path tracer meets one. Their IRs have the code
-	//  of both ways at glass (never run without glass), and the wax's only with the gloss's. The program
-	//  of `everywhere` has it, with all the others
+	//  of both ways at glass (never run without glass), and the wax's only with the gloss's. The programs
+	//  of `everywhere` and of a lens have it, with all the others
 	bool roughLights = false;
 	if( !whitted && scene.settings.glossLightSamples && !scene.settings.glossCone )
 		for( const GpuMaterial& m : B.materials )
 			if( m.kind == MAT_PHONG && m.gloss > 0.0f && fmaxf( m.reflect.x, fmaxf( m.reflect.y, m.reflect.z ) ) > 0.0f ) roughLights = true;
-	if( roughLights && !everywhere ){
+	if( roughLights && !everywhere && !lampLens ){
 		bool glass = false;
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) glass = true;
 		const char* needs = glass && !bothWays ? "glass_split on" : B.throughWax && !B.onFromGloss ? "gloss_lamp_paths on" : nullptr;
@@ -2081,7 +2130,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// mrt-186: glare_aimed, glare_wavelengths. Their IRs have the code of both ways at glass, and none
 	//  of the lamp paths' (the program of `everywhere` for a camera with stars or glare has both)
 	bool aim = !whitted && ( ( glare && camIn.glareAimed ) || ( camIn.diffract && camIn.psfSums ) );
-	if( aim && !everywhere ){
+	if( aim && !everywhere && !lampLens ){
 		bool glass = false;
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) glass = true;
 		if( ( glass && !bothWays ) || joining || B.throughWax ){
@@ -2092,10 +2141,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.rough == roughLights && w.aim == aim && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.lens == lampLens && w.rough == roughLights && w.aim == aim && w.wax == wax && w.gloss == gloss ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joinCode;  ownPipe.all = everywhere;  ownPipe.rough = roughLights;  ownPipe.aim = aim;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joinCode;  ownPipe.all = everywhere;  ownPipe.lens = lampLens;  ownPipe.rough = roughLights;  ownPipe.aim = aim;  ownPipe.wax = wax;  ownPipe.gloss = gloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -2282,7 +2331,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned maxBand = !bothWays && !glowBytes ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
-	const size_t paramsSize = aim || ( everywhere && ( glare || camIn.stars ) ) ? sizeof( LaunchParams ) : everywhere ? offsetof( LaunchParams, camAim )
+	const size_t paramsSize = everywhere || lampLens ? sizeof( LaunchParams ) : aim ? offsetof( LaunchParams, lampCam )
 		: joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
 	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joinCode ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
@@ -2573,6 +2622,23 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImageOut.as<float3>() };
 		cerr << "gpu: lamp images: " << ( dImageOut.bytes + dImageLanes.bytes ) / 1048576.0 << " MiB on the device" << endl;
 	}
+	// mrt-181: the lamps seen through the lens
+	SceneBuf dLensLamp, dLensPick, dLensOfSurf, dLensOfLight;
+	DevBuf dLensOut;
+	if( B.lensLamps.on ){
+		if( !put( dLensLamp, "LensLamp", B.lensLamp ) || !put( dLensPick, "LensPick", B.lensPick ) || !put( dLensOfSurf, "LensOfSurf", B.lensOfSurf ) || !put( dLensOfLight, "LensOfLight", B.lensOfLight )
+				|| !dLensOut.alloc( numPix * 3 * sizeof( long long ) ) ){
+			cerr << "gpu: out of device memory (lens lamps)" << endl;
+			return false;
+		}
+		B.lensLamps.lamps = dLensLamp.as<GpuLensLamp>();
+		B.lensLamps.picks = dLensPick.as<lenslamps::Pick>();
+		B.lensLamps.ofSurf = dLensOfSurf.as<int>();
+		B.lensLamps.ofLight = dLensOfLight.as<int>();
+		B.lensLamps.out = dLensOut.as<long long>();
+	}
+	P.lampCam = B.lampCam;		// mrt-171
+	P.lensLamps = B.lensLamps;
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
@@ -2790,6 +2856,41 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.camAim.sum = dAimSum.as<float>();  P.camAim.own = dAimOwn.as<float>();  P.camAim.share = dAimShare.as<float>();
 		cerr << "glare_aimed: a first pass of " << passes << " samples per pixel, " << map.rays << " rays kept, " << (int)ms( tAim ) << " ms" << endl;
 	}
+	// mrt-181: the joins to the lamps seen through the lens (mray.cc joinLensLamps), added to lensPic
+	std::vector<gmVector3> lensPic;
+	auto joinLensLamps = [&]( unsigned long long count ) -> bool {
+		CUDA_CHECK( cudaMemset( dLensOut.p, 0, dLensOut.bytes ) );
+		const unsigned long long total = scene.lensLampJoins( count * numPix );
+		LaunchParams L = P;
+		GpuLensLamps& T = L.lensLamps;
+		T.unit = (float)scene.lensLampUnit( (double)total );
+		scene.lensLampShift( P.seed, T.shift );
+		T.joining = 1;
+		sbt.raygenRecord = dRgLamps.dptr();
+		size_t stretch = 1 << 18;		// joins a launch, as lampStretch
+		for( unsigned long long at = 0; at < total; ){
+			const unsigned long long w = std::min<unsigned long long>( stretch, total - at );
+			float launchMs = 0.0f;
+			T.first = at;
+			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaEventRecord( e0 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
+			CUDA_CHECK( cudaEventRecord( e1 ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+			at += w;
+			if( launchMs > mostMs && stretch > 1024 ) stretch /= 2;
+			else if( launchMs < fewMs && w == stretch && stretch < ( (size_t)1 << 28 ) ) stretch *= 2;
+		}
+		sbt.raygenRecord = dRg.dptr();
+		std::vector<long long> sums( numPix * 3 );
+		CUDA_CHECK( cudaMemcpy( sums.data(), dLensOut.p, dLensOut.bytes, cudaMemcpyDeviceToHost ) );
+		lensPic.resize( numPix );
+		const double scale = (double)T.unit / (double)total;
+		for( size_t i = 0; i < numPix; i++ )
+			lensPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
+		return true;
+	};
 	size_t active = numPix;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
@@ -2833,6 +2934,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.seed = seed;
 	const double tCamera = ms( tRender );
 	if( P.lamp.on && !traceLamps( P.sampleCount ) ) return false;
+	if( B.lensLamps.on && !joinLensLamps( P.sampleCount ) ) return false;
 	const double tLamps = ms( tRender );
 	if( imaging ){		// (lampImageReport)
 		if( !traceImages() ) return false;
@@ -2891,6 +2993,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		image[i] = gmVector3( acc[i].x / n, acc[i].y / n, acc[i].z / n );
 		if( P.lamp.on ) image[i] += lampPic[i];
 		if( imaging ) image[i] += imagePic[i];
+		if( B.lensLamps.on ) image[i] += lensPic[i];
 		if( opt.wantAov ){
 			aovAlbedo[i] = gmVector3( alb[i].x / n, alb[i].y / n, alb[i].z / n );
 			aovNormal[i] = gmVector3( nor[i].x / n, nor[i].y / n, nor[i].z / n );

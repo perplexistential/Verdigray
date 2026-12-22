@@ -573,6 +573,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lampPaths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_paths: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "lamp_lens" ){
+		ins >> v;
+		if( v == "on" )			rs.lampLens = true;
+		else if( v == "off" )	rs.lampLens = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_lens: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "glass_split" ){
 		ins >> v;
 		if( v == "on" )			rs.glassSplit = true;
@@ -626,6 +632,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( v == "on" )			rs.lampImages = true;
 		else if( v == "off" )	rs.lampImages = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_images: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "lens_lamps" ){
+		ins >> v;
+		if( v == "on" )			rs.lensLamps = true;
+		else if( v == "off" )	rs.lensLamps = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lens_lamps: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "wax_lamp_paths" ){
 		ins >> v;

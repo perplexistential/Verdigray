@@ -1862,8 +1862,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
 	// where lt.seen(): the density of the camera's paths at p, true normal n on their side
 	auto lampSeenAt = [&]( const gmVector3& p, const gmVector3& n ){
-		double fx, fy;
-		if( lt.first ) return mrt::lamp::pixelDensity( lamp.cam, toD( p ), toD( n ), fx, fy );
+		if( lt.first ) return mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
 		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.ballOneIn[lt.ball], toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
 	};
 	lt.first = lamp.on;
@@ -2185,6 +2184,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * hl->pdfToward( pPrev, d, tShell + tl );
 				}
 				double w = 1.0;
+				if( depth == 0 && lensLamps.on ){		// mrt-181: the joins through the lens bring the rest
+					const gmVector3 y = pPrev + d * ( tShell + tl );
+					gmVector3 ny = hl->isRect() ? hl->sampleNormal( pPrev ) : y - hl->getVector();
+					ny.normalize();
+					w = lensLampShare( lensLamps.of( hl ), pPrev, d, y, ny );
+				}
 				if( ( !specular || pdfPrev > 0.0 ) && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
 					int nL = lampSamples( hl, rdepth == 1 && !prevFog, prevRough && !prevFog );
@@ -2312,6 +2317,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), m->getEmission() ) ) );
 				if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), m->getEmission() ) ) );
 			}
+			if( depth == 0 && lensLamps.on && dot( ng, wo ) > 0.0 && lampFace( s, hit, ng, face ) && dot( face, wo ) > 0.0 )		// mrt-181, as above
+				w = lensLampShare( lensLamps.of( s ), camRay.get_origin(), d, p, face );
 			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){

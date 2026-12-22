@@ -175,6 +175,7 @@ static double     noiseTarget = 0.0;
 static int        noiseMax = 1024;
 static bool       noiseMode = false;
 
+static double tracedFocus = 0.0;		// what the traced lens is focused at (<= 0: infinity)
 static void cameraInit( void ){
 	cam.numX = view.getNumXPixels();   cam.numY = view.getNumYPixels();
 	cam.ru  = view.getVPu() / cam.numX;
@@ -211,6 +212,7 @@ static void cameraInit( void ){
 		// a pinhole (only the image-space words): focused on the centre of interest
 		if( cam.aperture <= 0.0 && focusDist <= 0.0 ) focusDist = ( view.getCoi() - view.getEye() ).length();
 	}
+	tracedFocus = focusDist;
 	if( !ts.lens.empty() ){
 		std::string err;
 		auto t0 = std::chrono::steady_clock::now();
@@ -1436,6 +1438,26 @@ static gmVector3 lampPixel( size_t i ){
 static void lampImageRow( int y ){
 	for( size_t i = (size_t)y * cam.numX; i < (size_t)( y + 1 ) * cam.numX; i++ ) finalImage[i] += scene.lampImagePixel( seed, i );
 }
+// The lamps seen through the lens (mrt-181, lamp_paths.h LensLamps): their joins' picture
+static LampPicture lensLampPicture;
+static uint64_t lensLampCount = 0;
+static double lensLampUnit = 0.0;
+static void lensLampChunk( int chunk ){
+	const uint64_t from = chunk * LAMP_CHUNK;
+	for( uint64_t i = from; i < std::min( lensLampCount, from + LAMP_CHUNK ); i++ ) scene.lensLampJoin( seed, i, lensLampPicture );
+}
+// for a picture of `count` samples a pixel, added to finalImage
+static void joinLensLamps( int count, int numThreads ){
+	const uint64_t size = finalImage.size();
+	lensLampPicture.reset( size );
+	lensLampCount = scene.lensLampJoins( count * size );
+	lensLampUnit = scene.lensLampUnit( (double)lensLampCount );
+	const int chunks = (int)( ( lensLampCount + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
+	runTiles( std::min( numThreads, chunks ), chunks, "lens lamps", lensLampChunk );
+	const double k = lensLampUnit / (double)lensLampCount;
+	for( size_t i = 0; i < size; i++ )
+		finalImage[i] += gmVector3( lensLampPicture.at( i, 0 ), lensLampPicture.at( i, 1 ), lensLampPicture.at( i, 2 ) ) * k;
+}
 
 static void renderNoiseTarget( int numThreads, int numTiles ){
 	const size_t N = (size_t)cam.numX * cam.numY;
@@ -1569,7 +1591,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1674,6 +1696,18 @@ int main( int argc, char* argv[] )
 			if( m == "on" )			cliLampImages = 1;
 			else if( m == "off" )	cliLampImages = 0;
 			else { cerr << "--lamp-images: on or off" << endl; return 1; }
+		}
+		else if( a == "--lamp-lens" && i+1 < argc ){		// mrt-171
+			string m = argv[++i];
+			if( m == "on" )			cliLampLens = 1;
+			else if( m == "off" )	cliLampLens = 0;
+			else { cerr << "--lamp-lens: on or off" << endl; return 1; }
+		}
+		else if( a == "--lens-lamps" && i+1 < argc ){		// mrt-181
+			string m = argv[++i];
+			if( m == "on" )			cliLensLamps = 1;
+			else if( m == "off" )	cliLensLamps = 0;
+			else { cerr << "--lens-lamps: on or off" << endl; return 1; }
 		}
 		else if( a == "--glass-split" && i+1 < argc ){
 			string m = argv[++i];
@@ -1808,7 +1842,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1929,6 +1963,8 @@ int main( int argc, char* argv[] )
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
+		if( cliLampLens >= 0 )		rs.lampLens = cliLampLens == 1;
+		if( cliLensLamps >= 0 )		rs.lensLamps = cliLensLamps == 1;
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGlossLampPaths >= 0 )	rs.glossLampPaths = cliGlossLampPaths == 1;
 		if( cliLampEverywhere >= 0 )	rs.lampPathsEverywhere = cliLampEverywhere == 1;
@@ -2118,12 +2154,30 @@ int main( int argc, char* argv[] )
 		nSqrd = n*n;
 		sampling_size = 1.0/n;
 
-		// paths from the lamps through glass (mrt-160): joined to a plain pinhole camera
-		const LampCam lampCam = { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
+		// paths from the lamps through glass (mrt-160): joined to a pinhole camera or (mrt-171) a lens
+		LampCam lampCam = { { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
 			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY,
-			std::max( 0.125, sampling_size ) };
-		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
-			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			std::max( 0.125, sampling_size ) }, mrt::lamp::LENS_NONE, 0, 0, 0, 0, 0, 0, 0 };
+		const char* lensWhyNot = nullptr;
+		if( cam.traced ){
+			lampCam.lens = mrt::lamp::LENS_TRACED;
+			lampCam.filmScale = cam.filmScale;
+			if( !rs.lampLens ) lensWhyNot = "a traced lens";		// (radius, gain, dens: buildLampPaths)
+		}
+		else if( cam.aperture > 0.0 ){
+			lampCam.lens = mrt::lamp::LENS_THIN;
+			lampCam.radius = cam.aperture;  lampCam.focus = cam.focusDist;
+			lampCam.blades = cam.blades;  lampCam.bladeRot = cam.bladeRot;
+			lensWhyNot = !rs.lampLens ? "an aperture" : cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : nullptr;
+		}
+		// (gpu_host.cc: the lens's programs go on from glossy surfaces)
+		if( lampCam.lens && !lensWhyNot && gpuImage && !rs.glossLampPaths && !rs.lampPathsEverywhere ) lensWhyNot = "a lens, --gpu and `gloss_lamp_paths off` together";
+		scene.buildLampPaths( lampCam, cam.traced ? &tracedLens.L : nullptr, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : lensWhyNot ? lensWhyNot
+			: cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
+		// the lamps seen through the lens (mrt-181)
+		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
+			: !cam.traced && cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
 		else scene.buildMeshJoin( numThreads );
@@ -2250,6 +2304,7 @@ int main( int argc, char* argv[] )
 		}
 		if( scene.lampImagesOn() && !gpuImage )
 			runTiles( std::min( numThreads, (int)cam.numY ), (int)cam.numY, "lamp images", lampImageRow );
+		if( scene.lensLampsOn() && !gpuImage ) joinLensLamps( nSqrd, numThreads );
 		scene.mneeReport();
 		if( !gpuImage ){ scene.meshJoinReport();  scene.lampImageReport(); }
 		scene.pathReport();

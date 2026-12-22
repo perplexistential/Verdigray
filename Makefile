@@ -80,7 +80,8 @@ SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_w
 	programs_split_wax_gloss_join_all_lens programs_motion_split_wax_gloss_join_all_lens \
 	programs_split_rough programs_motion_split_rough programs_split_wax_gloss_rough programs_motion_split_wax_gloss_rough \
 	programs_split_join_rough programs_motion_split_join_rough programs_split_wax_gloss_join_rough programs_motion_split_wax_gloss_join_rough \
-	programs_split_aim programs_motion_split_aim programs_split_rough_aim programs_motion_split_rough_aim
+	programs_split_aim programs_motion_split_aim programs_split_rough_aim programs_motion_split_rough_aim \
+	programs_split_wax_gloss_eye programs_motion_split_wax_gloss_eye programs_split_wax_gloss_eye_lens programs_motion_split_wax_gloss_eye_lens
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
   OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o $(SWITCH_IR:%=build/gpu/%_ir.o)
@@ -130,12 +131,14 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 #  (MRT_LAMP_WAX, mrt-173). _gloss: and go on from glossy and waxy surfaces (MRT_LAMP_GLOSS, mrt-176; only
 #  with _wax). _join: lamp paths joined through glass (MRT_MESH_JOIN, mrt-174; only with _split).
 #  _all: lamp paths towards everything (MRT_LAMP_ALL, mrt-180; only with all the others), without the
-#  cameras with stars or glare; _lens: those (MRT_CAMERA_LENS, mrt-179; only with _all).
+#  cameras with stars or glare; _lens: those (MRT_CAMERA_LENS, mrt-179; only with _all or _eye).
 #  _rough: light samples for rough mirrors (MRT_GLOSS_LIGHTS, mrt-184; only with _split).
 #  _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM, mrt-186; only with _split). The words of a
-#  name are its defines; _all has _rough's too, and _lens _aim's (LaunchParams says which are on)
+#  name are its defines. _eye: lamp paths joined to a camera with a lens (MRT_LAMP_LENS, mrt-171, 181; only
+#  with _split_wax_gloss). _all has _eye's and _rough's too, _eye _rough's, and _lens _aim's (LaunchParams
+#  says which are on)
 $(SWITCH_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
-	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _all,$*),#define MRT_LAMP_ALL 1\n)$(if $(findstring _lens,$*),#define MRT_CAMERA_LENS 1\n)$(if $(findstring _rough,$*)$(findstring _all,$*),#define MRT_GLOSS_LIGHTS 1\n)$(if $(findstring _aim,$*)$(findstring _lens,$*),#define MRT_CAMERA_AIM 1\n)#include "programs.cu"\n' \
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _all,$*),#define MRT_LAMP_ALL 1\n)$(if $(findstring _lens,$*),#define MRT_CAMERA_LENS 1\n)$(if $(findstring _eye,$*)$(findstring _all,$*),#define MRT_LAMP_LENS 1\n)$(if $(findstring _rough,$*)$(findstring _eye,$*)$(findstring _all,$*),#define MRT_GLOSS_LIGHTS 1\n)$(if $(findstring _aim,$*)$(findstring _lens,$*),#define MRT_CAMERA_AIM 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 $(SWITCH_IR:%=build/gpu/%_ir.c): build/gpu/%_ir.c: build/gpu/%.optixir

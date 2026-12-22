@@ -50,6 +50,10 @@
 // none of them meets a roulette, which would bring a weak one back to full strength. Not where the
 // surface has subsurface light, a dye or is hair.
 //
+// A camera with a lens (mrt-171, `lamp_lens on`): the point is joined to a random point of the
+// thin lens, or of a traced lens's entrance pupil and on through the glass to the film
+// (gpu/shared/lamp_lens.h), at four wavelengths, each to the pixel it lands on.
+//
 // The lamp paths make a picture of their own, summed in 64-bit integers so that the threads'
 // order does not change it, and added to the camera's.
 // *****************************************************************************
@@ -63,6 +67,8 @@
 #include <vector>
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
+#include "gpu/shared/lamp_lens.h"
+#include "gpu/shared/lens_lamps.h"
 #include "gpu/shared/glass_join.h"
 
 class surface_t;
@@ -70,13 +76,14 @@ class hit_t;
 class material;
 class Light;
 
-typedef mrt::lamp::Cam<mrt::mnee::D3, double> LampCam;
+typedef mrt::lamp::LensCam<mrt::mnee::D3, double> LampCam;
 typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
 typedef mrt::glassjoin::Ball<mrt::mnee::D3, double> JoinBall;
 
 struct LampTracer {
 	bool on = false;
 	LampCam cam;
+	const optics::LensSystem* lens = nullptr;	// cam.lens LENS_TRACED: its glass
 	std::vector<LampTarget> targets;
 	std::vector<surface_t*> objects;	// targets' surfaces
 	std::vector<Light*> lights;
@@ -151,6 +158,31 @@ struct LampCheck { bool on = false;  std::atomic<double> bounce[2], sample[2], l
 	LampCheck(){ for( int i = 0; i < 2; i++ ){ bounce[i] = 0.0;  sample[i] = 0.0;  lamp[i] = 0.0; } }
 	static void add( std::atomic<double>& a, double v ){ double o = a.load( std::memory_order_relaxed );  while( !a.compare_exchange_weak( o, o + v, std::memory_order_relaxed ) ); } };
 extern LampCheck lampCheck;
+// mrt-181 (gpu/shared/lens_lamps.h): the lamps the camera sees straight through its lens, each
+//  joined to the pixels that show it. Still spheres and faces with `emission` (starSampled) and
+//  traced lights that are not spots; one pick a surface or light, by the pixels its image covers.
+//  A picture of its own, like the lamp paths', and needs no glass in the scene
+struct LensLamps {
+	bool on = false;
+	LampCam cam;
+	const optics::LensSystem* lens = nullptr;
+	struct Lamp {
+		surface_t* surface = nullptr;	// or
+		Light* light = nullptr;
+		gmVector3 c, Le;				// a ball round it; its radiance
+		double r = 0.0, area = 0.0;		// area 0: a sphere, the ball itself (drawn as its cone)
+		double bend = 0.0;				// how far its faces' corners are from the planes the rays meet
+		double p = 0.0;					// its share of the joins
+	};
+	std::vector<Lamp> lamps;
+	std::vector<mrt::lenslamps::Pick> picks;	// what a join picks from: the lamps, and each one's faces
+	double perPixel = 0.0;				// joins for each camera sample of the picture
+	double top = 0.0, unit = 1.0;		// LampTracer's
+	void start( double joins ){ unit = top * joins * std::ldexp( 1.0, -53 ); }
+	double pixels( void ) const { return (double)cam.w * cam.h; }
+	int of( const surface_t* s ) const { for( size_t i = 0; i < lamps.size(); i++ ) if( lamps[i].surface == s ) return (int)i;  return -1; }
+	int of( const Light* s ) const { for( size_t i = 0; i < lamps.size(); i++ ) if( lamps[i].light == s ) return (int)i;  return -1; }
+};
 
 // the lamp paths' picture: sums of radiance x paths, RGB a pixel
 class LampPicture {
@@ -170,6 +202,9 @@ private:
 
 // a traced light's radiance, the same toward every point
 gmVector3 lampRadianceOf( Light* l );
+// where a point's light reaches the film: at most one pixel a wavelength
+struct LampSeen { int n = 0;  double fx[optics::HERO_N], fy[optics::HERO_N];  gmVector3 c[optics::HERO_N]; };
+
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );
 // mrt-180: a sharp mirror a lamp path is reflected by as the path tracer's is
