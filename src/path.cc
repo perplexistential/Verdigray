@@ -1222,8 +1222,18 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			if( !mn::measure( vx, k, x0, y, ys, yt, scale, dwdA ) ) return zero;
 			gmVector3 w0 = toG( vx[0].p ) - p;
 			w0.normalize();
+			// mrt-180: a smooth-normal mirror's true face on the bounce's side both ways, as tracePath asks (lampG)
+			auto mirrorSides = [&](){
+				gmVector3 n = toG( vx[0].n ), G = n;
+				const plane* f = tr.prim[0]->face >= 0 ? ( (polygon*)tr.prim[0]->surf )->getFacePtr( tr.prim[0]->face ) : NULL;
+				if( f && f->getCornerNormals() ) G = f->faceNormal();
+				if( dot( n, w0 ) > 0.0 ) n = -n;
+				if( dot( G, n ) < 0.0 ) G = -G;
+				return dot( G, w0 ) < 0.0 && dot( G, toY ) > 0.0;
+			};
 			// mrt-160: shared by the path tracer and the lamp paths (tracePath's LampTrack)
-			if( lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && lamp.aimsAt( tr.surf[k - 1] ) && ( k < 2 || lampGlass( tr.surf[0] ) )
+			if( lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && ( vx[0].ior > 0.0 ? lamp.startsAt( tr.surf[k - 1] ) && ( k < 2 || lampGlass( tr.surf[0] ) )
+						: from.lampMirror && lampMirror( tr.surf[0], settings.glossCone ) && mirrorSides() )
 					&& ( !from.shared || ( *from.shared )() ) )
 				return zero;
 			const gmVector3 f = evalF( w0 );
@@ -1421,8 +1431,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return true;
 	};
 	// Russian roulette on it; true: the path ends
+	enum { AIM_RAYS = 16 };		// mrt-179, the fan (below)
+	bool fanned = false;		// this path has come from one: no other
 	auto roulette = [&]( double c2 ){
-		const double mx = max3( meanBeta() );
+		const double mx = max3( meanBeta() ) * ( fanned ? AIM_RAYS : 1 );		// (against its share: mrt-179)
 		const double q = std::max( 0.05, 1.0 - mx );
 		if( c2 < q ) return true;
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
@@ -1495,7 +1507,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  as matt; glass: the last vertex is glass they aim at. first: no vertex yet
 	//  mrt-170, or seen in a glass ball: ball (its number, -1: none), in: segments inside it so
 	//  far, open: still inside, d0: the camera ray
-	struct LampTrack { bool first = true, glass = false;  double q = 0.0;
+	//  mrt-180, lamp paths everywhere: glass: or a sharp mirror; deep: the last vertex is matt, glossy
+	//  or wax and not the first; cosI, dens: there, the bounce's cosine and density (sampledRatio);
+	//  q holds lamp::tilt of every surface the path has left since
+	struct LampTrack { bool first = true, glass = false, deep = false;  double q = 0.0, cosI = 0.0, dens = 1.0;
 		int ball = -1, in = 0;  bool open = false;  gmVector3 d0;
 		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
 	// where lt.seen(): the density of the camera's paths at p, true normal n on their side
@@ -1523,10 +1538,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	std::function<bool()> farShared;
 	if( meshJoin.on ) farShared = [&](){ return farSeen() > 0.0; };
 	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)
-	auto lampShared = [&](){ return lt.q > 0.0 && lt.glass && specular && ( !far.on || farSeen() > 0.0 ); };
+	auto lampShared = [&](){ return lt.q > 0.0 && ( specular ? lt.glass : lt.deep ) && ( !far.on || farSeen() > 0.0 ); };
 	auto lampWeight = [&]( const gmVector3& y, const gmVector3& ny, double pA ){
 		const double cosL = -dot( ny, ray.get_dir_norm() );
 		return pA > 0.0 && cosL > 0.0 ? 1.0 / ( 1.0 + lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, far.on ? lt.q * farSeen() : lt.q ) ) : 1.0;
+	};
+	// mrt-180: the same after a bounce that is not a mirror's: the light samples (density pl) share too
+	auto lampWeight3 = [&]( const gmVector3& y, const gmVector3& ny, double pA, double pl, double w ){
+		const double cosL = -dot( ny, ray.get_dir_norm() );
+		if( !( pA > 0.0 && cosL > 0.0 ) ) return w;
+		return 1.0 / ( 1.0 + mrt::lamp::sampledRatio( pl, lt.cosI, lt.dens )
+			+ lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, far.on ? lt.q * farSeen() : lt.q ) );
+	};
+	auto lampNormal = []( Light* l, const gmVector3& from, const gmVector3& y ){
+		gmVector3 ny = l->isRect() ? l->sampleNormal( from ) : y - l->getVector();
+		ny.normalize();
+		return ny;
 	};
 	bool mneeTrack = false, mneeR = false;
 	int mneeLen = 0;
@@ -1604,7 +1631,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	pixSamp.branch = 0;
 	// mrt-179: where a bounce is aimed by the lamp paths (below), AIM_RAYS of them go on, each with
 	//  its share: what one can carry is that much less. One such fan at a time
-	enum { AIM_RAYS = 16 };
 	struct Fan {
 		Branch at;
 		int left = 0, bounces;
@@ -1613,7 +1639,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	};
 	static thread_local Fan fan;
 	fan.left = 0;
-	bool fanned = false;		// this path has come from one: no other
 	auto branchNow = [&]( int depth ) -> Branch {
 		Branch b;
 		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;
@@ -1799,7 +1824,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					const gmVector3 y = pPrev + d * ( tShell + tl );
 					gmVector3 ny = hl->isRect() ? hl->sampleNormal( pPrev ) : y - hl->getVector();
 					ny.normalize();
-					w = lampWeight( y, ny, lampPA );
+					w = specular ? lampWeight( y, ny, lampPA ) : lampWeight3( y, ny, lampPA, hl->pdfToward( pPrev, d, tShell + tl ), w );
+					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), LeK[0] ) ) );
 					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
 				}
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
@@ -1907,7 +1933,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			gmVector3 face;
 			if( lampShared() && lampFace( s, hit, ng, face ) ){
-				w = lampWeight( p, face, lampDensity( s ) );
+				const double pA = lampDensity( s ), cosL = fabs( dot( face, d ) );
+				w = specular ? lampWeight( p, face, pA )
+					: lampWeight3( p, face, pA, emitterPdfArea( s ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w );
+				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), m->getEmission() ) ) );
 				if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), m->getEmission() ) ) );
 			}
 			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
@@ -1932,7 +1961,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
 			if( eyeLen >= 0 && ( eyeLen >= meshJoin.maxLen || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
 			if( lt.q > 0.0 ){
-				if( lampGlass( s ) ) lt.glass = lamp.aimsAt( s );
+				if( lampGlass( s ) ) lt.glass = lamp.startsAt( s );
 				else lt.q = 0.0;
 			}
 			if( !entering && !sheet ){
@@ -2074,6 +2103,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( wi.length() <= gmEPSILON )
 					return false;
+				if( lamp.everywhere && lt.q > 0.0 ){		// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
+					gmVector3 face;
+					lt.q = lampFace( s, hit, n, face ) ? lt.q * lamp.tilt( dot( wi, n ), dot( wi, face ) ) * lamp.tilt( dot( d, face ), dot( d, n ) )
+						/ ( reflected ? 1.0 : eta * eta ) : 0.0;
+				}
 				if( causticCovered && !isCausticCaster( m ) )
 					causticCovered = false;		// photons don't come this way
 				if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
@@ -2401,6 +2435,41 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			else{ gTree = aimTree;  aimHere = guided = true; }
 		}
 
+		// mrt-180: and is this the last surface before a lamp for one, so that the light samples here
+		//  share with it? lampHere: its q (0: no); where the camera sees it first, no (lamp_paths.h)
+		double lampHere = 0.0, lampHerePS = 0.0;
+		gmVector3 lampHereG;
+		if( lamp.everywhere && walkExit ){ lampHere = walkQ;  lampHereG = walkG; }
+		else if( lamp.everywhere && !lampSeen && ( lampQ > 0.0 || lampGloss ) ){
+			lampHere = lampQ > 0.0 ? lampQ : lampPc;
+			lampHereG = lampG;
+			if( lampGloss && ggxSpec )		// as lampPS, and lamp_paths.cc's glossyF
+				lampHerePS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+		}
+		// the bounce's density toward wi over cos / pi there, one function of the path for all makers
+		auto lampDens = [&]( const gmVector3& wi ) -> double {
+			return lampHerePS > 0.0 ? mrt::lamp::glossySeen( 1.0, lampHerePS, dot( ns, wi ), ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 1.0; };
+		// the weight of a light sample toward y (normal ny, density pl, dist away along wi) on a lamp of
+		//  density pA, nothing but thin sheets between; w: its weight where no lamp path brings it
+		bool lampShare = false;		// (it does)
+		auto lampSampled = [&]( const gmVector3& wi, const gmVector3& y, const gmVector3& ny, double dist, double pl, double pA, double w ) -> double {
+			lampShare = false;
+			const double ci = dot( ns, wi ), cosL = -dot( ny, wi );
+			if( !( pA > 0.0 && ci > 0.0 && cosL > 0.0 && dot( wi, lampHereG ) > 0.0 ) ) return w;
+			ray_t sr;
+			sr.set_origin( p );
+			sr.set_dir( wi );
+			if( thinShells && occluded( sr, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time ) ) return w;		// lamp paths end at a sheet
+			double tl;		// and at a `geometry off` light, as a bounce does
+			for( Light* l : lightsInScene )
+				if( !l->isTraced() && l->hitBy( p, wi, tl ) && tl < dist && l->emitsToward( p ) ) return w;
+			if( far.on && !( farSeen() > 0.0 ) ) return w;
+			lampShare = true;
+			const double sR = mrt::lamp::sampledRatio( pl, ci, lampDens( wi ) );
+			return sR / ( 1.0 + sR + lamp.weight( toD( y ), toD( -wi ), cosL, pA, ( far.on ? lampHere * farSeen() : lampHere ) * lamp.tilt( ci, dot( wi, lampHereG ) ) ) );
+		};
+
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
 		//  colours differ
@@ -2465,6 +2534,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
 			const int nL = rdepth == 0 ? light->gridN() * light->gridN() : 1;
 			const double sa = M_PI / light->solidAngle( p );
+			const double lampPA = lampHere > 0.0 && !last ? lampDensity( light ) : 0.0;		// (the last vertex: no bounce, no lamp path)
 			gmVector3 sum[PathLanes::N];
 			for( int j = 0; j < nL; j++ ){
 				double u, v;
@@ -2488,6 +2558,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 tr( 1, 1, 1 );
 				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr ) ) continue;
 				double w = nL * pl / ( nL * pl + pdfL( wi ) );
+				if( lampPA > 0.0 ){		// (nL is 1 past the first surface)
+					w = lampSampled( wi, y, lampNormal( light, p, y ), dist, pl, lampPA, w );
+					if( lampCheck.on && lampShare ) LampCheck::add( lampCheck.sample[0], mean3( mul( bet[0], mul( f[0], C[0] ) ) ) * sa / pl );
+				}
 				// the Phong highlight falls off with a traced light (Light::colorScale)
 				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
 				const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
@@ -2511,7 +2585,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			sample2D( depth, PSLOT_EMIT_B, u0, unused );
 			gmVector3 y, ny;
 			double pA;
-			gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA );
+			surface_t* onSurf = nullptr;
+			gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA, &onSurf );
 			gmVector3 wi = y - p;
 			double dist = wi.length();
 			if( dist > gmEPSILON ){
@@ -2530,6 +2605,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( shadowThrough( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr ) ){
 						double pe = pA * dist * dist / cosY;
 						double w = pe / ( pe + pdfL( wi ) );
+						if( lampHere > 0.0 && !last ){
+							w = lampSampled( wi, y, ny, dist, pe, lampDensity( onSurf ), w );
+							if( lampCheck.on && lampShare ) LampCheck::add( lampCheck.sample[0], mean3( mul( bet[0], mul( f[0], E ) ) ) / pe );
+						}
 						const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
 						for( int k = 0; k < nA; k++ ){
 							const gmVector3 ce = mul( f[k], E ) * ( w / pe * mt );
@@ -2592,6 +2671,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
 			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
 			mneeFrom.lampG = ( lampQ > 0.0 || lampGloss ) && bounces < maxBounces ? lampG : gmVector3();
+			mneeFrom.lampMirror = lamp.everywhere && bounces + 1 < maxBounces;		// (a bounce ends at a mirror once they are used up)
 			mneeFrom.shared = far.on ? &farShared : nullptr;
 			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
 			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
@@ -2608,7 +2688,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		double u, v, c, c2;
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
-		aimed = false;
 		gmVector3 wi;
 		bool gBounce = false;		// mrt-118: a guided vertex's non-mirror bounce
 		if( guided && c >= pMirror ){
@@ -2818,7 +2897,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					break;		// absorbed inside
 				if( lampWalk && ends.ok && dot( ends.out, ends.face ) > 0.0 ){
 					const double cosS = -dot( ends.in, ngs ), cosG = -dot( ends.in, lampG );
-					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc : 0.0;
+					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc * lamp.tilt( cosS, cosG ) : 0.0;
 					walkG = ends.face;
 				}
 				// T stands in for albedo in the diffuse lobe's kd: the walk gets the
@@ -2883,8 +2962,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		if( walkQ > 0.0 ){		// mrt-173: the matt bounce where a walk came out
-			lt.q = dot( wi, walkG ) > 0.0 ? walkQ : 0.0;
+			lt.q = dot( wi, walkG ) > 0.0 ? walkQ * lamp.tilt( dot( ns, wi ), dot( wi, walkG ) ) : 0.0;
 			lt.first = lt.glass = false;
+			lt.deep = lamp.everywhere;  lt.cosI = dot( ns, wi );  lt.dens = 1.0;
 		}
 		else if( lampSeen || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			if( specular ? lampSeen || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
@@ -2894,7 +2974,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
+			if( lt.q > 0.0 ) lt.q *= lamp.tilt( dot( ns, wi ), dot( wi, lampG ) ) * ( specular ? lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) : 1.0 );
 			lt.first = lt.glass = false;
+			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0;
+			else if( lamp.everywhere ){ lt.deep = !lampSeen;  lt.cosI = dot( ns, wi );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
 		}
 		if( aimHere && gBounce ) lt.q = 0.0;		// mrt-179: no lamp path shares it
 		lt.ball = -1;
@@ -2925,6 +3008,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
 		// Russian roulette after bounce 3; mrt-121: a guided vertex's non-mirror bounce
 		//  adjoint-driven once the training passes give a pixel estimate (adrrs)
+		if( !specular ) aimed = false;
 		if( aimHere && gBounce ) aimed = true;		// (its throughput is small where the light is strong)
 		else if( gBounce ){
 			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2 ) )

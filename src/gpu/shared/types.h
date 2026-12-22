@@ -306,6 +306,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_BASE = 4,			// a still Lambertian surface and / or mirror: a path goes on there
 	LAMP_MATT = 8,			// and nothing more (no highlight, no subsurface): its matt share may be shared
 	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
+	LAMP_MIRROR = 128,		// mrt-180: lampMirror(): with `lamp_paths_everywhere` they are reflected by it
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
@@ -329,12 +330,30 @@ struct GpuLamps {
 	unsigned long long first;	// this launch: paths first .. first + launch size
 };
 
+// mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs, which have the code of all the other
+//  switches too: gloss, split: whether the picture has those on
+struct GpuLampAll { float aimShare;  int gloss, split;  float each; };		// LampTracer::aimShare, each
+// mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
+enum { AIM_RAYS = 16,			// path.cc's
+	AIM_FAN_BYTES = 1240 };		// programs.cu's Fan
+#define AIM_ALPHA 0.5f			// guiding::ALPHA
+struct GpuAimPlace { int child[2], axis, leaf; };
+struct GpuAimNode { float sum[4];  int child[4]; };
+struct GpuAim {
+	int on;
+	const GpuAimPlace* places;
+	const GpuAimNode*  nodes;
+	const int*         roots;
+	float3             lo, ext;
+	void*              fans;		// one Fan per pixel of the launch
+};
+
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
 	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
-	JOIN_MAX_LEN = 12 };		// meshjoin::MAX_LEN
+	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
 enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP, JOIN_COUNTS };	// meshjoin::Counts
 struct GpuJoinStart {			// meshjoin::Start
 	unsigned long long key;
@@ -537,6 +556,10 @@ struct LaunchParams {
 #endif
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
 	GpuJoin              join;			// mrt-174, likewise
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL )
+	GpuLampAll           lampAll;		// mrt-180, likewise
+	GpuAim               aim;			// mrt-179
 #endif
 };
 
