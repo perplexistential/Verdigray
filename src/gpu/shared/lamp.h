@@ -166,7 +166,7 @@ MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 //  1 / r, may leave a float's range, and x * r / ( one + r ) is then infinite, a white dot (mrt-179)
 template<class R>
 MRT_LP R share( R r, R one ){
-	return r < R( 1e30 ) ? r / ( one + r ) : R( 1 );
+	return r >= R( 1e30 ) ? R( 1 ) : r / ( one + r );		// (an r that is no number stays none)
 }
 
 // mrt-169, a glossy x1 (the Phong highlight's GGX lobe over a coupled diffuse, path.cc ggxSpec):
