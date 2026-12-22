@@ -77,6 +77,7 @@ struct LampTracer {
 	bool gloss = false;					// mrt-176: they go on from glossy and waxy surfaces
 	bool everywhere = false;			// mrt-180: towards everything; aimShare: of them at the glass
 	double aimShare = 1.0;
+	int each = 1;						// mrt-180: lamp paths a camera sample (lamp::EACH)
 	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
 	//  a lamp path tries one of them at a vertex, or none: each as often as the share of the
 	//  picture it covers, so that a pixel there gets about as many joined paths as any other
@@ -112,6 +113,7 @@ struct LampTracer {
 	//  radiance before its 63 bits are full (light through glass never exceeds the lamp's)
 	void start( double paths ){ unit = top * paths * std::ldexp( 1.0, -53 ); }
 	double pixels( void ) const { return (double)cam.w * cam.h; }
+	double paths( void ) const { return pixels() * each; }		// a camera sample of every pixel
 	bool aimsAt( const surface_t* s ) const {
 		for( const surface_t* o : objects ) if( o == s ) return true;
 		return false;
@@ -122,8 +124,10 @@ struct LampTracer {
 		const double pAim = aimShare > 0.0 ? mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, w ) : 0.0;
 		return mrt::lamp::startPdf( aimShare, pAim, cosL );
 	}
+	// lamp::tilt, as Scene::lampPath cuts it; 1 but `lamp_paths_everywhere`
+	double tilt( double over, double under ) const { return everywhere ? mrt::lamp::tilt( fabs( over ), fabs( under ), 1e-9 ) : 1.0; }
 	double weight( const mrt::mnee::D3& y, const mrt::mnee::D3& toGlass, double cosL, double pA, double seen ) const {
-		return mrt::lamp::ratio( pixels(), pA, pdfW( y, toGlass, cosL ), cosL, seen );
+		return mrt::lamp::ratio( paths(), pA, pdfW( y, toGlass, cosL ), cosL, seen );
 	}
 	// may a chain's last glass before the lamp (or, everywhere, any it is) start a lamp path?
 	bool startsAt( surface_t* s ) const;

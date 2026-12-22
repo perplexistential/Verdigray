@@ -1506,7 +1506,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  mrt-170, or seen in a glass ball: ball (its number, -1: none), in: segments inside it so
 	//  far, open: still inside, d0: the camera ray
 	//  mrt-180, lamp paths everywhere: glass: or a sharp mirror; deep: the last vertex is matt, glossy
-	//  or wax and not the first; cosI, dens: there, the bounce's cosine and density (sampledRatio)
+	//  or wax and not the first; cosI, dens: there, the bounce's cosine and density (sampledRatio);
+	//  q holds lamp::tilt of every surface the path has left since
 	struct LampTrack { bool first = true, glass = false, deep = false;  double q = 0.0, cosI = 0.0, dens = 1.0;
 		int ball = -1, in = 0;  bool open = false;  gmVector3 d0;
 		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
@@ -2087,6 +2088,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( wi.length() <= gmEPSILON )
 					return false;
+				if( lamp.everywhere && lt.q > 0.0 ){		// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
+					gmVector3 face;
+					lt.q = lampFace( s, hit, n, face ) ? lt.q * lamp.tilt( dot( wi, n ), dot( wi, face ) ) * lamp.tilt( dot( d, face ), dot( d, n ) )
+						/ ( reflected ? 1.0 : eta * eta ) : 0.0;
+				}
 				if( causticCovered && !isCausticCaster( m ) )
 					causticCovered = false;		// photons don't come this way
 				if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
@@ -2433,7 +2439,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( far.on && !( farSeen() > 0.0 ) ) return w;
 			lampShare = true;
 			const double sR = mrt::lamp::sampledRatio( pl, ci, lampDens( wi ) );
-			return sR / ( 1.0 + sR + lamp.weight( toD( y ), toD( -wi ), cosL, pA, far.on ? lampHere * farSeen() : lampHere ) );
+			return sR / ( 1.0 + sR + lamp.weight( toD( y ), toD( -wi ), cosL, pA, ( far.on ? lampHere * farSeen() : lampHere ) * lamp.tilt( ci, dot( wi, lampHereG ) ) ) );
 		};
 
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
@@ -2828,7 +2834,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					break;		// absorbed inside
 				if( lampWalk && ends.ok && dot( ends.out, ends.face ) > 0.0 ){
 					const double cosS = -dot( ends.in, ngs ), cosG = -dot( ends.in, lampG );
-					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc : 0.0;
+					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc * lamp.tilt( cosS, cosG ) : 0.0;
 					walkG = ends.face;
 				}
 				// T stands in for albedo in the diffuse lobe's kd: the walk gets the
@@ -2893,7 +2899,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		if( walkQ > 0.0 ){		// mrt-173: the matt bounce where a walk came out
-			lt.q = dot( wi, walkG ) > 0.0 ? walkQ : 0.0;
+			lt.q = dot( wi, walkG ) > 0.0 ? walkQ * lamp.tilt( dot( ns, wi ), dot( wi, walkG ) ) : 0.0;
 			lt.first = lt.glass = false;
 			lt.deep = lamp.everywhere;  lt.cosI = dot( ns, wi );  lt.dens = 1.0;
 		}
@@ -2905,6 +2911,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
+			if( lt.q > 0.0 ) lt.q *= lamp.tilt( dot( ns, wi ), dot( wi, lampG ) ) * ( specular ? lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) : 1.0 );
 			lt.first = lt.glass = false;
 			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0;
 			else if( lamp.everywhere ){ lt.deep = !lampSeen;  lt.cosI = dot( ns, wi );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }

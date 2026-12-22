@@ -215,6 +215,7 @@ void Scene::buildLampPaths( const LampCam& cam, const char* cameraWhyNot ){
 	// half of them at the glass, if any: each of the two aims keeps at least half the paths it
 	//  would have alone (a choice of noise, not of light)
 	lamp.aimShare = !lamp.everywhere ? 1.0 : all.empty() ? 0.0 : 0.5;
+	lamp.each = lamp.everywhere ? settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH : 1;
 	for( const auto& a : all ){ lamp.targets.push_back( a.first );  lamp.objects.push_back( a.second ); }
 	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.startsAt( s ); } );
@@ -406,6 +407,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	// (--lamp-check) light e of weight part( r ), before it
 	auto check = [&]( const gmVector3& e, double r ){
 		if( lampCheck.on && r > 0.0 ) LampCheck::add( lampCheck.lamp[sX > 0.0 ? 0 : 1], mean3( e ) * ( 1.0 + sX + r ) / r ); };
+	double F = 1.0;			// mrt-180: the product of lamp::tilt so far; Fx: with this surface's own
 	int matt = 0;			// matt vertices the path has bounced off
 	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
@@ -430,6 +432,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		if( !lampFace( s, hit, n, face ) ) return;
 		const double gi = fabs( dot( d, face ) ), si = fabs( dot( d, n ) );
 		if( !( gi > 1e-9 && si > 1e-9 ) ) return;
+		const double Fx = F * lamp.tilt( si, gi );
 
 		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			if( !lampGlass( s ) || ( v == 1 && !lamp.startsAt( s ) ) ) return;
@@ -441,14 +444,16 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;
 			const double cosI = std::min( 1.0, si ), sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
-			double F = 1.0, cosT = 0.0;
+			double fresnel = 1.0, cosT = 0.0;
 			if( sin2T < 1.0 ){
 				cosT = sqrt( 1.0 - sin2T );
 				const double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT ), rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
-				F = 0.5 * ( rs * rs + rp * rp );
+				fresnel = 0.5 * ( rs * rs + rp * rp );
 			}
-			if( randDouble() < F ) d = d + nn * ( 2.0 * cosI );
+			double through = 1.0;
+			if( randDouble() < fresnel ) d = d + nn * ( 2.0 * cosI );
 			else{
+				through = eta * eta;
 				d = d * eta + nn * ( eta * cosI - cosT );
 				// the path tracer carries radiance through glass without its eta^2; the same here,
 				//  or a lamp or a camera inside the glass would be off by it
@@ -459,6 +464,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			const double so = fabs( dot( d, n ) );
 			if( !( so > 1e-9 ) ) return;
 			beta = beta * ( fabs( dot( d, face ) ) * si / ( so * gi ) );
+			if( lamp.everywhere ) F = Fx * lamp.tilt( dot( d, face ), so ) * through;
 			ray.set_origin( p );
 			ray.set_dir( d );
 			continue;
@@ -504,7 +510,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		// its light toward c there, seen with density Pc; kdS: the albedo as the camera sees it; false: not shared
 		auto shared = [&]( const gmVector3& c, double Pc, const gmVector3& kdS, gmVector3& e ) -> bool {
 			if( matte ){
-				const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc );
+				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * Fx );
 				e = mul( beta, kdS ) * ( si / ( gi * M_PI ) * Pc * part( r ) );
 				check( e, r );
 				return true;
@@ -517,7 +523,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				dens = mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf );
 			}
 			else fc = glossyF( m, kdS, R, N, c, -d, linear, settings.shadingPhong, dens );
-			const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, Pc * dens );
+			const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * dens * Fx );
 			e = mul( beta, fc ) * ( Pc * part( r ) / gi );
 			check( e, r );
 			return true;
@@ -595,7 +601,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					dens = mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf );
 				}
 				else if( gloss ) fc = glossyF( m, kd, R, N, c, -d, linear, settings.shadingPhong, dens );
-				const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, seenBy * dens );
+				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenBy * dens * Fx );
 				const gmVector3 e = mul( mul( beta, fc ), f.T ) * ( part( r ) / ( gi * f.area * often ) );
 				if( r > 0.0 ) meshjoin::addTo( meshjoin::counts.byLamp, mean3( e ) * ( 1.0 + sX + r ) / r );
 				check( e, r );
@@ -612,6 +618,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			d.normalize();
 			if( dot( d, G ) <= 0.0 ) return;
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
+			F = Fx * lamp.tilt( dot( d, face ), si );
 		}
 		else{
 			const double wax = gloss && lamp.wax && aD > 0.0 && lampWax( s ) ? m->getSubsurfaceStrength() : 0.0;
@@ -652,7 +659,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				sr.set_origin( x );
 				sr.set_dir( c );
 				if( occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ) return;
-				const double r = mrt::lamp::ratio( lamp.pixels(), pA, pw, cosL, seenW );
+				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenW * Fx );
 				// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
 				const gmVector3 e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
 					* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * part( r ) );
@@ -676,6 +683,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				const double live = std::min( 1.0, max3( w ) );
 				if( !( live > 0.0 ) || randDouble() >= live ) return;
 				beta = mul( beta, w ) / live;
+				F = Fx * lamp.tilt( cosS, cosG );
 				ray.set_origin( x );
 				ray.set_dir( d );
 				continue;
@@ -709,6 +717,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				const double live = std::min( 1.0, max3( w ) );
 				if( !( live > 0.0 ) || randDouble() >= live ) return;
 				beta = mul( beta, w ) / live;
+				F = Fx;
 				d = o;
 				ray.set_origin( p );
 				ray.set_dir( d );
@@ -727,6 +736,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			d = e1 * x + e2 * z + G * up;
 			if( dot( d, N ) <= 0.0 ) return;
 			beta = mul( beta, kd ) * ( si / ( gi * live * ( 1.0 - pMirror ) ) );
+			F = Fx;
 		}
 		ray.set_origin( p );
 		ray.set_dir( d );

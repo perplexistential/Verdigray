@@ -236,7 +236,7 @@ class GpuSceneBuilder {
 		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
 		bool onFromGloss = false;		// mrt-176: they go on from glossy and waxy surfaces (PipeSet::gloss)
 		bool everywhere = false;		// mrt-180: they are sent towards everything (PipeSet::all), and how
-		GpuLampAll lampAll = { 1.0f, 0, 0 };
+		GpuLampAll lampAll = { 1.0f, 0, 0, 1.0f };
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -859,7 +859,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lamps.on = 1;
 		throughWax = T.wax;
 		everywhere = T.everywhere;
-		lampAll = { (float)T.aimShare, T.gloss ? 1 : 0, 0 };
+		lampAll = { (float)T.aimShare, T.gloss ? 1 : 0, 0, (float)T.each };
 		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
@@ -2355,12 +2355,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
 	int lastPct = -1;
 	size_t refined = 0;
-	// lamp paths, `count` a pixel (mray.cc traceLampPaths): their picture
+	// lamp paths, lampPathsEach() a camera sample, `count` of these a pixel (mray.cc traceLampPaths): their picture
 	std::vector<gmVector3> lampPic;
 	size_t lampStretch = 1 << 18;		// paths a launch, as `band`
 	auto traceLamps = [&]( unsigned long long count ) -> bool {
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
-		const unsigned long long total = count * numPix;
+		const unsigned long long total = count * numPix * scene.lampPathsEach();
 		P.lamp.unit = (float)scene.lampUnit( (double)total );
 		sbt.raygenRecord = dRgLamps.dptr();
 		for( unsigned long long at = 0; at < total; ){

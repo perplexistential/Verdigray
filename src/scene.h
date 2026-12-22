@@ -309,6 +309,7 @@ struct RenderSettings {
 	bool       waxLampPaths = true;
 	// ... and on from glossy and waxy surfaces (mrt-176)
 	bool       glossLampPaths = true;
+	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH
 	bool       lampPathsEverywhere = false;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
@@ -506,6 +507,7 @@ class Scene{
 		void buildMeshJoin( void );		// after buildLampPaths
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
+		int lampPathsEach( void ) const { return lamp.each; }
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
 		void joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
