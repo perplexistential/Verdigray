@@ -149,7 +149,7 @@ double Scene::lampDensity( surface_t* s ){
 		? mean3( s->getMaterial()->getEmission() ) / lamp.total : 0.0;
 }
 
-void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot ){
+void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const LampGlare& glare, const char* cameraWhyNot ){
 	lamp = LampTracer();
 	if( settings.integrator != INTEGRATOR_PATH || !settings.lampPaths ) return;
 	std::list<surface_t*> glass;
@@ -224,6 +224,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.startsAt( s ); } );
 	lamp.cam = cam;
 	lamp.lens = lens;
+	lamp.glare = glare;
 	if( cam.lens == mrt::lamp::LENS_TRACED ){		// here, not sooner: it takes a tenth of a second
 		double r;
 		if( !lampLensSetup( *lens, cam.ru * cam.rv * cam.filmScale * cam.filmScale, r, lamp.cam.gain, lamp.cam.dens ) ){
@@ -274,8 +275,9 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< ( lamp.everywhere ? " towards everything, and" : "" ) << " through " << all.size() << " glass object(s)"
-		<< ( cam.lens == mrt::lamp::LENS_THIN ? ", joined to the thin lens" : cam.lens ? ", joined through the traced lens" : "" ) << endl;
-	if( ballsLeft ) cerr << "glass join: off (not with a lens): " << ballsLeft << " glass ball(s) left to the path tracer" << endl;
+		<< ( cam.lens == mrt::lamp::LENS_THIN ? cam.radius > 0.0 ? ", joined to the thin lens" : ", joined to the eye" : cam.lens ? ", joined through the traced lens" : "" )
+		<< ( cam.turn & mrt::lamp::TURN_GLARE ? ", spread by the glare" : "" ) << ( cam.turn & mrt::lamp::TURN_DIFFRACT ? ", spread by the diffraction" : "" ) << endl;
+	if( ballsLeft ) cerr << "glass join: off (not with a lens or glare): " << ballsLeft << " glass ball(s) left to the path tracer" << endl;
 	if( !lamp.balls.empty() )
 		cerr << "glass join: to the camera through " << lamp.balls.size() << " glass ball(s) too, " << 100.0 * lamp.ballUpTo.back() / 4294967296.0 << "% of the time" << endl;
 }
@@ -284,8 +286,18 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 //  and their colours (the pinhole and the thin lens: one, white). dist: to where the camera's
 //  rays start, the eye or q, or a traced lens's front glass
 void Scene::lampSees( const LampCam& cam, const optics::LensSystem* lens, const gmVector3& p, const gmVector3& q, const gmVector3& w,
-		LampSeen& at, double& dist, const double* uLambda ){
+		LampSeen& at, double& dist, const double* uLambda, const LampGlare* glare ){
 	at.n = 0;
+	double g[optics::LAMP_TURN_DIMS];		// mrt-189
+	if( cam.turn ) for( double& x : g ) x = randDouble();
+	const optics::GlareView none = {};
+	const optics::GlareView& G = cam.turn & mrt::lamp::TURN_GLARE ? glare->glare : none;
+	const double F = cam.turn & mrt::lamp::TURN_GLARE ? glare->share : 0.0;
+	double sx = 0.0, sy = 0.0;				// diffraction: the film point's shift at one nm
+	if( cam.turn & mrt::lamp::TURN_DIFFRACT ){
+		optics::samplePsf<double>( glare->psf.row, glare->psf.col, glare->psf.n, glare->psf.perUnit, g[2], g[3], sx, sy );
+		sx *= glare->kPsf;  sy *= glare->kPsf;
+	}
 	auto put = [&]( double fx, double fy, const gmVector3& c ){
 		if( !( fx >= 0.0 && fy >= 0.0 && fx < cam.w && fy < cam.h ) ) return;
 		at.fx[at.n] = fx;  at.fy[at.n] = fy;  at.c[at.n++] = c;
@@ -294,24 +306,40 @@ void Scene::lampSees( const LampCam& cam, const optics::LensSystem* lens, const 
 	if( cam.lens != mrt::lamp::LENS_TRACED ){
 		if( cam.lens == mrt::lamp::LENS_THIN ) mrt::lamp::thinFilm( cam, toD( q ), toD( p ), fx, fy );
 		else if( !( mrt::lamp::pixelDensity( cam, toD( p ), toD( w ), fx, fy ) > 0.0 ) ) return;
-		put( fx, fy, gmVector3( 1, 1, 1 ) );
+		at.ux = fx;  at.uy = fy;
+		if( !cam.turn ){ put( fx, fy, gmVector3( 1, 1, 1 ) );  return; }
+		const gmVector3 axis = toG( cam.W ), U = toG( cam.U ), V = toG( cam.Vv );
+		const optics::V3<double> d = optics::v3<double>( dot( w, U ), dot( w, V ), dot( w, axis ) ), t = optics::lampTurn<double>( G, F, d, g );
+		if( !( t.z > 0.0 ) ) return;
+		if( t.x != d.x || t.y != d.y ) mrt::lamp::thinFilm( cam, toD( q ), toD( q - ( U * t.x + V * t.y + axis * t.z ) ), fx, fy );
+		const double f = d.z / t.z, f3 = f * f * f;
+		if( !( cam.turn & mrt::lamp::TURN_DIFFRACT ) ){ put( fx, fy, gmVector3( f3, f3, f3 ) );  return; }
+		const double u = randDouble();
+		for( int k = 0; k < optics::HERO_N; k++ ){
+			gmVector3 c;
+			const double lam = cameraWavelength( optics::heroU( u, k ), c );
+			put( fx - sx * lam / cam.ru, fy - sy * lam / cam.rv, c * ( f3 / optics::HERO_N ) );
+		}
 		return;
 	}
 	const optics::LensSystem& L = *lens;
 	const gmVector3 e = q - toG( cam.eye );
-	const optics::V3<double> ql = optics::v3<double>( dot( e, toG( cam.U ) ) * L.mmPerUnit, dot( e, toG( cam.Vv ) ) * L.mmPerUnit, L.pupilZ );
-	const optics::V3<double> d = optics::v3<double>( dot( w, toG( cam.U ) ), dot( w, toG( cam.Vv ) ), dot( w, toG( cam.W ) ) );
-	double back;
+	optics::V3<double> ql = optics::v3<double>( dot( e, toG( cam.U ) ) * L.mmPerUnit, dot( e, toG( cam.Vv ) ) * L.mmPerUnit, L.pupilZ );
+	optics::V3<double> d = optics::v3<double>( dot( w, toG( cam.U ) ), dot( w, toG( cam.Vv ) ), dot( w, toG( cam.W ) ) );
+	double back, f = 1.0;
 	if( !( d.z > 0.0 ) || !optics::lampFront<double>( L, ql, d, back ) ) return;
 	dist -= back / L.mmPerUnit;
 	if( !( dist > 0.0 ) ) return;		// inside the lens
+	if( cam.turn && !optics::lampTurnFront<double>( L, G, F, ql, d, g, f ) ) return;
 	const double u = uLambda ? *uLambda : randDouble();
 	for( int k = 0; k < optics::HERO_N; k++ ){
 		gmVector3 c;
 		const double lam = cameraWavelength( optics::heroU( u, k ), c );
 		if( !optics::lampFilm<double>( L, ql, d, lam, fx, fy ) ) continue;
-		put( ( -fx / cam.filmScale - cam.llu ) / cam.ru, ( -fy / cam.filmScale - cam.llv ) / cam.rv, c * ( 1.0 / optics::HERO_N ) );
+		if( cam.turn ){ fx -= sx * lam;  fy -= sy * lam; }
+		put( ( -fx / cam.filmScale - cam.llu ) / cam.ru, ( -fy / cam.filmScale - cam.llv ) / cam.rv, cam.turn ? c * ( f / optics::HERO_N ) : c * ( 1.0 / optics::HERO_N ) );
 	}
+	at.ux = at.fx[0];  at.uy = at.fy[0];
 }
 
 // mrt-170 (gpu/shared/glass_join.h): the camera's specular paths to p, vertex v of a lamp path,
@@ -609,9 +637,9 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				double gain = 1.0;
 				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
 				LampSeen at;
-				if( Pc > 0.0 ) lampSees( cam, lamp.lens, p, q, c, at, dist );
+				if( Pc > 0.0 ) lampSees( cam, lamp.lens, p, q, c, at, dist, nullptr, &lamp.glare );
 				if( at.n > 0 ){
-					fx = at.fx[0];  fy = at.fy[0];
+					fx = at.ux;  fy = at.uy;
 					ray_t sr;
 					sr.set_origin( p );
 					sr.set_dir( c );
@@ -740,7 +768,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
 				if( !( Pc > 0.0 ) ) return;
 				LampSeen at;
-				lampSees( cam, lamp.lens, x, q, c, at, dist );
+				lampSees( cam, lamp.lens, x, q, c, at, dist, nullptr, &lamp.glare );
 				if( !at.n ) return;
 				const double k = m->getSubsurfaceStrength(), Eo = lampCoat( m, R, std::max( 1e-4, dot( c, nx ) ), linear, settings.shadingPhong, pS );
 				const double cosS = dot( e.out, nx ), cosG = dot( e.out, e.face );

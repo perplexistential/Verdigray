@@ -28,7 +28,7 @@ void Scene::buildLampImages( double samples, int threads ){
 	lampImages = lampimage::Table();
 	if( !settings.lampImages || !lamp.on || lamp.lights.empty() ) return;
 	if( lamp.cam.lens ){		// as the mesh join
-		cerr << "lamp images: off (not with a lens)" << endl;
+		cerr << "lamp images: off (not with a lens or glare)" << endl;
 		return;
 	}
 	const auto t0 = std::chrono::steady_clock::now();

@@ -34,6 +34,7 @@
 #include "lamp.h"			// mrt-160: paths from the lamps
 #include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
+#include "lamp_glare.h"		// mrt-189: ... and spread by the camera's glare
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
 

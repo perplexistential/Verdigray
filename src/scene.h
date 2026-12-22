@@ -253,6 +253,8 @@ typedef list<surface_t*> surfaceList;
 //   glare_wavelengths on|off   (with diffraction or traced `glare`; mrt-186, camera_optics.h psfPixelDensity)
 //     off (the default); on: a camera ray's four wavelengths share it by the pattern averaged over
 //     the pixel, so nearly all rays carry all four, where most carried one: less coloured noise
+//   glare_lamp_paths on|off   (path only; mrt-189, gpu/shared/lamp_glare.h) off (the default): no lamp paths with
+//     traced `bloom`, `glare` or `diffraction`; on: they are spread by the same patterns as the camera's rays
 //   glare_aimed on|off   (path only, with traced `bloom`; mrt-186, glare_aim.h) off (the default); on:
 //     the camera rays the optics scatter are aimed at the bright places, found by a first pass, and
 //     weighted against the scatter pattern's own draw, so those are not left to rare hits
@@ -336,6 +338,7 @@ struct RenderSettings {
 	bool       lampPaths = true;
 	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
 	bool       lampLens = true;
+	bool       glareLampPaths = false;	// ... and with traced `bloom`, `glare`, `diffraction` (mrt-189, gpu/shared/lamp_glare.h)
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
 	// ... and on from glossy and waxy surfaces (mrt-176)
@@ -561,9 +564,9 @@ class Scene{
 		void pathReport( void );		// paths the safety limit cut, if any
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
-		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot );
+		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const LampGlare& glare, const char* cameraWhyNot );
 		void lampSees( const LampCam& cam, const optics::LensSystem* lens, const gmVector3& p, const gmVector3& q, const gmVector3& w,
-			LampSeen& at, double& dist, const double* uLambda = nullptr );
+			LampSeen& at, double& dist, const double* uLambda = nullptr, const LampGlare* glare = nullptr );
 		// mrt-181 (lamp_paths.h LensLamps): the lamps seen through the lens; after buildEmitters.
 		//  focus: the focus plane's distance (<= 0: infinity)
 		void buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, double focus, const char* cameraWhyNot );

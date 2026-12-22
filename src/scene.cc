@@ -597,6 +597,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glareWavelengths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glare_wavelengths: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "glare_lamp_paths" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareLampPaths = true;
+		else if( v == "off" )	rs.glareLampPaths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_lamp_paths: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "glare_aimed" ){
 		string v;  ins >> v;
 		if( v == "on" )			rs.glareAimed = true;
