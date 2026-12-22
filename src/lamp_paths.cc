@@ -126,6 +126,8 @@ static gmVector3 lampRadiance( Light* l ){
 	return l->getColor() * ( M_PI / l->solidAngle( y ) );
 }
 
+gmVector3 lampRadianceOf( Light* l ){ return lampRadiance( l ); }
+
 double Scene::lampDensity( Light* l ){
 	for( Light* k : lamp.lights ) if( k == l ) return mean3( lampRadiance( l ) ) / lamp.total;
 	return 0.0;

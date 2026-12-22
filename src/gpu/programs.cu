@@ -2036,6 +2036,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( eyeFar ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), Le ) ) );
 #endif
 			}
+#ifdef MRT_MESH_JOIN
+			if( params.lampSeen.on && eyeLen > 0 && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
+				w = imageWeight( hl, camD, eyeKey, eyeLen, ps.time, mean3( mul( betaSum(), Le ) ) );
+#endif
 			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
 			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, cdepth );
 			else addRadiance( L, seenX() * w, cdepth );
@@ -3863,6 +3867,9 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 // Scene::lampPath: path number params.lamp.first + x, its light added to the pixels that
 //  see the matt surfaces it lands on
 extern "C" __global__ void __raygen__lamps(){
+#ifdef MRT_MESH_JOIN
+	if( params.lampSeen.run ){ imageBox();  return; }		// mrt-182
+#endif
 	const GpuLamps& P = params.lamp;
 	Rng rng;
 	rng.seed( params.seed ^ 0x1A3B5C7D9E0F2143ULL, P.first + optixGetLaunchIndex().x, 1 );

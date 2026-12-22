@@ -353,6 +353,24 @@ struct GpuJoin {
 	float               cell;
 	int                 nx, ny;
 };
+// mrt-182: the lamps' images in glass (lamp_image.h): the CPU's boxes, for the same IRs
+enum { IMAGE_BY_CAMERA, IMAGE_BY_BOXES, IMAGE_WHOLE, IMAGE_MISSED, IMAGE_OFF, IMAGE_FINDS, IMAGE_MISSES, IMAGE_HITS, IMAGE_COUNTS };	// lampimage::Counts; OFF: finds the walk in doubles does not make
+struct GpuImageBox {			// lampimage::Box; light: in LaunchParams::lights
+	unsigned long long key;
+	double   c[2], e[4];
+	unsigned bits;
+	int      pixel, light, len, count;
+};
+enum { IMAGE_POINTS = 256 };	// points a launch index does
+struct GpuImages {
+	int                 on, run;	// run: this launch is over the boxes (__raygen__lamps)
+	const int2*         work;		//  ... which box each index does, and from which point on (IMAGE_POINTS of them)
+	float               n;
+	const GpuImageBox*  boxes;		// by pixel: first[p] .. first[p + 1] - 1
+	const int*          first;
+	unsigned long long* counts;
+	float3*             out;		// what each index brings its box's pixel
+};
 // meshjoin::nextKey, with the surface's number
 MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){
 	unsigned long long z = key * 0x9e3779b97f4a7c15ULL + ( (unsigned long long)surf * 2 + ( reflected ? 1 : 0 ) ) + 1;
@@ -537,6 +555,7 @@ struct LaunchParams {
 #endif
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
 	GpuJoin              join;			// mrt-174, likewise
+	GpuImages            lampSeen;		// mrt-182; on == 0: none
 #endif
 };
 
