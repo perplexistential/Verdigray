@@ -116,11 +116,11 @@ struct LensLamps {
 		Light* light = nullptr;
 		gmVector3 c, Le;				// a ball round it; its radiance
 		double r = 0.0, area = 0.0;		// area 0: a sphere, the ball itself (drawn as its cone)
-		double from = 0.0, to = 0.0;	// a surface's faces: its part of [0, 1) in sampleEmitter's pick
+		double bend = 0.0;				// how far its faces' corners are from the planes the rays meet
 		double p = 0.0;					// its share of the joins
 	};
 	std::vector<Lamp> lamps;
-	std::vector<double> upTo;			// the shares' running sum
+	std::vector<mrt::lenslamps::Pick> picks;	// what a join picks from: the lamps, and each one's faces
 	double perPixel = 0.0;				// joins for each camera sample of the picture
 	double top = 0.0, unit = 1.0;		// LampTracer's
 	void start( double joins ){ unit = top * joins * std::ldexp( 1.0, -53 ); }

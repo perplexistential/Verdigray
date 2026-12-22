@@ -30,6 +30,21 @@ namespace lenslamps {
 enum { JOINS = 16 };
 enum { DIMS = 7 };		// of a join's random point: lamp, lens (2), lamp point (2), wavelength, time
 
+// a lamp, or one face of it, with its part of the joins: those whose first coordinate (64 bits, so
+//  that a small lamp among large ones, or one of many faces, has its exact chance) is below upTo
+struct Pick {
+	unsigned long long upTo;
+	int lamp, emitter;			// emitter: the face (Scene::emitters), -1: a ball or a light
+};
+MRT_LP const Pick& pickOf( const Pick* P, int n, unsigned long long at ){
+	int lo = 0, hi = n - 1;
+	while( lo < hi ){
+		const int mid = ( lo + hi ) >> 1;
+		if( at < P[mid].upTo ) hi = mid; else lo = mid + 1;
+	}
+	return P[lo];
+}
+
 // The i-th of a set of evenly spread points, coordinate k: a Kronecker sequence, the steps
 //  2^64 / g^(k + 1) with g^8 = g + 1 (the golden ratio's kin in 7 dimensions; Roberts 2018), as
 //  whole numbers so that no precision is lost at any i. shift: random, one a coordinate

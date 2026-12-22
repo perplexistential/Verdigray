@@ -16,6 +16,7 @@
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 #include "lamp.h"			// mrt-160: paths from the lamps
+#include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
@@ -506,9 +507,30 @@ struct LaunchParams {
 	void*                splitPool;
 #endif
 };
+// mrt-181: the lamps the camera sees through its lens (lamp_paths.h LensLamps), joined to their
+//  pixels by __raygen__lamps when `joining`
+struct GpuLensLamp {
+	int    surf, light;			// one of them, the other -1
+	float3 c, Le;
+	float  r, area;				// area 0: a ball, drawn as its cone
+	float  p;
+};
+struct GpuLensLamps {
+	int   on, joining;
+	int   numPicks;
+	float perPixel, unit;
+	const GpuLensLamp* lamps;
+	const lenslamps::Pick* picks;
+	const int* ofSurf;			// per surface, per light: its number in lamps, or -1
+	const int* ofLight;
+	long long* out;				// the picture: 3 sums a pixel
+	unsigned long long first;	// this launch: joins first .. first + launch size
+	unsigned long long shift[lenslamps::DIMS];
+};
 // mrt-171: the programs with MRT_LAMP_LENS read these; the others' parameters end before lampCam
 struct LensLaunchParams : LaunchParams {
 	lamp::LensCam<float3, float> lampCam;		// (its Cam is lamp.cam's)
+	GpuLensLamps lensLamps;
 };
 #if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS )
 // the host and these programs must agree on where lampCam stands: right after splitPool, with no

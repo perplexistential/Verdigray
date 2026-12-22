@@ -504,6 +504,7 @@ class Scene{
 		bool lensLampsOn( void ) const { return lensLamps.on; }
 		uint64_t lensLampJoins( uint64_t samples ) const { return (uint64_t)std::ceil( lensLamps.perPixel * samples ); }
 		double lensLampUnit( double joins ){ lensLamps.start( joins );  return lensLamps.unit; }
+		void lensLampShift( uint64_t seed, unsigned long long* shift ) const;	// the picture's: one a coordinate
 		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		// one step of the integer picture of that many lamp paths (LampTracer::start)

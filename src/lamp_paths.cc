@@ -668,6 +668,34 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 
 ///////////// mrt-181: the lamps seen through the lens (gpu/shared/lens_lamps.h) /////////////
 
+// Can a join stand for each point of s that a camera ray meets, once? A face is drawn as a fan of
+//  triangles, which overlap if it is not convex, and buildEmitters drops the tiniest. bend: how far its
+//  corners are from the plane of the first three, which the rays meet
+static bool facesFit( surface_t* s, double r, double kept, double& bend ){
+	if( strcmp( s->name(), "polygon" ) ) return true;
+	polygon* poly = (polygon*)s;
+	double whole = 0.0;
+	bend = 0.0;
+	for( int f = 0; f < poly->getNumFaces(); f++ ){
+		plane* face = poly->getFacePtr( f );
+		const int nv = face->getNumVertices();
+		if( nv < 3 ) continue;
+		std::vector<gmVector3> v;
+		for( int k = 0; k < nv; k++ ){ gmVector4 x = face->getVertex( k );  v.push_back( FourToThree( &x ) - ( k ? v[0] : gmVector3() ) ); }
+		gmVector3 sum, first = cross( v[1], v[2] );
+		for( int k = 1; k + 1 < nv; k++ ) sum += cross( v[k], v[k + 1] );
+		whole += sum.length() * 0.5;
+		if( nv == 3 || !( sum.length() > 0.0 ) ) continue;
+		if( !( first.length() > 0.0 ) ) return false;
+		first.normalize();
+		for( int k = 1; k + 1 < nv; k++ ){
+			if( dot( cross( v[k], v[k + 1] ), sum ) < 0.0 ) return false;
+			bend = std::max( bend, fabs( dot( v[k + 1], first ) ) );
+		}
+	}
+	return bend <= 1e-2 * r && fabs( whole - kept ) <= 1e-3 * whole;
+}
+
 void Scene::buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, double focus, const char* cameraWhyNot ){
 	lensLamps = LensLamps();
 	if( settings.integrator != INTEGRATOR_PATH || !settings.lensLamps || !cam.lens ) return;
@@ -684,11 +712,10 @@ void Scene::buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, 
 			l.area += f.area;
 		}
 		l.surface = e.surface;  l.Le = e.emission;
-		l.from = i ? emitterCdf[i - 1] / emitterPower : 0.0;  l.to = emitterCdf[j - 1] / emitterPower;
 		if( e.sphere ){ l.c = e.a;  l.r = e.b[0];  l.area = 0.0; }
 		else{ l.c = ( lo + hi ) * 0.5;  l.r = ( hi - lo ).length() * 0.5; }
 		i = j;
-		if( starSampled( l.surface ) && reliefFree( l.surface->getMaterial() ) ) all.push_back( l );
+		if( starSampled( l.surface ) && reliefFree( l.surface->getMaterial() ) && facesFit( l.surface, l.r, l.area, l.bend ) ) all.push_back( l );
 	}
 	for( Light* t : tracedLights ){
 		if( t->getIsSpot() ) continue;
@@ -722,13 +749,29 @@ void Scene::buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, 
 	for( LensLamps::Lamp& l : all ){
 		l.p = max3( l.Le ) > 0.0 && l.r > 0.0 ? mrt::lenslamps::covers( lensLamps.cam, toD( l.c ), l.r, focus ) : 0.0;
 		if( !( l.p > 0.0 ) ) continue;		// not in the picture
-		lensLamps.upTo.push_back( sum += l.p );
+		sum += l.p;
 		lensLamps.lamps.push_back( l );
 		lensLamps.top = std::max( lensLamps.top, max3( l.Le ) );
 	}
 	if( !( sum > 0.0 ) ) return;
 	for( LensLamps::Lamp& l : lensLamps.lamps ) l.p /= sum;
-	for( double& x : lensLamps.upTo ) x /= sum;
+	double upTo = 0.0;
+	auto pick = [&]( double p, size_t lamp, int emitter ){
+		upTo += p;
+		const double x = std::ldexp( upTo, 64 );
+		lensLamps.picks.push_back( { x < std::ldexp( 1.0, 64 ) ? (unsigned long long)x : ~0ULL, (int)lamp, emitter } );
+	};
+	std::map<const surface_t*, size_t> number;
+	for( size_t i = 0; i < lensLamps.lamps.size(); i++ ){
+		const LensLamps::Lamp& l = lensLamps.lamps[i];
+		if( l.area > 0.0 && l.surface ) number[l.surface] = i;
+		else pick( l.p, i, -1 );
+	}
+	for( size_t k = 0; k < emitters.size(); k++ ){
+		const auto n = number.find( emitters[k].surface );
+		if( n != number.end() ) pick( lensLamps.lamps[n->second].p * emitters[k].area / lensLamps.lamps[n->second].area, n->second, (int)k );
+	}
+	lensLamps.picks.back().upTo = ~0ULL;
 	lensLamps.perPixel = std::min( 1.0, mrt::lenslamps::JOINS * sum / lensLamps.pixels() );
 	lensLamps.on = true;
 	cerr << "lens lamps: " << lensLamps.lamps.size() << " of " << all.size() << " joined to the camera through its lens, about " << sum
@@ -756,37 +799,43 @@ double Scene::lensLampShare( int i, const gmVector3& o, const gmVector3& w, cons
 	return 1.0 / ( 1.0 + ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) );
 }
 
+void Scene::lensLampShift( uint64_t seed, unsigned long long* shift ) const {
+	rngSeed( seed ^ 0x5D1C0A7E33B94F61ULL, 0 );
+	for( int k = 0; k < mrt::lenslamps::DIMS; k++ ) shift[k] = rngNext();
+}
+
 // Join number `index` of the seed's picture, its light added to `out`
 void Scene::lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out ){
 	namespace ll = mrt::lenslamps;
 	double u[ll::DIMS];
-	rngSeed( seed ^ 0x5D1C0A7E33B94F61ULL, 0 );		// the picture's shift
-	for( int k = 0; k < ll::DIMS; k++ ) u[k] = (double)( ( ( rngNext() + index * ll::evenStep( k ) ) ) >> 11 ) * std::ldexp( 1.0, -53 );
+	unsigned long long shift[ll::DIMS];
+	lensLampShift( seed, shift );
+	for( int k = 0; k < ll::DIMS; k++ ) u[k] = (double)( ( shift[k] + index * ll::evenStep( k ) ) >> 11 ) * std::ldexp( 1.0, -53 );
 	const LampCam& cam = lensLamps.cam;
-	const size_t i = std::min( lensLamps.lamps.size() - 1,
-		(size_t)( std::upper_bound( lensLamps.upTo.begin(), lensLamps.upTo.end(), u[0] ) - lensLamps.upTo.begin() ) );
-	const LensLamps::Lamp& l = lensLamps.lamps[i];
+	const ll::Pick& pick = ll::pickOf( lensLamps.picks.data(), (int)lensLamps.picks.size(), shift[0] + index * ll::evenStep( 0 ) );
+	const LensLamps::Lamp& l = lensLamps.lamps[pick.lamp];
 	const gmVector3 q = toG( mrt::lamp::lensPoint( cam, u[1], u[2] ) );
 	// the direction to a point of the lamp, and how far that is (a sphere: a bound)
 	gmVector3 w;
-	double far, pw = 0.0;
+	double far, pw = 0.0, near = 0.0;
 	if( l.area > 0.0 ){
 		gmVector3 y, ny;
 		double unused;
-		// where the pick fell inside the lamp's share picks its face
-		const double lo = i ? lensLamps.upTo[i - 1] : 0.0, in = std::min( 1.0, std::max( 0.0, ( u[0] - lo ) / ( lensLamps.upTo[i] - lo ) ) );
 		if( l.light ) y = l.light->surfacePoint( u[3], u[4], ny, unused );
 		else{
-			surface_t* s = nullptr;
-			sampleEmitter( gmVector3(), l.from + in * ( l.to - l.from ), u[3], u[4], y, ny, unused, &s );
-			if( s != l.surface ) return;		// rounding, at the end of its faces
+			const Emitter& e = emitters[pick.emitter];
+			const double su = sqrt( u[3] );
+			y = e.a * ( 1.0 - su ) + e.b * ( su * ( 1.0 - u[4] ) ) + e.c * ( su * u[4] );
+			ny = cross( e.b - e.a, e.c - e.a );
+			ny.normalize();
 		}
 		w = y - q;
 		far = w.length();
 		w = w / far;
-		const double cosY = fabs( dot( ny, w ) );		// (its front: from the hit below)
-		if( !( cosY > 0.0 ) ) return;
+		const double cosY = -dot( ny, w );
+		if( !( cosY > 0.0 ) ) return;		// its back: a front so near it that the hit below is taken for it has joins of its own
 		pw = far * far / ( l.area * cosY );
+		near = 1e-6 * far + 2.0 * l.bend / cosY;
 	}
 	else{
 		const LampTarget t = { toD( l.c ), l.r };
@@ -816,7 +865,7 @@ void Scene::lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out ){
 	bool front;
 	Light* met = tracedLights.empty() ? nullptr : nearestLight( o, w, 0.0, tHit, tl, front );
 	if( l.light ? met != l.light || !front : met || s != l.surface ) return;
-	if( l.area > 0.0 && fabs( ( met ? tl : tHit ) - dist ) > 1e-6 * far ) return;		// another of its faces
+	if( l.area > 0.0 && fabs( ( met ? tl : tHit ) - dist ) > near ) return;		// another of its faces
 	if( !met ){
 		gmVector3 n = hit.getNormal();
 		if( !( dot( n, w ) < 0.0 ) ) return;

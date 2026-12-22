@@ -222,6 +222,10 @@ class GpuSceneBuilder {
 		GpuLamps                         lamps;
 		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
 		lamp::LensCam<float3, float>     lampCam = {};		// mrt-171: they join this lens (PipeSet::lens); lens 0: none
+		GpuLensLamps                     lensLamps = {};	// mrt-181 (Scene::buildLensLamps): they need PipeSet::lens too
+		std::vector<GpuLensLamp>         lensLamp;
+		std::vector<lenslamps::Pick>     lensPick;
+		std::vector<int>                 lensOfSurf, lensOfLight;
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -837,6 +841,36 @@ void GpuSceneBuilder::build( Scene& scene ){
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
+		}
+	}
+
+	if( scene.lensLamps.on ){		// mrt-181
+		const LensLamps& T = scene.lensLamps;
+		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
+		static_cast<lamp::Cam<float3, float>&>( lampCam ) = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
+			(float)T.cam.ru, (float)T.cam.rv, (float)T.cam.wr, T.cam.w, T.cam.h, (float)T.cam.ds };		// (the lamp paths' own, if they are on)
+		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
+		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
+		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
+		lensLamps.on = 1;
+		lensPick = T.picks;
+		lensLamps.numPicks = (int)T.picks.size();
+		lensLamps.perPixel = (float)T.perPixel;
+		for( size_t i = 0; i < T.lamps.size(); i++ ){
+			const LensLamps::Lamp& l = T.lamps[i];
+			lensLamp.push_back( { -1, -1, F3( l.c ), F3( l.Le ), (float)l.r, (float)l.area, (float)l.p } );
+		}
+		lensOfSurf.assign( materials.size(), -1 );		// (an edge shell: none)
+		size_t i = 0;
+		for( surface_t* s : *scene.getSurfaceList() ){
+			const int k = T.of( s );
+			if( k >= 0 ) lensLamp[k].surf = (int)i;
+			lensOfSurf[i++] = k;
+		}
+		for( Light* l : *scene.getLightList() ){
+			const int k = T.of( l );
+			if( k >= 0 ) lensLamp[k].light = (int)lensOfLight.size();
+			lensOfLight.push_back( k );
 		}
 	}
 
@@ -2213,13 +2247,31 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.lamp.balls = dLampBalls.as<GpuLampBall>();  P.lamp.numBalls = (int)B.lampBalls.size();
 		P.lamp.out = dLampOut.as<long long>();
 	}
+	// mrt-181: the lamps seen through the lens
+	SceneBuf dLensLamp, dLensPick, dLensOfSurf, dLensOfLight;
+	DevBuf dLensOut;
+	if( B.lensLamps.on ){
+		if( !put( dLensLamp, "LensLamp", B.lensLamp ) || !put( dLensPick, "LensPick", B.lensPick ) || !put( dLensOfSurf, "LensOfSurf", B.lensOfSurf ) || !put( dLensOfLight, "LensOfLight", B.lensOfLight )
+				|| !dLensOut.alloc( numPix * 3 * sizeof( long long ) ) ){
+			cerr << "gpu: out of device memory (lens lamps)" << endl;
+			return false;
+		}
+		B.lensLamps.lamps = dLensLamp.as<GpuLensLamp>();
+		B.lensLamps.picks = dLensPick.as<lenslamps::Pick>();
+		B.lensLamps.ofSurf = dLensOfSurf.as<int>();
+		B.lensLamps.ofLight = dLensOfLight.as<int>();
+		B.lensLamps.out = dLensOut.as<long long>();
+	}
 	// mrt-171: the lens, behind the parameters every program reads (the launches rewrite only those)
-	if( lampLens ){
+	auto putLens = [&]() -> bool {
 		LensLaunchParams Q;
 		Q.lampCam = B.lampCam;
+		Q.lensLamps = B.lensLamps;
 		const size_t at = (const char*)&Q.lampCam - (const char*)&Q;
-		CUDA_CHECK( cudaMemcpy( (char*)dParams.p + at, &Q.lampCam, sizeof( Q.lampCam ), cudaMemcpyHostToDevice ) );
-	}
+		CUDA_CHECK( cudaMemcpy( (char*)dParams.p + at, &Q.lampCam, sizeof( Q ) - at, cudaMemcpyHostToDevice ) );
+		return true;
+	};
+	if( lampLens && !putLens() ) return false;
 	P.hasShells = B.shellBase < (int)B.triangles.size();
 	P.inkOn = 0;
 	for( const GpuMaterial& gm : B.materials ) P.inkOn |= gm.w.ink;
@@ -2304,6 +2356,43 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
 		return true;
 	};
+	// mrt-181: the joins to the lamps seen through the lens (mray.cc joinLensLamps), added to lensPic
+	std::vector<gmVector3> lensPic;
+	auto joinLensLamps = [&]( unsigned long long count ) -> bool {
+		CUDA_CHECK( cudaMemset( dLensOut.p, 0, dLensOut.bytes ) );
+		const unsigned long long total = scene.lensLampJoins( count * numPix );
+		GpuLensLamps& T = B.lensLamps;
+		T.unit = (float)scene.lensLampUnit( (double)total );
+		scene.lensLampShift( P.seed, T.shift );
+		T.joining = 1;
+		sbt.raygenRecord = dRgLamps.dptr();
+		CUDA_CHECK( cudaMemcpy( dParams.p, &P, sizeof( P ), cudaMemcpyHostToDevice ) );
+		size_t stretch = 1 << 18;		// joins a launch, as lampStretch
+		for( unsigned long long at = 0; at < total; ){
+			const unsigned long long w = std::min<unsigned long long>( stretch, total - at );
+			float launchMs = 0.0f;
+			T.first = at;
+			if( !putLens() ) return false;
+			CUDA_CHECK( cudaEventRecord( e0 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
+			CUDA_CHECK( cudaEventRecord( e1 ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+			at += w;
+			if( launchMs > 1000.0 * BAND_SECONDS && stretch > 1024 ) stretch /= 2;
+			else if( launchMs < 250.0 * BAND_SECONDS && w == stretch && stretch < ( (size_t)1 << 28 ) ) stretch *= 2;
+		}
+		T.joining = 0;
+		if( !putLens() ) return false;
+		sbt.raygenRecord = dRg.dptr();
+		std::vector<long long> sums( numPix * 3 );
+		CUDA_CHECK( cudaMemcpy( sums.data(), dLensOut.p, dLensOut.bytes, cudaMemcpyDeviceToHost ) );
+		lensPic.resize( numPix );
+		const double scale = (double)T.unit / (double)total;
+		for( size_t i = 0; i < numPix; i++ )
+			lensPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
+		return true;
+	};
 	size_t active = numPix;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
@@ -2361,6 +2450,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	P.seed = seed;
 	if( P.lamp.on && !traceLamps( P.sampleCount ) ) return false;
+	if( B.lensLamps.on && !joinLensLamps( P.sampleCount ) ) return false;
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );
 	if( P.noiseMode )
@@ -2396,6 +2486,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const double n = acc[i].w > 0.0f ? acc[i].w : 1.0;
 		image[i] = gmVector3( acc[i].x / n, acc[i].y / n, acc[i].z / n );
 		if( P.lamp.on ) image[i] += lampPic[i];
+		if( B.lensLamps.on ) image[i] += lensPic[i];
 		if( opt.wantAov ){
 			aovAlbedo[i] = gmVector3( alb[i].x / n, alb[i].y / n, alb[i].z / n );
 			aovNormal[i] = gmVector3( nor[i].x / n, nor[i].y / n, nor[i].z / n );
