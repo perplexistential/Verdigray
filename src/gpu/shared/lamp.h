@@ -143,6 +143,15 @@ template<class R>
 MRT_LP R tilt( R over, R under, R least ){
 	return over > least && under > least ? over / under : R( 0 );
 }
+// mrt-180: a way through or off smooth glass that its true face allows: the light coming in (cosines
+//  inN, inG against the shading normal and the face's) and going out each on one side of both normals.
+//  Else a reflection inside comes out through the face, unbent and grazing: F grows a thousandfold there,
+//  so neither side finds such a path often and each find is a dot; glass has none. Past the first
+//  surface that is no glass both tracers end a path there. The same read either way
+template<class R>
+MRT_LP bool faceAllows( R inN, R inG, R outN, R outG ){
+	return inN * inG > R( 0 ) && outN * outG > R( 0 );
+}
 
 // lamp paths expected over camera paths expected (see the top). pA: y's density per unit
 //  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1. (Where x1 is partly a

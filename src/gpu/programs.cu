@@ -2454,7 +2454,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( eyeLen >= 0 ){ eyeLen++;  eyeKey = joinKey( eyeKey, surf, reflected ); }
 #endif
 #ifdef MRT_LAMP_ALL
-				if( lampQ > 0.0f ){		// mrt-180 (path.cc)
+				if( bounces > 0 && ( params.lamp.surf[surf].bits & LAMP_GLASS )		// mrt-180 (path.cc)
+					&& !lamp::faceAllows( dot( d, n ), dot( d, gn ), dot( wi, n ), dot( wi, gn ) ) ) return false;
+				if( lampQ > 0.0f ){
 					lampQ *= lampTilt( dot( wi, n ), dot( wi, gn ) ) * lampTilt( dot( d, gn ), dot( d, n ) );
 					if( !reflected ) lampQ *= entering ? ior * ior : 1.0f / ( ior * ior );
 				}
@@ -4108,6 +4110,9 @@ extern "C" __global__ void __raygen__lamps(){
 				F *= eta * eta;
 #endif
 			}
+#ifdef MRT_LAMP_ALL
+			if( !lamp::faceAllows( dot( d, n ), dot( d, face ), dot( wi, n ), dot( wi, face ) ) ) return;
+#endif
 			d = normalize( wi );
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const float so = fabsf( dot( d, n ) );
