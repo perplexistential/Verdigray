@@ -101,6 +101,12 @@ extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_ir[], mrt_program
 extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_ir_len, mrt_programs_motion_split_wax_gloss_join_all_ir_len;
 
 static const double BAND_SECONDS = 0.25;
+// MRT_GPU_LAUNCH_MS (environment, mrt-179): that limit in milliseconds, at most 1200. Every launch waits for its longest path, so where
+//  a few are very long (lamp_aim, mesh_join_fill) larger launches waste much less. Over 250 the camera's bands get room for more pixels too
+static double launchMost( void ){
+	const char* e = getenv( "MRT_GPU_LAUNCH_MS" );
+	return e && atof( e ) > 0.0 ? std::min( 1200.0, std::max( 50.0, atof( e ) ) ) : 1000.0 * BAND_SECONDS;
+}
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
 	cerr << "gpu: " #call " failed: " << cudaGetErrorString( e_ ) << " (" << __FILE__ << ":" << __LINE__ << ")" << endl; \
@@ -2240,8 +2246,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.accum = dAccum.as<float4>();  P.aovAlbedo = dAlb.as<float4>();  P.aovNormal = dNor.as<float4>();
 	// mrt-168: the waiting branches' buffer, for launches of at most POOL_PIXELS pixels (8 rows
 	//  at least). An IR without it has a shorter LaunchParams, and OptiX wants that one's size
+	const double mostMs = launchMost(), fewMs = mostMs > 1000.0 * BAND_SECONDS ? 0.45 * mostMs : 0.25 * mostMs;		// longer than most: smaller launches; under few: larger ones
+	unsigned poolPixels = (unsigned)split::POOL_PIXELS;
+	if( mostMs > 1000.0 * BAND_SECONDS ){		// (only if two thirds of the free memory hold it)
+		size_t room = 0, all = 0;
+		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
+		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + AIM_FAN_BYTES ) < room / 3 * 2 ) poolPixels *= 2;
+	}
 	const unsigned maxBand = !bothWays ? camIn.numY
-		: std::min( camIn.numY, std::max( 8u, (unsigned)split::POOL_PIXELS / std::max( 1u, camIn.numX ) ) );
+		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
 	const size_t paramsSize = everywhere ? sizeof( LaunchParams ) : joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
@@ -2565,7 +2578,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		unsigned waiting = 0;
 		int which = 0;
 		unsigned long long jobRuns = 0, jobsDone = 0, launches = 0;
-		double jobMs = 0.0, longest = 0.0;
+		double jobMs = 0.0, longest = 0.0, pathMs = 0.0, pathLongest = 0.0;
 		size_t jobStretch = 1 << 16;
 		auto counted = [&]( unsigned& n ) -> bool { CUDA_CHECK( cudaMemcpy( &n, dJobCount.p, sizeof( n ), cudaMemcpyDeviceToHost ) );  return true; };
 		auto setCount = [&]( unsigned n ) -> bool { CUDA_CHECK( cudaMemcpy( dJobCount.p, &n, sizeof( n ), cudaMemcpyHostToDevice ) );  return true; };
@@ -2584,8 +2597,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 					CUDA_CHECK( cudaEventSynchronize( e1 ) );
 					CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 					at += w;  jobRuns++;  jobsDone += w;  jobMs += launchMs;  longest = std::max( longest, (double)launchMs );
-					if( launchMs > 1000.0 * BAND_SECONDS && jobStretch > 4096 ) jobStretch /= 2;
-					else if( launchMs < 250.0 * BAND_SECONDS && w == jobStretch && jobStretch < JOIN_QUEUE ) jobStretch *= 2;
+					if( launchMs > mostMs && jobStretch > 4096 ) jobStretch /= 2;
+					else if( launchMs < fewMs && w == jobStretch && jobStretch < JOIN_QUEUE ) jobStretch *= 2;
 				}
 				if( !counted( waiting ) ) return false;
 				which = 1 - which;
@@ -2610,19 +2623,19 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 			at += w;
-			launches++;
+			launches++;  pathMs += launchMs;  pathLongest = std::max( pathLongest, (double)launchMs );
 			bool full = false;
 			if( queue ){
 				if( !counted( waiting ) ) return false;
-				full = waiting > JOIN_QUEUE / 2;		// (over JOIN_QUEUE: the paths did the rest themselves)
+				full = waiting >= JOIN_QUEUE;		// (over it: the paths did the rest themselves)
 				waiting = std::min<unsigned>( waiting, JOIN_QUEUE );
-				if( !drain( JOIN_QUEUE / 16 ) ) return false;
+				if( waiting > JOIN_QUEUE / 2 && !drain( JOIN_QUEUE / 16 ) ) return false;
 			}
-			if( ( full || launchMs > 1000.0 * BAND_SECONDS ) && lampStretch > 1024 ) lampStretch /= 2;
-			else if( launchMs < 250.0 * BAND_SECONDS && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
+			if( ( full || launchMs > mostMs ) && lampStretch > 1024 ) lampStretch /= 2;
+			else if( launchMs < fewMs && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
 		}
 		if( !drain( 0 ) ) return false;
-		if( queue ) cerr << "gpu: lamp paths in " << launches << " launches; the join's trials: " << jobsDone << " in " << jobRuns << " launches, "
+		if( queue ) cerr << "gpu: lamp paths in " << launches << " launches, " << (long long)pathMs << " ms, the longest " << (int)pathLongest << " ms; the join's trials: " << jobsDone << " in " << jobRuns << " launches, "
 			<< (long long)jobMs << " ms, the longest " << (int)longest << " ms" << endl;
 		sbt.raygenRecord = dRg.dptr();
 		std::vector<long long> sums( numPix * 3 );
@@ -2665,6 +2678,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return true;
 	};
 	size_t active = numPix;
+	unsigned long long camLaunches = 0;
+	double camMs = 0.0, camLongest = 0.0;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
 	const int pilotN = P.adaptive ? ADAPT_BASE : 0;
@@ -2710,9 +2725,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				float launchMs = 0.0f;
 				CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 				row += L.rowCount;
-				if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
+				camLaunches++;  camMs += launchMs;  camLongest = std::max( camLongest, (double)launchMs );
+				if( launchMs > mostMs && band > 8 )
 					band = std::max( 8u, band / 2 );
-				else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < maxBand )
+				else if( launchMs < fewMs && L.rowCount == band && band < maxBand )
 					band = std::min( maxBand, band * 2 );
 			}
 		}
@@ -2734,7 +2750,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< c[IMAGE_MISSES] << " finds), " << 100.0 * off / all << "% dropped at an image's edge" << endl;
 	}
 	if( joining && !B.joinNodes.empty() ){		// (meshJoinReport)
-		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms" << endl;
+		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "
+			<< maxBand << " rows, " << (long long)camMs << " ms, the longest " << (int)camLongest << " ms" << endl;
 		unsigned long long c[JOIN_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dJoinCounts.p, dJoinCounts.bytes, cudaMemcpyDeviceToHost ) );
 		cerr << "mesh join: " << c[JOIN_ANSWERS] << " joined lamp paths; the camera's paths asked for " << c[JOIN_ASKED] << " of their own and "
