@@ -178,36 +178,11 @@ bool Scene::meshJoinable( surface_t* s ){
 		&& !( m->isDielectric() && m->getRefractIndex() > 0.0 );
 }
 
-// what a chain's last ray meets: a lamp (its front), or a surface; o.more: glass
-void Scene::chainEnd( const gmVector3& from, const gmVector3& dir, bool past, double time, Land& o, lampimage::Exit& out ){
-	const double inf = std::numeric_limits<double>::infinity(), t0 = past ? gmEPSILON : 0.0;
-	ray_t ray;
-	ray.set_origin( from );
-	ray.set_dir( dir );
-	hit_t hit;
-	surface_t* s = checkIntersections( ray, t0, inf, hit, time );
-	double t = s ? hit.getT() : inf, tl;
-	const gmVector3 d = ray.get_dir_norm();
-	out.from = from;
-	out.d = d;
-	out.lamp = nullptr;
-	bool front = false;
-	if( !tracedLights.empty() ) if( Light* l = nearestLight( from, d, t0, t, tl, front ) ){ out.lamp = front ? l : nullptr;  t = tl;  s = nullptr; }
-	if( past ) for( Light* k : lightsInScene )
-		if( !k->isTraced() && k->hitBy( from, d, tl ) && tl < t && k->emitsToward( from ) ){ out.lamp = nullptr;  s = nullptr; }
-	o.more = s && lampGlass( s );
-	out.s = o.more ? s : nullptr;
-	out.hit = hit;
-	out.p = ray.get_p();
-}
-
 // The camera's ray at film point (fx, fy) through the first len surfaces it meets, all glass,
 //  reflected at surface i where bit i of `bits` is 1, and on to the next surface, with
 //  tracePath's own rules (path.cc: what is in the way, the normals, Snell, Fresnel, Beer).
-//  False: it does not go that way, or not to such a surface.
-// With `out` (lamp_image.h): only as far as it comes out of the last of them, wherever it goes
-//  then; o.more: into glass. o0, out0: what that gave for fewer surfaces of the chain, to go on from
-bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time, Land& o, lampimage::Exit* out, const Land* o0, const lampimage::Exit* out0 ){
+//  False: it does not go that way, or not to such a surface
+bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time, Land& o ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const LampCam& c = lamp.cam;
 	const gmVector3 fu = toG( c.U ) * c.ru, fv = toG( c.Vv ) * c.rv;
@@ -222,41 +197,22 @@ bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time
 	o.chain = meshjoin::Chain();
 	o.more = false;
 	double scale = 1.0;			// glass_split.h: a weak branch goes on at the floor
-	int first = 0;
-	if( out0 ){
-		first = o0->chain.len;
-		o.T = o0->T;  o.keep = o0->keep;  o.chain = o0->chain;
-		for( int i = 0; i < first; i++ ) o.via[i] = o0->via[i];
-		scale = out0->scale;  from = out0->from;  d = out0->d;
-		for( int a = 0; a < 2; a++ ){ df[a] = out0->df[a];  dd[a] = out0->dd[a]; }
-	}
-	for( int i = first; ; i++ ){
-		if( out && i == len ){ chainEnd( from, d, i > 0, time, o, *out );  out->scale = scale;  for( int a = 0; a < 2; a++ ){ out->df[a] = df[a];  out->dd[a] = dd[a]; }  o.chain.bits = bits;  o.chain.len = len;  return true; }
+	for( int i = 0; ; i++ ){
+		ray_t ray;
+		ray.set_origin( from );
+		ray.set_dir( d );
 		hit_t hit;
-		surface_t* s;
-		gmVector3 p;
-		if( out0 && i == first ){		// chainEnd() has been there, with nothing in the way
-			if( !( s = out0->s ) ) return false;
-			hit = out0->hit;
-			p = out0->p;
-		}
-		else{
-			ray_t ray;
-			ray.set_origin( from );
-			ray.set_dir( d );
-			const double t0 = i ? gmEPSILON : 0.0;
-			s = checkIntersections( ray, t0, inf, hit, time );
-			if( !s ) return false;
-			d = ray.get_dir_norm();
-			const double t = hit.getT();
-			double tl;
-			bool front;
-			if( !tracedLights.empty() && nearestLight( from, d, t0, t, tl, front ) ) return false;
-			if( i ) for( Light* k : lightsInScene )
-				if( !k->isTraced() && k->hitBy( from, d, tl ) && tl < t && k->emitsToward( from ) ) return false;
-			p = ray.get_p();
-		}
+		const double t0 = i ? gmEPSILON : 0.0;
+		surface_t* s = checkIntersections( ray, t0, inf, hit, time );
+		if( !s ) return false;
+		d = ray.get_dir_norm();
 		const double t = hit.getT();
+		double tl;
+		bool front;
+		if( !tracedLights.empty() && nearestLight( from, d, t0, t, tl, front ) ) return false;
+		if( i ) for( Light* k : lightsInScene )
+			if( !k->isTraced() && k->hitBy( from, d, tl ) && tl < t && k->emitsToward( from ) ) return false;
+		const gmVector3 p = ray.get_p();
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		gmVector3 face;

@@ -54,12 +54,28 @@ enum { MAX_WAITING = 8, LONG = 16, ROUND = 512, BRANCH_BYTES = 176, POOL_PIXELS 
 // the least share of the paths that end at glass or a mirror, vertex number depth
 template<class R> MRT_GS R least( int depth ){ return depth < ROUND ? R( 0 ) : R( 0.05 ); }
 
-// what a branch of throughput w (its brightest channel) is multiplied by to go on; 0: it
-//  ends. u: a random number in [0, 1); depth: of this vertex
-template<class R> MRT_GS R keep( R w, R u, int depth ){
+// the chance a branch of throughput w (its brightest channel) has to go on; depth: of this vertex.
+//  Everything that needs it reads it here: keep(), and along() for the weights of lamp_image.h
+template<class R> MRT_GS R chance( R w, int depth ){
 	const R FLOOR = R( 0.01 ), most = R( 1 ) - least<R>( depth );
-	const R p = w < most * FLOOR ? w / FLOOR : most;		// it goes on with probability p
+	return w < most * FLOOR ? w / FLOOR : most;
+}
+// what it is multiplied by to go on; 0: it ends. u: a random number in [0, 1)
+template<class R> MRT_GS R keep( R w, R u, int depth ){
+	const R p = chance( w, depth );
 	return u < p ? R( 1 ) / p : R( 0 );
+}
+
+// k: of the camera paths that set out, how many keep to one way through glass alone (lamp_image.h),
+//  expected; this: the same past vertex number depth, where the way there has `share` of the
+//  light and a path comes with throughput w: both ways are followed, or from LONG on one is picked
+template<class R> MRT_GS R along( R k, R share, R w, int depth ){
+	return depth < LONG ? k * chance( w * share, depth ) : k * share * chance( w, depth );
+}
+// ... with glass_split off: one is picked at each, and the path tracer's roulette ends some from vertex 3 on
+template<class R> MRT_GS R alongOne( R k, R share, R w, int depth ){
+	const R most = R( 1 ) - least<R>( depth );
+	return k * share * ( depth < 3 ? R( 1 ) : w < most ? w : most );
 }
 
 // the reflection's name at this depth of the branch called parent (the refraction keeps the

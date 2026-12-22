@@ -62,105 +62,12 @@ static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 
 	return joinAsk( w, mnD( D ), a, b );
 }
 
-// what the camera's ray at film point (x, y) comes to by way of a chain (its bits and length):
-//  the first surface after it, where it lands, and how that point moves with the film point
-struct JoinWent { float3 T;  double keep;  unsigned long long key;  mn::D3 p, d, df0, df1;  int surf, light; };
-
-// Scene::meshChain; toLamp: what it meets after the chain has to be a traced light's front (q.light),
-//  else it has to be a surface
-static __forceinline__ __device__ bool joinGo( double x, double y, unsigned chain, int len, bool toLamp, float time, JoinWent& q ){
-	const lamp::Cam<float3, float>& C = params.lamp.cam;
-	const mn::D3 U = mnD( C.U ), V = mnD( C.Vv ), W = mnD( C.W );
-	const mn::D3 fu = U * (double)C.ru, fv = V * (double)C.rv;
-	mn::D3 d = U * ( C.llu + x * C.ru ) + V * ( C.llv + y * C.rv ) + W * (double)C.wr;
-	const double l = mn::len( d );
-	d = d * ( 1.0 / l );
-	mn::D3 dd0 = ( fu - d * mn::dot( d, fu ) ) * ( 1.0 / l ), dd1 = ( fv - d * mn::dot( d, fv ) ) * ( 1.0 / l );
-	mn::D3 from = mnD( C.eye ), df0 = mn::d3( 0, 0, 0 ), df1 = df0, p = from, gn = d;
-	double scale = 1.0;
-	q.keep = 1.0;  q.T = f3( 1 );  q.key = 0;  q.light = -1;
-	for( int i = 0; i <= len; i++ ){
-		const float3 dir = mnF( d ), o = i ? leave( mnF( from ), mnF( gn ), dir ) : C.eye;
-		const Hit h = traceClosest( o, dir, 0.0f, INF, -1, time );
-		const float ht = h.kind == HIT_MISS ? INF : h.t;
-		float tl;
-		bool front = false;
-		const int hl = params.numTraced > 0 ? nearestTracedLight( params, o, dir, 0.0f, ht, tl, front ) : -1;
-		if( hl >= 0 && !( toLamp && i == len && front ) ) return false;
-		const float tLamp = tl;
-		bool lit = false;
-		for( int k = 0; i && k < params.numLights; k++ ){
-			const GpuLight& Lt = params.lights[k];
-			if( !Lt.traced && lightHitBy( Lt, o, dir, tl ) && tl < ( hl >= 0 ? tLamp : ht ) && lightEmitsToward( Lt, o ) ) lit = true;
-		}
-		if( lit ) return false;
-		if( toLamp && i == len ){ q.light = hl;  return hl >= 0; }
-		if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) return false;
-		const int s = hitSurface( h );
-		const int bits = params.lamp.surf[s].bits;
-		mn::D3 n, g;
-		mn::Shape sh;
-		if( !mneeHitD( h, from, d, p, n, g, sh ) ) return false;
-		const double cf = mn::dot( d, g ), t = mn::len( p - from );
-		if( !( fabs( cf ) > 1e-9 ) ) return false;
-		mn::D3 dp0 = df0 + dd0 * t, dp1 = df1 + dd1 * t;
-		dp0 = dp0 - d * ( mn::dot( dp0, g ) / cf );
-		dp1 = dp1 - d * ( mn::dot( dp1, g ) / cf );
-		df0 = dp0;  df1 = dp1;
-		if( i == len ){ q.surf = s;  q.p = p;  q.d = d;  q.df0 = df0;  q.df1 = df1;  return true; }
-		if( !( bits & LAMP_GLASS ) ) return false;
-
-		const mn::D3 dn0 = mn::normalMove( sh, p, dp0 ), dn1 = mn::normalMove( sh, p, dp1 );
-		const GpuMaterial& m = params.materials[s];
-		const bool entering = mn::dot( d, n ) < 0.0, reflected = chain >> i & 1;
-		if( !entering ) q.T = mul( q.T, beer( m.glass.ext, (float)t ) );
-		const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
-		const mn::D3 nn = n * sgn;
-		const double ci = fmin( 1.0, -mn::dot( d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
-		double F = 1.0, ct = 0.0;
-		if( s2 < 1.0 ){
-			ct = sqrt( 1.0 - s2 );
-			const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
-			F = 0.5 * ( rs * rs + rp * rp );
-		}
-		const double share = reflected ? F : 1.0 - F;
-		if( !( share > 0.0 ) || ( !reflected && !( ct > 0.0 ) ) ) return false;
-		q.T = q.T * (float)share;
-		const double k = fmin( 1.0, scale * (double)max3( q.T ) / 0.01 );		// glass_split.h: a weak branch goes on at the floor
-		if( !( k > 0.0 ) ) return false;
-		q.keep *= k;
-		scale /= k;
-		q.key = joinKey( q.key, s, reflected );
-		const mn::D3 da0 = dn0 * sgn, da1 = dn1 * sgn;
-		const double dc0 = -( mn::dot( dd0, nn ) + mn::dot( d, da0 ) ), dc1 = -( mn::dot( dd1, nn ) + mn::dot( d, da1 ) );
-		mn::D3 wi, dw0, dw1;
-		if( reflected ){
-			wi = d + nn * ( 2.0 * ci );
-			dw0 = dd0 + ( nn * dc0 + da0 * ci ) * 2.0;
-			dw1 = dd1 + ( nn * dc1 + da1 * ci ) * 2.0;
-		}
-		else{
-			const double qn = eta * ci - ct, qc = eta - eta * eta * ci / ct;
-			wi = d * eta + nn * qn;
-			dw0 = dd0 * eta + nn * ( qc * dc0 ) + da0 * qn;
-			dw1 = dd1 * eta + nn * ( qc * dc1 ) + da1 * qn;
-		}
-		const double wl = mn::len( wi );
-		if( !( wl > 1e-10 ) ) return false;
-		d = wi * ( 1.0 / wl );
-		dd0 = ( dw0 - d * mn::dot( d, dw0 ) ) * ( 1.0 / wl );
-		dd1 = ( dw1 - d * mn::dot( d, dw1 ) ) * ( 1.0 / wl );
-		from = p;
-		gn = g;
-	}
-	return false;
-}
-
 // Scene::meshSolve, with Scene::meshChain in it (one place in the program that traces a ray)
 extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinOut* out ){
 	const GpuJoinStart& w = params.join.starts[in->start];
+	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	if( w.surf != in->surf ) return 0;
-	const mn::D3 D = mnD( in->D );
+	const mn::D3 D = mnD( in->D ), U = mnD( C.U ), V = mnD( C.Vv ), W = mnD( C.W );
 	const double cell = params.join.cell, mx = (double)w.fx + w.offx, my = (double)w.fy + w.offy;		// its cell's middle
 	double gx = w.fx, gy = w.fy, sx, sy, err = mn::len( D - mnD( w.p ) );
 	if( !joinAsk( w, D, sx, sy ) ) return 0;
@@ -169,9 +76,87 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 		const double far = ( traced == 11 ? 0.5 : 3.0 ) * cell;		// an answer lies in the cell, so the last step has to
 		if( !( fabs( x - mx ) <= far && fabs( y - my ) <= far ) ) return 0;
 
-		JoinWent q;
-		bool on = joinGo( x, y, w.bits, w.len, false, in->time, q ) && q.surf == w.surf && q.key == w.key;		// it went that way, and landed on D's surface
-		const mn::D3 p = q.p, df0 = q.df0, df1 = q.df1;
+		// the camera's ray at film point (x, y) through w's chain, with its derivatives by x and y
+		const mn::D3 fu = U * (double)C.ru, fv = V * (double)C.rv;
+		mn::D3 d = U * ( C.llu + x * C.ru ) + V * ( C.llv + y * C.rv ) + W * (double)C.wr;
+		const double l = mn::len( d );
+		d = d * ( 1.0 / l );
+		mn::D3 dd0 = ( fu - d * mn::dot( d, fu ) ) * ( 1.0 / l ), dd1 = ( fv - d * mn::dot( d, fv ) ) * ( 1.0 / l );
+		mn::D3 from = mnD( C.eye ), df0 = mn::d3( 0, 0, 0 ), df1 = df0, p = from, gn = d;
+		double keep = 1.0, scale = 1.0;
+		float3 T = f3( 1 );
+		unsigned long long key = 0;
+		bool on = false;		// it went that way, and landed on D's surface
+		for( int i = 0; i <= w.len; i++ ){
+			const float3 dir = mnF( d ), o = i ? leave( mnF( from ), mnF( gn ), dir ) : C.eye;
+			const Hit h = traceClosest( o, dir, 0.0f, INF, -1, in->time );
+			if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) break;
+			float tl;
+			bool front;
+			if( params.numTraced > 0 && nearestTracedLight( params, o, dir, 0.0f, h.t, tl, front ) >= 0 ) break;
+			bool lit = false;
+			for( int k = 0; i && k < params.numLights; k++ ){
+				const GpuLight& Lt = params.lights[k];
+				if( !Lt.traced && lightHitBy( Lt, o, dir, tl ) && tl < h.t && lightEmitsToward( Lt, o ) ) lit = true;
+			}
+			if( lit ) break;
+			const int s = hitSurface( h );
+			const int bits = params.lamp.surf[s].bits;
+			mn::D3 n, g;
+			mn::Shape sh;
+			if( !mneeHitD( h, from, d, p, n, g, sh ) ) break;
+			const double cf = mn::dot( d, g ), t = mn::len( p - from );
+			if( !( fabs( cf ) > 1e-9 ) ) break;
+			mn::D3 dp0 = df0 + dd0 * t, dp1 = df1 + dd1 * t;
+			dp0 = dp0 - d * ( mn::dot( dp0, g ) / cf );
+			dp1 = dp1 - d * ( mn::dot( dp1, g ) / cf );
+			df0 = dp0;  df1 = dp1;
+			if( i == w.len ){ on = s == w.surf && key == w.key;  break; }
+			if( !( bits & LAMP_GLASS ) ) break;
+
+			const mn::D3 dn0 = mn::normalMove( sh, p, dp0 ), dn1 = mn::normalMove( sh, p, dp1 );
+			const GpuMaterial& m = params.materials[s];
+			const bool entering = mn::dot( d, n ) < 0.0, reflected = w.bits >> i & 1;
+			if( !entering ) T = mul( T, beer( m.glass.ext, (float)t ) );
+			const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
+			const mn::D3 nn = n * sgn;
+			const double ci = fmin( 1.0, -mn::dot( d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
+			double F = 1.0, ct = 0.0;
+			if( s2 < 1.0 ){
+				ct = sqrt( 1.0 - s2 );
+				const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
+				F = 0.5 * ( rs * rs + rp * rp );
+			}
+			const double share = reflected ? F : 1.0 - F;
+			if( !( share > 0.0 ) || ( !reflected && !( ct > 0.0 ) ) ) break;
+			T = T * (float)share;
+			const double k = fmin( 1.0, scale * (double)max3( T ) / 0.01 );		// glass_split.h: a weak branch goes on at the floor
+			if( !( k > 0.0 ) ) break;
+			keep *= k;
+			scale /= k;
+			key = joinKey( key, s, reflected );
+			const mn::D3 da0 = dn0 * sgn, da1 = dn1 * sgn;
+			const double dc0 = -( mn::dot( dd0, nn ) + mn::dot( d, da0 ) ), dc1 = -( mn::dot( dd1, nn ) + mn::dot( d, da1 ) );
+			mn::D3 wi, dw0, dw1;
+			if( reflected ){
+				wi = d + nn * ( 2.0 * ci );
+				dw0 = dd0 + ( nn * dc0 + da0 * ci ) * 2.0;
+				dw1 = dd1 + ( nn * dc1 + da1 * ci ) * 2.0;
+			}
+			else{
+				const double q = eta * ci - ct, qc = eta - eta * eta * ci / ct;
+				wi = d * eta + nn * q;
+				dw0 = dd0 * eta + nn * ( qc * dc0 ) + da0 * q;
+				dw1 = dd1 * eta + nn * ( qc * dc1 ) + da1 * q;
+			}
+			const double wl = mn::len( wi );
+			if( !( wl > 1e-10 ) ) break;
+			d = wi * ( 1.0 / wl );
+			dd0 = ( dw0 - d * mn::dot( d, dw0 ) ) * ( 1.0 / wl );
+			dd1 = ( dw1 - d * mn::dot( d, dw1 ) ) * ( 1.0 / wl );
+			from = p;
+			gn = g;
+		}
 
 		double a = 0.0, b = 0.0, e = 0.0;
 		if( on ) on = joinInPlane( df0, df1, D - p, a, b );
@@ -187,10 +172,10 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 			}
 			const double area = mn::len( mn::cross( df0, df1 ) );
 			if( !( area > 0.0 ) ) return 0;
-			out->T = q.T;
-			out->back = mnF( q.d * -1.0 );
+			out->T = T;
+			out->back = mnF( d * -1.0 );
 			out->fx = (float)x;  out->fy = (float)y;
-			out->keep = (float)q.keep;  out->area = (float)area;
+			out->keep = (float)keep;  out->area = (float)area;
 			return 1;
 		}
 		if( !on || !( e < err ) ){		// too far: half of it
@@ -267,106 +252,151 @@ struct JoinWalk {
 	}
 };
 
-//////////// mrt-182: the lamps' images in glass (src/lamp_image.h, lamp_image.cc) ////////////
-// The boxes are the CPU's (gpu_host.cc). A film point's chain is followed in doubles by one callable
-//  (SBT callable 3), for the boxes' points and for the camera's finds. A find's film point is the one
-//  its ray gives in floats, some 1e-4 of a pixel off; inside a box that point counts only if
-//  the walk in doubles reaches the lamp from there too, as for the box's own points
+//////////// mrt-182: lamps seen through glass alone (src/lamp_image.h, lamp_image.cc) ////////////
+// A point goes through the glass in doubles, a camera path in floats, and the light let through and
+//  the branches kept (T, k) with it: the two agree to a float's rounding
 
-struct ImageIn { double x, y;  unsigned bits;  int len;  float time; };
-struct ImageOut { float3 T;  float keep;  unsigned long long key;  int light; };
-extern "C" __device__ int __continuation_callable__image( const ImageIn* in, ImageOut* out ){
-	JoinWent q;
-	if( !joinGo( in->x, in->y, in->bits, in->len, true, in->time, q ) ) return 0;
-	out->T = q.T;  out->keep = (float)q.keep;  out->key = q.key;  out->light = q.light;
-	return 1;
-}
-static __forceinline__ __device__ int imageGo( const ImageIn& in, ImageOut& out ){
-	return optixContinuationCall<int, const ImageIn*, ImageOut*>( 3, &in, &out );
-}
 static __forceinline__ __device__ void imageCount( int what, float light = -1.0f ){
 	atomicAdd( params.lampSeen.counts + what, light < 0.0f ? 1ull : (unsigned long long)( fminf_( light, 1e12f ) * 1024.0f + 0.5f ) );
 }
-static __forceinline__ __device__ double imageDensityOf( const GpuImageBox& b ){
-	return b.count / ( 4.0 * fabs( b.e[0] * b.e[3] - b.e[1] * b.e[2] ) );
-}
 
-// Scene::lampImageDensity
-static __forceinline__ __device__ double imageDensity( int pixel, unsigned long long key, int len, int light, double x, double y, unsigned& bits, bool& whole ){
-	double sum = 0.0;
-	whole = false;
-	for( int i = params.lampSeen.first[pixel]; i < params.lampSeen.first[pixel + 1]; i++ ){
-		const GpuImageBox& b = params.lampSeen.boxes[i];
-		if( b.key != key || b.len != len || b.light != light ) continue;
-		bits = b.bits;
-		if( !b.count ){ whole = true;  continue; }
-		const double det = b.e[0] * b.e[3] - b.e[1] * b.e[2], dx = x - b.c[0], dy = y - b.c[1];
-		if( fabs( dx * b.e[3] - dy * b.e[2] ) <= fabs( det ) && fabs( dy * b.e[0] - dx * b.e[1] ) <= fabs( det ) ) sum += imageDensityOf( b );
-	}
-	return sum;
-}
+// lampimage::share
+static __forceinline__ __device__ float imageShare( float T ){ return T < IMAGE_FAINT ? T / IMAGE_FAINT : 1.0f; }
 
 // Scene::lampImageWeight
-static __device__ __noinline__ float imageWeight( int light, float3 camD, unsigned long long key, int len, float time, float brings ){
+static __device__ __noinline__ float imageWeight( float3 camD, float k, float T, float brings ){
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	const mn::D3 d = mnD( camD );
 	const double t = C.wr / mn::dot( d, mnD( C.W ) );
-	if( !( t > 0.0 ) ) return 1.0f;
-	ImageIn in;
-	in.x = ( mn::dot( d, mnD( C.U ) ) * t - C.llu ) / C.ru;
-	in.y = ( mn::dot( d, mnD( C.Vv ) ) * t - C.llv ) / C.rv;
-	if( !( in.x >= 0.0 && in.y >= 0.0 && in.x < C.w && in.y < C.h ) ) return 1.0f;
-	bool whole;
-	const double boxes = imageDensity( (int)in.x + (int)in.y * C.w, key, len, light, in.x, in.y, in.bits, whole );
-	if( !( boxes > 0.0 ) ){
-		imageCount( whole ? IMAGE_WHOLE : IMAGE_MISSED, brings );
-		if( !whole ) imageCount( IMAGE_MISSES );
+	const double x = ( mn::dot( d, mnD( C.U ) ) * t - C.llu ) / C.ru, y = ( mn::dot( d, mnD( C.Vv ) ) * t - C.llv ) / C.rv;
+	if( !( t > 0.0 && x >= 0.0 && y >= 0.0 && x < C.w && y < C.h ) || !params.lampSeen.open[(int)x + (int)y * C.w] ){
+		imageCount( IMAGE_MISSED, brings );
+		imageCount( IMAGE_MISSES );
+		if( brings > params.lampSeen.n * params.lampSeen.limit ) imageCount( IMAGE_STRONG );
 		return 1.0f;
-	}
-	in.len = len;  in.time = time;
-	ImageOut q;
-	if( !imageGo( in, q ) || q.light != light || q.key != key ){
-		imageCount( IMAGE_OFF, brings );
-		return 0.0f;
 	}
 	imageCount( IMAGE_BY_CAMERA, brings );
 	imageCount( IMAGE_FINDS );
-	const double cam = (double)params.lampSeen.n * q.keep;
-	return (float)( cam / ( cam + boxes ) );
+	const float cam = params.lampSeen.n * k;
+	return cam / ( cam + params.lampSeen.points * imageShare( T ) );
 }
 
-// Scene::lampImagePixel, a stretch of one box's points: params.lampSeen.work[launch index x]
-static __device__ __noinline__ void imageBox(){
-	const int2 job = params.lampSeen.work[optixGetLaunchIndex().x];
-	const int i = job.x;
-	const GpuImageBox& b = params.lampSeen.boxes[i];
+// a branch of a point's way through the glass, and all a lane keeps between launches
+struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len; };
+struct ImageLane {
+	Rng    rng;
+	double u0, v0;
+	float3 sum;
+	float  time;
+	int    job, point, waiting;		// job: its number + 1, 0: none
+	bool   going;					// `at` has a ray to trace
+	ImageAt at, wait[IMAGE_WAITING];
+};
+static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
+
+// one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
+static __forceinline__ __device__ void imageRay( ImageLane& L ){
+	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
-	const GpuLight& Lt = params.lights[b.light];
-	Rng rng;
-	rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)i, 2 );
-	const double u0 = rng.uniformD(), v0 = rng.uniformD();
-	rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)i, 3 + job.y );		// (the shutter's times)
-	double sum[3] = { 0.0, 0.0, 0.0 };
-	for( int k = job.y; k < b.count && k < job.y + IMAGE_POINTS; k++ ){
-		double u = u0 + k * 0.7548776662466927, v = v0 + k * 0.5698402909980532;		// the R2 sequence
-		u = 2.0 * ( u - floor( u ) ) - 1.0;
-		v = 2.0 * ( v - floor( v ) ) - 1.0;
-		ImageIn in;
-		in.x = b.c[0] + u * b.e[0] + v * b.e[2];
-		in.y = b.c[1] + u * b.e[1] + v * b.e[3];
-		in.bits = b.bits;  in.len = b.len;  in.time = rng.uniform();
-		if( !( in.x >= 0.0 && in.y >= 0.0 && in.x < C.w && in.y < C.h ) || (int)in.x + (int)in.y * C.w != b.pixel ) continue;
-		ImageOut q;
-		if( !imageGo( in, q ) || q.light != b.light || q.key != b.key ) continue;
-		unsigned bits;
-		bool whole;
-		const double boxes = imageDensity( b.pixel, b.key, b.len, b.light, in.x, in.y, bits, whole );
-		if( !( boxes > 0.0 ) ) continue;
-		const float3 light = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), q.T );
-		const double w = 1.0 / ( (double)params.lampSeen.n * q.keep + boxes );
-		sum[0] += light.x * w;  sum[1] += light.y * w;  sum[2] += light.z * w;
-		imageCount( IMAGE_BY_BOXES, (float)( mean3( light ) / boxes ) * 1024.0f );
-		imageCount( IMAGE_HITS );
+	L.going = false;
+	const float3 dir = mnF( a.d ), o = a.len ? leave( mnF( a.from ), a.gn, dir ) : C.eye;
+	const Hit h = traceClosest( o, dir, 0.0f, INF, -1, L.time );
+	float t = h.kind == HIT_MISS ? INF : h.t, tl;
+	bool front = false;
+	const int hl = params.numTraced > 0 ? nearestTracedLight( params, o, dir, 0.0f, t, tl, front ) : -1;
+	if( hl >= 0 ) t = tl;
+	for( int k = 0; a.len && k < params.numLights; k++ ){
+		const GpuLight& Lt = params.lights[k];
+		if( !Lt.traced && lightHitBy( Lt, o, dir, tl ) && tl < t && lightEmitsToward( Lt, o ) ) return;
 	}
-	params.lampSeen.out[optixGetLaunchIndex().x] = f3( (float)sum[0], (float)sum[1], (float)sum[2] );
+	if( hl >= 0 ){
+		if( !front || !a.len ) return;
+		const GpuLight& Lt = params.lights[hl];
+		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
+		const float own = params.lampSeen.points * imageShare( max3( a.T ) );
+		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
+		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
+		imageCount( IMAGE_HITS );
+		return;
+	}
+	const int s = h.kind == HIT_TRIANGLE || h.kind == HIT_SPHERE ? hitSurface( h ) : -1;
+	mn::D3 p, nn, g;
+	mn::Shape sh;
+	if( s < 0 || !( params.lamp.surf[s].bits & LAMP_GLASS ) || a.len >= IMAGE_FAR || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
+	const GpuMaterial& m = params.materials[s];
+	const bool entering = mn::dot( a.d, nn ) < 0.0;
+	if( !entering ){
+		nn = nn * -1.0;
+		a.T = mul( a.T, beer( m.glass.ext, (float)mn::len( p - a.from ) ) );
+	}
+	const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior;
+	const double ci = fmin( 1.0, -mn::dot( a.d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
+	double F = 1.0, ct = 0.0;
+	if( s2 < 1.0 ){
+		ct = sqrt( 1.0 - s2 );
+		const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
+		F = 0.5 * ( rs * rs + rp * rp );
+	}
+	const float w = max3( a.T ) / a.k, u = L.rng.uniform();
+	const ImageAt was = a;
+	for( int q = 1; q >= 0; q-- ){		// 0: the weaker way, followed now; 1: the other, which waits
+		const bool reflected = ( q == 0 ) == ( F <= 0.5 );
+		const float share = (float)( reflected ? F : 1.0 - F );
+		const float3 T = was.T * share;
+		const float p2 = imageShare( max3( T ) );
+		if( !( q ? 1.0f - u < p2 / was.p : u < p2 / was.p ) ) continue;
+		const mn::D3 wi = reflected ? was.d + nn * ( 2.0 * ci ) : was.d * eta + nn * ( eta * ci - ct );
+		const double l = mn::len( wi );
+		const float k = split::along( was.k, share, w, was.len );
+		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
+		ImageAt& to = q ? L.wait[L.waiting++] : a;
+		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.T = T;  to.k = k;  to.p = p2;  to.len = was.len + 1;
+		if( !q ) L.going = true;
+	}
+}
+
+// a lane's share of a launch (SBT callable 3)
+extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
+	const GpuImages& G = params.lampSeen;
+	const lamp::Cam<float3, float>& C = params.lamp.cam;
+	ImageLane L = *lane;
+	int rays = 0;
+	while( rays < G.rays ){
+		if( !L.job ){
+			const unsigned j = atomicAdd( G.state, 1u );
+			if( j >= G.jobs ) break;
+			L.job = (int)j + 1;
+			L.point = (int)( j % G.jobsEach ) * IMAGE_JOB;
+			L.sum = f3( 0 );
+			L.waiting = 0;  L.going = false;
+			// (one shift for all of a pixel's points)
+			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)G.pixels[j / G.jobsEach], 2 );
+			L.u0 = L.rng.uniformD();  L.v0 = L.rng.uniformD();
+			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)j, 3 );
+		}
+		const int j = L.job - 1;
+		if( !L.going && L.waiting ){ L.at = L.wait[--L.waiting];  L.going = true; }
+		if( !L.going ){
+			if( L.point >= G.points || L.point >= ( j % G.jobsEach + 1 ) * IMAGE_JOB ){ G.out[j] = L.sum;  L.job = 0;  continue; }
+			const int pixel = G.pixels[j / G.jobsEach];
+			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
+			u = pixel % C.w + u - floor( u );
+			v = pixel / C.w + v - floor( v );
+			L.point++;
+			L.time = L.rng.uniform();
+			ImageAt& a = L.at;
+			a.from = mnD( C.eye );
+			a.d = mnD( C.U ) * ( C.llu + u * C.ru ) + mnD( C.Vv ) * ( C.llv + v * C.rv ) + mnD( C.W ) * (double)C.wr;
+			a.d = a.d * ( 1.0 / mn::len( a.d ) );
+			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;
+		}
+		imageRay( L );
+		rays++;
+	}
+	if( L.job ) atomicAdd( G.state + 1, 1u );
+	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
+	*lane = L;
+}
+static __forceinline__ __device__ void imageLane(){
+	optixContinuationCall<void, ImageLane*>( 3, (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ) );
 }

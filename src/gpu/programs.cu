@@ -1813,6 +1813,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	const float3 camD = d;
 	int eyeLen = 0;
 	unsigned long long eyeKey = 0;
+	float eyeK = 1.0f, eyeW = 1.0f;		// mrt-182 (path.cc): camera paths that keep to it, expected; the throughput it comes to a glass with
 	bool eyeFar = false, farAsk = false;
 	float3 farD = f3( 0 );
 	int farSurf = -1, farLen = 0;
@@ -1869,6 +1870,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_MESH_JOIN
 		unsigned long long eyeKey;
 		int eyeLen;
+		float eyeK;
 #endif
 	};
 	// in a buffer, one list per pixel of the launch (a thread takes its samples one by one). On
@@ -1910,7 +1912,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		b.shellHops = shellHops;  b.splitDone = splitDone;  b.name = ps.branch;
 		b.causticLooked = causticLooked;  b.ball = ballNow();
 #ifdef MRT_MESH_JOIN
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;
+		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;
 #endif
 	};
 	auto take = [&]( const Branch& b ){
@@ -1921,7 +1923,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		causticLooked = b.causticLooked != 0;
 		ballTake( b.ball );
 #ifdef MRT_MESH_JOIN
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;
+		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
 #endif
 	};
 	// swaps the path's state with b's
@@ -1935,7 +1937,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		t = causticLooked;  causticLooked = b.causticLooked != 0;  b.causticLooked = t;
 		t = ballNow();  ballTake( b.ball );  b.ball = t;
 #ifdef MRT_MESH_JOIN
-		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );
+		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );
 #endif
 	};
 	// the lanes' mean throughput
@@ -2154,7 +2156,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 #ifdef MRT_MESH_JOIN
 			if( params.lampSeen.on && eyeLen > 0 && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
-				w = imageWeight( hl, camD, eyeKey, eyeLen, ps.time, mean3( mul( betaSum(), Le ) ) );
+				w = imageWeight( camD, eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), Le ) ) );
 #endif
 			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
 			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, cdepth );
@@ -2401,7 +2403,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const int ballHere = lampFirst && entering ? params.lamp.surf[surf].ball : -1;
 			lampFirst = false;
 #ifdef MRT_MESH_JOIN
-			if( eyeLen >= JOIN_MAX_LEN || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;
+			if( eyeLen >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;
 #endif
 			if( lampQ > 0.0f ){		// mrt-160
 				const int bits = params.lamp.surf[surf].bits;
@@ -2490,7 +2492,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 						rd = noDiff();
 				}
 #ifdef MRT_MESH_JOIN
-				if( eyeLen >= 0 ){ eyeLen++;  eyeKey = joinKey( eyeKey, surf, reflected ); }
+				if( eyeLen >= 0 ){
+					const float F = glassReflectance( d, n, ior, false, 0.0f, 0.0f, 0.0f );
+					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen );
+					eyeLen++;  eyeKey = joinKey( eyeKey, surf, reflected );
+				}
 #endif
 #ifdef MRT_LAMP_ALL
 				if( bounces > 0 && ( params.lamp.surf[surf].bits & LAMP_GLASS )		// mrt-180 (path.cc)
@@ -2524,6 +2530,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( bounces == 0 ) splitting = true;
 #endif
 			bool two = false;			// follow both ways (path.cc)
+#ifdef MRT_MESH_JOIN
+			eyeW = max3( meanBeta() );
+#endif
 			Both w;
 			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG ){
 				const float F = glassReflectance( d, n, ior, roughGlass, m.glass.blur, u, v );
@@ -4209,7 +4218,7 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 //  see the matt surfaces it lands on
 extern "C" __global__ void __raygen__lamps(){
 #ifdef MRT_MESH_JOIN
-	if( params.lampSeen.run ){ imageBox();  return; }		// mrt-182
+	if( params.lampSeen.run ){ imageLane();  return; }		// mrt-182
 	if( params.joinQueue.run ){		// mrt-179
 		GpuJoinJob J = params.joinQueue.jobs[optixGetLaunchIndex().x];
 		if( joinStep( J ) ) joinLater( J );
