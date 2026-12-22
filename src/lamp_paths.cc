@@ -371,6 +371,8 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	ray_t ray;
 	ray.set_origin( y );
 	ray.set_dir( d );
+	const bool learns = lampAimLearns;		// mrt-179
+	bool shiny = false;		// the last vertex was glass or a mirror
 	int matt = 0;			// matt vertices the path has bounced off
 	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
@@ -426,6 +428,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			beta = beta * ( fabs( dot( d, face ) ) * si / ( so * gi ) );
 			ray.set_origin( p );
 			ray.set_dir( d );
+			shiny = true;
 			continue;
 		}
 		if( v == 1 ) return;
@@ -458,6 +461,12 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
+		if( learns ){		// (in steps of a power of two of the lamps' power: a sum in any order is the same)
+			const double unit = ldexp( lamp.total, -28 );
+			if( shiny ) lampAim->record( p, -d, unit * floor( mean3( beta ) / unit + 0.5 ) );
+			shiny = false;
+		}
+
 		// joined to the camera
 		// its light toward c there, seen with density Pc; kdS: the albedo as the camera sees it; false: not shared
 		auto shared = [&]( const gmVector3& c, double Pc, const gmVector3& kdS, gmVector3& e ) -> bool {
@@ -478,7 +487,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			e = mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0 + r ) ) );
 			return true;
 		};
-		if( ( matte || gloss || layer ) && matt < most ){
+		if( !learns && ( matte || gloss || layer ) && matt < most ){
 			gmVector3 c = toG( lamp.cam.eye ) - p;
 			const double dist = c.length();
 			c = c / dist;
@@ -519,7 +528,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		}
 
 		// mrt-170: joined to the camera through a glass ball, or not (LampTracer::pickBall)
-		const int ball = ( matte || gloss || layer ) && matt < most && !lamp.balls.empty() ? lamp.pickBall( randDouble() ) : -1;
+		const int ball = !learns && ( matte || gloss || layer ) && matt < most && !lamp.balls.empty() ? lamp.pickBall( randDouble() ) : -1;
 		if( ball >= 0 ){
 			joinBall( ball, p, v, N, G, time, [&]( const gmVector3& c, double Pc, const gmVector3& through, ray_t* cr, size_t pixel ){
 				gmVector3 kdSeen = kd;
@@ -537,7 +546,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			} );
 		}
 		// mrt-174: joined to the camera through glass (mesh_join.h)
-		if( meshJoin.on && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && meshJoinable( s ) )
+		if( !learns && meshJoin.on && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && meshJoinable( s ) )
 			meshFind( p, s, time, [&]( const meshjoin::Land& f, double often, double seenBy ){
 				const gmVector3 c = f.back;
 				if( v + f.chain.len >= maxVertices || !( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 )
@@ -565,6 +574,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			if( matt == 0 ) most = settings.bounceLimit() - 1;
 			d = d - N * ( 2.0 * dot( d, N ) );
 			d.normalize();
+			shiny = true;
 			if( dot( d, G ) <= 0.0 ) return;
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 		}
@@ -613,7 +623,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				const double rgb[3] = { e1[0] / pWalk, e1[1] / pWalk, e1[2] / pWalk };
 				out.add( (size_t)fx + (size_t)fy * lamp.cam.w, rgb, lamp.unit );
 				};
-				join();
+				if( !learns ) join();
 				if( !lamp.gloss ) return;
 				// mrt-176: and on from there, evenly about the true face as from a matt surface
 				matt += 2;

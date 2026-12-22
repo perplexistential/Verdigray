@@ -315,6 +315,8 @@ struct RenderSettings {
 	//  meshJoinOften: how often against the default (buildMeshJoin)
 	bool       meshJoin = true;
 	double     meshJoinOften = 1.0;
+	// path: aim the bounces whose light no lamp path shares by the lamp paths (mrt-179, lamp_paths.h)
+	bool       lampAim = false;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -485,6 +487,9 @@ class Scene{
 		//  tracePath's roulette at a guided vertex compares the path's expected
 		//  contribution (throughput x the guide's radiance) with it (ADRRS)
 		const float* guidePixel = nullptr;
+		// mrt-179: the tree of where lamp paths come from (null: off); lampAimLearns: they only teach it
+		guiding::SDTree* lampAim = nullptr;
+		bool lampAimLearns = false;
 		size_t guidePixels = 0;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
