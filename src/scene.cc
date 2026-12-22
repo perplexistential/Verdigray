@@ -591,6 +591,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.waxLampPaths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": wax_lamp_paths: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "gloss_lamp_paths" ){
+		ins >> v;
+		if( v == "on" )			rs.glossLampPaths = true;
+		else if( v == "off" )	rs.glossLampPaths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_lamp_paths: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "guiding" ){
 		ins >> v;
 		if( v == "on" )			rs.guiding = true;

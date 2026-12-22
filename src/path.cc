@@ -2547,6 +2547,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
 		}
 
+		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			lampGloss = true;		// mrt-176: further along, a lamp path goes on from it; the weight stays the first vertex's
+			lampPc = lt.q;
+		}
+
 		if( lampFar ){
 			far.on = true;  far.asked = false;
 			far.D = p;  far.s = s;  far.key = eyeKey;  far.len = depth;
@@ -2742,13 +2747,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( sss > 0.0 && m->subsurfaceWalk() && randDouble() < sss ){
 				terminateSecondary();		// mrt-102: the walk depends on the albedo
 				gmVector3 pi, ni, T;
-				// mrt-173: seen directly (not in a ball or through glass), a lamp path may bring this light too (Scene::lampPath)
-				const bool lampWalk = lamp.wax && lt.first && lampGloss && !lampBsdf && lampWax( s );
+				// mrt-173: seen directly (not in a ball or through glass) or, mrt-176, further along, a lamp path may bring this light too (Scene::lampPath)
+				const bool lampWalk = lamp.wax && ( lt.first || !lampSeen ) && lampGloss && !lampBsdf && lampWax( s );
 				SssEnds ends;
 				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), time, pi, ni, T, lampWalk ? &ends : nullptr ) )
 					break;		// absorbed inside
 				if( lampWalk && ends.ok && dot( ends.out, ends.face ) > 0.0 ){
-					walkQ = mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), -dot( ends.in, ngs ), -dot( ends.in, lampG ) );
+					const double cosS = -dot( ends.in, ngs ), cosG = -dot( ends.in, lampG );
+					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc : 0.0;
 					walkG = ends.face;
 				}
 				// T stands in for albedo in the diffuse lobe's kd: the walk gets the

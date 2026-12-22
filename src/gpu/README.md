@@ -198,7 +198,10 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
   camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
   and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
-  and any with the switch off, runs the IR it ran before, byte for byte.
+  and any with the switch off, runs the IR it ran before, byte for byte. On from glossy and waxy surfaces
+  (`gloss_lamp_paths`) is one more such compile (`MRT_LAMP_GLOSS`, with the wax's code in it),
+  loaded for a scene that has such a surface. Past the first vertex the camera's path
+  passes its weight on there as at a matt surface, with nothing more to evaluate.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
   taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu
@@ -206,7 +209,7 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   scene runs the IR without it. A picture with such glass and wax loads the one with both. The branches (176
   bytes each) are in a buffer, one list per pixel of a launch, and such a scene is traced in launches of at
   most 262144 pixels: 352 MiB. On the thread's stack they made every scene 2 to 3 times slower.
-- **Lamp paths joined through glass** (`mesh_join`, off by default, mesh_join.h and gpu/mesh_join.cuh): the host makes
+- **Lamp paths joined through glass** (`mesh_join`, mesh_join.h and gpu/mesh_join.cuh): the host makes
   the table of starts (it builds a CPU tree for that) and sends it; continuation callable 2 solves one start in doubles,
   with every ray at one call site. Programs of its own (`MRT_MESH_JOIN`, only with `glass_split`), loaded when the scene
   has something to join; every other picture runs the programs it did. A camera path asks for its lookup only when it

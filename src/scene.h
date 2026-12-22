@@ -219,8 +219,11 @@ typedef list<surface_t*> surfaceList;
 //     a lamp through glass is also traced from the lamp, where the scene has both
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
-//   mesh_join on|off   (path only, CPU, a trial; mrt-174, mesh_join.h) on: the lamp paths also
-//     reach surfaces the camera sees through glass or mirrored in it; off (the default): not
+//   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
+//     a glossy or waxy surface to the next one; off: they end there
+//   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
+//     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
+//     one clear ball alone is glass_join's, where that is on
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
 //     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
 //   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
@@ -302,13 +305,15 @@ struct RenderSettings {
 	bool       lampPaths = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
+	// ... and on from glossy and waxy surfaces (mrt-176)
+	bool       glossLampPaths = true;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
 	bool       glassJoin = true;
 	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).
 	//  meshJoinOften: how often against the default (buildMeshJoin)
-	bool       meshJoin = false;
+	bool       meshJoin = true;
 	double     meshJoinOften = 1.0;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)

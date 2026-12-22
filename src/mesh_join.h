@@ -1,7 +1,7 @@
 // *****************************************************************************
 //    file: mesh_join.h
 // purpose: Joins a lamp path's vertex to the camera through glass meshes (mrt-174, `mesh_join`,
-//          off by default; the GPU's side: gpu/mesh_join.cuh): a surface lit through glass and seen through (or
+//          on by default; the GPU's side: gpu/mesh_join.cuh): a surface lit through glass and seen through (or
 //          mirrored in) glass. A straight ray joins lamp paths to the camera only where nothing
 //          is in the way (lamp.h), so this light is left to the camera's bounces, which find it
 //          by chance: bright dots in bottles and glasses. Joining sub-paths through specular
