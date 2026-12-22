@@ -87,6 +87,10 @@ extern "C" unsigned char mrt_programs_wax_gloss_ir[], mrt_programs_motion_wax_gl
 extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_gloss_ir_len, mrt_programs_split_wax_gloss_ir_len,
 	mrt_programs_motion_split_wax_gloss_ir_len;
 
+// ... and MRT_LAMP_ALL (mrt-180, `lamp_paths_everywhere`), with all of those
+extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_ir[], mrt_programs_motion_split_wax_gloss_join_all_ir[];
+extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_ir_len, mrt_programs_motion_split_wax_gloss_join_all_ir_len;
+
 static const double BAND_SECONDS = 0.25;
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
@@ -231,6 +235,8 @@ class GpuSceneBuilder {
 		GpuLamps                         lamps;
 		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
 		bool onFromGloss = false;		// mrt-176: they go on from glossy and waxy surfaces (PipeSet::gloss)
+		bool everywhere = false;		// mrt-180: they are sent towards everything (PipeSet::all), and how
+		GpuLampAll lampAll = { 1.0f, 0, 0 };
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -852,6 +858,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
 		throughWax = T.wax;
+		everywhere = T.everywhere;
+		lampAll = { (float)T.aimShare, T.gloss ? 1 : 0, 0 };
 		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lamps.cam = { f( T.cam.eye ), f( T.cam.U ), f( T.cam.Vv ), f( T.cam.W ), (float)T.cam.llu, (float)T.cam.llv,
@@ -876,11 +884,12 @@ void GpuSceneBuilder::build( Scene& scene ){
 			GpuLampSurf& o = lampSurf[i++];
 			o.pA = (float)scene.lampDensity( s );
 			if( ( o.ball = T.ballOf( s ) ) >= 0 ) lampBalls[o.ball].surf = (int)i - 1;
-			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.aimsAt( s ) ? LAMP_AIMED : 0 );
+			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 );
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
-					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 );
+					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
+					| ( T.everywhere && lampMirror( s, scene.settings.glossCone ) ? LAMP_MIRROR : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
@@ -1213,6 +1222,7 @@ struct PipeSet {
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
 	bool join = false;		// mrt-174: and lamp paths joined through glass (MRT_MESH_JOIN)
+	bool all = false;		// mrt-180: lamp paths towards everything (MRT_LAMP_ALL; with split and join)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[16] = {};
@@ -1316,9 +1326,12 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		{ { mrt_programs_split_join_ir, mrt_programs_split_join_ir_len }, { mrt_programs_motion_split_join_ir, mrt_programs_motion_split_join_ir_len } },
 		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_ir, mrt_programs_split_wax_gloss_join_ir_len }, { mrt_programs_motion_split_wax_gloss_join_ir, mrt_programs_motion_split_wax_gloss_join_ir_len } } };
+	const struct { const unsigned char* ir; size_t len; } allIrs[2] = {		// [motion]
+		{ mrt_programs_split_wax_gloss_join_all_ir, mrt_programs_split_wax_gloss_join_all_ir_len },
+		{ mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } };
 	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
-	const unsigned char* ir = P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	const unsigned char* ir = P.all ? allIrs[P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.all ? allIrs[P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1886,12 +1899,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( !whitted && scene.settings.glassSplit )
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) bothWays = true;
 	const bool joining = bothWays && !B.joinNodes.empty();		// mrt-174
+	// mrt-180: one program with every switch's code (LaunchParams::lampAll says which are on)
+	const bool everywhere = B.everywhere;
+	const bool joinCode = joining || everywhere;
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.join == joining && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joinCode;  ownPipe.all = everywhere;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -1918,10 +1934,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	std::vector<SbtRecord<Empty>> cc( joining ? 3 : 2 );		// by SBT index: 0 mnee, 1 direct, 2 join
+	std::vector<SbtRecord<Empty>> cc( joinCode ? 3 : 2 );		// by SBT index: 0 mnee, 1 direct, 2 join
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
-	if( joining ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[2] ) );
+	if( joinCode ) OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[2] ) );
 	DevBuf dRg, dRgPhotons, dRgLamps, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
 			|| !dRgLamps.upload( std::vector<SbtRecord<Empty>>{ rgLamps } )
@@ -2066,13 +2082,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned maxBand = !bothWays ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, (unsigned)split::POOL_PIXELS / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
-	const size_t paramsSize = joining ? sizeof( LaunchParams ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
+	const size_t paramsSize = everywhere ? sizeof( LaunchParams ) : joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
-	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joining ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
+	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joinCode ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
 		cerr << "gpu: out of device memory (glass_split)" << endl;
 		return false;
 	}
 	P.splitPool = dSplit.p;
+	P.lampAll = B.lampAll;
+	P.lampAll.split = bothWays ? 1 : 0;
 	P.sampleCount = std::max( 1, opt.samples );
 	P.seed = opt.seed;
 	P.stratify = opt.stratify;

@@ -1314,8 +1314,36 @@ struct DirectIn {
 	bool relief, laneSurf;
 	float lamX[3], lamSX[3], flRatioX[3];		// the secondaries' (nS of them)
 	float3 kdX[3], f0X[3], kflX[3];
+#ifdef MRT_LAMP_ALL
+	float lampHere;		// mrt-180 (path.cc): the light samples share with lamp paths: lampQ here; 0: no
+	float3 lampG;
+	int lampSurf;		// whose lampSeen; -1: matt
+#endif
 };
 struct DirectOut { float3 direct, directX[3]; };
+#ifdef MRT_LAMP_ALL
+static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi );
+// LampTracer::pdfW: a lamp path's density of the unit direction w from y (cosL: at the lamp)
+static __forceinline__ __device__ float lampPdfW( float3 y, float3 w, float cosL ){
+	const float g = params.lampAll.aimShare;
+	return lamp::startPdf( g, g > 0.0f ? lamp::aimPdf( params.lamp.targets, params.lamp.numTargets, y, w ) : 0.0f, cosL );
+}
+// mrt-180 (path.cc lampSampled): the weight of a light sample toward y (normal ny, density pl, dist away along
+//  wi) on a lamp of density pA, the shadow ray from o along ws, ts long; w: its weight where no lamp path brings it
+static __device__ __noinline__ float lampSampled( const DirectIn* in, float3 wi, float3 y, float3 ny, float dist, float pl, float pA, float w,
+		float3 o, float3 ws, float ts ){
+	const float ci = dot( in->ns, wi ), cosL = -dot( ny, wi );
+	if( !( pA > 0.0f && ci > 0.0f && cosL > 0.0f && dot( wi, in->lampG ) > 0.0f ) ) return w;
+	if( params.hasShells && !mneeVisible( o, ws, ts, in->ps->time ) ) return w;		// lamp paths end at a sheet
+	for( int i = 0; i < params.numLights; i++ ){		// and at a `geometry off` light, as a bounce does
+		float tl;
+		const GpuLight& Lt = params.lights[i];
+		if( !Lt.traced && lightHitBy( Lt, in->p, wi, tl ) && tl < dist && lightEmitsToward( Lt, in->p ) ) return w;
+	}
+	const float s = lamp::sampledRatio( pl, ci, in->lampSurf >= 0 ? lampSeen( params.materials[in->lampSurf], *in->bs, wi ) : 1.0f );
+	return s / ( 1.0f + s + lamp::ratio( (float)params.lamp.cam.w * params.lamp.cam.h, pA, lampPdfW( y, -wi, cosL ), cosL, in->lampHere ) );
+}
+#endif
 extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, DirectOut* out ){
 	Bsdf& bs = *in->bs;
 	PixelSampler& ps = *in->ps;
@@ -1450,7 +1478,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			float3 ws;
 			const float ts = shadowToward( o, y, ws );
 			if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
+#ifdef MRT_LAMP_ALL
+			float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : bs.pdf( wi ) ) );
+			if( in->lampHere > 0.0f )		// (nL is 1 past the first surface)
+				w = lampSampled( in, wi, y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), dist, pl, params.lamp.lightPA[li], w, o, ws, ts );
+#else
 			const float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : bs.pdf( wi ) ) );
+#endif
 			// the Phong highlight falls off with a traced light (Light::colorScale)
 			const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
 			const float3 cl = mul( f, Le ) * ( w / pl ) + C * hs + mul( ffl, LeS ) * ( w / pl );
@@ -1473,7 +1507,12 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		ps.sample2D( depth, PSLOT_EMIT_B, u0, unused );
 		float3 y, ny;
 		float pA;
+#ifdef MRT_LAMP_ALL
+		int which;
+		const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA, &which );
+#else
 		const float3 E = sampleEmitter( params, u0, u1, u2, y, ny, pA );
+#endif
 		float3 wi = y - p;
 		const float dist = length( wi );
 		if( dist > 1e-10f ){
@@ -1504,7 +1543,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			}
 			if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
 				const float pe = pA * dist * dist / cosY;
+#ifdef MRT_LAMP_ALL
+				float w = pe / ( pe + ( in->last ? 0.0f : bs.pdf( wi ) ) );
+				if( in->lampHere > 0.0f && params.emitters[which].star )
+					w = lampSampled( in, wi, y, ny, dist, pe, pA * params.lamp.emitShare, w, o, ws, ds * ( 1.0f - 1e-4f ) );
+#else
 				const float w = pe / ( pe + ( in->last ? 0.0f : bs.pdf( wi ) ) );
+#endif
 				const float mt = shadowMedia( p, wi, dist, ps );
 				direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
 				for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
@@ -1629,8 +1674,21 @@ static __device__ __noinline__ float lampWeight( float3 y, float3 ny, float3 d, 
 	const float cosL = -dot( ny, d );
 	if( !( pA > 0.0f && cosL > 0.0f ) ) return 1.0f;
 	const GpuLamps& P = params.lamp;
+#ifdef MRT_LAMP_ALL
+	return 1.0f / ( 1.0f + lamp::ratio( (float)P.cam.w * P.cam.h, pA, lampPdfW( y, -d, cosL ), cosL, q ) );
+#else
 	return 1.0f / ( 1.0f + lamp::ratio( (float)P.cam.w * P.cam.h, pA, lamp::aimPdf( P.targets, P.numTargets, y, -d ), cosL, q ) );
+#endif
 }
+#ifdef MRT_LAMP_ALL
+// mrt-180 (path.cc lampWeight3): the same after a bounce that is not a mirror's: the light samples share it
+//  too, s times as many (lamp::sampledRatio); w: its weight where no lamp path brings it
+static __device__ __noinline__ float lampWeight3( float3 y, float3 ny, float3 d, float pA, float q, float s, float w ){
+	const float cosL = -dot( ny, d );
+	if( !( pA > 0.0f && cosL > 0.0f ) ) return w;
+	return 1.0f / ( 1.0f + s + lamp::ratio( (float)params.lamp.cam.w * params.lamp.cam.h, pA, lampPdfW( y, -d, cosL ), cosL, q ) );
+}
+#endif
 
 // Scene::tracePath, the GPU's part of it (see the top)
 //  mrt-85 (path.cc): camSplit gets the radiance gathered before the path's first
@@ -1705,6 +1763,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  far; first: no vertex yet; glass: the last vertex is glass they aim at
 	bool lampFirst = params.lamp.on != 0, lampGl = false;
 	float lampQ = 0.0f;
+#ifdef MRT_LAMP_ALL
+	// mrt-180 (LampTrack::deep, cosI, dens): the last vertex is matt, glossy or wax and not the first;
+	//  there, the bounce's cosine and density. lampGl: or it is a sharp mirror
+	bool lampDeep = false;
+	float lampCos = 0.0f, lampDens = 1.0f;
+#define LAMP_MET ( ( specular ? lampGl : lampDeep ) && lampQ > 0.0f )
+#define LAMP_ALL_GLOSS && params.lampAll.gloss
+#define LAMP_ONE ( 1.0f + sX )
+#else
+#define LAMP_MET ( lampGl && lampQ > 0.0f )
+#define LAMP_ALL_GLOSS
+#define LAMP_ONE 1.0f
+#endif
 	// mrt-170 (LampTrack): or seen in a glass ball: which, segments inside it, still inside, the camera ray
 	int lampBall = -1, lampIn = 0;
 	bool lampOpen = false;
@@ -1994,9 +2065,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				break;		// in the caustic map already
 			const bool chain = mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling );
 #ifdef MRT_MESH_JOIN
-			if( farAsk && lampGl && lampQ > 0.0f && params.lamp.lightPA[hl] > 0.0f ) lampQ *= farSeen();
+			if( farAsk && LAMP_MET && params.lamp.lightPA[hl] > 0.0f ) lampQ *= farSeen();
 #endif
-			const float lampPA = lampGl && lampQ > 0.0f ? params.lamp.lightPA[hl] : 0.0f;
+			const float lampPA = LAMP_MET ? params.lamp.lightPA[hl] : 0.0f;
 			if( chain && !( lampPA > 0.0f ) ){
 				bool taken = mneeR;
 				for( int j = 0; !mneeR && j < params.numMneeGlass; j++ )
@@ -2031,6 +2102,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			if( lampPA > 0.0f ){		// (its front, so a rectangle's normal is against d)
 				const float3 y = o + d * tl;
+#ifdef MRT_LAMP_ALL
+				if( !specular )
+					w = lampWeight3( y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), d, lampPA, lampQ,
+						lamp::sampledRatio( lightPdfToward( Lt, pPrev, d, tShell + tl ), lampCos, lampDens ), w );
+				else
+#endif
 				w = lampWeight( y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), d, lampPA, lampQ );
 #ifdef MRT_MESH_JOIN
 				if( eyeFar ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), Le ) ) );
@@ -2113,11 +2190,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				w = pdfPrev / ( pdfPrev + pe );
 			}
 #ifdef MRT_MESH_JOIN
-			if( farAsk && lampGl && lampQ > 0.0f && params.lamp.surf[surf].pA > 0.0f ) lampQ *= farSeen();
+			if( farAsk && LAMP_MET && params.lamp.surf[surf].pA > 0.0f ) lampQ *= farSeen();
 #endif
-			if( lampGl && lampQ > 0.0f ) w = lampWeight( p, gn, d, params.lamp.surf[surf].pA, lampQ );
+#ifdef MRT_LAMP_ALL
+			if( !specular && LAMP_MET )
+				w = lampWeight3( p, gn, d, params.lamp.surf[surf].pA, lampQ, lamp::sampledRatio( m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit )
+					/ fmaxf_( fabsf( dot( gn, d ) ), 1e-9f ), lampCos, lampDens ), w );
+			else
+#endif
+			if( LAMP_MET ) w = lampWeight( p, gn, d, params.lamp.surf[surf].pA, lampQ );
 #ifdef MRT_MESH_JOIN
-			if( eyeFar && !farAsk && lampGl && lampQ > 0.0f ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), m.emission ) ) );
+			if( eyeFar && !farAsk && LAMP_MET ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), m.emission ) ) );
 #endif
 			if( nS == 0 ) addRadiance( L, mul( beta, m.emission ) * w, rdepth );
 			else addRadiance( L, mul( betaSum(), m.emission ) * w, rdepth );		// lambda-free
@@ -2158,7 +2241,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			ps.sample2D( depth, PSLOT_BSDF, u, v );
 			ps.sample2D( depth, PSLOT_CHOICE, c, c2 );
 #ifdef MRT_GLASS_SPLIT
+#ifdef MRT_LAMP_ALL
+			if( bounces == 0 && params.lampAll.split ) splitting = true;
+#else
 			if( bounces == 0 ) splitting = true;
+#endif
 			const bool two = splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG;
 			Both w;
 			if( two && !bothWays( Fc, c, c2, depth, w ) ) break;
@@ -2380,7 +2467,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				o = leave( p, gn, d );
 				return true;
 			};
+#ifdef MRT_LAMP_ALL
+			if( bounces == 0 && params.lampAll.split ) splitting = true;
+#else
 			if( bounces == 0 ) splitting = true;
+#endif
 			bool two = false;			// follow both ways (path.cc)
 			Both w;
 			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG ){
@@ -2590,6 +2681,19 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			return relief ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
 		};
 
+#ifdef MRT_LAMP_ALL
+#include "lamp_here.cuh"
+		// mrt-180 (path.cc): and is this the last surface before a lamp for one, so that the light samples
+		//  share with it? Not where the camera sees it first (lamp_paths.h)
+		float lampHere = 0.0f;
+		if( walkExit ) lampHere = walkQ;
+		else if( !lampSeenHere ) lampHere = lampOn;
+		if( lampHere > 0.0f && farAsk ){
+			const float q = farSeen();
+			lampOn *= q;  lampPc *= q;  lampQ *= q;  walkQ *= q;  lampHere *= q;
+		}
+#endif
+
 		////////// direct light //////////
 		// mrt-116: in a continuation callable (__continuation_callable__direct above, SBT callable 1)
 		DirectIn din;
@@ -2599,6 +2703,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		din.depth = depth;  din.rdepth = rdepth;  din.skip = skip;  din.nS = nS;
 		din.last = bounces >= maxBounces || depth + 1 >= maxVertices;
 		din.relief = relief;  din.laneSurf = laneSurf;
+#ifdef MRT_LAMP_ALL
+		din.lampHere = din.last ? 0.0f : lampHere;		// (the last vertex: no bounce, no lamp path)
+		din.lampG = walkExit ? walkG : lampG;
+		din.lampSurf = walkExit ? -1 : surf;
+#endif
 		for( int j = 0; j < 3; j++ ){
 			din.lamX[j] = lamX[j];
 			if( j >= nS ) continue;
@@ -2636,50 +2745,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 		}
 
-		// mrt-160 (path.cc): can a lamp path come here, by way of the same surfaces? lampG: the
-		//  true normal on the camera's side; lampOn: lampQ if it goes on as matt
-		float3 lampG = f3( 0 );
-		bool lampOk = false;
-		//  mrt-169: lampPc: seen directly and glossy, waxy, metal or traced layers: a lamp path
-		//  joins here too, with the whole f; its weight takes the bounce's density (lampSeen)
-		float lampOn = 0.0f, lampPc = 0.0f;
-#ifdef MRT_MESH_JOIN
-		// mrt-174: seen through glass, and a lamp path finds this point from there: as if seen
-		//  directly from here on, with that density (asked for when it is needed). Seen in one
-		//  glass ball it is mrt-170's, below (LampTracer::ballTakes)
-		const bool farHere =
-			eyeLen > 0 && !( lampBall >= 0 && !lampOpen ) && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
-				&& ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
-		if( farHere ){ lampFirst = true;  farD = p;  farSurf = surf;  farLen = eyeLen; }
-		eyeLen = -1;
+#ifndef MRT_LAMP_ALL
+#include "lamp_here.cuh"		// mrt-160: can a lamp path come here?
 #endif
-		const bool lampSeenHere = lampFirst || ( lampBall >= 0 && !lampOpen );		// directly or in a glass ball
-		if( lampSeenHere || lampQ > 0.0f ){
-			const int bits = params.lamp.surf[surf].bits;
-			lampG = ngFront ? gn : -gn;
-			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
-			float fx, fy;
-#ifdef MRT_LAMP_GLOSS
-			// mrt-176: past the first vertex a glossy or waxy one passes lampQ on, as a matt one
-			if( lampOk && !lampSeenHere && ( bits & LAMP_BASE ) && ( bits & LAMP_GLOSSY ) && !fl && bs.aD > 0.0f )
-				lampOn = lampQ;
-			else
-#endif
-			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
-				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
-					: lampSeenHere ? lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) ) : lampQ;
-			else if( lampOk && lampSeenHere && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
-				lampPc = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
-					: lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) );
-#ifdef MRT_MESH_JOIN
-			if( farHere ){
-				if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f ) lampOn = 1.0f;
-				else if( lampOk && ( bits & LAMP_GLOSSY ) && !fl ) lampPc = 1.0f;
-				else lampOn = lampPc = 0.0f;
-				eyeFar = farAsk = lampOn > 0.0f || lampPc > 0.0f;
-			}
-#endif
-		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = params.mneeOn && !walkExit && m.kind == MAT_PHONG && !fl && bs.aD > 0.0f;
@@ -2715,6 +2783,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const bool lampShares = ( lampOn > 0.0f || lampPc > 0.0f ) && bounces < maxBounces && params.lamp.lightPA[li] > 0.0f;
 				in.lampG = lampShares ? lampG : f3( 0 );
 				in.lampK = maxVertices - depth - 2;		// glass vertices both still have room for
+#ifdef MRT_LAMP_ALL
+				in.lampMirror = bounces + 1 < maxBounces;		// (a bounce ends at a mirror once they are used up)
+#endif
 #ifdef MRT_MESH_JOIN
 				in.lampAsk = farAsk;
 #endif
@@ -2872,6 +2943,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( walkQ > 0.0f ){		// mrt-173: the matt bounce where a walk came out
 			lampQ = dot( b.wi, walkG ) > 0.0f ? walkQ : 0.0f;
 			lampFirst = lampGl = false;
+#ifdef MRT_LAMP_ALL
+			lampDeep = true;  lampCos = dot( ns, b.wi );  lampDens = 1.0f;
+#endif
 		}
 		else
 #endif
@@ -2880,6 +2954,16 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			else if( lampSeenHere || !lampOk || m.gloss > 0.0f || m.photonFallback ) lampQ = 0.0f;
 			if( dot( b.wi, lampG ) <= 0.0f ) lampQ = 0.0f;
 			lampFirst = lampGl = false;
+#ifdef MRT_LAMP_ALL
+			if( b.specular ){
+				if( m.kind != MAT_PHONG ) lampQ = 0.0f;
+				lampGl = lampQ > 0.0f;
+			}
+			else{
+				lampDeep = !lampSeenHere;  lampCos = dot( ns, b.wi );
+				lampDens = lampDeep && lampQ > 0.0f ? lampSeen( m, bs, b.wi ) : 1.0f;
+			}
+#endif
 		}
 		lampBall = -1;		// always: what was met may stand in the ball
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
@@ -3756,10 +3840,17 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 // Scene::joinBall and lampPath's shared(): a lamp path's vertex p (number v, lit along d by beta;
 //  N, G its shading and true normal on the lit side) joined to the camera through glass ball b.
 //  pA, pw, cosL: lamp::ratio's
-struct LampJoin { float3 p, d, N, G, face, beta, color, R;  float pA, pw, cosL, gi, si, time;  int v, surf;  bool even; };
+struct LampJoin { float3 p, d, N, G, face, beta, color, R;  float pA, pw, cosL, gi, si, time;  int v, surf;  bool even;
+#ifdef MRT_LAMP_ALL
+	float sX;		// lamp::sampledRatio at the path's first surface (__raygen__lamps)
+#endif
+};
 static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const TexHit& at ){
 	namespace gj = glassjoin;
 	const GpuLamps& L = params.lamp;
+#ifdef MRT_LAMP_ALL
+	const float sX = J.sX;
+#endif
 	const GpuLampBall& B = L.balls[b];
 	const GpuMaterial& m = params.materials[J.surf];
 	const int bits = L.surf[J.surf].bits;
@@ -3846,13 +3937,13 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 			float3 e;
 			if( bits & LAMP_MATT ){
 				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc );
-				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * r / ( 1.0f + r ) );
+				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * r / ( LAMP_ONE + r ) );
 			}
 			else{
 				float dens;
 				const float3 fc = lampGlossyF( m, seen, J.p, J.N, c, -J.d, dens );
 				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens );
-				e = mul( J.beta, fc ) * ( Pc * r / ( J.gi * ( 1.0f + r ) ) );
+				e = mul( J.beta, fc ) * ( Pc * r / ( J.gi * ( LAMP_ONE + r ) ) );
 			}
 			lampAdd( (unsigned long long)(unsigned)fy * L.cam.w + (unsigned)fx,
 				mul( e, beer( params.materials[B.surf].glass.ext, gj::inside( B.q.n, B.q.r, in, s ) ) ) );
@@ -3885,10 +3976,19 @@ extern "C" __global__ void __raygen__lamps(){
 	const float pick = rng.uniform(), a = rng.uniform(), b = rng.uniform();
 	float3 y, ny, Le;
 	float pA;
+#ifdef MRT_LAMP_ALL
+	// mrt-180: lamp::sampledRatio at the path's first surface x, 0 where that is glass or a mirror; the
+	//  light it left (-1: an emitter, of density pE)
+	float sX = 0.0f, pE = 0.0f;
+	int from = -1;
+#endif
 	if( pick < P.emitShare ){
 		int e;
 		Le = sampleEmitter( params, pick / P.emitShare, a, b, y, ny, pA, &e );
 		if( !params.emitters[e].star ) return;
+#ifdef MRT_LAMP_ALL
+		pE = pA;
+#endif
 		pA *= P.emitShare;
 	}
 	else{
@@ -3899,14 +3999,37 @@ extern "C" __global__ void __raygen__lamps(){
 		y = lightSurfacePoint( Lt, a, b, ny, area );
 		Le = Lt.color * ( PI / lightSolidAngle( Lt, y ) );
 		pA = P.lights[i].pA;
+#ifdef MRT_LAMP_ALL
+		from = P.lights[i].light;
+#endif
 	}
+#ifdef MRT_LAMP_ALL
+	const bool aimed = params.lampAll.aimShare > 0.0f && rng.uniform() < params.lampAll.aimShare;
+	const int j = aimed ? min( P.numTargets - 1, (int)( rng.uniform() * P.numTargets ) ) : 0;
+#else
 	const int j = min( P.numTargets - 1, (int)( rng.uniform() * P.numTargets ) );
+#endif
 	const float ua = rng.uniform(), ph = 2.0f * PI * rng.uniform();
 	const float time = rng.uniform();		// in the shutter: what moves can stand in the light's way
+#ifdef MRT_LAMP_ALL
+	float3 d;
+	if( aimed ) d = normalize( lamp::aim( P.targets[j], y, ua, sinf( ph ), cosf( ph ) ) );
+	else{		// by the cosine about ny
+		float3 e1, e2;
+		frameAround( ny, e1, e2 );
+		const float st = sqrtf( ua );
+		d = normalize( e1 * ( st * cosf( ph ) ) + e2 * ( st * sinf( ph ) ) + ny * sqrtf( 1.0f - ua ) );
+	}
+#else
 	float3 d = normalize( lamp::aim( P.targets[j], y, ua, sinf( ph ), cosf( ph ) ) );
+#endif
 	const float cosL = dot( ny, d );
 	if( !( cosL > 0.0f && pA > 0.0f ) ) return;
+#ifdef MRT_LAMP_ALL
+	const float pw = lampPdfW( y, d, cosL );
+#else
 	const float pw = lamp::aimPdf( P.targets, P.numTargets, y, d );
+#endif
 	if( !( pw > 0.0f ) ) return;
 	float3 beta = Le * ( cosL / ( pA * pw ) );
 	float3 o = offsetRay( y, ny );
@@ -3920,7 +4043,11 @@ extern "C" __global__ void __raygen__lamps(){
 		bool front;
 		if( params.numTraced > 0 && nearestTracedLight( params, o, d, 0.0f, h.t, tl, front ) >= 0 ) return;
 		const int surf = hitSurface( h ), bits = P.surf[surf].bits;
+#ifdef MRT_LAMP_ALL
+		if( !( bits & ( LAMP_GLASS | LAMP_BASE | LAMP_GLOSSY ) ) ) return;
+#else
 		if( !( bits & ( v == 1 ? LAMP_AIMED : LAMP_GLASS | LAMP_BASE | LAMP_GLOSSY ) ) ) return;
+#endif
 		const Shade sh = decodeHit( h, o, d );
 		const float3 p = sh.p, n = sh.n, face = sh.gn;
 		const GpuMaterial& m = params.materials[surf];
@@ -3960,8 +4087,16 @@ extern "C" __global__ void __raygen__lamps(){
 		const float3 N = dot( d, n ) < 0.0f ? n : -n, G = dot( d, face ) < 0.0f ? face : -face;
 		if( dot( N, G ) <= 0.0f ) return;		// lit on one side by the face, on the other by its smooth normal
 
+#ifdef MRT_LAMP_ALL
+		// mrt-180 (Scene::lampPath): lit by the lamp itself: not joined, that path is the light samples'
+		const bool straight = v == 1;
+		const float xPl = !straight ? 0.0f : from >= 0 ? lightPdfToward( params.lights[from], p, -d, h.t ) : pE * h.t * h.t / cosL;
+#define LAMP_JOINS !straight &&
+#else
+#define LAMP_JOINS
+#endif
 		// joined to the camera
-		if( ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
+		if( LAMP_JOINS ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
 			const float3 c = normalize( P.cam.eye - p );
 			float fx, fy;
 			if( dot( c, G ) > 0.0f && dot( c, N ) > 0.0f ){
@@ -3991,13 +4126,13 @@ extern "C" __global__ void __raygen__lamps(){
 						const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
 						if( bits & LAMP_MATT ){
 							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc );
-							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( 1.0f + r ) ) );
+							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( LAMP_ONE + r ) ) );
 						}
 						else{		// mrt-169
 							float dens;
 							const float3 fc = lampGlossyF( m, seen, p, N, c, -d, dens );
 							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * dens );
-							lampAdd( at, mul( beta, fc ) * ( Pc * r / ( gi * ( 1.0f + r ) ) ) );
+							lampAdd( at, mul( beta, fc ) * ( Pc * r / ( gi * ( LAMP_ONE + r ) ) ) );
 						}
 					}
 				}
@@ -4005,13 +4140,17 @@ extern "C" __global__ void __raygen__lamps(){
 		}
 
 		// mrt-170: joined to the camera through this path's glass ball
-		if( ball >= 0 && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
+		if( LAMP_JOINS ball >= 0 && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && matt < most ){
+#ifdef MRT_LAMP_ALL
+			const LampJoin J = { p, d, N, G, face, beta, color, R, pA, pw, cosL, gi, si, time, v, surf, even, sX };
+#else
 			const LampJoin J = { p, d, N, G, face, beta, color, R, pA, pw, cosL, gi, si, time, v, surf, even };
+#endif
 			joinBall( ball, J, sh.th );
 		}
 #ifdef MRT_MESH_JOIN
 		// mrt-174 (Scene::lampPath): joined to the camera through glass
-		if( ( bits & LAMP_JOIN ) && even && matt < most && ( m.kind != MAT_PHONG || aD > 0.0f ) ){
+		if( LAMP_JOINS ( bits & LAMP_JOIN ) && even && matt < most && ( m.kind != MAT_PHONG || aD > 0.0f ) ){
 			JoinIn in;
 			in.D = p;  in.surf = surf;  in.film = 0;  in.time = time;
 			JoinWalk w;
@@ -4031,7 +4170,7 @@ extern "C" __global__ void __raygen__lamps(){
 				if( !isfinite( e.x + e.y + e.z ) ) continue;
 				joinCount( JOIN_ANSWERS );
 				joinCount( JOIN_BY_LAMP, mean3( e ) );
-				lampAdd( (unsigned long long)(unsigned)f.fy * P.cam.w + (unsigned)f.fx, e * ( r / ( 1.0f + r ) ) );
+				lampAdd( (unsigned long long)(unsigned)f.fy * P.cam.w + (unsigned)f.fx, e * ( r / ( LAMP_ONE + r ) ) );
 			}
 		}
 #endif
@@ -4050,16 +4189,30 @@ extern "C" __global__ void __raygen__lamps(){
 			if( bits & LAMP_GLOSSY ){		// mrt-176
 				if( !( aD > 0.0f ) ) return;		// (tracePath: shared only with a diffuse)
 				const float3 albedo = toLinear( color );
+#ifdef MRT_LAMP_ALL
+				if( !params.lampAll.gloss && !( bits & LAMP_WAX ) ) return;
+#endif
 				bool walk;
 				float pWalk;
 				float3 out, w;
 				if( !lampGlossOn( m, albedo, p, N, G, d, ( bits & LAMP_WAX ) != 0, pMirror, rng, walk, pWalk, out, w ) ) return;
 				if( !walk ){
+#ifdef MRT_LAMP_ALL
+					if( !params.lampAll.gloss ) return;
+					if( straight ){		// the camera's bounce at x toward the lamp
+						float dens;
+						lampGlossyF( m, albedo, p, N, out, -d, dens );
+						sX = lamp::sampledRatio( xPl, si, dens );
+					}
+#endif
 					if( ++matt >= most ) return;
 					o = leave( p, face, out );
 				}
 				else{
 					if( matt + 1 >= most || v + 1 >= maxVertices ) return;
+#ifdef MRT_LAMP_ALL
+					if( straight ) sX = lamp::sampledRatio( xPl, si, 1.0f );		// (the camera's walk comes out here: matt)
+#endif
 					float3 x, nx, gx, T;
 					SssEnds e;
 					PixelSampler ps;		// (the walk reads only these two)
@@ -4083,10 +4236,13 @@ extern "C" __global__ void __raygen__lamps(){
 							if( seen > 0.0f && far > 0.0f && mneeVisible( from, ws, far, time ) ){
 								const float r = lamp::ratio( pixels, pA, pw, cosL, seen );
 								lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
-									mul( beta, out0 ) * ( ( 1.0f - Eo ) * INV_PI * Pc * ( r / ( 1.0f + r ) ) ) );
+									mul( beta, out0 ) * ( ( 1.0f - Eo ) * INV_PI * Pc * ( r / ( LAMP_ONE + r ) ) ) );
 							}
 						}
 					}
+#ifdef MRT_LAMP_ALL
+					if( !params.lampAll.gloss ) return;
+#endif
 					// and on from there, evenly about the true face as from a matt surface
 					matt += 2;
 					v++;
@@ -4133,11 +4289,14 @@ extern "C" __global__ void __raygen__lamps(){
 				if( !( far > 0.0f && mneeVisible( from, ws, far, time ) ) ) return;
 				const float r = lamp::ratio( pixels, pA, pw, cosL, seen );
 				lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx, mul( mul( beta, T ), f3( 1 ) - R )
-					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * ( r / ( 1.0f + r ) ) ) );
+					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * ( r / ( LAMP_ONE + r ) ) ) );
 				return;
 			}
 #endif
 			if( !( bits & LAMP_MATT ) || !( aD > 0.0f ) || ++matt >= most ) return;
+#ifdef MRT_LAMP_ALL
+			if( straight ) sX = lamp::sampledRatio( xPl, si, 1.0f );
+#endif
 			const float live = fminf_( 1.0f, max3( kd ) );
 			if( rng.uniform() >= live ) return;
 			const float u = rng.uniform(), q = 2.0f * PI * rng.uniform(), s = sqrtf( u );

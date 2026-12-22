@@ -306,6 +306,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_BASE = 4,			// a still Lambertian surface and / or mirror: a path goes on there
 	LAMP_MATT = 8,			// and nothing more (no highlight, no subsurface): its matt share may be shared
 	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
+	LAMP_MIRROR = 128,		// mrt-180: lampMirror(): with `lamp_paths_everywhere` they are reflected by it
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
@@ -328,6 +329,10 @@ struct GpuLamps {
 	long long* out;				// the picture: 3 sums a pixel
 	unsigned long long first;	// this launch: paths first .. first + launch size
 };
+
+// mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs, which have the code of all the other
+//  switches too: gloss, split: whether the picture has those on
+struct GpuLampAll { float aimShare;  int gloss, split; };		// LampTracer::aimShare
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
@@ -537,6 +542,9 @@ struct LaunchParams {
 #endif
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
 	GpuJoin              join;			// mrt-174, likewise
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL )
+	GpuLampAll           lampAll;		// mrt-180, likewise
 #endif
 };
 
