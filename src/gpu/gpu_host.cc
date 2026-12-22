@@ -70,16 +70,22 @@ extern "C" unsigned int mrt_programs_ir_len;
 extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
 extern "C" unsigned int mrt_programs_motion_ir_len;
 // ... and with the code of a switch, for the pictures that use it: MRT_GLASS_SPLIT (mrt-168),
-//  MRT_LAMP_WAX (mrt-173), or both
+//  MRT_LAMP_WAX (mrt-173), or both; MRT_LAMP_GLOSS (mrt-176) has the wax's too
 extern "C" unsigned char mrt_programs_split_ir[], mrt_programs_motion_split_ir[], mrt_programs_wax_ir[],
 	mrt_programs_motion_wax_ir[], mrt_programs_split_wax_ir[], mrt_programs_motion_split_wax_ir[];
 // ... and MRT_MESH_JOIN (mrt-174), with MRT_GLASS_SPLIT
 extern "C" unsigned char mrt_programs_split_join_ir[], mrt_programs_motion_split_join_ir[],
-	mrt_programs_split_wax_join_ir[], mrt_programs_motion_split_wax_join_ir[];
+	mrt_programs_split_wax_join_ir[], mrt_programs_motion_split_wax_join_ir[], mrt_programs_split_wax_gloss_join_ir[],
+	mrt_programs_motion_split_wax_gloss_join_ir[];
 extern "C" unsigned int mrt_programs_split_join_ir_len, mrt_programs_motion_split_join_ir_len,
-	mrt_programs_split_wax_join_ir_len, mrt_programs_motion_split_wax_join_ir_len;
+	mrt_programs_split_wax_join_ir_len, mrt_programs_motion_split_wax_join_ir_len, mrt_programs_split_wax_gloss_join_ir_len,
+	mrt_programs_motion_split_wax_gloss_join_ir_len;
 extern "C" unsigned int mrt_programs_split_ir_len, mrt_programs_motion_split_ir_len, mrt_programs_wax_ir_len,
 	mrt_programs_motion_wax_ir_len, mrt_programs_split_wax_ir_len, mrt_programs_motion_split_wax_ir_len;
+extern "C" unsigned char mrt_programs_wax_gloss_ir[], mrt_programs_motion_wax_gloss_ir[], mrt_programs_split_wax_gloss_ir[],
+	mrt_programs_motion_split_wax_gloss_ir[];
+extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_gloss_ir_len, mrt_programs_split_wax_gloss_ir_len,
+	mrt_programs_motion_split_wax_gloss_ir_len;
 
 static const double BAND_SECONDS = 0.25;
 
@@ -224,6 +230,7 @@ class GpuSceneBuilder {
 		// mrt-160: the paths from the lamps (Scene::buildLampPaths); lamps.on == 0: none
 		GpuLamps                         lamps;
 		bool throughWax = false;		// mrt-173: they walk through wax (PipeSet::wax)
+		bool onFromGloss = false;		// mrt-176: they go on from glossy and waxy surfaces (PipeSet::gloss)
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
 		std::vector<GpuLampLight>        lampLights;
@@ -878,6 +885,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
 			if( scene.meshJoin.on && ( o.bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && scene.meshJoinable( s ) ) o.bits |= LAMP_JOIN;
+			if( T.gloss && ( o.bits & LAMP_BASE ) && ( o.bits & LAMP_GLOSSY ) ) onFromGloss = true;
 		}
 		if( scene.meshJoin.on ) buildJoin( scene );
 	}
@@ -1200,6 +1208,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 struct PipeSet {
 	bool motion = false, curves = false;
 	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
+	bool gloss = false;		// mrt-176: and on from glossy and waxy surfaces (MRT_LAMP_GLOSS)
 	bool stars = false;		// mrt-85: the raygen with the stars (__raygen__renderStars)
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
@@ -1296,16 +1305,20 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	// the same again for both ways at glass (mrt-168: a path-traced scene with glass) and for the
 	//  lamp paths' walk through wax (mrt-173), alone and together: every other scene runs the IR
 	//  without them
-	const struct { const unsigned char* ir; size_t len; } irs[2][2][2] = {		// [split][wax][motion]
+	const struct { const unsigned char* ir; size_t len; } irs[2][3][2] = {		// [split][none, wax, gloss][motion]
 		{ { { mrt_programs_ir, mrt_programs_ir_len }, { mrt_programs_motion_ir, mrt_programs_motion_ir_len } },
-		  { { mrt_programs_wax_ir, mrt_programs_wax_ir_len }, { mrt_programs_motion_wax_ir, mrt_programs_motion_wax_ir_len } } },
+		  { { mrt_programs_wax_ir, mrt_programs_wax_ir_len }, { mrt_programs_motion_wax_ir, mrt_programs_motion_wax_ir_len } },
+		  { { mrt_programs_wax_gloss_ir, mrt_programs_wax_gloss_ir_len }, { mrt_programs_motion_wax_gloss_ir, mrt_programs_motion_wax_gloss_ir_len } } },
 		{ { { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } },
-		  { { mrt_programs_split_wax_ir, mrt_programs_split_wax_ir_len }, { mrt_programs_motion_split_wax_ir, mrt_programs_motion_split_wax_ir_len } } } };
-	const struct { const unsigned char* ir; size_t len; } joinIrs[2][2] = {		// [wax][motion], all with split
+		  { { mrt_programs_split_wax_ir, mrt_programs_split_wax_ir_len }, { mrt_programs_motion_split_wax_ir, mrt_programs_motion_split_wax_ir_len } },
+		  { { mrt_programs_split_wax_gloss_ir, mrt_programs_split_wax_gloss_ir_len }, { mrt_programs_motion_split_wax_gloss_ir, mrt_programs_motion_split_wax_gloss_ir_len } } } };
+	const struct { const unsigned char* ir; size_t len; } joinIrs[3][2] = {		// [none, wax, gloss][motion], all with split
 		{ { mrt_programs_split_join_ir, mrt_programs_split_join_ir_len }, { mrt_programs_motion_split_join_ir, mrt_programs_motion_split_join_ir_len } },
-		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } } };
-	const unsigned char* ir = P.join ? joinIrs[P.wax][P.motion].ir : irs[P.split][P.wax][P.motion].ir;
-	const size_t irLen = P.join ? joinIrs[P.wax][P.motion].len : irs[P.split][P.wax][P.motion].len;
+		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } },
+		{ { mrt_programs_split_wax_gloss_join_ir, mrt_programs_split_wax_gloss_join_ir_len }, { mrt_programs_motion_split_wax_gloss_join_ir, mrt_programs_motion_split_wax_gloss_join_ir_len } } };
+	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
+	const unsigned char* ir = P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1875,10 +1888,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const bool joining = bothWays && !B.joinNodes.empty();		// mrt-174
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.join == joining && w.wax == B.throughWax ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joining && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.wax = B.throughWax;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;

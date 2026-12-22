@@ -22,7 +22,13 @@
 //     lands on wax walks as the camera's does (Scene::sssWalk), and where it comes out is
 //     joined to the camera. The walk is the same both ways (lamp::walkSeen) as long as the wax
 //     has one colour: a texture's is read where the camera's walk goes in, which a lamp path
-//     does not know at its start, so textured wax stays the path tracer's.
+//     does not know at its start, so textured wax stays the path tracer's;
+//   - between, too, with `gloss_lamp_paths` (mrt-176): glossy surfaces and wax. A lamp path
+//     goes on from a glossy one by its highlight's lobe or its diffuse, from wax also by the walk,
+//     where it comes out. Its density there is not quite the camera's read the other way (the
+//     visible normals', the lobe pick's side, smooth normals'), and the weight leaves that out: any
+//     weight is right that both tracers compute alike (it only costs noise, most at the
+//     outline of a smooth-normal mesh, as at a matt one).
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.
@@ -60,6 +66,7 @@ struct LampTracer {
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	bool wax = false;					// mrt-173: lampWax() surfaces let them through
+	bool gloss = false;					// mrt-176: they go on from glossy and waxy surfaces
 	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
 	//  a lamp path tries one of them at a vertex, or none: each as often as the share of the
 	//  picture it covers, so that a pixel there gets about as many joined paths as any other
