@@ -15,6 +15,7 @@
 #define MRT_GPU_GROUPC_TYPES_H
 
 #include "hd.h"
+#include "glow_grid.h"	// mrt-167
 
 namespace mrt {
 
@@ -79,6 +80,12 @@ struct GpuVolume {
 	float3 glowC[VOL_GLOW_STOPS];
 };
 
+// mrt-167, `aim_at_glow` (path.cc GlowRay): a ray at the glowing gas from p (o: the start off
+//  the surface) along wi, waiting for its path's end. f: throughput x f cos; pdfB: the
+//  bounce's density that way (0: none follows); est: about what it can bring
+struct GpuGlowRay { float3 p, o, wi, f;  float pdfB, est;  int depth, skip; };
+enum { GLOW_WAIT = 8 };		// path.cc's
+
 struct GpuMedia {
 	int              on;			// fog or any volume (Scene::mediaOn)
 	int              fog;			// Scene::fogOn
@@ -89,6 +96,9 @@ struct GpuMedia {
 	int              numVolumes;
 	const float*     blackbody;		// BLACKBODY_N x 3 (spectrum.h blackbodyRGB)
 	int              glowAlongRay;	// RenderSettings::glowAlongRay, and some volume glows (mrt-187)
+	int              numGrids;		// mrt-167: Scene::glowGrids; 0: nothing is aimed at
+	const GlowGrid*  grids;
+	GpuGlowRay*      glowRays;		// GLOW_WAIT for each pixel of the launch
 };
 
 } // namespace mrt
