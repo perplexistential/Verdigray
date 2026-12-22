@@ -373,6 +373,24 @@ struct GpuJoin {
 	float               cell;
 	int                 nx, ny;
 };
+// mrt-179: a lamp path's trial of one start, put off to a launch of its own (programs.cu joinStep). A few
+//  paths have hundreds of them, and all the others of a launch would wait for those. D, d, N, G, beta: the path's
+//  vertex, its way in, normals on the lit side, light; f: the matt BSDF there, or a glossy surface's colour
+struct GpuJoinJob {
+	float3 D, d, N, G, f, beta;
+	float  pA, pw, cosL, gi, time, Fx, sX;
+	int    surf, start;
+	int    next;						// -1: the start is not tried yet; else the earlier start of its cell to ask now
+	float3 T, back;						// what the start found (JoinOut)
+	float  fx, fy, keep, area;
+};
+struct GpuJoinQueue {
+	const GpuJoinJob* jobs;			// run: each launch index tries one start of its job
+	GpuJoinJob*       more;			// where jobs go: a lamp path's new ones, or those with more to ask
+	unsigned*         count;			//  ... how many (over `cap`: the rest did not fit, and were done at once)
+	unsigned          cap;
+	int               run;
+};
 // mrt-182: the lamps' images in glass (lamp_image.h): the CPU's boxes, for the same IRs
 enum { IMAGE_BY_CAMERA, IMAGE_BY_BOXES, IMAGE_WHOLE, IMAGE_MISSED, IMAGE_OFF, IMAGE_FINDS, IMAGE_MISSES, IMAGE_HITS, IMAGE_COUNTS };	// lampimage::Counts; OFF: finds the walk in doubles does not make
 struct GpuImageBox {			// lampimage::Box; light: in LaunchParams::lights
@@ -576,6 +594,7 @@ struct LaunchParams {
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
 	GpuJoin              join;			// mrt-174, likewise
 	GpuImages            lampSeen;		// mrt-182; on == 0: none
+	GpuJoinQueue         joinQueue;		// mrt-179
 #endif
 #if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL )
 	GpuLampAll           lampAll;		// mrt-180, likewise

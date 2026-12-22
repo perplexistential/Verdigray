@@ -4035,6 +4035,57 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 	}
 }
 
+#ifdef MRT_MESH_JOIN
+// Scene::lampPath's join through a mesh, one solve at a time: J's own start, then (Scene::meshOwns) the earlier starts of
+//  its cell and chain: the first start that finds a path has it. true: there is one more to ask
+static __noinline__ __device__ bool joinStep( GpuJoinJob& J ){
+	const GpuLamps& P = params.lamp;
+	const GpuJoinStart& own = params.join.starts[J.start];
+	JoinIn in;
+	in.D = J.D;  in.surf = J.surf;  in.time = J.time;
+	in.film = J.next >= 0;
+	in.start = in.film ? J.next++ : J.start;
+	if( in.film ){ in.fx = J.fx;  in.fy = J.fy; }
+	JoinOut f;
+	const bool found = joinSolve( in, f );
+	if( in.film ? found : !found ) return false;
+	if( !in.film ){
+		if( !( dot( f.back, J.G ) > 0.0f && dot( f.back, J.N ) > 0.0f )
+			|| !( f.fx >= 0.0f && f.fy >= 0.0f && f.fx < (float)P.cam.w && f.fy < (float)P.cam.h ) ) return false;
+		J.T = f.T;  J.back = f.back;  J.fx = f.fx;  J.fy = f.fy;  J.keep = f.keep;  J.area = f.area;
+		const int i = (int)floorf( ( own.fx + own.offx ) / params.join.cell ), j = (int)floorf( ( own.fy + own.offy ) / params.join.cell );
+		J.next = i < 0 || j < 0 || i >= params.join.nx || j >= params.join.ny ? J.start : params.join.first[(size_t)j * params.join.nx + i];
+	}
+	for( ; J.next < J.start; J.next++ ){
+		const GpuJoinStart& w = params.join.starts[J.next];
+		if( w.key == own.key && w.len == own.len && w.surf == own.surf && joinAbout( w, J.D ) ) return true;
+	}
+	const GpuMaterial& m = params.materials[J.surf];
+	float3 fc = J.f;
+	float dens = 1.0f;
+	if( !( P.surf[J.surf].bits & LAMP_MATT ) ) fc = lampGlossyF( m, J.f, J.D, J.N, J.back, -J.d, dens );
+#ifdef MRT_LAMP_ALL
+	const float r = lamp::ratio( lampPaths(), J.pA, J.pw, J.cosL, J.keep / ( J.area * own.often ) * dens * J.Fx );
+#else
+	const float r = lamp::ratio( (float)P.cam.w * P.cam.h, J.pA, J.pw, J.cosL, J.keep / ( J.area * own.often ) * dens );
+#endif
+	if( !( r > 0.0f ) ) return false;
+	const float3 e = mul( mul( J.beta, fc ), J.T ) * ( 1.0f / ( J.gi * J.area * own.often ) );
+	if( !isfinite( e.x + e.y + e.z ) ) return false;
+	joinCount( JOIN_ANSWERS );
+	joinCount( JOIN_BY_LAMP, mean3( e ) );
+	lampAdd( (unsigned long long)(unsigned)J.fy * P.cam.w + (unsigned)J.fx, e * lamp::share( r, 1.0f + J.sX ) );
+	return false;
+}
+// into the queue, or all of it now if that is full
+static __noinline__ __device__ void joinLater( GpuJoinJob& J ){
+	const GpuJoinQueue& Q = params.joinQueue;
+	const unsigned at = atomicAdd( Q.count, 1u );
+	if( at < Q.cap ) Q.more[at] = J;
+	else while( joinStep( J ) );
+}
+#endif
+
 // Scene::joinBall and lampPath's shared(): a lamp path's vertex p (number v, lit along d by beta;
 //  N, G its shading and true normal on the lit side) joined to the camera through glass ball b.
 //  pA, pw, cosL: lamp::ratio's
@@ -4161,6 +4212,11 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 extern "C" __global__ void __raygen__lamps(){
 #ifdef MRT_MESH_JOIN
 	if( params.lampSeen.run ){ imageBox();  return; }		// mrt-182
+	if( params.joinQueue.run ){		// mrt-179
+		GpuJoinJob J = params.joinQueue.jobs[optixGetLaunchIndex().x];
+		if( joinStep( J ) ) joinLater( J );
+		return;
+	}
 #endif
 	const GpuLamps& P = params.lamp;
 	Rng rng;
@@ -4381,26 +4437,21 @@ extern "C" __global__ void __raygen__lamps(){
 #ifdef MRT_MESH_JOIN
 		// mrt-174 (Scene::lampPath): joined to the camera through glass
 		if( LAMP_JOINS ( bits & LAMP_JOIN ) && even && matt < most && ( m.kind != MAT_PHONG || aD > 0.0f ) ){
-			JoinIn in;
-			in.D = p;  in.surf = surf;  in.film = 0;  in.time = time;
 			JoinWalk w;
 			w.enter( p, 0, 1.0f, rng );
-			while( ( in.start = w.next( p, surf, rng ) ) >= 0 ){
-				JoinOut f;
-				if( !joinSolve( in, f ) || !joinOwns( in, f ) ) continue;
-				const GpuJoinStart& st = params.join.starts[in.start];
-				if( v + st.len >= maxVertices || !( dot( f.back, G ) > 0.0f && dot( f.back, N ) > 0.0f )
-					|| !( f.fx >= 0.0f && f.fy >= 0.0f && f.fx < (float)P.cam.w && f.fy < (float)P.cam.h ) ) continue;
-				float3 fc = kd * ( si / PI );
-				float dens = 1.0f;
-				if( !( bits & LAMP_MATT ) ) fc = lampGlossyF( m, toLinear( color ), p, N, f.back, -d, dens );
-				const float r = lamp::ratio( pixels, pA, pw, cosL, f.keep / ( f.area * st.often ) * dens LAMP_FX );
-				if( !( r > 0.0f ) ) continue;
-				const float3 e = mul( mul( beta, fc ), f.T ) * ( 1.0f / ( gi * f.area * st.often ) );
-				if( !isfinite( e.x + e.y + e.z ) ) continue;
-				joinCount( JOIN_ANSWERS );
-				joinCount( JOIN_BY_LAMP, mean3( e ) );
-				lampAdd( (unsigned long long)(unsigned)f.fy * P.cam.w + (unsigned)f.fx, e * lamp::share( r, LAMP_ONE ) );
+			for( int start; ( start = w.next( p, surf, rng ) ) >= 0; ){
+				if( v + params.join.starts[start].len >= maxVertices ) continue;
+				GpuJoinJob J;
+				J.D = p;  J.d = d;  J.N = N;  J.G = G;  J.beta = beta;
+				J.f = bits & LAMP_MATT ? kd * ( si / PI ) : toLinear( color );
+				J.pA = pA;  J.pw = pw;  J.cosL = cosL;  J.gi = gi;  J.time = time;
+#ifdef MRT_LAMP_ALL
+				J.Fx = Fx;  J.sX = sX;
+#else
+				J.Fx = 1.0f;  J.sX = 0.0f;
+#endif
+				J.surf = surf;  J.start = start;  J.next = -1;
+				joinLater( J );
 			}
 		}
 #endif

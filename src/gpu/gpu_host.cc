@@ -2468,7 +2468,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// joined to the camera through glass (mrt-174, mesh_join.cuh)
 	SceneBuf dJoinStarts, dJoinFirst, dJoinOrder, dJoinNodes;
-	DevBuf dJoinCounts;
+	DevBuf dJoinCounts, dJobs[2], dJobCount;		// (mrt-179: the lamp paths' trials, two queues in turn)
+	enum { JOIN_QUEUE = 1 << 20 };
 	if( joining && !B.joinNodes.empty() ){
 		if( !put( dJoinStarts, "JoinStarts", B.joinStarts ) || !put( dJoinFirst, "JoinFirst", B.joinFirst ) || !put( dJoinOrder, "JoinOrder", B.joinOrder )
 				|| !put( dJoinNodes, "JoinNodes", B.joinNodes ) || !dJoinCounts.alloc( JOIN_COUNTS * sizeof( unsigned long long ) ) ){
@@ -2479,6 +2480,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.join = { dJoinStarts.as<GpuJoinStart>(), dJoinFirst.as<int>(), dJoinOrder.as<int>(), dJoinNodes.as<GpuJoinNode>(),
 			dJoinCounts.as<unsigned long long>(), (float)B.joinCell, B.joinNx, B.joinNy };
 		const size_t sent = B.joinStarts.size() * sizeof( GpuJoinStart ) + ( B.joinFirst.size() + B.joinOrder.size() ) * sizeof( int ) + B.joinNodes.size() * sizeof( GpuJoinNode );
+		for( DevBuf& q : dJobs ) if( !q.alloc( JOIN_QUEUE * sizeof( GpuJoinJob ) ) ){ cerr << "gpu: out of device memory (mesh_join's queue)" << endl;  return false; }
+		if( !dJobCount.alloc( sizeof( unsigned ) ) ) return false;
 		cerr << "gpu: mesh join: " << B.joinStarts.size() << " starts, " << sent / 1048576.0 << " MiB on the device" << endl;
 	}
 	// the lamps' images in glass (mrt-182, mesh_join.cuh)
@@ -2556,11 +2559,48 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	auto traceLamps = [&]( unsigned long long count ) -> bool {
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
 		const unsigned long long total = count * numPix * scene.lampPathsEach();
+		// mrt-179: the paths' trials of the mesh join's starts wait in a queue; a launch does one of each job, and those
+		//  with more to ask go into the other queue. Which launch does a job changes nothing: the picture is a sum of integers
+		const bool queue = joining && !B.joinNodes.empty();
+		unsigned waiting = 0;
+		int which = 0;
+		unsigned long long jobRuns = 0, jobsDone = 0, launches = 0;
+		double jobMs = 0.0, longest = 0.0;
+		size_t jobStretch = 1 << 16;
+		auto counted = [&]( unsigned& n ) -> bool { CUDA_CHECK( cudaMemcpy( &n, dJobCount.p, sizeof( n ), cudaMemcpyDeviceToHost ) );  return true; };
+		auto setCount = [&]( unsigned n ) -> bool { CUDA_CHECK( cudaMemcpy( dJobCount.p, &n, sizeof( n ), cudaMemcpyHostToDevice ) );  return true; };
+		auto drain = [&]( unsigned upTo ) -> bool {
+			while( waiting > upTo ){
+				if( !setCount( 0 ) ) return false;
+				for( size_t at = 0; at < waiting; ){
+					LaunchParams L = P;
+					const size_t w = std::min<size_t>( jobStretch, waiting - at );
+					L.joinQueue = { dJobs[which].as<GpuJoinJob>() + at, dJobs[1 - which].as<GpuJoinJob>(), dJobCount.as<unsigned>(), JOIN_QUEUE, 1 };
+					float launchMs = 0.0f;
+					CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+					CUDA_CHECK( cudaEventRecord( e0 ) );
+					OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
+					CUDA_CHECK( cudaEventRecord( e1 ) );
+					CUDA_CHECK( cudaEventSynchronize( e1 ) );
+					CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+					at += w;  jobRuns++;  jobsDone += w;  jobMs += launchMs;  longest = std::max( longest, (double)launchMs );
+					if( launchMs > 1000.0 * BAND_SECONDS && jobStretch > 4096 ) jobStretch /= 2;
+					else if( launchMs < 250.0 * BAND_SECONDS && w == jobStretch && jobStretch < JOIN_QUEUE ) jobStretch *= 2;
+				}
+				if( !counted( waiting ) ) return false;
+				which = 1 - which;
+			}
+			return true;
+		};
 		P.lamp.unit = (float)scene.lampUnit( (double)total );
 		sbt.raygenRecord = dRgLamps.dptr();
 		for( unsigned long long at = 0; at < total; ){
 			LaunchParams L = P;
 			L.lamp.first = at;
+			if( queue ){
+				if( !setCount( waiting ) ) return false;
+				L.joinQueue = { nullptr, dJobs[which].as<GpuJoinJob>(), dJobCount.as<unsigned>(), JOIN_QUEUE, 0 };
+			}
 			const unsigned long long w = std::min<unsigned long long>( lampStretch, total - at );
 			float launchMs = 0.0f;
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
@@ -2570,9 +2610,20 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 			at += w;
-			if( launchMs > 1000.0 * BAND_SECONDS && lampStretch > 1024 ) lampStretch /= 2;
+			launches++;
+			bool full = false;
+			if( queue ){
+				if( !counted( waiting ) ) return false;
+				full = waiting > JOIN_QUEUE / 2;		// (over JOIN_QUEUE: the paths did the rest themselves)
+				waiting = std::min<unsigned>( waiting, JOIN_QUEUE );
+				if( !drain( JOIN_QUEUE / 16 ) ) return false;
+			}
+			if( ( full || launchMs > 1000.0 * BAND_SECONDS ) && lampStretch > 1024 ) lampStretch /= 2;
 			else if( launchMs < 250.0 * BAND_SECONDS && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
 		}
+		if( !drain( 0 ) ) return false;
+		if( queue ) cerr << "gpu: lamp paths in " << launches << " launches; the join's trials: " << jobsDone << " in " << jobRuns << " launches, "
+			<< (long long)jobMs << " ms, the longest " << (int)longest << " ms" << endl;
 		sbt.raygenRecord = dRg.dptr();
 		std::vector<long long> sums( numPix * 3 );
 		CUDA_CHECK( cudaMemcpy( sums.data(), dLampOut.p, dLampOut.bytes, cudaMemcpyDeviceToHost ) );
