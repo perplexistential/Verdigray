@@ -576,6 +576,75 @@ double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
 	return tr;
 }
 
+// `glow_along_ray` (mrt-187; derived in folio's topics/verdigray-flame-glow): the integral
+//  of T(t) sigma_t(t) Le(t), T what gets through the gas in front. The ray is cut where a
+//  volume begins or ends, each part into equal cells, with one random point x in each: its
+//  sigma_t Le counts by what gets through the cells before and from the cell's start to x.
+//  What gets through a length l is estimated from sigma_t at one point, X = sigma_t l, as
+//  exp(-X) x the series of exp(X - tau), whose terms are drawn rarely, so it is right on
+//  average (Kettunen et al. 2021, "An unbiased ray-marching transmittance estimator").
+//  exp(-X) alone is too bright on average. Below 0.05 roulette as in volumesTr. A ray
+//  that meets no glowing gas draws no random number
+gmVector3 Scene::volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied ){
+	gmVector3 G;
+	double end = 0.0;		// of the last glowing volume on the way
+	for( const Volume& v : volumes ){
+		double v0, v1;
+		if( v.emits && ( proxied || !v.lightProxy ) && v.span( o, d, tMax, v0, v1 ) ) end = std::max( end, v1 );
+	}
+	// what gets through [a, a + len]; X: a guess of its optical depth; q: the most that can be
+	auto through = [&]( double a, double len, double X, double q ){
+		double sum = 1.0, term = 1.0;
+		for( int i = 1; randDouble() * i < q; i++ ){
+			const gmVector3 p = o + d * ( a + randDouble() * len );
+			double s = 0.0;
+			for( const Volume& v : volumes ) s += v.sigmaT( p );
+			term *= ( X - s * len ) / q;
+			sum += term;
+		}
+		return exp( -X ) * sum;
+	};
+	double P = 1.0;
+	for( double a = 0.0; a < end; ){
+		double b = end, mu = 0.0, step = end;
+		for( const Volume& v : volumes ){
+			double v0, v1;
+			if( !v.span( o, d, tMax, v0, v1 ) || v1 <= a ) continue;
+			if( v0 > a ){ b = std::min( b, v0 );  continue; }
+			b = std::min( b, v1 );
+			mu += v.density;
+			if( v.emits && ( proxied || !v.lightProxy ) ) step = std::min( step, v.glowStep( v1 - v0 ) );
+		}
+		if( mu > 0.0 ){
+			step = std::min( step, 0.5 / mu );
+			const int n = (int)std::min( 1e7, std::max( 1.0, ceil( ( b - a ) / step ) ) );
+			const double len = ( b - a ) / n, q = mu * len;
+			for( int i = 0; i < n; i++ ){
+				const double t = a + i * len, u = randDouble();
+				const gmVector3 p = o + d * ( t + u * len );
+				double s = 0.0;
+				gmVector3 g;
+				for( const Volume& v : volumes ){
+					gmVector3 Le;
+					const double sv = v.sigmaGlow( p, Le );
+					if( sv <= 0.0 ) continue;
+					s += sv;
+					if( v.emits && ( proxied || !v.lightProxy ) ) g += Le * sv;
+				}
+				if( max3( g ) > 0.0 )
+					G += g * ( len * P * through( t, u * len, u * s * len, u * q ) * ( fogOn ? fogTr( o, d, t + u * len ) : 1.0 ) );
+				P *= through( t, len, s * len, q );
+				if( fabs( P ) < 0.05 ){
+					if( randDouble() < 0.75 ) return G;
+					P /= 0.25;
+				}
+			}
+		}
+		a = b;
+	}
+	return G;
+}
+
 // next-event estimation at a point p in the fog, the ray having come along d:
 //  light from the lights and emitters scattered toward -d (phase x Le x Tr),
 //  before the albedo and the path's throughput. MIS with the phase-sampled bounce;
@@ -1716,6 +1785,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		////////// fog and volumes: does the ray scatter before what it reaches? //////////
 		if( mediaOn ){
 			const gmVector3 o = ray.get_origin();
+			if( settings.glowAlongRay && !volumes.empty() )
+				addRadiance( L, mul( betaSum(), volumeGlow( o, d, tl, specular ) ), depth, clampMax );
 			double tc = inf;
 			int med = -2;		// -1: the fog; 0..: that volume
 			if( sigmaT > 0.0 ){
@@ -1746,7 +1817,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const gmVector3 medAlbedoRGB = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
 				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
-				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
+				if( !settings.glowAlongRay && med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
 					addRadiance( L, mul( betaSum(), volumes[med].emissionAt( pm ) ), depth, clampMax );
 				for( int k = 0; k < nA; k++ ){
 					const gmVector3 medAlbedo = ( spectralOn && lam[k] > 0.0 )
