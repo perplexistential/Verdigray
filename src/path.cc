@@ -1576,6 +1576,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  far) and at the end gets the radiance that came back through it
 	const guiding::SDTree* gSamp = ( guide && guide->ready() ) ? guide : nullptr;
 	const bool gRec = guide && guideRecord;
+	const guiding::SDTree* aimTree = ( lampAim && lampAim->ready() ) ? lampAim : nullptr;		// mrt-179
+	bool aimed = false;		// since such a bounce only glass and mirrors: no roulette
 	struct GVert { gmVector3 p, w, L; double pdf, thr; };
 	static thread_local std::vector<GVert> gv;
 	if( gRec ) gv.clear();
@@ -1621,6 +1623,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
+		if( aimed ) return false;
 		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
 		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );
@@ -2311,17 +2314,80 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  weighted stack, or the photon map's vertex (its drop rule depends on the lobe)
 		const bool caustVertex = caustics && !causticLooked && !walkExit && !isMetal && !layered && aD > 0.0;
 		int gLeaf = -1;
-		if( gSamp && !hb && !tlay && !fl && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex ){
+		const guiding::SDTree* gTree = gSamp;
+		bool aimHere = false;		// mrt-179: gTree is the lamp paths' (below)
+		auto gFit = [&](){ return !hb && !tlay && !fl && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
+		if( gSamp && gFit() ){
 			gLeaf = gSamp->leafAt( p );
 			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
 		}
-		const bool guided = gLeaf >= 0;
+		bool guided = gLeaf >= 0;
 		auto pdfMix = [&]( const gmVector3& wi ) -> double {
 			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
-				+ guiding::ALPHA * ( 1.0 - pMirror ) * gSamp->pdf( gLeaf, wi );
+				+ guiding::ALPHA * ( 1.0 - pMirror ) * gTree->pdf( gLeaf, wi );
 		};
 		const bool last = endsAt( depth );
 		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : guided ? pdfMix( wi ) : pdfB( wi ); };
+
+		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
+		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
+		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
+		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
+		const bool lampFar = eyeLen > 0 && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
+		eyeLen = -1;
+		const bool lampSeen = lt.seen() || lampFar;
+		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
+		gmVector3 lampG;
+		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
+		if( lampOk ){
+			if( !ngFront ) lampG = -lampG;
+			lampOk = dot( lampG, wo ) > 0.0;
+		}
+		double lampQ = 0.0;
+		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
+			lampQ = lampFar ? 1.0 : lampSeen ? lampSeenAt( p, lampG ) : lt.q;
+		}
+		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
+		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
+		//  weight takes the bounce's density toward wi (lamp::glossySeen, after the bounce), its
+		//  lobe pick from the material's own colour: lampPc, lampPS. Not the profile's subsurface,
+		//  whose bounce carries the whole albedo while its light samples carry 1 - sss. A metal or
+		//  layered surface (no thin film): its own f and the bounce's whole pdf (Scene::lampLayered),
+		//  lampPS 1 with lampBsdf
+		bool lampGloss = false, lampBsdf = false;
+		double lampPc = 0.0, lampPS = 0.0;
+		if( lampOk && lampSeen && ( isMetal || layered ) && !m->hasThinFilm() ){
+			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
+			lampGloss = lampBsdf = lampPc > 0.0;
+			lampPS = 1.0;
+		}
+		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
+			lampGloss = lampPc > 0.0;
+			if( lampGloss && ggxSpec )
+				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+		}
+
+		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+			lampGloss = true;		// mrt-176: further along, a lamp path goes on from it; the weight stays the first vertex's
+			lampPc = lt.q;
+		}
+
+		if( lampFar ){
+			far.on = true;  far.asked = false;
+			far.D = p;  far.s = s;  far.key = eyeKey;  far.len = depth;
+		}
+
+		// mrt-179, lamp aim (lamp_paths.h): light that no lamp path shares is the bounce's alone, and a
+		//  small lamp behind glass is a direction in thousands: its rare hits were bright dots. So the
+		//  bounce here goes by where the lamp paths' light comes from (its density in pdfMix)
+		if( aimTree && gLeaf < 0 && !last && gFit()
+				&& !( ( walkExit ? walkQ > 0.0 : lampQ > 0.0 || lampGloss ) && ( !far.on || farSeen() > 0.0 ) ) ){
+			gLeaf = aimTree->leafAt( p );
+			if( !aimTree->usable( gLeaf ) ) gLeaf = -1;
+			else{ gTree = aimTree;  aimHere = guided = true; }
+		}
 
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
@@ -2507,56 +2573,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * ( ggxSpec ? 1.0 - Eo : 1.0 ) ); }, 0 );
 		}
 
-		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
-		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
-		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
-		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
-		const bool lampFar = eyeLen > 0 && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
-		eyeLen = -1;
-		const bool lampSeen = lt.seen() || lampFar;
-		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
-		gmVector3 lampG;
-		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
-		if( lampOk ){
-			if( !ngFront ) lampG = -lampG;
-			lampOk = dot( lampG, wo ) > 0.0;
-		}
-		double lampQ = 0.0;
-		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
-			lampQ = lampFar ? 1.0 : lampSeen ? lampSeenAt( p, lampG ) : lt.q;
-		}
-		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
-		//  of the diffuse): a lamp path joins here too, with the whole f (Scene::lampPath). The
-		//  weight takes the bounce's density toward wi (lamp::glossySeen, after the bounce), its
-		//  lobe pick from the material's own colour: lampPc, lampPS. Not the profile's subsurface,
-		//  whose bounce carries the whole albedo while its light samples carry 1 - sss. A metal or
-		//  layered surface (no thin film): its own f and the bounce's whole pdf (Scene::lampLayered),
-		//  lampPS 1 with lampBsdf
-		bool lampGloss = false, lampBsdf = false;
-		double lampPc = 0.0, lampPS = 0.0;
-		if( lampOk && lampSeen && ( isMetal || layered ) && !m->hasThinFilm() ){
-			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
-			lampGloss = lampBsdf = lampPc > 0.0;
-			lampPS = 1.0;
-		}
-		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
-			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
-			lampGloss = lampPc > 0.0;
-			if( lampGloss && ggxSpec )
-				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
-					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
-		}
-
-		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
-			lampGloss = true;		// mrt-176: further along, a lamp path goes on from it; the weight stays the first vertex's
-			lampPc = lt.q;
-		}
-
-		if( lampFar ){
-			far.on = true;  far.asked = false;
-			far.D = p;  far.s = s;  far.key = eyeKey;  far.len = depth;
-		}
-
 		// traced caustics: the chains through glass or a mirror to the lights
 		const bool mneeHere = mneeOn && !walkExit && !isMetal && !layered && !onHair && !fl && aD > 0.0;
 		if( mneeHere ){
@@ -2580,6 +2596,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		double u, v, c, c2;
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
+		aimed = false;
 		gmVector3 wi;
 		bool gBounce = false;		// mrt-118: a guided vertex's non-mirror bounce
 		if( guided && c >= pMirror ){
@@ -2590,7 +2607,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			double cc = ( c - pMirror ) / ( 1.0 - pMirror );
 			if( cc < guiding::ALPHA ){
 				double pg;
-				wi = gSamp->sample( gLeaf, u, v, pg );
+				wi = gTree->sample( gLeaf, u, v, pg );
 			}
 			else{
 				cc = ( cc - guiding::ALPHA ) / ( 1.0 - guiding::ALPHA );
@@ -2860,7 +2877,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
 		// Russian roulette after bounce 3; mrt-121: a guided vertex's non-mirror bounce
 		//  adjoint-driven once the training passes give a pixel estimate (adrrs)
-		if( gBounce ){
+		if( aimHere && gBounce ) aimed = true;		// (its throughput is small where the light is strong)
+		else if( gBounce ){
 			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2 ) )
 				break;
 		}
