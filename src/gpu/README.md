@@ -26,6 +26,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/sss_walk.h` | the random-walk SSS coefficients and steps (Chiang & Burley 2016, as Cycles' subsurface_random_walk.h), CUDA-free and templated: scene.cc / path.cc use it in doubles, programs.cu (`sssWalk`) in floats |
 | `shared/groupc_types.h` | group C: the flat structs for spectra (`GpuSpectral`: one float pool holding every curve) and media (`GpuVolume`, `GpuMedia`), kept out of types.h so that file changes by one include and two `LaunchParams` fields |
 | `shared/spectral_gpu.h` | group C: spectral.h on the device: `Curve::at`, the reference white, the three-band RGB upsampler, the camera's wavelength and starting throughput, path.cc's `lightAt` (lamp spectra), the fluorescent dye (absorb, re-emission, source wavelength). Every curve is built by the CPU's own code and copied |
+| `shared/glow_grid.h` | `aim_at_glow` (mrt-167): where the glowing gas is, drawing a direction at it and that direction's density; the CPU's code too |
 | `shared/volume_gpu.h` | group C: volume.cc's bounds and density field (Perlin fBm, turbulence, threshold, flame sheets, tapers, teardrops), the fire's temperature and blackbody glow (spectrum.h's table, copied), Henyey-Greenstein, the fog's box, ratio tracking (`mediaTr`) and delta tracking (`volCollide`) |
 | `shared/lamp.h` | lamp paths (mrt-160): the aim into a glass object's sphere and its pdf, the camera's pixel density at a point, and the balance heuristic's ratio; one copy for CPU and GPU |
 | `lamp_here.cuh` | a piece of `tracePath`: can a lamp path come to this vertex, and with what density; included before the light samples with `MRT_LAMP_ALL`, after them in every other program |
@@ -118,7 +119,8 @@ wavelength), and `clamp_indirect` is scaled by Scene::spectralClampScale. The fo
 (`fog density`) and `begin_volume` media (box, sphere, teardrop; noise, flame sheets, fire):
 before a ray's surface or light, the fog's free-flight distance (PSLOT_FOG) and each
 volume's delta tracking pick where it scatters; there the volume's glow is added (with
-`light_proxy`, only where the proxy light cannot stand in), the throughput takes the albedo,
+`light_proxy`, only where the proxy light cannot stand in; with `glow_along_ray` it is added up
+along the whole ray instead, `volumeGlow` in shared/volume_gpu.h, mrt-187), the throughput takes the albedo,
 the lights, emitters and sky are sampled with the phase function (fogInScatter) and the
 bounce is drawn from Henyey-Greenstein; every shadow ray, from surfaces too, is dimmed by
 the fog and ratio-tracked through the volumes. The trackers draw from the sample's own
@@ -227,14 +229,18 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
 - **Aimed bounces** (`lamp_aim`, mrt-179; aim.cuh, in the `MRT_LAMP_ALL` programs only): the host
   teaches the tree and copies it over. The 16 rays of an aimed bounce wait in a buffer beside the
   glass branches', one fan of 1240 bytes per pixel of the launch.
+- **Rays aimed at glowing gas** (`aim_at_glow`, mrt-167; shared/glow_grid.h): the CPU makes the grids and the
+  host copies them over. The direct-light callable picks the direction; the ray waits in a buffer (8 of 64
+  bytes per pixel of the launch, so launches have at most 262144 pixels, or up to 8 times that where they
+  are long) until its path has ended, and SBT callable 2 sends it. Without grids none of it runs.
 - **Lamp paths joined through glass** (`mesh_join`, mesh_join.h and gpu/mesh_join.cuh): the host makes
-  the table of starts (it builds a CPU tree for that) and sends it; continuation callable 2 solves one start in doubles,
+  the table of starts (it builds a CPU tree for that) and sends it; continuation callable 3 solves one start in doubles,
   with every ray at one call site. Programs of its own (`MRT_MESH_JOIN`, only with `glass_split`), loaded when the scene
   has something to join; every other picture runs the programs it did. A camera path asks for its lookup only when it
   meets a lamp, or when the light solver finds a chain the lamp paths may share (`MneeOut::ask`: the call is then made
   again, from the same random numbers).
 - **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host picks the pixels; the
-  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 3. A
+  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 4. A
   launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
   hundreds of surfaces hold nothing up. In the same programs as the mesh join (`MRT_MESH_JOIN`).
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:

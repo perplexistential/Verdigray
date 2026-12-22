@@ -150,6 +150,7 @@
 #include <map>
 #include <atomic>
 #include <optional>
+#include <thread>
 
 namespace {
 // a thin film (thin_film.h) as layered_walk.h reads it
@@ -215,6 +216,7 @@ enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
 	PSLOT_MNEE_D = 12, PSLOT_MNEE_E = 13, PSLOT_MNEE_F = 14,		// E, F: rough glass (mrt-108)
+	PSLOT_GLOW = 15,		// mrt-167
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -574,6 +576,264 @@ double Scene::volumesTr( const gmVector3& o, const gmVector3& d, double tMax ){
 		}
 	}
 	return tr;
+}
+
+// `glow_along_ray` (mrt-187; derived in folio's topics/verdigray-flame-glow): the integral
+//  of T(t) sigma_t(t) Le(t), T what gets through the gas in front. The ray is cut where a
+//  volume begins or ends, each part into equal cells, with one random point x in each: its
+//  sigma_t Le counts by what gets through the cells before and from the cell's start to x.
+//  What gets through a length l is estimated from sigma_t at one point, X = sigma_t l, as
+//  exp(-X) x the series of exp(X - tau), whose terms are drawn rarely, so it is right on
+//  average (Kettunen et al. 2021, "An unbiased ray-marching transmittance estimator").
+//  exp(-X) alone is too bright on average. Below 0.05 roulette as in volumesTr. A ray
+//  that meets no glowing gas draws no random number
+gmVector3 Scene::volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied ){
+	gmVector3 G;
+	double end = 0.0;		// of the last glowing volume on the way
+	for( const Volume& v : volumes ){
+		double v0, v1;
+		if( v.emits && ( proxied || !v.lightProxy ) && v.span( o, d, tMax, v0, v1 ) ) end = std::max( end, v1 );
+	}
+	// what gets through [a, a + len]; X: a guess of its optical depth; q: the most that can be
+	auto through = [&]( double a, double len, double X, double q ){
+		double sum = 1.0, term = 1.0;
+		for( int i = 1; randDouble() * i < q; i++ ){
+			const gmVector3 p = o + d * ( a + randDouble() * len );
+			double s = 0.0;
+			for( const Volume& v : volumes ) s += v.sigmaT( p );
+			term *= ( X - s * len ) / q;
+			sum += term;
+		}
+		return exp( -X ) * sum;
+	};
+	double P = 1.0;
+	for( double a = 0.0; a < end; ){
+		double b = end, mu = 0.0, step = end;
+		for( const Volume& v : volumes ){
+			double v0, v1;
+			if( !v.span( o, d, tMax, v0, v1 ) || v1 <= a ) continue;
+			if( v0 > a ){ b = std::min( b, v0 );  continue; }
+			b = std::min( b, v1 );
+			mu += v.density;
+			if( v.emits && ( proxied || !v.lightProxy ) ) step = std::min( step, v.glowStep( v1 - v0 ) );
+		}
+		if( mu > 0.0 ){
+			step = std::min( step, 0.5 / mu );
+			const int n = (int)std::min( 1e7, std::max( 1.0, ceil( ( b - a ) / step ) ) );
+			const double len = ( b - a ) / n, q = mu * len;
+			for( int i = 0; i < n; i++ ){
+				const double t = a + i * len, u = randDouble();
+				const gmVector3 p = o + d * ( t + u * len );
+				double s = 0.0;
+				gmVector3 g;
+				for( const Volume& v : volumes ){
+					gmVector3 Le;
+					const double sv = v.sigmaGlow( p, Le );
+					if( sv <= 0.0 ) continue;
+					s += sv;
+					if( v.emits && ( proxied || !v.lightProxy ) ) g += Le * sv;
+				}
+				if( max3( g ) > 0.0 )
+					G += g * ( len * P * through( t, u * len, u * s * len, u * q ) * ( fogOn ? fogTr( o, d, t + u * len ) : 1.0 ) );
+				P *= through( t, len, s * len, q );
+				if( fabs( P ) < 0.05 ){
+					if( randDouble() < 0.75 ) return G;
+					P /= 0.25;
+				}
+			}
+		}
+		a = b;
+	}
+	return G;
+}
+
+// `aim_at_glow`: a grid for each volume whose glow a matt bounce counts (one with a light_proxy
+//  leaves that to its lamp). A cell's share is the mean of sigma_t x Le at 8 points in it, times
+//  what of it gets out of this gas (the mean over 14 directions, through the cells' mean
+//  sigma_t): thick gas shows its near side alone. EVEN of the whole is spread evenly, so that a
+//  wisp between the points can still be aimed at. All this only shapes where rays are sent
+void Scene::buildGlowGrids( void ){
+	glowGrids.clear();
+	glowGridData.clear();
+	if( !settings.aimAtGlow || settings.integrator != INTEGRATOR_PATH ) return;
+	if( !settings.glowAlongRay ){
+		cerr << "warning: aim_at_glow needs glow_along_ray on; ignored" << endl;
+		return;
+	}
+	if( !settings.lightSampling ) return;		// brute force: found by the bounces only
+	const int    LONGEST = 64;		// cells along the longest side: cost against grain, not light
+	const double EVEN = 0.05;
+	for( const Volume& V : volumes ){
+		if( !V.emits || V.lightProxy ) continue;
+		mrt::GlowGrid g;
+		const gmVector3 size = V.hi - V.lo;
+		const double h = max3( size ) / LONGEST;
+		double cell[3];
+		for( int k = 0; k < 3; k++ ){
+			g.n[k] = std::max( 1, std::min( (int)LONGEST, (int)ceil( size[k] / h - 1e-9 ) ) );
+			g.lo[k] = (float)V.lo[k];
+			g.cell[k] = (float)( size[k] / g.n[k] );
+			cell[k] = g.cell[k];
+		}
+		const int nx = g.n[0], ny = g.n[1], nz = g.n[2];
+		std::vector<double> m( (size_t)nx * ny * nz ), sig( m.size() ), out( m.size() );
+		auto fill = [&]( int j ){
+			for( int k = 0; k < nz; k++ )
+				for( int i = 0; i < nx; i++ ){
+					const size_t c = ( (size_t)j * nz + k ) * nx + i;
+					uint64_t r = ( c + 1 ) * 0x9e3779b97f4a7c15ull;		// where in each eighth of the cell
+					double sum = 0.0, sigma = 0.0;
+					for( int e = 0; e < 8; e++ ){
+						double f[3];
+						for( int a = 0; a < 3; a++ ){
+							r ^= r >> 12;  r ^= r << 25;  r ^= r >> 27;
+							f[a] = 0.5 * ( ( ( e >> a ) & 1 ) + ( ( r * 0x2545f4914f6cdd1dull ) >> 40 ) / 16777216.0 );
+						}
+						gmVector3 Le;
+						const double s = V.sigmaGlow( gmVector3( g.lo[0] + ( i + f[0] ) * cell[0],
+							g.lo[1] + ( j + f[1] ) * cell[1], g.lo[2] + ( k + f[2] ) * cell[2] ), Le );
+						if( s > 0.0 ) sum += s * mean3( Le );
+						sigma += s;
+					}
+					m[c] = sum / 8.0;
+					sig[c] = sigma / 8.0;
+				}
+		};
+		const double hop = std::min( cell[0], std::min( cell[1], cell[2] ) );
+		auto leave = [&]( int j ){
+			for( int k = 0; k < nz; k++ )
+				for( int i = 0; i < nx; i++ ){
+					const size_t c = ( (size_t)j * nz + k ) * nx + i;
+					if( !( m[c] > 0.0 ) ) continue;
+					double sum = 0.0;
+					int dirs = 0;
+					for( int a = 0; a < 27; a++ ){		// the 6 sides and the 8 corners
+						const int dx = a % 3 - 1, dy = a / 3 % 3 - 1, dz = a / 9 - 1, r = dx * dx + dy * dy + dz * dz;
+						if( r != 1 && r != 3 ) continue;
+						const double q = hop / sqrt( (double)r ), sx = dx * q / cell[0], sy = dy * q / cell[1], sz = dz * q / cell[2];
+						double x = i + 0.5, y = j + 0.5, z = k + 0.5, tau = -0.5 * sig[c] * hop;		// (from its middle)
+						for( ; x >= 0.0 && x < nx && y >= 0.0 && y < ny && z >= 0.0 && z < nz && tau < 20.0; x += sx, y += sy, z += sz )
+							tau += sig[( (size_t)y * nz + (size_t)z ) * nx + (size_t)x] * hop;
+						sum += exp( -tau );
+						dirs++;
+					}
+					out[c] = sum / dirs;
+				}
+		};
+		auto rows = [&]( auto what ){
+			std::atomic<int> row( 0 );
+			std::vector<std::thread> pool;
+			auto work = [&](){ for( int j; ( j = row++ ) < ny; ) what( j ); };
+			for( unsigned t = 1; t < std::min( 4u, std::max( 1u, std::thread::hardware_concurrency() ) ); t++ ) pool.emplace_back( work );
+			work();
+			for( std::thread& t : pool ) t.join();
+		};
+		rows( fill );
+		rows( leave );
+		for( size_t c = 0; c < m.size(); c++ ) m[c] *= out[c];
+		double all = 0.0, r2 = 0.0;
+		gmVector3 mid;
+		auto at = [&]( int i, int j, int k ){ return gmVector3( g.lo[0] + ( i + 0.5 ) * cell[0], g.lo[1] + ( j + 0.5 ) * cell[1], g.lo[2] + ( k + 0.5 ) * cell[2] ); };
+		for( int j = 0, c = 0; j < ny; j++ ) for( int k = 0; k < nz; k++ ) for( int i = 0; i < nx; i++, c++ ){ all += m[c];  mid += at( i, j, k ) * m[c]; }
+		if( !( all > 0.0 ) ) continue;		// too cold to glow
+		mid = mid / all;
+		for( int j = 0, c = 0; j < ny; j++ ) for( int k = 0; k < nz; k++ ) for( int i = 0; i < nx; i++, c++ ){
+			const gmVector3 e = at( i, j, k ) - mid;
+			r2 += m[c] * dot( e, e );
+		}
+		const double cellV = cell[0] * cell[1] * cell[2];
+		for( int k = 0; k < 3; k++ ) g.centre[k] = (float)mid[k];
+		g.r2 = (float)( r2 / all + dot( gmVector3( cell[0], cell[1], cell[2] ), gmVector3( cell[0], cell[1], cell[2] ) ) / 12.0 );
+		g.power = (float)( all * cellV );
+		for( double& x : m ) x = ( 1.0 - EVEN ) * x / all + EVEN / m.size();
+		// the running shares, and each cell's density as they give it (they are floats)
+		const size_t cdfs = ( ny + 1 ) + (size_t)ny * ( nz + 1 ) + (size_t)ny * nz * ( nx + 1 );
+		std::vector<float> data( cdfs + m.size() );
+		auto running = [&]( const double* share, int n, float* c ){
+			double sum = 0.0, run = 0.0;
+			for( int i = 0; i < n; i++ ) sum += share[i];
+			c[0] = 0.0f;
+			for( int i = 0; i < n; i++ ){ run += share[i];  c[i + 1] = (float)( run / sum ); }
+			c[n] = 1.0f;
+			return sum;
+		};
+		std::vector<double> row( nz ), layer( ny );
+		float *cy = data.data(), *cz = cy + ny + 1, *cx = cz + (size_t)ny * ( nz + 1 ), *rho = cy + cdfs;
+		for( int j = 0; j < ny; j++ ){
+			for( int k = 0; k < nz; k++ ) row[k] = running( &m[( (size_t)j * nz + k ) * nx], nx, cx + ( (size_t)j * nz + k ) * ( nx + 1 ) );
+			layer[j] = running( row.data(), nz, cz + (size_t)j * ( nz + 1 ) );
+		}
+		running( layer.data(), ny, cy );
+		for( int j = 0; j < ny; j++ ) for( int k = 0; k < nz; k++ ) for( int i = 0; i < nx; i++ ){
+			const float *z = cz + (size_t)j * ( nz + 1 ) + k, *x = cx + ( (size_t)j * nz + k ) * ( nx + 1 ) + i;
+			rho[( (size_t)j * nz + k ) * nx + i] = (float)( ( (double)cy[j + 1] - cy[j] ) * ( (double)z[1] - z[0] ) * ( (double)x[1] - x[0] ) / cellV );
+		}
+		glowGridData.push_back( std::move( data ) );
+		g.cdf = glowGridData.back().data();
+		g.rho = g.cdf + cdfs;
+		glowGrids.push_back( g );
+		cerr << "aim at glow: " << nx << " x " << ny << " x " << nz << " cells, middle (" << mid << "), light sent out " << g.power << endl;
+	}
+}
+
+// what a bounce from p along wi adds up in tracePath: the glow to the first surface or lamp,
+//  and on through thin-walled sheets, past which goes what the media before them let through
+gmVector3 Scene::glowToward( const gmVector3& p, const gmVector3& wi, double time ){
+	const double inf = std::numeric_limits<double>::infinity();
+	gmVector3 G, tr( 1, 1, 1 );
+	ray_t ray;
+	ray.set_origin( p );
+	ray.set_dir( wi );
+	for( int k = 0; k < 32; k++ ){
+		hit_t hit;
+		surface_t* s = checkIntersections( ray, gmEPSILON, inf, hit, time );
+		const double tHit = s ? hit.getT() : inf;
+		double tl = tHit, t;
+		for( Light* l : lightsInScene )
+			if( !l->isTraced() && l->hitBy( p, wi, t ) && t < tl && l->emitsToward( p ) ) tl = t;
+		bool front;
+		if( !tracedLights.empty() && nearestLight( ray.get_origin(), wi, gmEPSILON, tl, t, front ) ) tl = t;
+		const gmVector3 o = ray.get_origin();
+		G += mul( tr, volumeGlow( o, wi, tl, false ) );
+		if( !s || tl < tHit ) break;
+		// (tracePath's own test: it ends at a sheet with ink lines, hatches or no shading)
+		material* m = s->getMaterial();
+		if( !m->isThinWalled() || !m->isDielectric() || !( m->getRefractIndex() > 0.0 ) || m->hasHatches() || m->hasStipple()
+				|| m->hasNprEdges() || m->hasToneShadingOn() || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) break;
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+		const gmVector3 q = o + wi * tHit;
+		tr = mul( tr, gmVector3( 1, 1, 1 ) - shellReflectance( s, s->getMaterial(), q, fabs( dot( wi, n ) ), time ) ) * mediaTr( o, wi, tHit );
+		if( max3( tr ) <= 0.0 ) break;
+		ray.set_origin( q );
+	}
+	return G;
+}
+
+static inline double glowReach( const std::vector<mrt::GlowGrid>& g, const gmVector3& x ){
+	const double a[3] = { x[0], x[1], x[2] };
+	return mrt::glow::reach( g.data(), (int)g.size(), a );
+}
+
+static inline double glowPdf( const std::vector<mrt::GlowGrid>& g, const gmVector3& x, const gmVector3& d ){
+	const double a[3] = { x[0], x[1], x[2] }, b[3] = { d[0], d[1], d[2] };
+	return mrt::glow::pdf( g.data(), (int)g.size(), a, b );
+}
+
+// a direction from x at the glowing gas; its density is glowPdf. The slots' second numbers of the
+//  glowing surfaces' and the fog's draws are free
+static inline bool glowAim( const std::vector<mrt::GlowGrid>& g, const gmVector3& x, int depth, gmVector3& wi ){
+	double uy, uz, ux, pick, unused, y[3];
+	sample2D( depth, PSLOT_GLOW, uy, uz );
+	sample2D( depth, PSLOT_EMIT_B, unused, ux );
+	sample2D( depth, PSLOT_FOG, unused, pick );
+	const double a[3] = { x[0], x[1], x[2] };
+	mrt::glow::draw( g.data(), (int)g.size(), a, pick, uy, uz, ux, y );
+	wi = gmVector3( y[0], y[1], y[2] ) - x;
+	const double dist = wi.length();
+	if( !( dist > 0.0 ) ) return false;
+	wi = wi / dist;
+	return true;
 }
 
 // next-event estimation at a point p in the fog, the ray having come along d:
@@ -1474,6 +1734,34 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / surv;
 		return false;
 	};
+	// mrt-167, `aim_at_glow`: the rays at the glowing gas wait until the path has ended, so that
+	//  those that can bring next to nothing beside its light are mostly not traced (glow::keep).
+	//  Its light must be counted where it is found in a training pass (gRec), a spectral scene, and
+	//  on hair (the strand's own segment is skipped only there): those go at once, as does the
+	//  oldest one where too many wait. f: throughput x f cos; pdfB: the bounce's density that way (0:
+	//  none follows)
+	struct GlowRay { gmVector3 p, wi, f; double pdfB, est; int depth; };
+	enum { GLOW_WAIT = 8 };
+	GlowRay glowWait[GLOW_WAIT];
+	int numGlow = 0;
+	auto sendGlow = [&]( const GlowRay& r ){
+		const double q = mrt::glow::keep( r.est, mean3( L ) );
+		if( q < 1.0 && randDouble() >= q ) return;
+		const double pA = glowPdf( glowGrids, r.p, r.wi );
+		if( pA > 0.0 )
+			addRadiance( L, mul( r.f, glowToward( r.p, r.wi, time ) ) / ( q * ( pA + r.pdfB ) ), r.depth, clampMax );
+	};
+	const bool glowNow = spectralOn || camSplit || ( guide && guideRecord );
+	auto aimGlow = [&]( const gmVector3& p, const gmVector3& wi, const gmVector3& f, double pdfB, int depth, bool now = false ){
+		const GlowRay r = { p, wi, f, pdfB, mean3( f ) * glowReach( glowGrids, p ), depth };
+		if( now || glowNow ){ sendGlow( r );  return; }
+		if( numGlow == GLOW_WAIT ){
+			sendGlow( glowWait[0] );
+			for( int i = 1; i < GLOW_WAIT; i++ ) glowWait[i - 1] = glowWait[i];
+			numGlow--;
+		}
+		glowWait[numGlow++] = r;
+	};
 	ray_t ray = camRay;
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
@@ -1718,6 +2006,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		////////// fog and volumes: does the ray scatter before what it reaches? //////////
 		if( mediaOn ){
 			const gmVector3 o = ray.get_origin();
+			if( settings.glowAlongRay && !volumes.empty() ){
+				gmVector3 G = volumeGlow( o, d, tl, specular );
+				// mrt-167: after a bounce the last vertex has aimed at the gas too (balance heuristic,
+				//  by the direction from there alone)
+				if( !glowGrids.empty() && !specular && ( G[0] != 0.0 || G[1] != 0.0 || G[2] != 0.0 ) )
+					G = G * ( pdfPrev / ( pdfPrev + glowPdf( glowGrids, pPrev, d ) ) );
+				addRadiance( L, mul( betaSum(), G ), depth, clampMax );
+			}
 			double tc = inf;
 			int med = -2;		// -1: the fog; 0..: that volume
 			if( sigmaT > 0.0 ){
@@ -1748,7 +2044,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const gmVector3 medAlbedoRGB = med < 0 ? fogAlbedo : toLinear( volumes[med].albedo );
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t)
 				//  (a fire with a light_proxy: only where its light cannot stand in, volume.h)
-				if( med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
+				if( !settings.glowAlongRay && med >= 0 && volumes[med].emits && ( specular || !volumes[med].lightProxy ) )
 					addRadiance( L, mul( betaSum(), volumes[med].emissionAt( pm ) ), depth, clampMax );
 				for( int k = 0; k < nA; k++ ){
 					const gmVector3 medAlbedo = ( spectralOn && lam[k] > 0.0 )
@@ -1765,6 +2061,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 fogS[PathLanes::N];
 				fogInScatter( pm, d, g, depth, endsAt( depth ), time, nA, lam, fogS );
 				addLanes( [&]( int k ){ return mul( bet[k], fogS[k] ); }, depth );
+				if( !glowGrids.empty() ){		// mrt-167: and one direction at the glowing gas
+					gmVector3 wg;
+					if( glowAim( glowGrids, pm, depth, wg ) ){
+						const double f = phaseHG( dot( d, wg ), g );
+						aimGlow( pm, wg, betaSum() * f, endsAt( depth ) ? 0.0 : f, depth );
+					}
+				}
 				pixSamp.primary = false;
 				if( bounces >= maxBounces || deadAll() || lastVertex( depth ) )
 					break;
@@ -2673,6 +2976,26 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				directK[k] += calcSubsurface( s, m, ray, hit, albedoK[k], time ) * sss;
 		addLanes( [&]( int k ){ return mul( bet[k], directK[k] ); }, rdepth );
 
+		// mrt-167, `aim_at_glow`: one direction at the glowing gas, and all the glow along it, MIS with
+		//  the bounce. (The profile's subsurface: its bounce carries the whole albedo, so this does)
+		if( !glowGrids.empty() ){
+			gmVector3 wi, f[PathLanes::N];
+			if( glowAim( glowGrids, p, depth, wi ) ){
+				const double share = sss > 0.0 && !m->subsurfaceWalk() ? 1.0 : 1.0 - sss;
+				bool some = false;
+				for( int k = 0; k < nA; k++ ){
+					f[k] = evalF( wi, share, k );
+					if( fl ) f[k] += evalFl( wi, share, k ) * flRatioK[k];	// the glow at lamS
+					if( f[k][0] + f[k][1] + f[k][2] > 0.0 ) some = true;
+				}
+				if( some ){
+					gmVector3 b;
+					for( int k = 0; k < nA; k++ ) b += mul( bet[k], f[k] ) * ( nA > 1 ? cw[k] : 1.0 );
+					aimGlow( p, wi, b, pdfL( wi ), rdepth, onHair );
+				}
+			}
+		}
+
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
 		if( caustics && !causticLooked && !walkExit && !isMetal && !layered && aD > 0.0 ){
@@ -3035,6 +3358,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 		else if( ends( c2, depth ) )
 			break;
+	}
+	if( numGlow ){
+		hairSkip::clear();
+		for( int i = 0; i < numGlow; i++ ) sendGlow( glowWait[i] );
+		numGlow = 0;
 	}
 	if( !splitDone ) shared += L - branchL;
 	// mrt-118: each noted bounce's incident radiance, Li = (what came back after it) / (the
