@@ -29,6 +29,13 @@
 //     visible normals', the lobe pick's side, smooth normals'), and the weight leaves that out: any
 //     weight is right that both tracers compute alike (it only costs noise, most at the
 //     outline of a smooth-normal mesh, as at a matt one).
+// With `lamp_paths_everywhere` (mrt-180) they leave the lamp towards everything, not only glass,
+// and off sharp mirrors: scenes without glass have them too. Then the last surface x before the
+// lamp may be matt, glossy or wax, and the light sample there is a third maker of the same path:
+// its weight and the other two's are lamp.h's (sampledRatio). One path is left out on both sides:
+// the lamp straight onto the first matt surface the camera sees (its light samples are good at
+// that). What only one side can make keeps its old weight: a light sample at a path's last vertex
+// (no bounce follows), through a thin-walled sheet or past a `geometry off` light.
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.
@@ -40,6 +47,7 @@
 #ifndef LAMP_PATHS_H
 #define LAMP_PATHS_H
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <vector>
@@ -67,6 +75,8 @@ struct LampTracer {
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	bool wax = false;					// mrt-173: lampWax() surfaces let them through
 	bool gloss = false;					// mrt-176: they go on from glossy and waxy surfaces
+	bool everywhere = false;			// mrt-180: towards everything; aimShare: of them at the glass
+	double aimShare = 1.0;
 	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
 	//  a lamp path tries one of them at a vertex, or none: each as often as the share of the
 	//  picture it covers, so that a pixel there gets about as many joined paths as any other
@@ -106,10 +116,27 @@ struct LampTracer {
 		for( const surface_t* o : objects ) if( o == s ) return true;
 		return false;
 	}
-	double weight( const mrt::mnee::D3& y, const mrt::mnee::D3& toGlass, double cosL, double pA, double seen ) const {
-		return mrt::lamp::ratio( pixels(), pA, mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, toGlass ), cosL, seen );
+	// a lamp path's density of the unit direction w from y (cosL: at the lamp)
+	double pdfW( const mrt::mnee::D3& y, const mrt::mnee::D3& w, double cosL ) const {
+		if( !everywhere ) return mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, w );
+		const double pAim = aimShare > 0.0 ? mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, w ) : 0.0;
+		return mrt::lamp::startPdf( aimShare, pAim, cosL );
 	}
+	double weight( const mrt::mnee::D3& y, const mrt::mnee::D3& toGlass, double cosL, double pA, double seen ) const {
+		return mrt::lamp::ratio( pixels(), pA, pdfW( y, toGlass, cosL ), cosL, seen );
+	}
+	// may a chain's last glass before the lamp (or, everywhere, any it is) start a lamp path?
+	bool startsAt( surface_t* s ) const;
 };
+
+// mrt-180, `--lamp-check`: the light that all makers share, summed without its weights, by each of
+//  them alone: estimates of one number, so a gap over the noise is a fault in a density or in
+//  what one side takes for shared. [0]: the lamp lights a surface past the first (three makers),
+//  [1]: by way of glass or a mirror (two)
+struct LampCheck { bool on = false;  std::atomic<double> bounce[2], sample[2], lamp[2];
+	LampCheck(){ for( int i = 0; i < 2; i++ ){ bounce[i] = 0.0;  sample[i] = 0.0;  lamp[i] = 0.0; } }
+	static void add( std::atomic<double>& a, double v ){ double o = a.load( std::memory_order_relaxed );  while( !a.compare_exchange_weak( o, o + v, std::memory_order_relaxed ) ); } };
+extern LampCheck lampCheck;
 
 // the lamp paths' picture: sums of radiance x paths, RGB a pixel
 class LampPicture {
@@ -129,6 +156,8 @@ private:
 
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );
+// mrt-180: a sharp mirror a lamp path is reflected by as the path tracer's is
+bool lampMirror( surface_t* s, bool glossCone );
 // mrt-173: still wax of one colour (`subsurface_method random_walk`) that a lamp path walks through
 bool lampWax( surface_t* s );
 // the true face normal at a hit, turned to the side of n, the (perhaps interpolated)

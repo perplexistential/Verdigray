@@ -1388,7 +1388,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1493,6 +1493,13 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliGlassJoin = 0;
 			else { cerr << "--glass-join: on or off" << endl; return 1; }
 		}
+		else if( a == "--lamp-paths-everywhere" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliLampEverywhere = 1;
+			else if( m == "off" )	cliLampEverywhere = 0;
+			else { cerr << "--lamp-paths-everywhere: on or off" << endl; return 1; }
+		}
+		else if( a == "--lamp-check" ) lampCheck.on = true;		// (CPU) the shared light by each of its makers alone
 		else if( a == "--gloss-lamp-paths" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliGlossLampPaths = 1;
@@ -1558,7 +1565,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1681,6 +1688,7 @@ int main( int argc, char* argv[] )
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGlossLampPaths >= 0 )	rs.glossLampPaths = cliGlossLampPaths == 1;
+		if( cliLampEverywhere >= 0 )	rs.lampPathsEverywhere = cliLampEverywhere == 1;
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
@@ -1967,6 +1975,13 @@ int main( int argc, char* argv[] )
 		if( scene.lampPathsOn() && !gpuImage ){
 			traceLampPaths( nSqrd, numThreads );
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
+			if( lampCheck.on ){
+				const double c = 1.0 / (double)lampCount;		// a pixel's mean
+				const char* what[2] = { "lit by the lamp past the first surface", "lit through glass or off a mirror" };
+				for( int k = 0; k < 2; k++ )
+					cerr << "lamp check: " << what[k] << ", unweighted, mean of a pixel: bounces " << lampCheck.bounce[k] * c
+						<< ", light samples " << lampCheck.sample[k] * c << ", lamp paths " << lampCheck.lamp[k] * c / (double)finalImage.size() << endl;
+			}
 		}
 		scene.mneeReport();
 		if( !gpuImage ) scene.meshJoinReport();

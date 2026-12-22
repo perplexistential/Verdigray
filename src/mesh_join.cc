@@ -363,7 +363,7 @@ void Scene::meshJoinReport( void ){
 
 void Scene::buildMeshJoin( void ){
 	meshJoin = Table();
-	if( !settings.meshJoin || !lamp.on ) return;
+	if( !settings.meshJoin || !lamp.on || lamp.targets.empty() ) return;
 	const auto t0 = std::chrono::steady_clock::now();
 	// with --gpu no picture is traced here, so there is no tree yet: one for the grid alone
 	struct Own {

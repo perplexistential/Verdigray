@@ -221,6 +221,8 @@ typedef list<surface_t*> surfaceList;
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
 //     a glossy or waxy surface to the next one; off: they end there
+//   lamp_paths_everywhere on|off   (path only; mrt-180) off (the default): those paths are aimed at
+//     glass alone; on: at everything, with or without glass in the scene, and off sharp mirrors
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
 //     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
 //     one clear ball alone is glass_join's, where that is on
@@ -307,6 +309,7 @@ struct RenderSettings {
 	bool       waxLampPaths = true;
 	// ... and on from glossy and waxy surfaces (mrt-176)
 	bool       glossLampPaths = true;
+	bool       lampPathsEverywhere = false;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
@@ -649,8 +652,9 @@ class Scene{
 		//  as no bounce follows, or it would not carry the same light. rdepth: tracePath's
 		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
 		//  of a vertex such a path can come from; zero: none
+		//  lampMirror (mrt-180): chains off a sharp mirror too
 		//  shared: asks whether they do share it, where only a lookup tells (mesh_join.h); null: they do
-		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; const std::function<bool()>* shared = nullptr; };
+		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; bool lampMirror = false; const std::function<bool()>* shared = nullptr; };
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
 		bool mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j );
