@@ -1,0 +1,440 @@
+// Lamp paths joined to the camera through glass meshes: see mesh_join.h.
+
+#include "scene.h"
+#include "mesh_join.h"
+#include "photon.h"
+#include "functions.h"
+#include "rng.h"
+#include "gpu/shared/glass_split.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <limits>
+
+using std::cerr;
+using std::endl;
+using meshjoin::Land;
+using meshjoin::Start;
+using meshjoin::Node;
+using meshjoin::Table;
+
+static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
+	return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] );
+}
+static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+static inline gmVector3 toG( const mrt::mnee::D3& v ){ return gmVector3( v.x, v.y, v.z ); }
+
+// e = a u + b v in the plane of u and v (least squares); false: they are parallel
+static bool inPlane( const gmVector3& u, const gmVector3& v, const gmVector3& e, double& a, double& b ){
+	const double uu = dot( u, u ), uv = dot( u, v ), vv = dot( v, v ), det = uu * vv - uv * uv;
+	if( !( det > 1e-24 * uu * vv ) ) return false;
+	const double eu = dot( e, u ), ev = dot( e, v );
+	a = ( vv * eu - uv * ev ) / det;
+	b = ( uu * ev - uv * eu ) / det;
+	return true;
+}
+
+////////// the tree //////////
+
+// where a lamp path's point may land on q, and wider by how far a hit point can lie off its surface
+//  (its rounding, by the size of all its coordinates: over a flat floor the box is otherwise as
+//  thin as nothing, and on the card 1 in 80 lookups there missed it, mrt-174)
+static void neighbourhood( const Start& q, double cell, double lo[3], double hi[3] ){
+	double big = 1.0;
+	for( int k = 0; k < 3; k++ ) big = std::max( big, fabs( q.p[k] ) );
+	for( int k = 0; k < 3; k++ ){
+		const double m = q.p[k] + q.dp[0][k] * q.off[0] + q.dp[1][k] * q.off[1];
+		const double r = cell * ( fabs( q.dp[0][k] ) + fabs( q.dp[1][k] ) ) * 1.05 + 1e-4 * big;
+		lo[k] = m - r;
+		hi[k] = m + r;
+	}
+}
+
+void Table::build( void ){
+	nodes.clear();
+	order.resize( starts.size() );
+	for( size_t i = 0; i < order.size(); i++ ) order[i] = (int)i;
+	if( starts.empty() ) return;
+	struct Job { int node, from, to; };
+	std::vector<Job> jobs;
+	nodes.push_back( Node() );
+	jobs.push_back( { 0, 0, (int)starts.size() } );
+	while( !jobs.empty() ){
+		const Job j = jobs.back();
+		jobs.pop_back();
+		Node n;
+		double cl[3], ch[3];
+		n.often = 0.0;
+		for( int k = 0; k < 3; k++ ){ n.lo[k] = cl[k] = 1e300;  n.hi[k] = ch[k] = -1e300; }
+		for( int i = j.from; i < j.to; i++ ){
+			double lo[3], hi[3];
+			neighbourhood( starts[order[i]], cell, lo, hi );
+			n.often = std::max( n.often, starts[order[i]].often );
+			for( int k = 0; k < 3; k++ ){
+				n.lo[k] = std::min( n.lo[k], lo[k] );  n.hi[k] = std::max( n.hi[k], hi[k] );
+				cl[k] = std::min( cl[k], starts[order[i]].p[k] );  ch[k] = std::max( ch[k], starts[order[i]].p[k] );
+			}
+		}
+		int ax = 0;
+		for( int k = 1; k < 3; k++ ) if( ch[k] - cl[k] > ch[ax] - cl[ax] ) ax = k;
+		if( j.to - j.from <= 4 || !( ch[ax] > cl[ax] ) ){ n.left = j.from;  n.count = j.to - j.from;  nodes[j.node] = n;  continue; }
+		const int mid = ( j.from + j.to ) / 2;
+		std::nth_element( order.begin() + j.from, order.begin() + mid, order.begin() + j.to,
+			[&]( int a, int b ){ return starts[a].p[ax] < starts[b].p[ax]; } );
+		n.left = (int)nodes.size();
+		n.count = 0;
+		nodes[j.node] = n;
+		nodes.push_back( Node() );
+		nodes.push_back( Node() );
+		jobs.push_back( { n.left, j.from, mid } );
+		jobs.push_back( { n.left + 1, mid, j.to } );
+	}
+}
+
+bool Table::about( const Start& w, const gmVector3& D, double& a, double& b ) const {
+	return inPlane( w.dp[0], w.dp[1], D - w.p, a, b ) && fabs( a - w.off[0] ) <= cell && fabs( b - w.off[1] ) <= cell;
+}
+
+void Table::pick( const gmVector3& D, const surface_t* s, std::vector<int>& out ) const {
+	out.clear();
+	int stack[128], n = 0;
+	auto enter = [&]( int i, double from ){
+		const Node& q = nodes[i];
+		for( int k = 0; k < 3; k++ ) if( !( D[k] >= q.lo[k] && D[k] <= q.hi[k] ) ) return;
+		if( q.often >= from || randDouble() * from < q.often ) stack[n++] = i;
+	};
+	if( !nodes.empty() ) enter( 0, 1.0 );
+	while( n ){
+		const Node& q = nodes[stack[--n]];
+		if( !q.count ){ enter( q.left, q.often );  enter( q.left + 1, q.often );  continue; }
+		double a, b;
+		for( int i = q.left; i < q.left + q.count; i++ ){
+			const Start& w = starts[order[i]];
+			if( w.s == s && ( w.often >= q.often || randDouble() * q.often < w.often ) && about( w, D, a, b ) ) out.push_back( order[i] );
+		}
+	}
+}
+
+////////// the chains //////////
+
+// a surface where lamp paths are joined that way: its colour the same at every pixel's footprint
+bool Scene::meshJoinable( surface_t* s ){
+	material* m = s->getMaterial();
+	return !m->isTextureMapped() && !m->usesUVs() && !m->hasProcTexture() && !s->movesWithTime() && !m->isHair()
+		&& !( m->isDielectric() && m->getRefractIndex() > 0.0 );
+}
+
+// The camera's ray at film point (fx, fy) through the first len surfaces it meets, all glass,
+//  reflected at surface i where bit i of `bits` is 1, and on to the next surface, with
+//  tracePath's own rules (path.cc: what is in the way, the normals, Snell, Fresnel, Beer).
+//  False: it does not go that way, or not to such a surface
+bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time, Land& o ){
+	const double inf = std::numeric_limits<double>::infinity();
+	const LampCam& c = lamp.cam;
+	const gmVector3 fu = toG( c.U ) * c.ru, fv = toG( c.Vv ) * c.rv;
+	gmVector3 d = toG( c.U ) * ( c.llu + fx * c.ru ) + toG( c.Vv ) * ( c.llv + fy * c.rv ) + toG( c.W ) * c.wr;
+	const double l = d.length();
+	d = d / l;
+	gmVector3 dd[2] = { ( fu - d * dot( d, fu ) ) / l, ( fv - d * dot( d, fv ) ) / l };
+	gmVector3 from = toG( c.eye ), df[2];
+	o.fx = fx;  o.fy = fy;
+	o.T = gmVector3( 1.0, 1.0, 1.0 );
+	o.keep = 1.0;
+	o.chain = meshjoin::Chain();
+	o.more = false;
+	double scale = 1.0;			// glass_split.h: a weak branch goes on at the floor
+	for( int i = 0; ; i++ ){
+		ray_t ray;
+		ray.set_origin( from );
+		ray.set_dir( d );
+		hit_t hit;
+		const double t0 = i ? gmEPSILON : 0.0;
+		surface_t* s = checkIntersections( ray, t0, inf, hit, time );
+		if( !s ) return false;
+		d = ray.get_dir_norm();
+		const double t = hit.getT();
+		double tl;
+		bool front;
+		if( !tracedLights.empty() && nearestLight( from, d, t0, t, tl, front ) ) return false;
+		if( i ) for( Light* k : lightsInScene )
+			if( !k->isTraced() && k->hitBy( from, d, tl ) && tl < t && k->emitsToward( from ) ) return false;
+		const gmVector3 p = ray.get_p();
+		gmVector3 n = hit.getNormal();
+		n.normalize();
+		gmVector3 face;
+		if( !lampFace( s, hit, n, face ) ) return false;
+		const double cf = dot( d, face );
+		if( !( fabs( cf ) > 1e-9 ) ) return false;
+		gmVector3 dp[2];
+		for( int a = 0; a < 2; a++ ){
+			dp[a] = df[a] + dd[a] * t;
+			dp[a] = dp[a] - d * ( dot( dp[a], face ) / cf );
+		}
+		const bool glass = lampGlass( s );
+		if( i == len ){
+			o.more = glass;
+			if( glass || !meshJoinable( s ) ) return false;
+			const gmVector3 x = cross( dp[0], dp[1] );
+			o.s = s;
+			o.p = p;
+			o.dp[0] = dp[0];  o.dp[1] = dp[1];
+			o.back = -d;
+			o.area = x.length();
+			o.chain.bits = bits;
+			o.chain.len = len;
+			return o.area > 0.0;
+		}
+		if( !glass ) return false;
+
+		// how the normal turns as p moves: interpolated over a face (plane::intersect), a sphere's, or not at all
+		gmVector3 dn[2];
+		if( hit.getSphereRadius() > 0.0 ){
+			const double k = ( dot( p - hit.getSphereCenter(), n ) > 0.0 ? 1.0 : -1.0 ) / hit.getSphereRadius();
+			dn[0] = dp[0] * k;  dn[1] = dp[1] * k;
+		}
+		else if( hit.getFace() && hit.getFace()->getCornerNormals() ){
+			const plane* f = hit.getFace();
+			const gmVector3* N = f->getCornerNormals();
+			const gmVector3 q0 = f->corner( 0 ), e1 = f->corner( 1 ) - q0, e2 = f->corner( 2 ) - q0;
+			const double d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 ), den = d11 * d22 - d12 * d12;
+			if( !( fabs( den ) > 1e-300 ) ) return false;
+			auto turn = [&]( const gmVector3& e, double& w1, double& w2 ){
+				const double p1 = dot( e, e1 ), p2 = dot( e, e2 );
+				w1 = ( d22 * p1 - d12 * p2 ) / den;
+				w2 = ( d11 * p2 - d12 * p1 ) / den;
+			};
+			double w1, w2;
+			turn( p - q0, w1, w2 );
+			gmVector3 sn = N[0] * ( 1.0 - w1 - w2 ) + N[1] * w1 + N[2] * w2;
+			const double k = sn.length();
+			if( !( k > 1e-12 ) ) return false;
+			sn = sn / k;
+			const double side = ( dot( sn, n ) < 0.0 ? -1.0 : 1.0 ) / k;
+			for( int a = 0; a < 2; a++ ){
+				turn( dp[a], w1, w2 );
+				const gmVector3 e = ( N[1] - N[0] ) * w1 + ( N[2] - N[0] ) * w2;
+				dn[a] = ( e - sn * dot( sn, e ) ) * side;
+			}
+		}
+		else if( strcmp( s->name(), "polygon" ) ) return false;		// curved, and its curvature is not known here
+
+		material* m = s->getMaterial();
+		const bool entering = dot( d, n ) < 0.0;
+		if( !entering ){
+			const gmVector3 e = m->getRefractExtinction();
+			o.T = mul( o.T, gmVector3( exp( -e[0] * t ), exp( -e[1] * t ), exp( -e[2] * t ) ) );
+		}
+		const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
+		const gmVector3 nn = n * sgn;
+		const double ci = std::min( 1.0, -dot( d, nn ) ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+		double F = 1.0, ct = 0.0;
+		if( s2 < 1.0 ){
+			ct = sqrt( 1.0 - s2 );
+			const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
+			F = 0.5 * ( rs * rs + rp * rp );
+		}
+		const bool reflected = bits >> i & 1;
+		const double share = reflected ? F : 1.0 - F;
+		if( !( share > 0.0 ) || ( !reflected && !( ct > 0.0 ) ) ) return false;
+		o.T = o.T * share;
+		if( settings.glassSplit ){
+			const double k = std::min( 1.0, scale * max3( o.T ) / 0.01 );
+			if( !( k > 0.0 ) ) return false;
+			o.keep *= k;
+			scale /= k;
+		}
+		else o.keep *= share;
+		o.chain.key = meshjoin::nextKey( o.chain.key, s, reflected );
+		o.via[i] = s;
+		gmVector3 wi, dw[2];
+		for( int a = 0; a < 2; a++ ){
+			const gmVector3 da = dn[a] * sgn;
+			const double dc = -( dot( dd[a], nn ) + dot( d, da ) );
+			if( reflected ) dw[a] = dd[a] + ( nn * dc + da * ci ) * 2.0;
+			else dw[a] = dd[a] * eta + nn * ( eta * dc - eta * eta * ci * dc / ct ) + da * ( eta * ci - ct );
+		}
+		wi = reflected ? d + nn * ( 2.0 * ci ) : d * eta + nn * ( eta * ci - ct );
+		const double k = wi.length();
+		if( !( k > gmEPSILON ) ) return false;
+		d = wi / k;
+		from = p;
+		for( int a = 0; a < 2; a++ ){
+			dd[a] = ( dw[a] - d * dot( d, dw[a] ) ) / k;
+			df[a] = dp[a];
+		}
+	}
+}
+
+////////// the lookup //////////
+
+meshjoin::Counts meshjoin::counts;
+using meshjoin::counts;
+
+// from start w to the chain that lands on D, a point of surface s: a function of w, D, s and the
+//  time alone. False: none found in w's cell
+bool Scene::meshSolve( const Start& w, const gmVector3& D, surface_t* s, double time, Land& o ){
+	const double cell = meshJoin.cell, mx = w.fx + w.off[0], my = w.fy + w.off[1];		// its cell's middle
+	double gx = w.fx, gy = w.fy, sx, sy, err = ( D - w.p ).length();
+	if( w.s != s || !meshJoin.about( w, D, sx, sy ) ) return false;
+	bool ok = false;
+	int traced = 0;
+	while( traced < 12 ){
+		const double x = gx + sx, y = gy + sy;
+		if( !( fabs( x - mx ) <= 3.0 * cell && fabs( y - my ) <= 3.0 * cell ) ) break;
+		double e = 0.0, a = 0.0, b = 0.0;
+		traced++;
+		const bool on = meshChain( x, y, w.chain.bits, w.chain.len, time, o ) && o.s == s && o.chain.key == w.chain.key
+			&& inPlane( o.dp[0], o.dp[1], D - o.p, a, b );
+		if( on ) e = ( D - o.p ).length();
+		if( on && fabs( a ) < meshjoin::SOLVED && fabs( b ) < meshjoin::SOLVED ){
+			ok = e < meshjoin::OFF * ( 1.0 + D.length() ) && fabs( x - mx ) <= 0.5 * cell && fabs( y - my ) <= 0.5 * cell;
+			break;
+		}
+		if( !on || !( e < err ) ){		// too far: half of it
+			sx *= 0.5;  sy *= 0.5;
+			continue;
+		}
+		gx = x;  gy = y;  sx = a;  sy = b;  err = e;
+	}
+	counts.tried.fetch_add( 1, std::memory_order_relaxed );
+	counts.traced.fetch_add( traced, std::memory_order_relaxed );
+	return ok;
+}
+
+// for ratio()'s `seen` (lamp.h): the density at D of the camera's paths that come by chain f, which
+//  a lamp path looks for `often` of the time
+static double farDensity( const Land& f, double often ){ return f.keep / ( f.area * often ); }
+
+// a lamp path's vertex D on s: each chain found from there to the camera, given to add() with its
+//  chance and that density
+void Scene::meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const Land&, double, double )>& add ){
+	static thread_local std::vector<int> near;
+	meshJoin.pick( D, s, near );
+	uint64_t answers = 0;
+	Land f;
+	for( int i : near ){
+		const Start& w = meshJoin.starts[i];
+		if( !meshSolve( w, D, s, time, f ) ) continue;
+		answers++;
+		add( f, w.often, farDensity( f, w.often ) );
+	}
+	counts.lookups.fetch_add( 1, std::memory_order_relaxed );
+	counts.answers.fetch_add( answers, std::memory_order_relaxed );
+}
+
+// the same density for the camera path along camDir whose chain (key, len) met D on s; 0: a lamp
+//  path does not find it, and the camera keeps its light
+double Scene::meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time ){
+	const LampCam& c = lamp.cam;
+	const mrt::mnee::D3 v = mrt::mnee::d3( camDir[0], camDir[1], camDir[2] );
+	const double t = c.wr / dot( v, c.W );
+	if( !( t > 0.0 ) ) return 0.0;
+	const double fx = ( dot( v, c.U ) * t - c.llu ) / c.ru, fy = ( dot( v, c.Vv ) * t - c.llv ) / c.rv;
+	counts.asked.fetch_add( 1, std::memory_order_relaxed );
+	const int i = (int)floor( fx / meshJoin.cell ), j = (int)floor( fy / meshJoin.cell );
+	if( i < 0 || j < 0 || i >= meshJoin.nx || j >= meshJoin.ny ) return 0.0;
+	const size_t at = (size_t)j * meshJoin.nx + i;
+	Land f;
+	for( int k = meshJoin.first[at]; k < meshJoin.first[at + 1]; k++ ){
+		const Start& w = meshJoin.starts[k];
+		if( w.chain.key != key || w.chain.len != len ) continue;
+		if( !meshSolve( w, D, s, time, f ) ){ counts.unsolved.fetch_add( 1, std::memory_order_relaxed );  return 0.0; }
+		if( !( fabs( f.fx - fx ) < meshjoin::SAME && fabs( f.fy - fy ) < meshjoin::SAME ) ) return 0.0;
+		counts.shared.fetch_add( 1, std::memory_order_relaxed );
+		return farDensity( f, w.often );
+	}
+	counts.noStart.fetch_add( 1, std::memory_order_relaxed );
+	return 0.0;
+}
+
+void Scene::meshJoinReport( void ){
+	if( !meshJoin.on ) return;
+	const double n = std::max<uint64_t>( 1, counts.lookups );
+	cerr << "mesh join: " << counts.lookups << " lookups, each " << counts.tried / n << " starts tried with "
+		<< counts.traced / n << " chains traced, " << counts.answers / n << " answers; the camera's paths asked for " << counts.asked
+		<< " of their own and " << 100.0 * counts.shared / std::max<uint64_t>( 1, counts.asked ) << "% were found ("
+		<< counts.noStart << " had no start, " << counts.unsolved << " no answer)" << endl;
+	cerr << "mesh join: the shared light, unweighted: by the camera's paths " << counts.byCamera << ", by the lamp's " << counts.byLamp / lamp.pixels() << endl;
+}
+
+////////// the grid //////////
+
+void Scene::buildMeshJoin( void ){
+	meshJoin = Table();
+	if( !settings.meshJoin || !lamp.on ) return;
+	const auto t0 = std::chrono::steady_clock::now();
+	// with --gpu no picture is traced here, so there is no tree yet: one for the grid alone
+	struct Own {
+		Accel*& a;
+		bool made;
+		~Own(){ if( made ){ delete a;  a = NULL; } }
+	} own = { accel, !accel };
+	if( own.made ) accel = makeAccel( defaultAccelName(), *getSurfaceList() );
+	const LampCam& c = lamp.cam;
+	const double cell = meshJoin.cell = std::max( c.w, c.h ) / (double)meshjoin::GRID;
+	const int nx = meshJoin.nx = (int)ceil( c.w / cell - 1e-9 ), ny = meshJoin.ny = (int)ceil( c.h / cell - 1e-9 );
+	std::vector<std::vector<Start> > at( (size_t)nx * ny );
+	std::vector<double> plain;		// surface a pixel covers where nothing is in the way
+	for( int j = 0; j < ny; j++ ) for( int i = 0; i < nx; i++ ){
+		const double fx = ( i + 0.5 ) * cell, fy = ( j + 0.5 ) * cell;
+		// both ways at every surface, depth first
+		struct Try { uint32_t bits; int len; };
+		Try todo[2 * meshjoin::MAX_LEN + 4];
+		int n = 0;
+		todo[n++] = { 0u, 0 };
+		while( n ){
+			const Try q = todo[--n];
+			Land o;
+			if( meshChain( fx, fy, q.bits, q.len, 0.5, o ) ){
+				if( !q.len ) plain.push_back( o.area );
+				else if( max3( o.T ) >= meshjoin::WEAKEST && !lamp.ballTakes( o.via, q.len ) ){
+					std::vector<surface_t*>& via = meshJoin.via[o.chain.key];
+					if( via.empty() ) via.assign( o.via, o.via + q.len );
+					at[(size_t)j * nx + i].push_back( { o.p, { o.dp[0], o.dp[1] }, fx, fy, { 0.0, 0.0 }, max3( o.T ) / o.area, o.chain, o.s } );
+				}
+				continue;
+			}
+			// it went as asked, and met more glass? (o.T: the light up to where it stopped)
+			if( !o.more || q.len >= meshjoin::MAX_LEN || max3( o.T ) < meshjoin::WEAKEST ) continue;
+			todo[n++] = { q.bits, q.len + 1 };
+			todo[n++] = { q.bits | 1u << q.len, q.len + 1 };
+		}
+	}
+	// A pixel gets a chain's light from as many lamp vertices as lie on the surface it covers. With
+	//  the chance (surface a plain pixel covers) x (light let through) / (surface covered here) that
+	//  is as many as a plain pixel gets, fewer for a weak chain. 1 / the chance goes into the light
+	double one = 1.0;
+	if( !plain.empty() ){
+		std::nth_element( plain.begin(), plain.begin() + plain.size() / 2, plain.end() );
+		one = plain[plain.size() / 2];
+	}
+	one *= settings.meshJoinOften;
+	size_t cells = 0;
+	meshJoin.first.push_back( 0 );
+	for( int j = 0; j < ny; j++ ) for( int i = 0; i < nx; i++ ){
+		std::vector<Start> all = at[(size_t)j * nx + i];
+		// the chains of the cells around that its own middle does not take, the nearest's first
+		static const int by[8][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 }, { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } };
+		for( const int* b : by ){
+			const int x = i + b[0], y = j + b[1];
+			if( x < 0 || y < 0 || x >= nx || y >= ny ) continue;
+			for( const Start& w : at[(size_t)y * nx + x] ){
+				bool have = false;
+				for( const Start& a : all ) if( a.chain.key == w.chain.key && a.chain.len == w.chain.len ) have = true;
+				if( have ) continue;
+				all.push_back( w );
+				all.back().off[0] = -b[0] * cell;
+				all.back().off[1] = -b[1] * cell;
+			}
+		}
+		for( Start& w : all ){ w.often = std::min( 1.0, w.often * one );  meshJoin.starts.push_back( w ); }
+		meshJoin.first.push_back( (int)meshJoin.starts.size() );
+		if( !all.empty() ) cells++;
+	}
+	if( meshJoin.starts.empty() ) return;
+	meshJoin.build();
+	meshJoin.on = true;
+	cerr << "mesh join: " << meshJoin.starts.size() << " starts in " << cells << " of " << (size_t)nx * ny << " grid cells, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
+}

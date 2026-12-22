@@ -1388,7 +1388,8 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1;
+	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1465,6 +1466,14 @@ int main( int argc, char* argv[] )
 			if( m == "on" )			cliLampPaths = 1;
 			else if( m == "off" )	cliLampPaths = 0;
 			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
+		}
+		else if( a == "--mesh-join" && i+1 < argc ){
+			string m = argv[++i];
+			const double often = atof( m.c_str() );
+			if( m == "on" )			cliMeshJoin = 1;
+			else if( m == "off" )	cliMeshJoin = 0;
+			else if( often > 0.0 ){ cliMeshJoin = 1;  cliMeshJoinOften = often; }
+			else { cerr << "--mesh-join: on, off, or how many times the default number of joined paths" << endl; return 1; }
 		}
 		else if( a == "--glass-split" && i+1 < argc ){
 			string m = argv[++i];
@@ -1543,7 +1552,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1667,6 +1676,8 @@ int main( int argc, char* argv[] )
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
+		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
+		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
@@ -1843,6 +1854,8 @@ int main( int argc, char* argv[] )
 		scene.buildLampPaths( lampCam, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : cam.traced ? "a traced lens" : cam.aperture > 0.0 ? "an aperture"
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
+		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
+		else scene.buildMeshJoin();
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle
@@ -1949,6 +1962,7 @@ int main( int argc, char* argv[] )
 			for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
 		}
 		scene.mneeReport();
+		if( !gpuImage ) scene.meshJoinReport();
 		scene.pathReport();
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)

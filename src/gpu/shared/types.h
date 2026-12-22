@@ -329,6 +329,39 @@ struct GpuLamps {
 	unsigned long long first;	// this launch: paths first .. first + launch size
 };
 
+// mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
+//  the CPU's table of starts, for the MRT_MESH_JOIN IRs
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
+enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
+	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
+	JOIN_MAX_LEN = 12 };		// meshjoin::MAX_LEN
+enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP, JOIN_COUNTS };	// meshjoin::Counts
+struct GpuJoinStart {			// meshjoin::Start
+	unsigned long long key;
+	float3   p, dp0, dp1;
+	float    fx, fy, offx, offy, often;
+	unsigned bits;
+	int      len, surf;
+};
+struct GpuJoinNode { float3 lo, hi;  float often;  int left, count; };	// meshjoin::Node
+struct GpuJoin {
+	const GpuJoinStart* starts;
+	const int*          first;		// by grid cell
+	const int*          order;
+	const GpuJoinNode*  nodes;
+	unsigned long long* counts;
+	float               cell;
+	int                 nx, ny;
+};
+// meshjoin::nextKey, with the surface's number
+MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){
+	unsigned long long z = key * 0x9e3779b97f4a7c15ULL + ( (unsigned long long)surf * 2 + ( reflected ? 1 : 0 ) ) + 1;
+	z = ( z ^ ( z >> 30 ) ) * 0xbf58476d1ce4e5b9ULL;
+	z = ( z ^ ( z >> 27 ) ) * 0x94d049bb133111ebULL;
+	return z ^ ( z >> 31 );
+}
+#endif
+
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
 struct GpuEmitter {
 	int    sphere;
@@ -501,6 +534,9 @@ struct LaunchParams {
 	//  were, and get the struct up to here (gpu_host.cc paramsSize)
 #if !defined( __CUDACC__ ) || defined( MRT_GLASS_SPLIT )
 	void*                splitPool;
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
+	GpuJoin              join;			// mrt-174, likewise
 #endif
 };
 

@@ -81,6 +81,14 @@ struct LampTracer {
 		for( size_t i = 0; i < ballObjs.size(); i++ ) if( ballObjs[i] == s ) return (int)i;
 		return -1;
 	}
+	// is a chain of glass from the camera on (its len surfaces) one that joinBall() finds: off one of
+	//  those balls or through it, all of it? The table of mesh_join.h leaves these out and tracePath
+	//  asks the ball's density for them, or both joins would bring the same path
+	bool ballTakes( surface_t* const* via, int len ) const {
+		if( len < 1 || len > mrt::glassjoin::MAX_IN + 1 || ballOf( via[0] ) < 0 ) return false;
+		for( int i = 1; i < len; i++ ) if( via[i] != via[0] ) return false;
+		return true;
+	}
 	double top = 0.0;					// the brightest lamp's radiance
 	double unit = 1.0;					// one step of the integer picture: start()
 	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
