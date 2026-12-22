@@ -1893,7 +1893,7 @@ int main( int argc, char* argv[] )
 			: cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 		// the lamps seen through the lens (mrt-181)
-		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, gpuImage ? "--gpu yet" : ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
+		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
 			: !cam.traced && cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 
