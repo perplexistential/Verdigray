@@ -443,6 +443,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			}
 			const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = entering ? n : -n;
+			const double inN = dot( d, n ), inG = dot( d, face );
 			const double cosI = std::min( 1.0, si ), sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
 			double fresnel = 1.0, cosT = 0.0;
 			if( sin2T < 1.0 ){
@@ -460,6 +461,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				beta = beta * ( eta * eta );
 			}
 			d.normalize();
+			if( lamp.everywhere && !mrt::lamp::faceAllows( inN, inG, dot( d, n ), dot( d, face ) ) ) return;
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const double so = fabs( dot( d, n ) );
 			if( !( so > 1e-9 ) ) return;
