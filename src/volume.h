@@ -66,6 +66,7 @@
 // With `glow_along_ray on` (mrt-187, Scene::volumeGlow in path.cc) collisions add no
 // glow: every ray through the gas brings all of it, added up along the ray. A thin
 // flame is then no longer found by luck.
+// With `aim_at_glow on` too (mrt-167, gpu/shared/glow_grid.h) surfaces and smoke send rays at it.
 //
 // Flame sheets (`flame_sheet T W I`, needs density_noise): a flame's light comes
 // from its thin reaction zone, which folds and twists like ribbons, not from a

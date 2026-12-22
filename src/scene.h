@@ -20,6 +20,7 @@
 #include "accel.h"
 #include "bloom.h"
 #include "volume.h"
+#include "gpu/shared/glow_grid.h"
 #include "spectral.h"
 #include "acoustics.h"
 #include "guiding.h"
@@ -226,6 +227,8 @@ typedef list<surface_t*> surfaceList;
 //     glass alone; on: at everything, with or without glass in the scene, and off sharp mirrors
 //   glow_along_ray on|off   (path only; mrt-187, volume.h) off (the default): a glowing volume's light
 //     is found where a ray happens to stop in the gas; on: every ray through it adds it up
+//   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
+//     by a glowing volume find it by chance; on: they send rays at it. Needs glow_along_ray on
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
 //     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
 //     one clear ball alone is glass_join's, where that is on
@@ -319,6 +322,8 @@ struct RenderSettings {
 	bool       lampPathsEverywhere = false;
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = false;
+	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)
+	bool       aimAtGlow = false;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
@@ -489,6 +494,7 @@ class Scene{
 		int numEmitters( void ){ return (int)emitters.size(); }
 		// the fog's extent (the scene's bounding box); after read(), if fog is on
 		void buildFog( void );
+		void buildGlowGrids( void );		// after buildFog (mrt-167)
 		int numVolumes( void ){ return (int)volumes.size(); }
 		// trace settings.causticPhotons photons into the caustic map (photon.cc);
 		//  after the accelerator is set. Off (NULL map) when causticPhotons is 0
@@ -668,6 +674,11 @@ class Scene{
 		// the glow of the volumes from o to o + tMax d, as it reaches o (`glow_along_ray`);
 		//  proxied: also of those with a light_proxy
 		gmVector3 volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied );
+		// `aim_at_glow` (mrt-167, gpu/shared/glow_grid.h): the glowing volumes' grids (empty: off)
+		std::vector<mrt::GlowGrid> glowGrids;
+		std::vector<std::vector<float>> glowGridData;		// what they point to
+		// all the glow a ray from p along wi brings, as a bounce that way would find it
+		gmVector3 glowToward( const gmVector3& p, const gmVector3& wi, double time );
 		double mediaTr( const gmVector3& o, const gmVector3& d, double tMax ){
 			double tr = fogOn ? fogTr( o, d, tMax ) : 1.0;
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );

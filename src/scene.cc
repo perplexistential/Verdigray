@@ -621,6 +621,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glowAlongRay = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glow_along_ray: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "aim_at_glow" ){
+		ins >> v;
+		if( v == "on" )			rs.aimAtGlow = true;
+		else if( v == "off" )	rs.aimAtGlow = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": aim_at_glow: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "lamp_paths_everywhere" ){
 		ins >> v;
 		if( v == "on" )			rs.lampPathsEverywhere = true;
