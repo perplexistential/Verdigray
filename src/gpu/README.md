@@ -215,9 +215,10 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   has something to join; every other picture runs the programs it did. A camera path asks for its lookup only when it
   meets a lamp, or when the light solver finds a chain the lamp paths may share (`MneeOut::ask`: the call is then made
   again, from the same random numbers).
-- **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host makes the boxes
-  before the picture; the card weighs the camera's finds in them and, after the lamp paths, traces the boxes' own
-  points, both in doubles through SBT callable 3. In the same programs as the mesh join (`MRT_MESH_JOIN`).
+- **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host picks the pixels; the
+  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 3. A
+  launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
+  hundreds of surfaces hold nothing up. In the same programs as the mesh join (`MRT_MESH_JOIN`).
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames

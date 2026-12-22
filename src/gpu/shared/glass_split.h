@@ -46,12 +46,23 @@ namespace split {
 
 enum { MAX_WAITING = 8, LONG = 16, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
 
-// what a branch of throughput w (its brightest channel) is multiplied by to go on; 0: it
-//  ends. u: a random number in [0, 1); depth: of this vertex
-template<class R> MRT_GS R keep( R w, R u, int depth ){
+// the chance a branch of throughput w (its brightest channel) has to go on; depth: of this vertex.
+//  Everything that needs it reads it here: keep(), and along() for the weights of lamp_image.h
+template<class R> MRT_GS R chance( R w, int depth ){
 	const R FLOOR = R( 0.01 ), most = depth < LONG ? R( 1 ) : R( 0.95 );
-	const R p = w < most * FLOOR ? w / FLOOR : most;		// it goes on with probability p
+	return w < most * FLOOR ? w / FLOOR : most;
+}
+// what it is multiplied by to go on; 0: it ends. u: a random number in [0, 1)
+template<class R> MRT_GS R keep( R w, R u, int depth ){
+	const R p = chance( w, depth );
 	return u < p ? R( 1 ) / p : R( 0 );
+}
+
+// k: of the camera paths that set out, how many keep to one way through glass alone (lamp_image.h),
+//  expected; this: the same past vertex number depth, where the way there has `share` of the
+//  light and a path comes with throughput w: both ways are followed, or from LONG on one is picked
+template<class R> MRT_GS R along( R k, R share, R w, int depth ){
+	return depth < LONG ? k * chance( w * share, depth ) : k * share * chance( w, depth );
 }
 
 // the reflection's name at this depth of the branch called parent (the refraction keeps the
