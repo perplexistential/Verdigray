@@ -129,6 +129,21 @@ MRT_LP R sampledRatio( R pl, R cosI, R dens ){
 	return cosI > R( 0 ) && dens > R( 0 ) ? pl * R( 3.141592653589793 ) / ( cosI * dens ) : R( 0 );
 }
 
+// mrt-180: `lamp_paths_everywhere`: lamp paths a camera sample of every pixel (docs: topics/verdigray-light-path-bounds)
+static const int EACH = 8;
+// mrt-180: what ratio() leaves out where normals are smooth. A lamp path is weighed by the shading
+//  normal but moves by the true face (Veach 1997, 5.3.2), and so carries, at each surface, this:
+//  tilt( |i.n|, |i.g| ), i the light coming in, n the shading normal, g the face's; off a sharp
+//  mirror or glass also tilt( |o.g|, |o.n| ), o the light going out; through glass also eta^2.
+//  Their product F, over all surfaces from the lamp to the first the camera sees, has no limit.
+//  The lamp paths truly expected are ratio() / F, so every maker puts seen x F in the place of
+//  seen; the camera's paths go the other way: their way out is i. With that no hit brings more
+//  than the bounce would alone (topics: verdigray-light-path-bounds). 0: a lamp path stops there
+template<class R>
+MRT_LP R tilt( R over, R under, R least ){
+	return over > least && under > least ? over / under : R( 0 );
+}
+
 // lamp paths expected over camera paths expected (see the top). pA: y's density per unit
 //  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1. (Where x1 is partly a
 //  mirror its matt pick is left out: any weight both sides compute alike is right, and the pick

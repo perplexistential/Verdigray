@@ -332,7 +332,7 @@ struct GpuLamps {
 
 // mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs, which have the code of all the other
 //  switches too: gloss, split: whether the picture has those on
-struct GpuLampAll { float aimShare;  int gloss, split; };		// LampTracer::aimShare
+struct GpuLampAll { float aimShare;  int gloss, split;  float each; };		// LampTracer::aimShare, each
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs

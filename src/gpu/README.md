@@ -205,7 +205,8 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   passes its weight on there as at a matt surface, with nothing more to evaluate.
 - **Lamp paths towards everything** (`lamp_paths_everywhere`, mrt-180): one compile more (`MRT_LAMP_ALL`,
   `PipeSet::all`, with and without `MRT_MESH_KEYS`), with the code of all the switches above and below in it;
-  `LaunchParams::lampAll` says which of them the picture has on. There the light samples ask for the lamp paths'
+  `LaunchParams::lampAll` says which of them the picture has on, and how many lamp paths go with a camera sample
+  (`--lamp-paths-each`, no compile of its own). There the light samples ask for the lamp paths'
   share too, so tracePath works it out before them (lamp_here.cuh, included in one of two places). Every other
   picture runs the programs it did.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
