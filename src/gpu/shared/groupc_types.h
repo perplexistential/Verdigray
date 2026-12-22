@@ -29,6 +29,7 @@ struct GpuFluor {
 	int   a, e;			// absorptance, emission band (SPEC_N each)
 	int   seg, cum;		// a(l) l per 1 nm segment (SPEC_N), its running integral (SPEC_N + 1)
 	float yield;
+	int   draw;			// mrt-185: lamp_draw.h's table for the light it takes in, -1 = by a(l) l alone
 };
 
 // a material's spectral parts: pool offsets / fluor index, -1 = none
@@ -45,6 +46,7 @@ struct GpuSpectral {
 	int          band[3];		// the upsampler's red, green, blue bands
 	float        Minv[9];		// and its matrix (row-major)
 	float        k[3];			// the camera's per-channel gains (W comes out 1 1 1)
+	int          draw;			// mrt-185, `lamp_wavelengths`: lamp_draw.h's table for the camera, -1 = off
 	const int*            lightSpd;		// per light: its spectrum's offset, -1 = an RGB light
 	const float3*         lightBase;	// per light: getBase() (`color` before the spectrum's RGB)
 	const GpuMatSpectral* mat;			// per material

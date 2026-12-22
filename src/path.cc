@@ -943,7 +943,41 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 
 ///////////// the integrator ///////////////////////////////////////////////
 
+// mrt-185: every kind of light in the scene, for spectral.h LampDraw. RGB light is all that
+//  tracePath adds without lightAt, and the lamps without a spectrum
+void Scene::buildLampDraw( void ){
+	lampDraw.reset();
+	if( !spectralOn || !settings.lampWavelengths ) return;
+	std::vector<const spectral::Curve*> lamps;
+	std::vector<const spectral::Fluorescence*> dyes;
+	bool rgb = env != NULL;
+	for( Light* l : lightsInScene ){
+		if( l->getSpectrum() ) lamps.push_back( l->getSpectrum() );
+		else rgb = true;
+	}
+	for( const Volume& v : volumes ) if( v.emits ) rgb = true;
+	for( double y : { -1.0, 1.0 } ) if( max3( backgroundToward( gmVector3( 0, y, 0 ) ) ) > 0.0 ) rgb = true;
+	for( surface_t* s : surfacesInScene ){
+		material* m = s->getMaterial();
+		// (glowing; shaded by Whitted's code; the subsurface profile, whose lamps are RGB)
+		if( m->hasEmission() || m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn()
+				|| !( m->isMetal() || m->hasShadingOn() || m->isLayered() || m->isHair() )
+				|| ( m->hasSubsurface() && !m->subsurfaceWalk() ) ) rgb = true;
+		if( const spectral::Fluorescence* f = m->getFluorescence() )
+			if( std::find( dyes.begin(), dyes.end(), f ) == dyes.end() ) dyes.push_back( f );
+	}
+	auto d = std::make_shared<spectral::LampDraw>();
+	if( !d->build( lamps, rgb, dyes ) ){
+		cerr << "path: lamp_wavelengths: no light at the camera's wavelengths; drawn from the eye's curves" << endl;
+		return;
+	}
+	lampDraw = d;
+	cerr << "path: wavelengths drawn from the lamps: " << d->sources << " kind(s) of light ("
+		<< lamps.size() << " lamp(s) with a spectrum, " << ( rgb ? "RGB light" : "no RGB light" ) << ", " << dyes.size() << " dye(s))" << endl;
+}
+
 double Scene::cameraWavelength( double u, gmVector3& beta ){
+	if( lampDraw && settings.integrator == INTEGRATOR_PATH ) return lampDraw->wavelength( u, beta );
 	if( spectralOn && settings.integrator == INTEGRATOR_PATH ) return spectral::cameraWavelength( u, beta );
 	return spectrum::sampleWavelength( u, beta );
 }
@@ -1653,11 +1687,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	gmVector3& beta = bet[0];
 	beta = gmVector3( 1.0, 1.0, 1.0 );
 	auto terminateSecondary = [&](){ nA = 1; };
+	// mrt-185: with the wavelengths drawn from the lamps, what takes the draw's own factor out of
+	//  each lane's throughput again (spectral.h LampDraw::plain), for what judges a path by it
+	const spectral::LampDraw* const draw = lampDraw.get();
+	double plain[PathLanes::N] = { 1, 1, 1, 1 };
 	// the radiance X (lambda-free) reaching the camera: sum_k cw_k beta_k x X
 	auto betaSum = [&]() -> gmVector3 {
 		if( nA == 1 ) return beta;
 		gmVector3 b = bet[0] * cw[0];
 		for( int k = 1; k < nA; k++ ) b += bet[k] * cw[k];
+		return b;
+	};
+	// ... as the surfaces left it: for the roulette and the guide
+	auto plainSum = [&]() -> gmVector3 {
+		if( !draw ) return betaSum();
+		if( nA == 1 ) return beta * plain[0];
+		gmVector3 b = bet[0] * ( cw[0] * plain[0] );
+		for( int k = 1; k < nA; k++ ) b += bet[k] * ( cw[k] * plain[k] );
 		return b;
 	};
 	// a contribution with a lane-dependent part: term(k) = beta_k x X_k (x its weights)
@@ -1676,10 +1722,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	};
 	// the lanes' mean throughput
 	auto meanBeta = [&]() -> gmVector3 {
-		if( nA == 1 ) return beta;
+		if( nA == 1 ) return plainSum();
 		double w = 0.0;
 		for( int k = 0; k < nA; k++ ) w += cw[k];
-		return betaSum() / w;
+		return plainSum() / w;
 	};
 	// a limit ends the path at this vertex: its light samples take full weight, as no
 	//  bounce follows to find the rest
@@ -1687,7 +1733,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// no vertex left after this one; where only the safety limit says so, it is counted
 	auto lastVertex = [&]( int depth ){
 		if( depth + 1 < maxVertices ) return false;
-		if( settings.maxBounces < 0 ) countCut( max3( betaSum() ) );
+		if( settings.maxBounces < 0 ) countCut( max3( plainSum() ) );
 		return true;
 	};
 	// Russian roulette on it; true: the path ends
@@ -1720,11 +1766,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const double I = px < guidePixels ? (double)guidePixel[px] : 0.0;
 		if( !( I > 0.0 ) ) return roulette( c2 );
 		double thr, mx;
-		if( nA == 1 ){ thr = mean3( beta );  mx = max3( beta ); }
+		if( nA == 1 ){ const gmVector3 b = plainSum();  thr = mean3( b );  mx = max3( b ); }
 		else{
 			double w = 0.0;
 			for( int k = 0; k < nA; k++ ) w += cw[k];
-			const gmVector3 b = betaSum() / w;
+			const gmVector3 b = plainSum() / w;
 			thr = mean3( b );  mx = max3( b );
 		}
 		const double r = thr * li / I, S = 5.0;
@@ -1880,13 +1926,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		nA = spectralLanes();
 		// mrt-106: with lanes, stratify the lanes' offset, not the hero's quarter
 		if( nA > 1 && pixSamp.stratify ) ul = optics::heroStratU( ul, vl );
-		lambda = spectral::cameraWavelength( ul, beta );
+		lambda = cameraWavelength( ul, beta );
 		// mrt-102: the others at u + k / n (camera_optics.h heroU), each an equal share
 		for( int k = 1; k < nA; k++ )
-			lam[k] = spectral::cameraWavelength( optics::heroU( ul, k ), bet[k] );
+			lam[k] = cameraWavelength( optics::heroU( ul, k ), bet[k] );
 		if( nA > 1 )
 			for( int k = 0; k < nA; k++ ) cw[k] = 1.0 / nA;
 	}
+	if( draw ) for( int k = 0; k < nA; k++ ) plain[k] = draw->plain( lam[k] );
 	// mrt-118 path guiding (guiding.h): gSamp, the trained SD-tree a bounce may be aimed
 	//  by (null: guiding off, or no pass yet); gRec, a training pass: each non-specular
 	//  surface bounce is noted (where, which way, its pdf, the throughput after it, L so
@@ -1909,7 +1956,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	struct Branch {
 		ray_t ray;
 		gmVector3 bet[PathLanes::N], pPrev;
-		double lambda, tShell;
+		double lambda, tShell, plain;
 		int nA, depth, shellHops, ball, in;		// (ball, in, open: LampTrack's; its d0 is every branch's)
 		bool splitDone, causticLooked, open;
 		uint64_t name, eyeKey;
@@ -1932,7 +1979,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	fan.left = 0;
 	auto branchNow = [&]( int depth ) -> Branch {
 		Branch b;
-		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;
+		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;  b.plain = plain[0];
 		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
 		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
 		b.ball = lt.ball;  b.in = lt.in;  b.open = lt.open;
@@ -1941,7 +1988,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return b;
 	};
 	auto take = [&]( const Branch& b ){
-		ray = b.ray;  pPrev = b.pPrev;  lambda = b.lambda;  tShell = b.tShell;
+		ray = b.ray;  pPrev = b.pPrev;  lambda = b.lambda;  tShell = b.tShell;  plain[0] = b.plain;
 		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
 		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
 		lt.ball = b.ball;  lt.in = b.in;  lt.open = b.open;
@@ -2506,14 +2553,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		gmVector3 kflK[PathLanes::N];
 		// flRatio: an RGB source at lamS, W(lamS) / W(lambda); per lane, from the same draw
 		double lamSK[PathLanes::N] = { 0, 0, 0, 0 }, flRatioK[PathLanes::N] = { 0, 0, 0, 0 };
+		double srcK[PathLanes::N] = { 1, 1, 1, 1 };
+		const float* const flDraw = fl && draw ? draw->dye( fl ) : nullptr;
 		if( fl ){
 			double u1, u2;
 			sample2D( depth, PSLOT_FLUOR, u1, u2 );
 			for( int k = 0; k < nA; k++ ){
-				lamSK[k] = fl->sampleSource( u1, lam[k] );
+				// (mrt-185: from the lamps, its weight in srcK; each lane at its own quarter)
+				lamSK[k] = flDraw ? spectral::LampDraw::source( flDraw, *fl, optics::heroU( u1, k ), lam[k], srcK[k] )
+					: fl->sampleSource( u1, lam[k] );
 				if( lamSK[k] > 0.0 ){
 					kflK[k] = gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) * fl->reemission( lam[k] );
-					flRatioK[k] = spectral::white( lamSK[k] ) / spectral::white( lam[k] );
+					flRatioK[k] = spectral::white( lamSK[k] ) / spectral::white( lam[k] ) * srcK[k];
 				}
 			}
 		}
@@ -2814,7 +2865,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			// the dye's share: this light at lamS (spectral.h)
 			if( fl )
-				for( int k = 0; k < nA; k++ ) Cs[k] = lightAt( light, lamSK[k], lam[k] ) * sp;
+				for( int k = 0; k < nA; k++ ) Cs[k] = lightAt( light, lamSK[k], lam[k] ) * ( sp * srcK[k] );
 			if( light->isTraced() && !settings.lightSampling )
 				continue;		// brute force: found by the bounces only
 			gmVector3 f[PathLanes::N], ffl[PathLanes::N];
@@ -3288,10 +3339,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], kdK[k] ) / ( pE * ( 1.0 - pMirror ) );
 				else{
 					terminateSecondary();
-					const double ls = fl->sampleSource( uw, lambda );
+					double src = 1.0;
+					const double ls = flDraw ? spectral::LampDraw::source( flDraw, *fl, uw, lambda, src ) : fl->sampleSource( uw, lambda );
 					if( ls <= 0.0 ) break;
-					beta = mul( beta, kflK[0] ) * ( spectral::white( ls ) / spectral::white( lambda )
+					const double moved = spectral::white( ls ) / spectral::white( lambda ) * src;
+					beta = mul( beta, kflK[0] ) * ( moved
 						/ ( ( 1.0 - pE ) * ( 1.0 - pMirror ) ) );
+					if( flDraw ) plain[0] /= moved;
 					lambda = ls;
 				}
 			}
@@ -3339,7 +3393,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  picked, and the lanes' throughput after it; before the roulette, whose 1 / (1 - q)
 		//  the radiance that comes back carries)
 		if( gRec && !specular && pdfPrev > 0.0 ){
-			const double thr = mean3( betaSum() );
+			const double thr = mean3( plainSum() );
 			if( thr > 0.0 ) gv.push_back( { p, wi, L, pdfPrev / ( 1.0 - pMirror ), thr } );
 		}
 		pPrev = p;

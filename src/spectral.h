@@ -38,11 +38,13 @@
 #define SPECTRAL_H
 
 #include "spectrum.h"
+#include "gpu/shared/lamp_draw.h"
 #include <gmVec3.h>
 #include <cmath>
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <vector>
 
 namespace spectral {
 
@@ -412,6 +414,123 @@ struct Fluorescence {
 		while( j > 0 && seg[j] <= 0.0 ) j--;
 		const double l = seg[j] > 0.0 ? LMIN + j + ( t - cum[j] ) / seg[j] : LMIN + j + 0.5;
 		return std::min( l, lo );
+	}
+};
+
+///////////// the wavelengths drawn from the lamps (`lamp_wavelengths`, mrt-185) //
+
+// Drawn from the eye's curves alone, a wavelength misses a sodium lamp's lines 19 times in 20
+// and is then 134 times too bright: a dot. Here it is drawn in proportion to the eye times
+// what the scene's lights send,
+//     p(l) = e(l) G(l) / M,   G = sum over the M sources of S_j / I_j,   I_j = integral of e S_j,
+// e the camera's three curves added up, so one wavelength brings at most M times a source's
+// mean, whatever its shape and its power. A source: each different lamp spectrum; the
+// reference white, if anything gives RGB light; the dyes together, each by what it gives out.
+// A dye's incoming wavelength is drawn the same way, a(l) l in place of e. Every source has to
+// be in: where G is 0, light is lost. (folio topics/verdigray-lamp-spectrum-sampling)
+struct LampDraw {
+	typedef std::vector<float> Table;		// lamp_draw.h
+	Table camera;
+	std::vector<std::pair<const Fluorescence*, Table>> dyes;
+	int sources = 0;						// M, at the camera
+
+	// h per step, then the sources (each of integral 1 with h) added up
+	struct Builder {
+		std::vector<double> h, g;
+		int n = 0;
+		Builder( void ): h( N, 0.0 ), g( N, 0.0 ){}
+		double integral( const Curve& s ) const {
+			double a = 0.0;
+			for( int i = 0; i + 1 < N; i++ ) a += h[i] * 0.5 * ( s.v[i] + s.v[i + 1] );
+			return a;
+		}
+		bool add( const Curve& s, double share ){
+			const double a = integral( s );
+			if( !( a > 1e-20 ) ) return false;
+			for( int i = 0; i < N; i++ ) g[i] += share * s.v[i] / a;
+			return true;
+		}
+		Table table( void ) const {
+			Table t( mrt::lampdraw::SIZE );
+			double c = 0.0;
+			for( int i = 0; i < N; i++ ){
+				t[i] = (float)h[i];  t[N + i] = (float)g[i];  t[2 * N + i] = (float)c;
+				if( i + 1 < N ) c += h[i] * 0.5 * ( g[i] + g[i + 1] );
+			}
+			t[3 * N] = (float)c;
+			return t;
+		}
+	};
+
+	// false: no source reaches the camera's wavelengths
+	bool build( const std::vector<const Curve*>& lamps, bool rgb, const std::vector<const Fluorescence*>& fl ){
+		static_assert( mrt::lampdraw::N == N, "lamp_draw.h's tables are as long as a Curve" );
+		std::vector<const Curve*> all( lamps ), src;
+		if( rgb ) all.push_back( &reference().white );
+		for( const Curve* c : all ){			// each different spectrum once
+			bool had = false;
+			for( const Curve* o : src )
+				had |= std::equal( c->v, c->v + N, o->v, []( float a, float b ){ return fabsf( a - b ) <= 1e-4f * ( a + b ); } );
+			if( !had ) src.push_back( c );
+		}
+		std::vector<Curve> glow;				// what each dye gives out, seen by the camera
+		for( const Fluorescence* f : fl ){
+			Builder b;
+			for( int i = 0; i + 1 < N; i++ ) b.h[i] = f->seg[i];
+			for( const Curve* c : src ) b.add( *c, 1.0 );
+			for( const Fluorescence* o : fl ) b.add( o->e, 1.0 / fl.size() );
+			dyes.push_back( { f, b.table() } );
+			Curve out;
+			for( int i = 0; i < N; i++ )
+				out.v[i] = (float)( f->e.v[i] * mrt::lampdraw::upTo<double>( dyes.back().second.data(), LMIN + i ) / ( LMIN + i ) );
+			glow.push_back( out );
+		}
+		Builder b;
+		const spectrum::Table& t = spectrum::table();
+		const int first = (int)( spectrum::LAMBDA_MIN - LMIN );
+		for( int i = 0; i < spectrum::BINS; i++ )
+			for( int c = 0; c < 3; c++ ) b.h[first + i] += t.w[i][c] * reference().k[c];
+		for( const Curve* c : src ) sources += b.add( *c, 1.0 );
+		bool some = false;
+		for( const Curve& c : glow ) some |= b.add( c, 1.0 / glow.size() );
+		sources += some;
+		camera = b.table();
+		return camera[3 * N] > 0.0f;
+	}
+	const float* dye( const Fluorescence* f ) const {
+		for( const auto& d : dyes ) if( d.first == f ) return d.second.data();
+		return nullptr;
+	}
+
+	// cameraWavelength, drawn so
+	double wavelength( double u, gmVector3& beta ) const {
+		const float* t = camera.data();
+		const double l = mrt::lampdraw::draw<double>( t, u, LMAX );
+		double f;
+		const int i = mrt::lampdraw::stepOf( l, f ), b = i - (int)( spectrum::LAMBDA_MIN - LMIN );
+		const double p = t[i] * mrt::lampdraw::lineAt( t, l ) / t[3 * N];
+		beta = gmVector3();
+		if( b >= 0 && b < spectrum::BINS && p > 0.0 )
+			for( int c = 0; c < 3; c++ )
+				beta[c] = spectrum::table().w[b][c] * reference().k[c] * white( l ) / p / spectrum::BINS;
+		return l;
+	}
+	// what takes that wavelength's own factor out of a throughput again (R + G + B = 3): the
+	//  roulette must see what the surfaces left. Under a sodium line W / p is far below 1, and
+	//  it would end nearly every path that the lamp makes up for at its end
+	double plain( double l ) const {
+		const float* t = camera.data();
+		const double w = white( l );
+		return w > 0.0 ? 3.0 * spectrum::BINS * mrt::lampdraw::lineAt( t, l ) / ( w * t[3 * N] ) : 0.0;
+	}
+	// Fluorescence::sampleSource, drawn so, and the weight that makes up for it
+	static double source( const float* t, const Fluorescence& f, double u, double lo, double& r ){
+		r = 0.0;
+		const double l = mrt::lampdraw::draw<double>( t, std::min( std::max( u, 0.0 ), 1.0 - 1e-12 ), lo );
+		const double a = f.cumAt( lo ), g = l > 0.0 ? mrt::lampdraw::lineAt( t, l ) : 0.0;
+		if( !( a > 0.0 && g > 0.0 ) ) return 0.0;
+		r = mrt::lampdraw::upTo( t, lo ) / ( a * g );
+		return l;
 	}
 };
 

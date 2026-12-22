@@ -229,6 +229,9 @@ typedef list<surface_t*> surfaceList;
 //     is found where a ray happens to stop in the gas; on: every ray through it adds it up
 //   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
 //     by a glowing volume find it by chance; on: they send rays at it. Needs glow_along_ray on
+//   lamp_wavelengths on|off   (path only, scenes with spectra; mrt-185, spectral.h LampDraw) off (the
+//     default): a path's wavelengths are drawn from the eye's curves; on: from those times what the
+//     scene's lamps send, so that a sodium lamp's lines are always met
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
 //     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
 //     one clear ball alone is glass_join's, where that is on
@@ -276,6 +279,7 @@ struct RenderSettings {
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
 	double     clampIndirect = 0.0;				// path: cap on light found after the first hit (0 = none; a cap removes light)
 	int        spectralLanes = 4;				// path, spectral scenes: wavelengths per path (1 or 4)
+	bool       lampWavelengths = false;			// ... drawn from the lamps' spectra (mrt-185)
 	// path: a homogeneous fog filling the scene's bounding box (path.cc)
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
 	gmVector3  fogColor = gmVector3( 1, 1, 1 );	// single-scattering albedo sigma_s / sigma_t
@@ -486,6 +490,10 @@ class Scene{
 		bool isSpectralOn( void ) const { return spectralOn; }
 		// collect the emissive surfaces for direct sampling; after read()
 		void buildEmitters( void );
+		// the wavelengths' density with `lamp_wavelengths` (mrt-185); after the emitters, the
+		//  environment and the volumes: it needs to know every light in the scene
+		void buildLampDraw( void );
+		const spectral::LampDraw* getLampDraw( void ) const { return lampDraw.get(); }
 		int numEmitters( void ){ return (int)emitters.size(); }
 		// the fog's extent (the scene's bounding box); after read(), if fog is on
 		void buildFog( void );
@@ -647,6 +655,7 @@ class Scene{
 		//  lamp with sharp lines (sodium) carries many times its mean, and the clamp
 		//  would cut most of its light (buildEmitters)
 		double spectralClampScale = 1.0;
+		std::shared_ptr<spectral::LampDraw> lampDraw;		// null: from the eye's curves
 		gmVector3 shellReflectance( surface_t* s, material* m, const gmVector3& p, double cosI, double time );
 		bool   shadowThrough( ray_t& ray, double t0, double t1, double time, gmVector3& tr );
 		std::vector<double>  emitterCdf;	// by power (area x mean emission)

@@ -963,6 +963,7 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 	const RenderSettings& rs = scene.settings;
 	// spectral.h: everything the CPU's spectral path reads, built by the CPU code itself
 	memset( &spec, 0, sizeof( spec ) );
+	spec.draw = -1;
 	spec.on = scene.spectralOn;
 	clampScale = scene.spectralOn ? scene.spectralClampScale : 1.0;
 	if( scene.spectralOn ){
@@ -974,6 +975,7 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 		for( int c = 0; c < 3; c++ ) spec.band[c] = addCurve( up.b[c].v, SPEC_N );
 		for( int i = 0; i < 3; i++ )
 			for( int j = 0; j < 3; j++ ) spec.Minv[3 * i + j] = (float)up.Minv[i][j];
+		if( const ::spectral::LampDraw* d = scene.getLampDraw() ) spec.draw = addCurve( d->camera.data(), lampdraw::SIZE );
 		for( Light* l : *scene.getLightList() ){
 			const ::spectral::Curve* S = l->getSpectrum();
 			lightSpd.push_back( S ? addCurve( S->v, SPEC_N ) : -1 );
@@ -993,6 +995,8 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 				f.seg = addCurve( seg.data(), SPEC_N );
 				f.cum = addCurve( cum.data(), SPEC_N + 1 );
 				f.yield = (float)F->yield;
+				const float* const from = scene.getLampDraw() ? scene.getLampDraw()->dye( F ) : nullptr;		// mrt-185
+				f.draw = from ? addCurve( from, lampdraw::SIZE ) : -1;
 				g.fluor = (int)fluors.size();
 				fluors.push_back( f );
 			}
