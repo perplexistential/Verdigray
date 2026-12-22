@@ -63,6 +63,8 @@ enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3,
 	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11,
 	// mrt-115: the hash behind the traced lens's pupil index scramble
 	DIM_PUPIL_INDEX = 12,
+	// mrt-186: the veiling glare's lamp rays, with glare_aimed
+	DIM_GLARE_RAYS = 13,
 	DIM_LIGHT = 16 /* + light index */ };
 
 inline uint32_t nextPow2( uint32_t x ){

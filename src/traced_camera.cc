@@ -650,6 +650,17 @@ void buildPsfTable( int blades, double bladeRot, PsfTable& t ){
 	t.rowCdf[n] = 1.0f;
 }
 
+// from the same float differences samplePsf draws with, so the averages are of that draw
+void buildPsfSums( const PsfTable& t, std::vector<double>& sums ){
+	const size_t n = t.n, m = n + 1;
+	sums.assign( m * m, 0.0 );
+	for( size_t y = 0; y < n; y++ ){
+		const double row = (double)t.rowCdf[y + 1] - (double)t.rowCdf[y];
+		const float* c = &t.colCdf[y * m];
+		for( size_t x = 0; x <= n; x++ ) sums[( y + 1 ) * m + x] = sums[y * m + x] + row * ( (double)c[x] - (double)c[0] );
+	}
+}
+
 // ---------------------------------------------------------------------------
 // mrt-92: the glare table. The eye's PSF (Vos 1984; Spencer, Shirley, Zimmerman and
 // Greenberg, "Physically-Based Glare Effects for Digital Images", SIGGRAPH 1995),
@@ -710,4 +721,52 @@ void buildGlareTable( GlareTable& t ){
 	}
 	t.cdf[n] = 1.0f;
 	t.wingMass = total / ( total + core );
+}
+
+void AimMap::start( void ){
+	sum.clear();  own.clear();  rays = 0;
+	cnt.assign( optics::aimLevelStart( optics::AIM_LEVELS + 1 ), 0.0 );
+	sq = sqOwn = cnt;
+}
+void AimMap::add( const optics::AimHit* h, size_t n ){
+	for( size_t k = 0; k < n; k++ ){
+		if( h[k].cell < 0 || !std::isfinite( h[k].light ) || !std::isfinite( h[k].own ) ) continue;
+		const size_t i = optics::aimLevelStart( optics::AIM_LEVELS ) + h[k].cell;
+		cnt[i] += 1.0;  sq[i] += (double)h[k].light * h[k].light;  sqOwn[i] += (double)h[k].own * h[k].own;
+		rays++;
+	}
+}
+// S of a cell is pooled over the 3 x 3 cells about it, of the finest level where AIM_POOL rays
+//  fell in those
+void AimMap::build( void ){
+	const int L = optics::AIM_LEVELS, N = 1 << L, AIM_POOL = 8;
+	auto up = [&]( auto& a ){
+		for( int l = L - 1; l >= 0; l-- )
+			for( int y = 0; y < 1 << l; y++ )
+				for( int x = 0; x < 1 << l; x++ ){
+					const size_t c = optics::aimLevelStart( l + 1 ) + ( (size_t)( 2 * y ) << ( l + 1 ) ) + 2 * x, d = (size_t)2 << l;
+					a[optics::aimLevelStart( l ) + ( y << l ) + x] = a[c] + a[c + 1] + a[c + d] + a[c + d + 1];
+				}
+	};
+	up( cnt );  up( sq );  up( sqOwn );
+	sum.assign( cnt.size(), 0.0f );
+	own.assign( (size_t)N * N, 0.0f );
+	for( int y = 0; y < N; y++ )
+		for( int x = 0; x < N; x++ )
+			for( int l = L; l >= 0; l-- ){
+				double c = 0.0, s = 0.0, o = 0.0;
+				const int n = 1 << l, cx = x >> ( L - l ), cy = y >> ( L - l );
+				for( int j = std::max( 0, cy - 1 ); j <= std::min( n - 1, cy + 1 ); j++ )
+					for( int i = std::max( 0, cx - 1 ); i <= std::min( n - 1, cx + 1 ); i++ ){
+						const size_t at = optics::aimLevelStart( l ) + ( j << l ) + i;
+						c += cnt[at];  s += sq[at];  o += sqOwn[at];
+					}
+				if( c < AIM_POOL && l > 0 ) continue;
+				sum[optics::aimLevelStart( L ) + ( y << L ) + x] = c > 0.0 ? (float)sqrt( s / c ) : 0.0f;
+				own[( y << L ) + x] = c > 0.0 ? (float)sqrt( o / c ) : 0.0f;
+				break;
+			}
+	up( sum );
+	cnt.clear();  sq.clear();  sqOwn.clear();
+	cnt.shrink_to_fit();  sq.shrink_to_fit();  sqOwn.shrink_to_fit();
 }
