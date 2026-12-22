@@ -37,6 +37,7 @@ struct PixelSampler {
 	uint64_t  seed = 0, pixel = 0;
 	int       k = 0;				// this camera sample's index in the pixel
 	int       count = 1;			// samples per pixel (the scene's n x n)
+	uint64_t  branch = 0;			// which branch of the path (gpu/shared/glass_split.h); 0: the path itself
 
 	// first-hit AOVs of this sample, for the denoiser
 	bool      hit = false;
@@ -69,11 +70,12 @@ inline uint32_t nextPow2( uint32_t x ){
 	return p;
 }
 
-// 64 bits hashed from (seed, pixel, dim)
+// 64 bits hashed from (seed, pixel, dim), and the path's branch
 inline uint64_t pixelHash( int dim ){
 	uint64_t x = pixSamp.seed ^ 0x5851f42d4c957f2dULL;
 	x = splitmix64( x ) ^ ( pixSamp.pixel * 0xd6e8feb86659fd93ULL );
 	x = splitmix64( x ) ^ ( (uint64_t)dim * 0xa0761d6478bd642fULL );
+	if( pixSamp.branch ) x = splitmix64( x ) ^ pixSamp.branch;
 	return splitmix64( x );
 }
 

@@ -218,6 +218,10 @@ typedef list<surface_t*> surfaceList;
 //     a lamp through glass is also traced from the lamp, where the scene has both
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
+//   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
+//     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
+//   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
+//     lamp paths also reach surfaces the camera sees in a clear glass ball, mirrored or through it
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -244,7 +248,8 @@ struct RenderSettings {
 	Integrator integrator = INTEGRATOR_PATH;		// default; `integrator whitted`: the original renderer
 	int        maxBounces = -1;					// path: diffuse/glossy bounces; -1: no limit, the roulette ends paths
 	// without max_bounces, a guard against an endless loop and not a setting. The roulette
-	//  ends at least 5% of the paths at every vertex after the third, so none gets here;
+	//  ends at least 5% of the paths at every vertex after the third, so none gets here
+	//  (from the 16th while a path follows both ways at glass, gpu/shared/glass_split.h);
 	//  a guided bounce's (path.cc adrrs) may let all go on, so with `guiding on` some can.
 	//  What the guard cuts is counted and reported (Scene::pathReport)
 	static constexpr int PATH_SAFETY = 1024;
@@ -294,6 +299,10 @@ struct RenderSettings {
 	bool       lampPaths = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
+	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
+	bool       glassSplit = true;
+	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
+	bool       glassJoin = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -482,6 +491,8 @@ class Scene{
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
+		void joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
+			const std::function<void( const gmVector3&, double, const gmVector3&, ray_t*, size_t )>& add );
 		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
 		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
 		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it
