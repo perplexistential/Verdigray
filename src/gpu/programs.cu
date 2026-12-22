@@ -3156,7 +3156,11 @@ template<> struct CamOf<true> { typedef CamRayG T; };
 //  (a template on the raygen's GLARE only so that each raygen has its own copy: a
 //  second call site could change how it is inlined into the stars' raygen, mrt-92)
 template<bool GLARE>
+#ifdef MRT_CAMERA_AIM
 static __device__ float3 starNee( const float* rect, float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
+#else
+static __device__ float3 starNee( float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
+#endif
 	const GpuCamera& cam = params.cam;
 	float e0, e1, e2, unused;
 	if( ps.stratify ){ ps.stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
@@ -3174,7 +3178,6 @@ static __device__ float3 starNee( const float* rect, float fx0, float fy0, const
 	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, box ? 0.5f * ( rect[0] + rect[2] ) : fx0,
 		box ? 0.5f * ( rect[1] + rect[3] ) : fy0, u, v, area0 );
 #else
-	const bool box = false;
 	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, fx0, fy0, u, v, area0 );
 #endif
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
@@ -3189,7 +3192,11 @@ static __device__ float3 starNee( const float* rect, float fx0, float fy0, const
 		optics::V3<float> ow, dw, o2, d2;
 		if( !optics::solveFilmFor<float>( L, F, V( y - cam.eye ), V( ny ), pr.x, pr.y, lams[k], fx0, fy0, fx, fy, ow, dw, jac ) )
 			continue;
+#ifdef MRT_CAMERA_AIM
 		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy, box );
+#else
+		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy );
+#endif
 		if( !( pd > 0.0f ) ) continue;
 		const optics::V3<float> pf = optics::v3<float>( fx, fy, 0.0f );
 		if( !optics::traceFromFilm<float>( L, pf, optics::normalized( pr - pf ), lams[k], o2, d2 ) ) continue;
@@ -3346,7 +3353,11 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 			(float)( -ur0 * cam.filmScale ), (float)( -vr0 * cam.filmScale ) };
 		const float fx0 = (float)( -ur * cam.filmScale ), fy0 = (float)( -vr * cam.filmScale );
 		// the stars first: they don't depend on the camera ray getting through
+#ifdef MRT_CAMERA_AIM
 		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( rect, fx0, fy0, lams, lbs, u, v, ps );
+#else
+		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( fx0, fy0, lams, lbs, u, v, ps );
+#endif
 		optics::V3<float> lo, ld;
 		float w, wh[3], wm[3], ws[3];
 		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
@@ -3659,11 +3670,13 @@ static __device__ __forceinline__ void renderSample(){
 		params.aim.hits[(unsigned long long)idx.y * cam.numX + px] = { -1, 0.0f, 0.0f };
 		if( r.weight <= 0.0f ) return;
 	}
-#else
-	const bool looking = false;
 #endif
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
+#ifdef MRT_CAMERA_AIM
 	if( params.inkOn && !looking ){
+#else
+	if( params.inkOn ){
+#endif
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
@@ -3691,7 +3704,12 @@ static __device__ __forceinline__ void renderSample(){
 	typename DirectOf<GLARE>::T direct;
 	if constexpr( GLARE ){ direct.c = f3( 0 );  direct.pdf = 0.0f;  direct.pdfOn = glMis; }
 	else direct = f3( 0 );
-	float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
+#ifdef MRT_CAMERA_AIM
+	float3 c =
+#else
+	const float3 c =
+#endif
+		tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
 		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr,
 		r.lanes.n > 1 ? &r.lanes : nullptr );
 #ifdef MRT_CAMERA_AIM
