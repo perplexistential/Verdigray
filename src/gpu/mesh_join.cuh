@@ -35,13 +35,19 @@ static __forceinline__ __device__ bool joinInPlane( const mn::D3& u, const mn::D
 	return true;
 }
 
-// Table::about, for the tree walk: may start w's cell hold a film point that lands on D?
+// Table::about: may start w's cell hold a film point that lands on D? The callable asks it too, for
+//  the camera's side. Asked in the walk already, since a start turned down there costs a call
 static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 D ){
+	// in floats first, a little wider: it turns most of them down (a cell too narrow to tell goes on)
 	const float3 u = w.dp0, v = w.dp1, e = D - w.p;
 	const float uu = dot( u, u ), uv = dot( u, v ), vv = dot( v, v ), det = uu * vv - uv * uv;
-	if( !( det > 1e-3f * uu * vv ) ) return det == det;		// (too narrow to tell in floats: the callable decides)
-	const float eu = dot( e, u ), ev = dot( e, v ), c = params.join.cell * 1.02f;
-	return fabsf( ( vv * eu - uv * ev ) / det - w.offx ) <= c && fabsf( ( uu * ev - uv * eu ) / det - w.offy ) <= c;
+	if( det > 1e-3f * uu * vv ){
+		const float eu = dot( e, u ), ev = dot( e, v ), c = params.join.cell * 1.02f;
+		if( !( fabsf( ( vv * eu - uv * ev ) / det - w.offx ) <= c && fabsf( ( uu * ev - uv * eu ) / det - w.offy ) <= c ) ) return false;
+	}
+	double a, b;
+	return joinInPlane( mnD( u ), mnD( v ), mnD( D ) - mnD( w.p ), a, b )
+		&& fabs( a - w.offx ) <= (double)params.join.cell && fabs( b - w.offy ) <= (double)params.join.cell;
 }
 
 // Scene::meshSolve, with Scene::meshChain in it (one place in the program that traces a ray)
@@ -53,8 +59,7 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 	const double cell = params.join.cell, mx = (double)w.fx + w.offx, my = (double)w.fy + w.offy;		// its cell's middle
 	double gx = w.fx, gy = w.fy, sx, sy, err = mn::len( D - mnD( w.p ) );
 	if( !joinInPlane( mnD( w.dp0 ), mnD( w.dp1 ), D - mnD( w.p ), sx, sy ) ) return 0;
-	// Table::about, so that both sides ask the same: the walk's float test (joinAbout) only
-	//  narrows which starts are tried, and is a little wider
+	// Table::about, the same for both sides (joinAbout asked it for the lamp paths' already)
 	if( !( fabs( sx - w.offx ) <= cell && fabs( sy - w.offy ) <= cell ) ) return 0;
 	for( int traced = 0; traced < 12; traced++ ){
 		const double x = gx + sx, y = gy + sy;
