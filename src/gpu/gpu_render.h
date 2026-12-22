@@ -39,6 +39,9 @@ struct GpuCameraIn {
 	double    glareF = 0;
 	bool      glareNee = false;
 	const GlareTable* glare = nullptr;
+	// mrt-186: `glare_aimed`; `glare_wavelengths`, its sums (NULL: off)
+	bool      glareAimed = false;
+	const std::vector<double>* psfSums = nullptr;
 };
 
 struct GpuRenderOptions {

@@ -15,6 +15,9 @@
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#include "../../glare_aim.h"		// mrt-186
+#endif
 #include "lamp.h"			// mrt-160: paths from the lamps
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
@@ -331,8 +334,8 @@ struct GpuLamps {
 };
 
 // mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs, which have the code of all the other
-//  switches too: gloss, split: whether the picture has those on
-struct GpuLampAll { float aimShare;  int gloss, split;  float each; };		// LampTracer::aimShare, each
+//  switches too: gloss, split, rough (`gloss_light_samples`): whether the picture has those on
+struct GpuLampAll { float aimShare;  int gloss, split, rough;  float each; };		// LampTracer::aimShare, each
 // mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
 enum { AIM_RAYS = 16,			// path.cc's
 	AIM_FAN_BYTES = 1240 };		// programs.cu's Fan
@@ -350,7 +353,7 @@ struct GpuAim {
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
 	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
 	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
@@ -476,6 +479,17 @@ struct GpuCamera {
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
 enum { ADAPT_BASE = 4 };
 
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+// mrt-186, `glare_aimed` and `glare_wavelengths` (mray.cc samplePixel)
+struct GpuCameraAim {
+	const float*     sum;		// glare_aim.h AimView; NULL: off (or the first pass)
+	const float*     own;
+	float*           share;		// a pixel's far share (aimFarShare), 0 until its first sample
+	optics::AimHit*  hits;		// not NULL: the first pass, one ray a pixel into these
+	const double*    psfSums;	// camera_optics.h psfPixelDensity; NULL: off
+};
+#endif
+
 // everything a launch reads
 struct LaunchParams {
 	// output: per-pixel sums over the samples so far (host divides)
@@ -494,7 +508,7 @@ struct LaunchParams {
 	float4*  filmCells;
 	int      filmK;
 	unsigned long long seed;
-	int      stratify;
+	int      stratify;		// 0: --stratify off; 2: on, with `even_light_samples on`
 	int      wantAov;
 
 	GpuCamera cam;
@@ -593,14 +607,17 @@ struct LaunchParams {
 #if !defined( __CUDACC__ ) || defined( MRT_GLASS_SPLIT )
 	void*                splitPool;
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
-	GpuJoin              join;			// mrt-174, likewise
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
+	GpuJoin              join;			// mrt-174, likewise (MRT_CAMERA_AIM: for `camAim`'s place only)
 	GpuImages            lampSeen;		// mrt-182; on == 0: none
 	GpuJoinQueue         joinQueue;		// mrt-179
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL )
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL ) || defined( MRT_CAMERA_AIM )
 	GpuLampAll           lampAll;		// mrt-180, likewise
 	GpuAim               aim;			// mrt-179
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+	GpuCameraAim         camAim;		// mrt-186, likewise
 #endif
 };
 

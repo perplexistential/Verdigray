@@ -1277,7 +1277,13 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 	}
 	// the lamp rays
 	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
+#ifdef MRT_CAMERA_AIM
+		float u, v;
+		if( ps.stratify && params.camAim.sum ) ps.stratified2D( DIM_GLARE_RAYS, j, optics::GLARE_RAYS, u, v );
+		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+#else
 		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+#endif
 		float g;
 		const optics::V3<float> w = optics::glareScatter<float>( G, w0v, u, v, g );
 		if( !( g > 0.0f ) ) continue;
@@ -1396,6 +1402,24 @@ static __device__ __noinline__ float3 endGlow( int num, PixelSampler& ps, float3
 	return L;
 }
 
+// has the last bounce a density to weigh a light it meets with? mrt-184: a rough mirror's too, where
+//  it took light samples (MRT_GLOSS_LIGHTS, Bsdf::mirrorF); every other specular bounce has pdfPrev 0
+#ifdef MRT_GLOSS_LIGHTS
+#define MRT_WEIGHED ( !specular || pdfPrev > 0.0f )
+#ifdef MRT_LAMP_ALL
+#define MRT_ROUGH_ON params.lampAll.rough
+#else
+#define MRT_ROUGH_ON true
+#endif
+// the light samples a vertex took of an area light (path.cc lampSamples)
+enum { ROUGH_LIGHT_SAMPLES = 32 };		// path.cc's
+static __forceinline__ __device__ int lampSamples( const GpuLight& Lt, bool first, bool rough ){
+	const int n = first ? Lt.grid * Lt.grid : 1;
+	return rough ? max( (int)nextPow2( (uint32_t)n ), (int)ROUGH_LIGHT_SAMPLES ) : n;
+}
+#else
+#define MRT_WEIGHED !specular
+#endif
 struct DirectIn {
 	bool last;		// a bounce limit ends the path here: the light samples take full weight
 	Bsdf* bs;			// tracePath's, built in place (lanesF swaps a lane's kd, f0 in and back)
@@ -1486,6 +1510,12 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
 		return bs.highlight( wi );
 	};
+#ifdef MRT_GLOSS_LIGHTS
+	auto mirrorF = [&]( float3 wi, float& pm ) -> float {
+		const float f = bs.mirrorF( wi, pm );
+		return relief && f > 0.0f ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+	};
+#endif
 	// mrt-102: the secondaries' f and the dye's ffl toward wi (lane j's kd, f0 and kfl in
 	//  bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f). True:
 	//  none of them reflects anything (lane 0's skip test; h the highlight)
@@ -1552,7 +1582,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			continue;
 		}
 		// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+#ifdef MRT_GLOSS_LIGHTS
+		const int nL = lampSamples( Lt, rdepth == 0, bs.mirrorA > 0.0f );
+#else
 		const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
+#endif
 		if( !lightEmitsToward( Lt, p ) ) continue;
 		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
 		const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
@@ -1566,6 +1600,9 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		for( int k = 0; k < nL; k++ ){
 			float u, v;
 			if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
+#ifdef MRT_GLOSS_LIGHTS
+			else if( ps.stratify )           ps.stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, k, nL, u, v );
+#endif
 			else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
 			const float3 y = lightPointAt( Lt, p, u, v );
 			float3 wi = y - p;
@@ -1579,7 +1616,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
 			float3 fX[3], fflX[3];
 			const bool offX = lanesF( wi, f, hl, fX, fflX );
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX && !( fm > 0.0f ) ) continue;
+#else
 			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
+#endif
 			const float pl = lightPdfToward( Lt, p, wi, dist );
 			if( pl <= 0.0f ) continue;
 			float3 tr = f3( 1 );
@@ -1606,6 +1649,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				const float3 clj = mul( fX[j], LeX[j] ) * ( w / pl ) + CX[j] * hs + mul( fflX[j], LeSX[j] ) * ( w / pl );
 				sumX[j] += mul( clj * spk, tr ) * mt;
 			}
+#ifdef MRT_GLOSS_LIGHTS
+			if( fm > 0.0f ){
+				const float3 k = mul( bs.R, tr ) * ( fm * nL / ( nL * pl + pm ) * spk * mt );
+				sum += mul( k, Le );
+				for( int j = 0; j < nS; j++ ) sumX[j] += mul( k, LeX[j] );
+			}
+#endif
 		}
 		direct += sum / (float)nL;
 		for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
@@ -1645,6 +1695,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
 			float3 o, ws;
 			float ds = 0.0f;
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( fm > 0.0f ) someX = true;
+#endif
 			if( cosY > 1e-6f && ( sum3( f ) > 0.0f || someX ) ){
 				o = leave( p, gn, wi );
 				ws = y - o;
@@ -1663,6 +1718,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				const float mt = shadowMedia( p, wi, dist, ps );
 				direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
 				for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
+#ifdef MRT_GLOSS_LIGHTS
+				if( fm > 0.0f ){
+					const float3 c = mul( mul( bs.R, E ) * ( fm / ( pe + pm ) * mt ), tr );
+					direct += c;
+					for( int j = 0; j < nS; j++ ) directX[j] += c;
+				}
+#endif
 			}
 		}
 	}
@@ -1683,6 +1745,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				if( fl ) fX[j] += fflX[j] * flRatioX[j];
 				if( sum3( fX[j] ) + hl > 0.0f ) someX = true;
 			}
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( fm > 0.0f ) someX = true;
+#endif
 			float3 tr = f3( 1 );
 			if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
 #ifdef MRT_LAMP_ALL
@@ -1694,6 +1761,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
 				for( int j = 0; j < nS; j++ )
 					directX[j] += mul( mul( fX[j], Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
+#ifdef MRT_GLOSS_LIGHTS
+				if( fm > 0.0f ){
+					const float3 c = mul( mul( bs.R, Le ) * ( fm / ( pe + pm ) * mt ), tr );
+					direct += c;
+					for( int j = 0; j < nS; j++ ) directX[j] += c;
+				}
+#endif
 			}
 		}
 	}
@@ -1744,6 +1818,9 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 		float3 c, float3 wi, float& dens ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	dens = lampSeen( m, bs, wi );
 	return bs.evalF( wi, m.kind == MAT_PHONG && m.sss > 0.0f ? 1.0f - m.sss : 1.0f );
 }
@@ -1759,6 +1836,9 @@ static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bs
 static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albedo, float3 p, float3 ns, float3 c, float& pS ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	pS = lampPick( m, bs );
 	return bs.ggxSpec ? bs.Eo : 0.0f;
 }
@@ -1777,6 +1857,9 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 		bool wax, float pMirror, Rng& rng, bool& walk, float& pWalk, float3& out, float3& w ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	const float pS = bs.ggxSpec ? bs.pS : 0.0f, Eo = bs.ggxSpec ? bs.Eo : 0.0f;
 	const float wS = mean3( f3( 1 ) - bs.R ) * Eo, wD = bs.aD * ( 1.0f - Eo );
 	pWalk = wax ? fminf_( 0.85f, m.sss * wD / ( wS + wD ) ) : 0.0f;
@@ -1986,6 +2069,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	// mrt-167: the rays aimed at the glowing gas so far; glowNow (path.cc): they do not wait
 	int numGlow = 0;
 	const bool glowNow = S.on || camSplit;
+#ifdef MRT_GLOSS_LIGHTS
+	bool prevRough = false;		// ... a rough mirror that took light samples (Bsdf::mirrorA)
+#endif
 
 #ifdef MRT_GLASS_SPLIT
 	// mrt-168, both ways at glass (glass_split.h, path.cc): the branches left to follow, each
@@ -2280,9 +2366,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 			}
 			float w = 1.0f;
-			if( !specular && !( Lt.traced && !params.lightSampling ) ){
+			if( MRT_WEIGHED && !( Lt.traced && !params.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a medium vertex: 1)
+#ifdef MRT_GLOSS_LIGHTS
+				const int nL = lampSamples( Lt, rdepth == 1 && !prevFog, prevRough && !prevFog );
+#else
 				const int nL = ( rdepth == 1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
+#endif
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 				w = pdfPrev / ( nL * pl + pdfPrev );
 			}
@@ -2313,7 +2403,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( params.env.w > 0 && ( rdepth > 0 || params.envVisible ) ){
 				const float3 Le = envLe( params.env, d );
 				float w = 1.0f;
-				if( !specular ){
+				if( MRT_WEIGHED ){
 					const float pe = envPdf( params.env, d );
 					w = pdfPrev / ( pdfPrev + pe );
 				}
@@ -2374,7 +2464,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// a glowing surface (its front only)
 		if( m.emits && dot( n, wo ) > 0.0f && !( causticCovered && specular && ( !params.causticFallback || causticFb ) && m.emitPdfA > 0.0f ) ){
 			float w = 1.0f;
-			if( !specular && rdepth > 0 && m.emitPdfA > 0.0f ){
+			if( MRT_WEIGHED && rdepth > 0 && m.emitPdfA > 0.0f ){
 				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
 				const float pe = m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 				w = pdfPrev / ( pdfPrev + pe );
@@ -2819,6 +2909,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
 		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+		// not where no bounce follows: the samples would bring light that the bounces never do
+		bs.setMirrorLights( MRT_ROUGH_ON && !( bounces >= maxBounces || depth + 1 >= maxVertices ) );
+#endif
 		// mrt-102: each secondary's kd and F0 at its wavelength (lane 0's: bs.kd, bs.f0). The
 		//  Phong base's colour and a bare metal's Fresnel depend on it; the rest (hair, the
 		//  walk's exit, the film, built from the RGB f0) is lambda-free and reuses lane 0's f
@@ -3245,6 +3339,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					: ( bs.kind == MAT_METAL && !bs.hasFilm ) ? ggx::schlick( f0X[j], b.cosH ) * b.gRatio : b.weight );
 		}
 		prevFog = false;
+#ifdef MRT_GLOSS_LIGHTS
+		prevRough = bs.mirrorA > 0.0f;
+#endif
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
@@ -3373,6 +3470,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			specular = false;
 			pdfPrev = r.pdf;
 			prevFog = false;
+#ifdef MRT_GLOSS_LIGHTS
+			prevRough = false;
+#endif
 			skip = -1;
 			causticCovered = causticFb = false;
 			mneeTrack = fan->mnee != 0;
@@ -3482,7 +3582,14 @@ struct CamRay {
 };
 // mrt-92: the glare raygens' camera sample: is it scattered by the optics (glScat), and
 //  the wings' draw (glU: the angle, glV: the azimuth); the others keep CamRay as it was
-struct CamRayG : CamRay { int glScat; float glU, glV; };
+struct CamRayG : CamRay {
+	int glScat;
+	float glU, glV;
+#ifdef MRT_CAMERA_AIM
+	int glFar;			// mrt-186: scattered far, by the map (glare_aim.h)
+	float glW;			//  this sample's weight
+#endif
+};
 template<bool GLARE> struct CamOf { typedef CamRay T; };
 template<> struct CamOf<true> { typedef CamRayG T; };
 
@@ -3493,7 +3600,11 @@ template<> struct CamOf<true> { typedef CamRayG T; };
 //  (a template on the raygen's GLARE only so that each raygen has its own copy: a
 //  second call site could change how it is inlined into the stars' raygen, mrt-92)
 template<bool GLARE>
+#ifdef MRT_CAMERA_AIM
+static __device__ float3 starNee( const float* rect, float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
+#else
 static __device__ float3 starNee( float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
+#endif
 	const GpuCamera& cam = params.cam;
 	float e0, e1, e2, unused;
 	if( ps.stratify ){ ps.stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
@@ -3506,7 +3617,13 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 	if( !params.emitters[picked].star || !( pA > 0.0f ) ) return f3( 0 );	// the camera rays' (Scene::starEmitter)
 	const optics::LensSystem& L = cam.lens;
 	float area0;
+#ifdef MRT_CAMERA_AIM
+	const bool box = params.camAim.psfSums != nullptr;		// mrt-186 (mray.cc starNee)
+	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, box ? 0.5f * ( rect[0] + rect[2] ) : fx0,
+		box ? 0.5f * ( rect[1] + rect[3] ) : fy0, u, v, area0 );
+#else
 	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, fx0, fy0, u, v, area0 );
+#endif
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
 	optics::LensFrame<float> F;
 	// relative to the eye: float keeps its precision far from the origin
@@ -3519,7 +3636,11 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 		optics::V3<float> ow, dw, o2, d2;
 		if( !optics::solveFilmFor<float>( L, F, V( y - cam.eye ), V( ny ), pr.x, pr.y, lams[k], fx0, fy0, fx, fy, ow, dw, jac ) )
 			continue;
+#ifdef MRT_CAMERA_AIM
+		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy, box );
+#else
 		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy );
+#endif
 		if( !( pd > 0.0f ) ) continue;
 		const optics::V3<float> pf = optics::v3<float>( fx, fy, 0.0f );
 		if( !optics::traceFromFilm<float>( L, pf, optics::normalized( pr - pf ), lams[k], o2, d2 ) ) continue;
@@ -3547,7 +3668,12 @@ template<bool STARS, bool GLARE>
 static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
+#ifdef MRT_CAMERA_AIM
+	// (the first pass may take more samples than the grid has cells)
+	if( !params.noiseMode ) samplePlan( ps.pixel, params.camAim.hits ? params.sampleIndex % ( params.nGrid * params.nGrid ) : params.sampleIndex, cell, slice );
+#else
 	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
+#endif
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;
@@ -3625,6 +3751,27 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	bool glScat = false;
 	if constexpr( GLARE ){
 		r.glU = r.glV = 0.0f;
+#ifdef MRT_CAMERA_AIM
+		// mrt-186 (mray.cc samplePixel; glare_aim.h): far with chance Pf, else near or not at all
+		r.glFar = 0;  r.glW = 1.0f;
+		if( params.camAim.hits ) glScat = true;		// the first pass: as a scattered ray (glareCamera)
+		else if( params.camAim.sum ){
+			float uSel;
+			if( ps.stratify ) ps.stratified2D( DIM_GLARE, 0, 1, uSel, r.glV );
+			else{ uSel = (float)ps.rng.uniformD();  r.glV = (float)ps.rng.uniformD(); }
+			const float m = cam.glCdf[optics::aimNearBin( glareView() )], Ff = cam.glareF * ( 1.0f - m );
+			float& Pf = params.camAim.share[ps.pixel];
+			if( Pf == 0.0f ){
+				const float3 mid = normalize( cam.U * (float)( cam.llu + ( px + 0.5 ) * cam.ru ) + cam.V * (float)( cam.llv + ( py + 0.5 ) * cam.rv ) + cam.W * cam.wr );
+				Pf = optics::aimFarShare<float>( { params.camAim.sum, params.camAim.own }, glareView(), optics::v3<float>( mid.x, mid.y, mid.z ), Ff );
+			}
+			r.glFar = uSel < Pf;
+			r.glW = r.glFar ? Ff / Pf : ( 1.0f - Ff ) / ( 1.0f - Pf );
+			r.glU = r.glFar ? uSel / Pf : ( uSel - Pf ) / ( 1.0f - Pf ) * ( 1.0f - Ff ) / cam.glareF;
+			glScat = r.glFar || r.glU < m;
+		}
+		else
+#endif
 		if( cam.glareF > 0.0f ){
 			float uSel;
 			if( ps.stratify ) ps.stratified2D( DIM_GLARE, 0, 1, uSel, r.glV );
@@ -3650,13 +3797,24 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 			(float)( -ur0 * cam.filmScale ), (float)( -vr0 * cam.filmScale ) };
 		const float fx0 = (float)( -ur * cam.filmScale ), fy0 = (float)( -vr * cam.filmScale );
 		// the stars first: they don't depend on the camera ray getting through
+#ifdef MRT_CAMERA_AIM
+		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( rect, fx0, fy0, lams, lbs, u, v, ps );
+#else
 		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( fx0, fy0, lams, lbs, u, v, ps );
+#endif
 		optics::V3<float> lo, ld;
 		float w, wh[3], wm[3], ws[3];
 		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
 				u, v, su, sv, lo, ld, w, wh, wm, cam.stars && !glScat ? (float)optics::STAR_CORE : 0.0f, ws,
-				camLanes ? wLane : nullptr ) ){
+				camLanes ? wLane : nullptr
+#ifdef MRT_CAMERA_AIM
+				, params.camAim.psfSums
+#endif
+				) ){
 			r.weight = 0.0f;		// the lens blocks it: vignetting (the stars stay)
+#ifdef MRT_CAMERA_AIM
+			if constexpr( GLARE ) r.stars = r.stars * r.glW;
+#endif
 			r.diff = noDiff();
 			return r;
 		}
@@ -3672,7 +3830,14 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	//  aperture's pattern on the film, before the lens
 	else if( cam.diffract ){
 		float dx, dy, wh[3], wm[3];
+#ifdef MRT_CAMERA_AIM
+		const double ur0 = cam.llu + (double)px * cam.ru, vr0 = cam.llv + (double)py * cam.rv;
+		const float rect[4] = { (float)ur0, (float)vr0, (float)( ur0 + cam.ru ), (float)( vr0 + cam.rv ) };
+		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr,
+			params.camAim.psfSums, rect, (float)ur, (float)vr );
+#else
 		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr );
+#endif
 		setLanes();		// (r.weight is 1 here, as mray.cc's camWeight)
 		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
 		r.dRaw = cam.U * (float)( ur + dx ) + cam.V * (float)( vr + dy ) + cam.W * cam.wr;
@@ -3793,10 +3958,38 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, float lambda, float3& glNee ){
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
 	const float3 w0 = normalize( r.dRaw );
+#ifdef MRT_CAMERA_AIM
+	if( params.camAim.hits ){		// mrt-186, the first pass (mray.cc aimSample); glW 0: a ray not to trace
+		if( !optics::aimOutside( params.sampleIndex ) ) return;
+		const GpuCamera& cam = params.cam;
+		float pg;
+		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+		const optics::V3<float> t = optics::glareScatter<float>( glareView(), V( w0 ), u, v, pg );
+		r.dRaw = f3( t.x, t.y, t.z );
+		r.diff = noDiff();
+		const float z = dot( r.dRaw, cam.W ) / cam.wr;
+		if( z > 0.0f ){
+			const float x = ( dot( r.dRaw, cam.U ) / z - cam.llu ) / cam.ru, y = ( dot( r.dRaw, cam.V ) / z - cam.llv ) / cam.rv;
+			if( x >= 0.0f && x < (float)cam.numX && y >= 0.0f && y < (float)cam.numY ) r.glW = 0.0f;
+		}
+		return;
+	}
+#endif
 	if( nee ) glNee = glareDirect( r.o, w0, lambda, ps );
 	if( r.glScat ){
+#ifdef MRT_CAMERA_AIM
+		float pg;
+		optics::V3<float> w;
+		if( r.glFar ){
+			const int bin = optics::aimNearBin( glareView() );
+			w = optics::aimScatter<float>( { params.camAim.sum, params.camAim.own }, glareView(), V( w0 ), r.glU, r.glV, bin, params.cam.glCdf[bin], pg );
+			r.glW *= pg;
+		}
+		else w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
+#else
 		float pg;
 		const optics::V3<float> w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
+#endif
 		r.dRaw = f3( w.x, w.y, w.z );
 		if( r.diff.valid ){
 			auto turn = [&]( float3 a ){
@@ -3909,6 +4102,7 @@ static __device__ __forceinline__ void renderSample(){
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
 	ps.stratify = params.stratify != 0;
+	ps.even = params.stratify == 2;
 	ps.seed = params.seed;  ps.pixel = pixel;
 	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
 	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );
@@ -3924,8 +4118,19 @@ static __device__ __forceinline__ void renderSample(){
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
 	aov.filmX = r.x;  aov.filmY = r.y;
+#ifdef MRT_CAMERA_AIM
+	const bool looking = params.camAim.hits != nullptr;		// mrt-186: the first pass
+	if( looking ){
+		params.camAim.hits[(unsigned long long)idx.y * cam.numX + px] = { -1, 0.0f, 0.0f };
+		if( r.weight <= 0.0f ) return;
+	}
+#endif
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
+#ifdef MRT_CAMERA_AIM
+	if( params.inkOn && !looking ){
+#else
 	if( params.inkOn ){
+#endif
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
@@ -3937,6 +4142,12 @@ static __device__ __forceinline__ void renderSample(){
 		if( cam.glareF > 0.0f ) glareCamera( r, ps, cam.glareNee != 0, cam.hero ? r.lambda : 0.0f, glNee );
 		glScat = r.glScat != 0;
 		glMis = glScat && cam.glareNee;
+#ifdef MRT_CAMERA_AIM
+		if( !( r.glW > 0.0f ) ){		// mrt-186: this ray brings nothing
+			if( !looking ) accumulate( pixel, cam.pickLambda && cam.hero ? mul( r.wMis, glNee ) : glNee * r.weight, aov );
+			return;
+		}
+#endif
 	}
 	const float dl = length( r.dRaw );
 	// mrt-85 (mray.cc samplePixel): radiance the four wavelengths share takes wMis, what
@@ -3947,9 +4158,25 @@ static __device__ __forceinline__ void renderSample(){
 	typename DirectOf<GLARE>::T direct;
 	if constexpr( GLARE ){ direct.c = f3( 0 );  direct.pdf = 0.0f;  direct.pdfOn = glMis; }
 	else direct = f3( 0 );
-	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
+#ifdef MRT_CAMERA_AIM
+	float3 c =
+#else
+	const float3 c =
+#endif
+		tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
 		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr,
 		r.lanes.n > 1 ? &r.lanes : nullptr );
+#ifdef MRT_CAMERA_AIM
+	if constexpr( GLARE ){
+		if( looking ){
+			const float3 l = c - direct.c, w = r.dRaw / dl;
+			params.camAim.hits[(unsigned long long)idx.y * cam.numX + px] = { optics::aimCell<float>( optics::v3<float>( w.x, w.y, w.z ) ),
+				fmaxf( l.x, fmaxf( l.y, l.z ) ), fmaxf( c.x, fmaxf( c.y, c.z ) ) };
+			return;
+		}
+		c = c * r.glW;  pre = pre * r.glW;  direct.c = direct.c * r.glW;  r.stars = r.stars * r.glW;
+	}
+#endif
 	if constexpr( GLARE ){
 		// (pdfOn has tracePath report the traced lights too; direct.pdf is unused now)
 		if( hero ){
