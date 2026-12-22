@@ -47,6 +47,7 @@
 #include <string>
 #include <vector>
 #include "camera_optics.h"
+#include "glare_aim.h"
 
 struct TracedCameraSettings {
 	std::string lens;			// "" = off
@@ -102,6 +103,8 @@ struct PsfTable {
 };
 // blades < 3: a round aperture
 void buildPsfTable( int blades, double bladeRot, PsfTable& t );
+// mrt-186: its running sums over rows and columns, (n + 1)^2, for psfPixelDensity
+void buildPsfSums( const PsfTable& t, std::vector<double>& sums );
 
 // mrt-92: the veiling glare's scatter PSF as a sampling table (camera_optics.h
 //  GlareView, glareScatter, glarePdf): the wings of the eye's PSF (Vos 1984, as
@@ -116,5 +119,18 @@ struct GlareTable {
 	optics::GlareView view( void ) const { return { cdf.data(), h.data(), dens.data(), n, a, ds }; }
 };
 void buildGlareTable( GlareTable& t );
+
+// mrt-186: glare_aim.h's map, from the first pass's rays: start, add them, build
+struct AimMap {
+	std::vector<float> sum, own;		// AimView's; empty: off
+	size_t rays = 0;
+	bool on( void ) const { return !sum.empty(); }
+	optics::AimView view( void ) const { return { sum.data(), own.data() }; }
+	void start( void );
+	void add( const optics::AimHit* h, size_t n );
+	void build( void );
+private:
+	std::vector<double> cnt, sq, sqOwn;	// per node: rays, and the sums of their squares
+};
 
 #endif

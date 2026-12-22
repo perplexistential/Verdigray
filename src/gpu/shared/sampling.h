@@ -21,7 +21,7 @@ namespace mrt {
 enum { DIM_LENS = 1, DIM_SSS = 2, DIM_TIME = 3, DIM_PIXEL = 4, DIM_CAMLAMBDA = 5, DIM_DIFFRACT = 6,
 	DIM_STAR_A = 7, DIM_STAR_B = 8,
 	// mrt-92: the veiling glare's draw and its next-event estimation
-	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11, DIM_PUPIL_INDEX = 12, DIM_LIGHT = 16 };
+	DIM_GLARE = 9, DIM_GLARE_A = 10, DIM_GLARE_B = 11, DIM_PUPIL_INDEX = 12, DIM_GLARE_RAYS = 13, DIM_LIGHT = 16 };
 // path.cc's: dimension PDIM_BASE + depth * PDIM_PER_DEPTH + slot
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
@@ -84,6 +84,7 @@ MRT_HD uint32_t reverseBits32( uint32_t x ){
 
 struct PixelSampler {
 	bool     stratify = true;
+	bool     even = false;		// `even_light_samples on` (sampler.h stratified2D)
 	uint64_t seed = 0, pixel = 0;
 	int      k = 0, count = 1;
 #ifdef MRT_GLASS_SPLIT
@@ -149,7 +150,7 @@ struct PixelSampler {
 		const uint64_t h = hash( dim );
 		const uint32_t M = nextPow2( (uint32_t)m );
 		uint32_t a, b;
-		sobol2D( shuffledK( h ) * M + (uint32_t)j, a, b );
+		sobol2D( shuffledK( h ) * ( even ? (uint32_t)m : M ) + (uint32_t)j, a, b );
 		a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
 		u = unit32( a );
 		v = unit32( b );

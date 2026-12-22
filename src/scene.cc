@@ -579,6 +579,30 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glassSplit = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glass_split: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "gloss_light_samples" ){
+		ins >> v;
+		if( v == "on" )			rs.glossLightSamples = true;
+		else if( v == "off" )	rs.glossLightSamples = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_light_samples: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glare_wavelengths" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareWavelengths = true;
+		else if( v == "off" )	rs.glareWavelengths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_wavelengths: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glare_aimed" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareAimed = true;
+		else if( v == "off" )	rs.glareAimed = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_aimed: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "even_light_samples" ){
+		ins >> v;
+		if( v == "on" )			rs.evenLightSamples = true;
+		else if( v == "off" )	rs.evenLightSamples = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "mesh_join" ){
 		ins >> v;
 		if( v == "on" )			rs.meshJoin = true;

@@ -218,8 +218,8 @@ MRT_HD void initTracedLayers( lw::Coated<float, LwFilm>& t, const GpuMaterial& L
 struct BounceSample {
 	float3 wi;
 	float3 weight;			// the throughput's factor: f cos / pdf (and lobe-pick shares)
-	float  pdf;				// solid-angle pdf for MIS; 0 for a delta lobe
-	bool   specular;		// a mirror: the next light hit is not MIS-weighted
+	float  pdf;				// solid-angle pdf for MIS; 0 for a delta lobe, and a mirror without light samples (mirrorF)
+	bool   specular;		// a mirror: the next light hit is MIS-weighted only if pdf > 0
 	bool   countsBounce;	// counts toward max_bounces (diffuse, glossy, blurred mirror)
 	bool   ok;				// false: the path ends here
 	bool   diffuse;			// the (Phong) diffuse lobe: a fluorescent dye's bounce overrides it
@@ -276,6 +276,26 @@ struct Bsdf {
 	MRT_HD bool specPicked( float c ) const {
 		return ggxSpec && c >= pMirror && ( c - pMirror ) / ( 1.0f - pMirror ) < pS;
 	}
+#ifdef MRT_GLOSS_LIGHTS
+	// mrt-184, `gloss_light_samples` (path.cc roughMirror, the weights are there): the alpha of a
+	//  rough mirror that takes light samples too; 0: none. Set by tracePath after init
+	float mirrorA;
+	MRT_HD void setMirrorLights( bool on ){
+		mirrorA = on && pMirror > 0.0f && !glossCone && gloss > 0.0f && dot( ns, wo ) > 0.0f ? ggx::glossAlpha( gloss ) : 0.0f;
+		if( !( mirrorA > 1e-3f ) ) mirrorA = 0.0f;		// glossAlpha's floor: a mirror to the eye
+	}
+	// the mirror's f cos / R toward wi; pm: its bounce's density
+	MRT_HD float mirrorF( float3 wi, float& pm ) const {
+		pm = 0.0f;
+		if( mirrorA <= 0.0f || dot( wi, ns ) <= 0.0f ) return 0.0f;
+		const ggx::RoughFrame fr( ns );
+		float3 woM = fr.toLocal( wo );
+		woM.z = fmaxf_( woM.z, 1e-6f );
+		const float p1 = ggx::pdfVNDF( normalize( woM ), fr.toLocal( wi ), mirrorA, mirrorA );
+		pm = pMirror * p1;
+		return p1 * ggx::roughWeight( -wo, wi, ns, mirrorA, false );
+	}
+#endif
 	MRT_HD float3 toHair( float3 v ) const { return f3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); }
 
 	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
@@ -457,7 +477,7 @@ struct Bsdf {
 		}
 		if( c < pMirror ){
 			// mirror, roughened by gloss as in Whitted: a rough GGX mirror (mrt-95,
-			//  ggx.h), or the 2007 cone with `gloss_cone on`; a delta lobe for MIS either way
+			//  ggx.h), or the 2007 cone with `gloss_cone on`; a delta lobe for MIS, but with mirrorF's pdf
 			float3 wi = d - ns * ( 2.0f * dot( d, ns ) );
 			b.countsBounce = false;
 			float roughW = 1.0f;
@@ -477,6 +497,9 @@ struct Bsdf {
 			}
 			if( dot( wi, ns ) <= 0.0f ) return b;
 			b.wi = wi;
+#ifdef MRT_GLOSS_LIGHTS
+			mirrorF( wi, b.pdf );		// 0 without light samples
+#endif
 			b.weight = R / pMirror;
 			if( roughW != 1.0f ) b.weight = b.weight * roughW;
 			b.specular = true;

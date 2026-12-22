@@ -650,6 +650,17 @@ void buildPsfTable( int blades, double bladeRot, PsfTable& t ){
 	t.rowCdf[n] = 1.0f;
 }
 
+// from the same float differences samplePsf draws with, so the averages are of that draw
+void buildPsfSums( const PsfTable& t, std::vector<double>& sums ){
+	const size_t n = t.n, m = n + 1;
+	sums.assign( m * m, 0.0 );
+	for( size_t y = 0; y < n; y++ ){
+		const double row = (double)t.rowCdf[y + 1] - (double)t.rowCdf[y];
+		const float* c = &t.colCdf[y * m];
+		for( size_t x = 0; x <= n; x++ ) sums[( y + 1 ) * m + x] = sums[y * m + x] + row * ( (double)c[x] - (double)c[0] );
+	}
+}
+
 // ---------------------------------------------------------------------------
 // mrt-92: the glare table. The eye's PSF (Vos 1984; Spencer, Shirley, Zimmerman and
 // Greenberg, "Physically-Based Glare Effects for Digital Images", SIGGRAPH 1995),
@@ -710,4 +721,76 @@ void buildGlareTable( GlareTable& t ){
 	}
 	t.cdf[n] = 1.0f;
 	t.wingMass = total / ( total + core );
+}
+
+void AimMap::start( void ){
+	sum.clear();  own.clear();  rays = 0;
+	cnt.assign( optics::aimLevelStart( optics::AIM_LEVELS + 1 ), 0.0 );
+	sq = sqOwn = cnt;
+}
+void AimMap::add( const optics::AimHit* h, size_t n ){
+	for( size_t k = 0; k < n; k++ ){
+		if( h[k].cell < 0 || !std::isfinite( h[k].light ) || !std::isfinite( h[k].own ) ) continue;
+		const size_t i = optics::aimLevelStart( optics::AIM_LEVELS ) + h[k].cell;
+		cnt[i] += 1.0;  sq[i] += (double)h[k].light * h[k].light;  sqOwn[i] += (double)h[k].own * h[k].own;
+		rays++;
+	}
+}
+// S^2 of a cell, level by level from the top: the mean over the rays in the 3 x 3 cells about it and
+//  AIM_PRIOR more that brought what the cell above it brings on average (a posterior mean). So a cell
+//  few rays reached takes its surroundings' light, and one with many its own. A lacquer shows the lamp
+//  in one sample of 25: a cell whose rays all missed it does not count as dark beside cells that found it
+void AimMap::build( void ){
+	const int L = optics::AIM_LEVELS, N = 1 << L, AIM_PRIOR = 8;
+	auto up = [&]( auto& a ){
+		for( int l = L - 1; l >= 0; l-- )
+			for( int y = 0; y < 1 << l; y++ )
+				for( int x = 0; x < 1 << l; x++ ){
+					const size_t c = optics::aimLevelStart( l + 1 ) + ( (size_t)( 2 * y ) << ( l + 1 ) ) + 2 * x, d = (size_t)2 << l;
+					a[optics::aimLevelStart( l ) + ( y << l ) + x] = a[c] + a[c + 1] + a[c + d] + a[c + d + 1];
+				}
+	};
+	up( cnt );  up( sq );
+	sum.assign( cnt.size(), 0.0f );
+	own.assign( (size_t)N * N, 0.0f );
+	std::vector<double> s2( 1, 0.0 ), above;		// one level's S^2
+	for( int l = 0; l <= L; l++ ){
+		const int n = 1 << l;
+		above.swap( s2 );
+		s2.assign( (size_t)n * n, 0.0 );
+		for( int y = 0; y < n; y++ )
+			for( int x = 0; x < n; x++ ){
+				double c = 0.0, s = 0.0;
+				for( int j = std::max( 0, y - 1 ); j <= std::min( n - 1, y + 1 ); j++ )
+					for( int i = std::max( 0, x - 1 ); i <= std::min( n - 1, x + 1 ); i++ ){
+						const size_t at = optics::aimLevelStart( l ) + ( j << l ) + i;
+						c += cnt[at];  s += sq[at];
+					}
+				const size_t up1 = l > 0 ? ( (size_t)( y >> 1 ) << ( l - 1 ) ) + ( x >> 1 ) : 0;
+				const double prior = l > 0 ? AIM_PRIOR : 0.0, all = std::max( c + prior, 1.0 );
+				s2[( (size_t)y << l ) + x] = ( s + prior * above[up1] ) / all;
+			}
+	}
+	for( size_t i = 0; i < s2.size(); i++ ) sum[optics::aimLevelStart( L ) + i] = (float)sqrt( s2[i] );
+	// what a pixel's own rays bring: the darkest of the four 2 x 2 blocks its cell is in. One of them
+	//  lies on the cell's side of an edge: a dark pixel beside a mirrored lamp must not count as
+	//  bright, or it would send few rays far, each with a large weight
+	for( int y = 0; y < N; y++ )
+		for( int x = 0; x < N; x++ ){
+			double least = -1.0;
+			for( int b = 0; b < 4; b++ ){
+				double c = 0.0, o = 0.0;
+				for( int k = 0; k < 4; k++ ){
+					const int i = x - ( b & 1 ) + ( k & 1 ), j = y - ( b >> 1 ) + ( k >> 1 );
+					if( i < 0 || j < 0 || i >= N || j >= N ) continue;
+					const size_t at = optics::aimLevelStart( L ) + ( (size_t)j << L ) + i;
+					c += cnt[at];  o += sqOwn[at];
+				}
+				if( c > 0.0 && ( least < 0.0 || o / c < least ) ) least = o / c;
+			}
+			own[( (size_t)y << L ) + x] = (float)sqrt( std::max( least, 0.0 ) );
+		}
+	up( sum );
+	cnt.clear();  sq.clear();  sqOwn.clear();
+	cnt.shrink_to_fit();  sq.shrink_to_fit();  sqOwn.shrink_to_fit();
 }
