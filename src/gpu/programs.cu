@@ -1312,6 +1312,90 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 //  the pre-lanes one (825-842 s vs 473 s). The code is tracePath's as it was, the same
 //  arithmetic in the same order (the same bits); the lanes share each sample with the hero,
 //  so the two cannot be split.
+// mrt-167, `aim_at_glow` (path.cc; shared/glow_grid.h). Out of line and in a callable of its own
+//  (SBT callable 2), so that tracePath stays small where nothing is aimed at.
+// The density per solid angle of the direction d from x among the rays aimed at the gas
+static __device__ __noinline__ float glowPdf( float3 x, float3 d ){
+	const float a[3] = { x.x, x.y, x.z }, b[3] = { d.x, d.y, d.z };
+	return glow::pdf( params.media.grids, params.media.numGrids, a, b );
+}
+// path.cc glowAim: a direction from x at it
+static __device__ __noinline__ bool glowAim( float3 x, int depth, PixelSampler& ps, float3& wi ){
+	float uy, uz, ux, pick, unused, y[3];
+	ps.sample2D( depth, PSLOT_GLOW, uy, uz );
+	ps.sample2D( depth, PSLOT_EMIT_B, unused, ux );
+	ps.sample2D( depth, PSLOT_FOG, unused, pick );
+	const float a[3] = { x.x, x.y, x.z };
+	glow::draw( params.media.grids, params.media.numGrids, a, pick, uy, uz, ux, y );
+	wi = f3( y[0], y[1], y[2] ) - x;
+	const float dist = length( wi );
+	if( !( dist > 0.0f ) ) return false;
+	wi = wi / dist;
+	return true;
+}
+// Scene::glowToward: all the glow from r.p along r.wi, to the first surface or lamp, and on
+//  through thin-walled sheets
+static __device__ float3 glowToward( const GpuGlowRay& r, PixelSampler& ps ){
+	const GpuMedia& M = params.media;
+	float3 G = f3( 0 ), tr = f3( 1 ), o = r.o;
+	int skip = r.skip;
+	for( int k = 0; k < 32; k++ ){
+		const Hit h = traceClosest( o, r.wi, 0.0f, INF, skip, ps.time );
+		const float tHit = h.kind == HIT_MISS ? INF : h.t;
+		float tl = tHit, t;
+		for( int i = 0; i < params.numLights; i++ ){
+			const GpuLight& Lt = params.lights[i];
+			if( !Lt.traced && lightHitBy( Lt, r.p, r.wi, t ) && t < tl && lightEmitsToward( Lt, r.p ) ) tl = t;
+		}
+		bool front;
+		if( params.numTraced > 0 && nearestTracedLight( params, o, r.wi, 0.0f, tl, t, front ) >= 0 ) tl = t;
+		G += mul( tr, volumeGlow( M, o, r.wi, tl, false, ps.rng ) );
+		if( h.kind == HIT_MISS || h.kind == HIT_CURVE || tl < tHit ) break;
+		const Shade s = decodeHit( h, o, r.wi );
+		const GpuMaterial& m = params.materials[s.surf];
+		if( m.kind != MAT_SHEET ) break;
+		tr = mul( tr, f3( 1 ) - shellReflectance( m, s.p, fabsf( dot( r.wi, s.n ) ) ) ) * mediaTr( M, o, r.wi, tHit, ps.rng );
+		if( max3( tr ) <= 0.0f ) break;
+		o = leave( s.p, s.gn, r.wi );
+		skip = -1;
+	}
+	return G;
+}
+// path.cc sendGlow: r's light added to L, or mostly nothing where it can bring next to nothing
+//  beside L
+extern "C" __device__ void __continuation_callable__glow( const GpuGlowRay* r, PixelSampler* ps, float3* L ){
+	const float q = glow::keep( r->est, mean3( *L ) );
+	if( q < 1.0f && ps->rng.uniform() >= q ) return;
+	const float pA = glowPdf( r->p, r->wi );
+	if( pA > 0.0f ) addRadiance( *L, mul( r->f, glowToward( *r, *ps ) ) / ( q * ( pA + r->pdfB ) ), r->depth );
+}
+static __forceinline__ __device__ void sendGlow( const GpuGlowRay* r, PixelSampler& ps, float3& L ){
+	float3 c = L;		// (L itself stays in registers)
+	optixContinuationCall<void, const GpuGlowRay*, PixelSampler*, float3*>( 2, r, &ps, &c );
+	L = c;
+}
+static __forceinline__ __device__ GpuGlowRay* glowRays(){
+	const uint3 at = optixGetLaunchIndex();
+	return params.media.glowRays + (size_t)GLOW_WAIT * ( (size_t)at.y * params.cam.numX + at.x );
+}
+// path.cc aimGlow: r waits, the num-th of its path, and the oldest goes where too many do; now: r goes at once
+static __device__ __noinline__ float3 aimGlow( const GpuGlowRay& r, bool now, int& num, PixelSampler& ps, float3 L ){
+	GpuGlowRay* const at = glowRays() + num % GLOW_WAIT;
+	if( num >= GLOW_WAIT ) sendGlow( at, ps, L );
+	*at = r;
+	const float x[3] = { r.p.x, r.p.y, r.p.z };
+	at->est = mean3( r.f ) * glow::reach( params.media.grids, params.media.numGrids, x );
+	if( now ) sendGlow( at, ps, L );
+	else num++;
+	return L;
+}
+// the waiting ones, at the path's end
+static __device__ __noinline__ float3 endGlow( int num, PixelSampler& ps, float3 L ){
+	const GpuGlowRay* const all = glowRays();
+	for( int i = max( 0, num - (int)GLOW_WAIT ); i < num; i++ ) sendGlow( all + i % GLOW_WAIT, ps, L );
+	return L;
+}
+
 struct DirectIn {
 	bool last;		// a bounce limit ends the path here: the light samples take full weight
 	Bsdf* bs;			// tracePath's, built in place (lanesF swaps a lane's kd, f0 in and back)
@@ -1321,6 +1405,7 @@ struct DirectIn {
 	float cosNgNs, dShare, lambda, lamS, flRatio;
 	int depth, rdepth, skip, nS;
 	bool relief, laneSurf;
+	bool glowWhole;		// mrt-167 (path.cc): the bounce carries the whole albedo
 	float lamX[3], lamSX[3], flRatioX[3];		// the secondaries' (nS of them)
 	float3 kdX[3], f0X[3], kflX[3];
 #ifdef MRT_LAMP_ALL
@@ -1330,7 +1415,9 @@ struct DirectIn {
 	int aim;			// mrt-179: the bounce is aimed by this tree; -1: no
 #endif
 };
-struct DirectOut { float3 direct, directX[3]; };
+// glow*: mrt-167, a direction at the glowing gas, each lane's f cos and the bounce's density there (only with
+//  GpuMedia::numGrids; glowPdfB < 0: none)
+struct DirectOut { float3 direct, directX[3], glowWi, glowF, glowFX[3];  float glowPdfB; };
 #ifdef MRT_LAMP_ALL
 static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi );
 // LampTracer::pdfW: a lamp path's density of the unit direction w from y (cosL: at the lamp)
@@ -1372,9 +1459,10 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	const GpuFluor* fl = in->fl;
 	const float3 p = in->p, gn = in->gn, ns = in->ns, ngs = in->ngs;
 	float3 kfl = in->kfl;
-	const float cosNgNs = in->cosNgNs, dShare = in->dShare, lambda = in->lambda, lamS = in->lamS, flRatio = in->flRatio;
+	const float cosNgNs = in->cosNgNs, lambda = in->lambda, lamS = in->lamS, flRatio = in->flRatio;
 	const int depth = in->depth, rdepth = in->rdepth, skip = in->skip, nS = in->nS;
 	const bool relief = in->relief, laneSurf = in->laneSurf;
+	float dShare = in->dShare;
 	const float* lamX = in->lamX;
 	const float* lamSX = in->lamSX;
 	const float* flRatioX = in->flRatioX;
@@ -1610,6 +1698,30 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	}
 	out->direct = direct;
 	for( int j = 0; j < 3; j++ ) out->directX[j] = directX[j];
+	// mrt-167, `aim_at_glow`: one direction at the glowing gas (path.cc); tracePath sends the ray
+	if( params.media.numGrids > 0 ){
+		out->glowPdfB = -1.0f;
+		float3 wi;
+		if( !glowAim( p, depth, ps, wi ) ) return;
+		if( in->glowWhole ) dShare = 1.0f;
+		float3 f = evalF( wi );
+		if( fl ) f += evalFl( wi ) * ( flRatio * dShare );		// the glow at lamS (evalFl leaves the share out)
+		float3 fflX[3];
+		lanesF( wi, f, 0.0f, out->glowFX, fflX );
+		bool some = sum3( f ) > 0.0f;
+		for( int j = 0; j < nS; j++ ){
+			if( fl ) out->glowFX[j] += fflX[j] * ( flRatioX[j] * dShare );
+			if( sum3( out->glowFX[j] ) > 0.0f ) some = true;
+		}
+		if( !some ) return;
+		out->glowWi = wi;
+		out->glowF = f;
+#ifdef MRT_LAMP_ALL
+		out->glowPdfB = in->last ? 0.0f : aimMix( bs, in->aim, wi );
+#else
+		out->glowPdfB = in->last ? 0.0f : bs.pdf( wi );
+#endif
+	}
 }
 
 // mrt-169: the density of a glossy vertex's bounce toward wi, over a matt one's cos / pi
@@ -1857,6 +1969,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	}
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
+	// mrt-167: the rays aimed at the glowing gas so far; glowNow (path.cc): they do not wait
+	int numGlow = 0;
+	const bool glowNow = S.on || camSplit;
 
 #ifdef MRT_GLASS_SPLIT
 	// mrt-168, both ways at glass (glass_split.h, path.cc): the branches left to follow, each
@@ -2017,6 +2132,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		////////// the fog and volumes: does the ray scatter before what it reaches? //////////
 		if( M.on ){
+			if( M.glowAlongRay ){		// mrt-187: the glow of all the gas on the way; collisions add none
+				float3 G = volumeGlow( M, o, d, tl, specular, ps.rng );
+				// mrt-167: after a bounce the last vertex has aimed at the gas too
+				if( M.numGrids > 0 && !specular && sum3( G ) != 0.0f ) G = G * ( pdfPrev / ( pdfPrev + glowPdf( pPrev, d ) ) );
+				addRadiance( L, mul( nS == 0 ? beta : betaSum(), G ), depth );
+			}
 			float tc = INF;
 			int med = -2;		// -1: the fog; 0..: that volume
 			if( M.fog ){
@@ -2039,7 +2160,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 alb = ( S.on && lambda > 0.0f ) ? f3( specReflectance( S, albRGB, lambda ) ) : albRGB;
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t);
 				//  with a light_proxy only where its light cannot stand in (volume.h)
-				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
+				if( !M.glowAlongRay && med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
 					if( nS == 0 ) addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 					else addRadiance( L, mul( betaSum(), volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 				}
@@ -2058,6 +2179,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					float3 c = mul( beta, fs ) * cw0;
 					for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], fsX[j] ) * cwX[j];
 					addRadiance( L, c, depth );
+				}
+				if( M.numGrids > 0 ){		// mrt-167: and one direction at the glowing gas
+					GpuGlowRay r;
+					if( glowAim( pm, depth, ps, r.wi ) ){
+						const float f = phaseHG( dot( d, r.wi ), g );
+						r.p = r.o = pm;  r.f = betaSum() * f;  r.depth = depth;  r.skip = -1;
+						r.pdfB = bounces >= maxBounces || depth + 1 >= maxVertices ? 0.0f : f;
+						L = aimGlow( r, glowNow, numGlow, ps, L );
+					}
 				}
 				bool deadX = true;		// mrt-102: a dead hero does not end live secondaries
 				for( int j = 0; j < nS; j++ ) if( max3( betX[j] ) > 0.0f ) deadX = false;
@@ -2763,6 +2893,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		din.depth = depth;  din.rdepth = rdepth;  din.skip = skip;  din.nS = nS;
 		din.last = bounces >= maxBounces || depth + 1 >= maxVertices;
 		din.relief = relief;  din.laneSurf = laneSurf;
+		din.glowWhole = sssShare > 0.0f && !m.sssWalk;
 #ifdef MRT_LAMP_ALL
 		din.lampHere = din.last ? 0.0f : lampHere;		// (the last vertex: no bounce, no lamp path)
 		din.lampG = walkExit ? walkG : lampG;
@@ -2799,6 +2930,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			float3 c = mul( beta, direct ) * cw0;
 			for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], directX[j] ) * cwX[j];
 			addRadiance( L, c, rdepth );
+		}
+		if( M.numGrids > 0 && dout.glowPdfB >= 0.0f ){		// mrt-167, `aim_at_glow`
+			GpuGlowRay r;
+			r.p = p;  r.o = leave( p, gn, dout.glowWi );  r.wi = dout.glowWi;
+			r.f = mul( beta, dout.glowF );
+			if( nS > 0 ){
+				r.f = r.f * cw0;
+				for( int j = 0; j < nS; j++ ) r.f += mul( betX[j], dout.glowFX[j] ) * cwX[j];
+			}
+			r.pdfB = dout.glowPdfB;  r.depth = rdepth;  r.skip = skip;
+			L = aimGlow( r, glowNow, numGlow, ps, L );
 		}
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
@@ -3249,6 +3391,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	}
 	if( camSplit && !splitDone ) *camSplit = L;
 #endif
+	if( numGlow > 0 ) L = endGlow( numGlow, ps, L );
 	return L;
 }
 

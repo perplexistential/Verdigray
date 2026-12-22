@@ -221,6 +221,8 @@ class GpuSceneBuilder {
 		std::vector<GpuFluor>            fluors;
 		std::vector<GpuVolume>           volumes;
 		std::vector<float>               blackbody;
+		std::vector<GlowGrid>            glowGrids;		// mrt-167: Scene::glowGrids; pointers set by gpuRender
+		std::vector<float>               glowData;		// each one's cdf and rho, one after the other
 		GpuSpectral                      spec{};		// pointers set by gpuRender
 		GpuMedia                         media{};
 		double                           clampScale = 1.0;	// Scene::spectralClampScale
@@ -1037,13 +1039,20 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 		volumes.push_back( g );
 	}
 	media.numVolumes = (int)volumes.size();
+	for( const GpuVolume& g : volumes ) if( g.emits && rs.glowAlongRay ) media.glowAlongRay = 1;
+	for( size_t i = 0; media.glowAlongRay && i < scene.glowGrids.size(); i++ ){		// mrt-167
+		glowGrids.push_back( scene.glowGrids[i] );
+		glowData.insert( glowData.end(), scene.glowGridData[i].begin(), scene.glowGridData[i].end() );
+	}
+	media.numGrids = (int)glowGrids.size();
 	if( fire ){		// spectrum.h blackbodyRGB's table, as the CPU builds it
 		static const spectrum::BlackbodyTable bb;
 		static_assert( spectrum::BlackbodyTable::N == BLACKBODY_N, "groupc_types.h's table size is spectrum.h's" );
 		blackbody.assign( &bb.rgb[0][0], &bb.rgb[0][0] + 3 * BLACKBODY_N );
 	}
 	if( media.on )
-		cerr << "gpu: media: " << ( media.fog ? "fog, " : "" ) << volumes.size() << " volume(s)" << ( fire ? ", fire" : "" ) << endl;
+		cerr << "gpu: media: " << ( media.fog ? "fog, " : "" ) << volumes.size() << " volume(s)" << ( fire ? ", fire" : "" )
+			<< ( media.numGrids ? ", aimed at" : "" ) << endl;
 }
 
 void GpuSceneBuilder::report( void ){
@@ -1248,7 +1257,7 @@ struct PipeSet {
 	bool all = false;		// mrt-180: lamp paths towards everything (MRT_LAMP_ALL; with split and join)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[17] = {};
+	OptixProgramGroup groups[18] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1477,8 +1486,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  traced caustics' continuation callable (mnee.cuh; SBT callable 0), 13 a surface
 	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1),
 	//  14 the raygen of the paths from the lamps (mrt-160), 15 their join to the camera through
-	//  glass (mesh_join.cuh; SBT callable 2; only P.join), 16 film points' ways to the lamps (likewise; SBT callable 3)
-	OptixProgramGroupDesc desc[17] = {};
+	//  glass (mesh_join.cuh; SBT callable 3; only P.join), 16 film points' ways to the lamps (likewise; SBT callable 4),
+	//  17 a ray aimed at glowing gas (mrt-167; SBT callable 2)
+	OptixProgramGroupDesc desc[18] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1522,8 +1532,10 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[15].callables.moduleCC = P.module;  desc[15].callables.entryFunctionNameCC = "__continuation_callable__join";
 	desc[16].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
 	desc[16].callables.moduleCC = P.module;  desc[16].callables.entryFunctionNameCC = "__continuation_callable__image";
+	desc[17].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
+	desc[17].callables.moduleCC = P.module;  desc[17].callables.entryFunctionNameCC = "__continuation_callable__glow";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
-	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14 };
+	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14, 17 };
 	if( P.join ){ P.used.push_back( 15 );  P.used.push_back( 16 ); }
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
@@ -2063,12 +2075,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( hasCurves ){ hitRecords.push_back( hg[6] );  hitRecords.push_back( hg[11] );
 	                 hitRecords.push_back( hg[7] );  hitRecords.push_back( hg[7] ); }
 	else for( int k = 0; k < 2; k++ ){ hitRecords.push_back( hg[3] );  hitRecords.push_back( hg[9] ); }
-	std::vector<SbtRecord<Empty>> cc( joinCode ? 4 : 2 );		// by SBT index: 0 mnee, 1 direct, 2 join, 3 image
+	std::vector<SbtRecord<Empty>> cc( joinCode ? 5 : 3 );		// by SBT index: 0 mnee, 1 direct, 2 glow, 3 join, 4 image
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[12], &cc[0] ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[13], &cc[1] ) );
+	OPTIX_CHECK( optixSbtRecordPackHeader( groups[17], &cc[2] ) );
 	if( joinCode ){
-		OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[2] ) );
-		OPTIX_CHECK( optixSbtRecordPackHeader( groups[16], &cc[3] ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[3] ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[16], &cc[4] ) );
 	}
 	DevBuf dRg, dRgPhotons, dRgLamps, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
@@ -2212,13 +2225,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// mrt-168: the waiting branches' buffer, for launches of at most POOL_PIXELS pixels (8 rows
 	//  at least). An IR without it has a shorter LaunchParams, and OptiX wants that one's size
 	const double mostMs = launchMost(), fewMs = mostMs > 1000.0 * BAND_SECONDS ? 0.45 * mostMs : 0.25 * mostMs;		// longer than most: smaller launches; under few: larger ones
+	const size_t glowBytes = B.media.numGrids ? GLOW_WAIT * sizeof( GpuGlowRay ) : 0;		// mrt-167: a pixel's waiting rays
 	unsigned poolPixels = (unsigned)split::POOL_PIXELS;
 	if( mostMs > 1000.0 * BAND_SECONDS ){		// (only if two thirds of the free memory hold it)
 		size_t room = 0, all = 0;
 		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
-		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + AIM_FAN_BYTES ) < room / 3 * 2 ) poolPixels *= 2;
+		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + AIM_FAN_BYTES + glowBytes ) < room / 3 * 2 ) poolPixels *= 2;
 	}
-	const unsigned maxBand = !bothWays ? camIn.numY
+	const unsigned maxBand = !bothWays && !glowBytes ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
 	const size_t paramsSize = everywhere ? sizeof( LaunchParams ) : joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
@@ -2228,6 +2242,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return false;
 	}
 	P.splitPool = dSplit.p;
+	DevBuf dGlowRays;
+	if( glowBytes && !dGlowRays.alloc( (size_t)camIn.numX * maxBand * glowBytes ) ){
+		cerr << "gpu: out of device memory (aim_at_glow)" << endl;
+		return false;
+	}
 	P.lampAll = B.lampAll;
 	P.lampAll.split = bothWays ? 1 : 0;
 	// mrt-179: the aimed bounce's rays and its tree (aim.cuh)
@@ -2341,6 +2360,23 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.media = B.media;
 	P.media.volumes = dVolumes.as<GpuVolume>();
 	P.media.blackbody = dBlackbody.as<float>();
+	// mrt-167: the grids of the glowing gas, their tables behind one another
+	SceneBuf dGlowGrids, dGlowData;
+	bool gridsUp = put( dGlowData, "GlowData", B.glowData );
+	size_t gridAt = 0;
+	for( GlowGrid& g : B.glowGrids ){
+		const size_t nx = g.n[0], ny = g.n[1], nz = g.n[2], cdfs = ( ny + 1 ) + ny * ( nz + 1 ) + ny * nz * ( nx + 1 );
+		g.cdf = dGlowData.as<float>() + gridAt;
+		g.rho = g.cdf + cdfs;
+		gridAt += cdfs + nx * ny * nz;
+	}
+	gridsUp = gridsUp && put( dGlowGrids, "GlowGrids", B.glowGrids );
+	if( !gridsUp ){
+		cerr << "gpu: out of device memory (aim_at_glow)" << endl;
+		return false;
+	}
+	P.media.grids = dGlowGrids.as<GlowGrid>();
+	P.media.glowRays = dGlowRays.as<GpuGlowRay>();
 	// a spectral scene's clamp is scaled as path.cc's (Scene::spectralClampScale)
 	P.clampIndirect = (float)( scene.settings.clampIndirect * B.clampScale );
 	// group D: Whitted, NPR

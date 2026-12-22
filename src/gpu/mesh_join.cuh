@@ -3,7 +3,7 @@
 //  Compiled only into the IRs with MRT_MESH_JOIN (Makefile), and included by programs.cu after
 //  mnee.cuh, whose double hit (mneeHitD) it uses.
 //
-//  The table of starts is the CPU's (gpu_host.cc). One continuation callable (SBT callable 2)
+//  The table of starts is the CPU's (gpu_host.cc). One continuation callable (SBT callable 3)
 //  solves one start: the lamp paths' raygen calls it for each start its lookup picks, tracePath
 //  for the one start of its own cell and chain. In doubles, as the CPU: Newton stops at 1e-5 of a
 //  pixel, and the area of the landing is a small difference of large numbers.
@@ -188,7 +188,7 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 }
 
 static __forceinline__ __device__ int joinSolve( const JoinIn& in, JoinOut& out ){
-	return optixContinuationCall<int, const JoinIn*, JoinOut*>( 2, &in, &out );
+	return optixContinuationCall<int, const JoinIn*, JoinOut*>( 3, &in, &out );
 }
 
 // what is counted for the report (gpu_host.cc): light in 1/1024ths
@@ -355,7 +355,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 	}
 }
 
-// a lane's share of a launch (SBT callable 3)
+// a lane's share of a launch (SBT callable 4)
 extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
@@ -398,5 +398,5 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 	*lane = L;
 }
 static __forceinline__ __device__ void imageLane(){
-	optixContinuationCall<void, ImageLane*>( 3, (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ) );
+	optixContinuationCall<void, ImageLane*>( 4, (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ) );
 }
