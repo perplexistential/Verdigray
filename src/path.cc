@@ -795,7 +795,11 @@ gmVector3 Scene::glowToward( const gmVector3& p, const gmVector3& wi, double tim
 		if( !tracedLights.empty() && nearestLight( ray.get_origin(), wi, gmEPSILON, tl, t, front ) ) tl = t;
 		const gmVector3 o = ray.get_origin();
 		G += mul( tr, volumeGlow( o, wi, tl, false ) );
-		if( !s || tl < tHit || !s->getMaterial()->isThinWalled() ) break;
+		if( !s || tl < tHit ) break;
+		// (tracePath's own test: it ends at a sheet with ink lines, hatches or no shading)
+		material* m = s->getMaterial();
+		if( !m->isThinWalled() || !m->isDielectric() || !( m->getRefractIndex() > 0.0 ) || m->hasHatches() || m->hasStipple()
+				|| m->hasNprEdges() || m->hasToneShadingOn() || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) break;
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		const gmVector3 q = o + wi * tHit;
