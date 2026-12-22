@@ -1425,7 +1425,6 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	string cliLampImagesSave, cliLampImagesFrom;	// --lamp-images-save F: search, write, no picture; --lamp-images-from F: no search
 	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1, cliLampImagesFiner = -1, cliLampImagesEdges = -1, cliLampImagesCheck = 0;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
@@ -1525,8 +1524,6 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliMeshJoinFill = 0;
 			else { cerr << "--mesh-join-fill: on or off" << endl; return 1; }
 		}
-		else if( a == "--lamp-images-save" && i+1 < argc ) cliLampImagesSave = argv[++i];
-		else if( a == "--lamp-images-from" && i+1 < argc ) cliLampImagesFrom = argv[++i];
 		else if( a == "--lamp-images-check" && i+1 < argc ) cliLampImagesCheck = atoi( argv[++i] );
 		else if( a == "--lamp-images" && i+1 < argc ){
 			string m = argv[++i];
@@ -1626,7 +1623,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off|N[,F[,E]]] [--lamp-images-save F] [--lamp-images-from F] [--lamp-images-check N]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off|N[,F[,E]]] [--lamp-images-check N]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1939,11 +1936,9 @@ int main( int argc, char* argv[] )
 			: cam.diffract || cam.pickLambda ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
-		else if( cliLampImagesSave.empty() ) scene.buildMeshJoin( numThreads );
+		else scene.buildMeshJoin( numThreads );
 		if( scene.settings.lampImages && gpuImage && !scene.settings.glassSplit ) cerr << "lamp images: off (with --gpu they need glass_split on)" << endl;
-		else if( !cliLampImagesFrom.empty() ){ if( !scene.loadLampImages( cliLampImagesFrom, nSqrd ) ) return 1; }
 		else scene.buildLampImages( nSqrd, numThreads );
-		if( !cliLampImagesSave.empty() ) return scene.saveLampImages( cliLampImagesSave ) ? 0 : 1;
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle
