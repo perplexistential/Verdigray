@@ -1464,7 +1464,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	};
 	ray_t ray = camRay;
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
-	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with
+	double pdfPrev = 0.0;		// solid-angle pdf the last bounce was sampled with (specular: 0, or a rough mirror's, roughMirror)
 	gmVector3 pPrev = ray.get_origin();
 	// thin-walled sheets (thin_film.h): the distance crossed since pPrev through
 	//  them, and how many the path has crossed (each took a `depth`)
@@ -1774,7 +1774,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * hl->pdfToward( pPrev, d, tShell + tl );
 				}
 				double w = 1.0;
-				if( !specular && !( hl->isTraced() && !settings.lightSampling ) ){
+				if( ( !specular || pdfPrev > 0.0 ) && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
 					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
@@ -1797,7 +1797,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				// the environment; MIS with the light sample taken at the last vertex
 				const gmVector3 Le = env->Le( d );
 				double w = 1.0;
-				if( !specular ){
+				if( !specular || pdfPrev > 0.0 ){
 					const double pe = env->pdf( d );
 					w = pdfPrev / ( pdfPrev + pe );
 				}
@@ -1882,7 +1882,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// a glowing surface (its front only: the side its normal points to)
 		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticDrop() && emitterPdfArea( s ) > 0.0 ) ){
 			double w = 1.0;
-			if( !specular && rdepth > 0 ){
+			if( ( !specular || pdfPrev > 0.0 ) && rdepth > 0 ){
 				double pA = emitterPdfArea( s );
 				if( pA > 0.0 ){
 					double cosY = std::max( fabs( dot( n, d ) ), 1e-9 );
@@ -2323,6 +2323,32 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const bool last = endsAt( depth );
 		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : guided ? pdfMix( wi ) : pdfB( wi ); };
 
+		// mrt-184, `gloss_light_samples`: a rough mirror (`gloss`) gets light samples too, or a lamp
+		//  in the tail of its lobe is found by rare bounces at full strength: bright dots. The
+		//  mirror's share is weighted apart from the body's; they use the same samples and shadow
+		//  rays. Its bounce has the density pMirror p, p the visible normals' (Heitz 2018), and
+		//  brings R G2/G1 / pMirror; its f cos is R p G2/G1. With pl a sample's density, nL of them,
+		//    the bounce: pMirror p / ( nL pl + pMirror p )    the samples: nL pl / ( the same )
+		//  so no hit is over f cos Le / ( nL pl ), about the light itself. Not at the smallest
+		//  alpha (glossAlpha's floor), a mirror to the eye: there p is far over any pl. Not where no
+		//  bounce follows: the samples would bring light that the bounces never do
+		const double mirrorA = pMirror > 0.0 && settings.glossLightSamples && !settings.glossCone && !last && m->getGloss() > 0.0
+			? ggx::glossAlpha( m->getGloss() ) : 0.0;
+		const bool roughMirror = mirrorA > 1e-3;
+		// f cos / R toward wi; pm: the bounce's density
+		auto mirrorF = [&]( const gmVector3& wi, double& pm ) -> double {
+			pm = 0.0;
+			if( !roughMirror || dot( wi, ns ) <= 0.0 ) return 0.0;
+			const ggx::RoughFrame fr( ns );
+			gmVector3 woM = fr.toLocal( wo );
+			woM[2] = std::max( woM[2], 1e-6 );
+			woM.normalize();
+			const double p1 = ggx::pdfVNDF( woM, fr.toLocal( wi ), mirrorA, mirrorA );
+			const double f1 = p1 * ggx::roughWeight( d, wi, ns, mirrorA, false );
+			pm = pMirror * p1;
+			return relief ? f1 * terminator( wi ) : f1;
+		};
+
 		// mrt-102: each lane's direct light; the light samples, shadow rays and MIS weights
 		//  are shared (no pdf here depends on the wavelength), only f and the lights'
 		//  colours differ
@@ -2403,7 +2429,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const double spk = areaSpot ? light->spotToward( p - y ) : 1.0;
 				if( spk <= 0.0 ) continue;
 				double h = highlight( wi );
-				if( !evalLanes( wi, h ) ) continue;
+				double pm;
+				const double fm = mirrorF( wi, pm );
+				if( !evalLanes( wi, h ) && !( fm > 0.0 ) ) continue;
 				double pl = light->pdfToward( p, wi, dist );
 				if( pl <= 0.0 ) continue;
 				shadowRay.set_dir( wi );
@@ -2416,6 +2444,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				for( int k = 0; k < nA; k++ ){
 					gmVector3 cl = mul( f[k], C[k] * sa ) * ( w / pl ) + C[k] * h;
 					if( fl ) cl += mul( ffl[k], Cs[k] * sa ) * ( w / pl );
+					if( fm > 0.0 ) cl += mul( R, C[k] * sa ) * ( fm * nL / ( nL * pl + pm ) );
 					if( areaSpot ) cl = cl * spk;
 					if( thinShells ) cl = mul( cl, tr );
 					if( mediaOn )
@@ -2446,7 +2475,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( fl ) f[k] += evalFl( wi, 1.0 - sss, k ) * flRatioK[k];	// RGB emission at lamS
 					if( f[k][0] + f[k][1] + f[k][2] > 0.0 ) some = true;
 				}
-				if( cosY > 1e-6 && some ){
+				double pm;
+				const double fm = mirrorF( wi, pm );
+				if( cosY > 1e-6 && ( some || fm > 0.0 ) ){
 					shadowRay.set_dir( wi );
 					gmVector3 tr( 1, 1, 1 );
 					if( shadowThrough( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr ) ){
@@ -2454,7 +2485,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						double w = pe / ( pe + pdfL( wi ) );
 						const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
 						for( int k = 0; k < nA; k++ ){
-							const gmVector3 ce = mul( f[k], E ) * ( w / pe * mt );
+							gmVector3 ce = mul( f[k], E ) * ( w / pe * mt );
+							if( fm > 0.0 ) ce += mul( R, E ) * ( fm / ( pe + pm ) * mt );
 							directK[k] += thinShells ? mul( ce, tr ) : ce;
 						}
 					}
@@ -2477,7 +2509,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( fl ) f[k] += evalFl( wi, 1.0 - sss, k ) * flRatioK[k];	// the sky at lamS
 					if( f[k][0] + f[k][1] + f[k][2] + h > 0.0 ) some = true;
 				}
-				if( some ){
+				double pm;
+				const double fm = mirrorF( wi, pm );
+				if( some || fm > 0.0 ){
 					shadowRay.set_dir( wi );
 					gmVector3 tr( 1, 1, 1 );
 					if( shadowThrough( shadowRay, gmEPSILON, inf, time, tr ) ){
@@ -2485,6 +2519,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						const double mt = mediaOn ? mediaTr( p, wi, inf ) : 1.0;
 						for( int k = 0; k < nA; k++ ){
 							gmVector3 c = mul( f[k], Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
+							if( fm > 0.0 ) c += mul( R, Le ) * ( fm / ( pe + pm ) );
 							if( thinShells ) c = mul( c, tr );
 							directK[k] += mediaOn ? c * mt : c;
 						}
@@ -2684,7 +2719,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			//  microfacet.h), or the 2007 cone with `gloss_cone on`
 			wi = d - ns * ( 2.0 * dot( d, ns ) );
 			double g = m->getGloss();
-			double roughW = 1.0;
+			double roughW = 1.0, mirrorPdf = 0.0;		// (mirrorPdf: roughMirror's bounce)
 			if( g <= 0.0 )
 				outDiff = specDiff( ns, ngFront ? 1.0 : -1.0,
 					[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
@@ -2697,6 +2732,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				wi = d - wm * ( 2.0 * dot( d, wm ) );
 				roughW = ggx::roughWeight( d, wi, ns, a, false );
 				if( roughW <= 0.0 ) break;		// scattered below the surface: lost
+				mirrorF( wi, mirrorPdf );
 				bounces++;
 			}
 			else if( g > 0.0 ){
@@ -2712,7 +2748,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( roughW != 1.0 )
 					bet[k] = bet[k] * roughW;
 			}
-			pdfPrev = 0.0;
+			pdfPrev = mirrorPdf;
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
