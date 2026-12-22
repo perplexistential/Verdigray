@@ -35,7 +35,7 @@
 namespace lampimage {
 
 const double LIMIT = 0.02;		// the most one find brings its pixel, of white at the picture's exposure
-const double FAINT = 1.0;		// (sets the cost and the noise, not the limit; 1: a point follows one way at a time)
+const double FAINT = 0.1;		// (sets the cost and the noise, not the limit; at 1, with 2.3 times fewer rays, a faint dot was left)
 const int MOST = 1 << 20;		// points a pixel; a lamp too bright for them has a higher limit, which the report gives
 const int FAR = 1000;			// surfaces (RenderSettings::PATH_SAFETY ends paths at 1024)
 const int GRID = 4;				// rays a pixel's side that look for glass
