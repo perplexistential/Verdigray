@@ -1347,7 +1347,11 @@ static __forceinline__ __device__ float lampPaths(){ return (float)params.lamp.c
 static __forceinline__ __device__ float lampTilt( float over, float under ){ return lamp::tilt( fabsf( over ), fabsf( under ), 1e-6f ); }
 // seen or F times one more surface's tilts: 0 stays 0 (a lamp path stops there), but a product that only
 //  leaves a float's range, through hundreds of surfaces, must not become it (mrt-179)
-static __forceinline__ __device__ float lampTimes( float q, float t ){ return q > 0.0f && t > 0.0f ? fmaxf_( q * t, 1e-30f ) : 0.0f; }
+//  (nor may what is no number become one)
+static __forceinline__ __device__ float lampTimes( float q, float t ){
+	const float x = q * t;
+	return q == 0.0f || t == 0.0f ? 0.0f : x < 1e-30f ? 1e-30f : x;
+}
 // mrt-180 (path.cc lampSampled): the weight of a light sample toward y (normal ny, density pl, dist away along
 //  wi) on a lamp of density pA, the shadow ray from o along ws, ts long; w: its weight where no lamp path brings it
 static __device__ __noinline__ float lampSampled( const DirectIn* in, float3 wi, float3 y, float3 ny, float dist, float pl, float pA, float w,
