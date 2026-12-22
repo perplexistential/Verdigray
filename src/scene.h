@@ -15,6 +15,7 @@
 #include <gm.h>
 #include "lamp_paths.h"
 #include "mesh_join.h"
+#include "lamp_image.h"
 #include "surfaces.h"
 #include "accel.h"
 #include "bloom.h"
@@ -226,6 +227,9 @@ typedef list<surface_t*> surfaceList;
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
 //     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
 //     one clear ball alone is glass_join's, where that is on
+//   lamp_images on|off   (path only; mrt-182, lamp_image.h) on (the default): a lamp seen through
+//     glass alone is looked for before the picture and found on purpose, where lamp_paths are on;
+//     off: the camera's paths find it by chance
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
 //     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
 //   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
@@ -323,6 +327,13 @@ struct RenderSettings {
 	bool       lampAim = false;
 	//  meshJoinFill: as many starts a grid cell as it needs (mrt-179)
 	bool       meshJoinFill = false;
+	// path: look for the lamps' images in glass before the picture (mrt-182, lamp_image.h).
+	//  lampImageGrid: film points a pixel's side the search starts from (0: 3840 over the film, at most 4 a pixel); twice as many where
+	//  it finds something new, up to lampImageFiner times over, and at
+	//  edges of the glass, lampImageEdges times over
+	bool       lampImages = true;
+	int        lampImageGrid = 0, lampImageFiner = 3, lampImageEdges = 3;
+	int        lampImageCheck = 0;		// > 0: count what the search missed (buildLampImages)
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
 	//  per pixel (0: a quarter of the frame's, at least 3)
 	bool       guiding = false;
@@ -516,6 +527,11 @@ class Scene{
 		bool lampPathsOn( void ) const { return lamp.on; }
 		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
+		// after buildLampPaths; samples: the camera's a pixel
+		void buildLampImages( double samples, int threads );
+		bool lampImagesOn( void ) const { return lampImages.on; }
+		gmVector3 lampImagePixel( uint64_t seed, size_t pixel );
+		void lampImageReport( void );
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		int lampPathsEach( void ) const { return lamp.each; }
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
@@ -683,7 +699,14 @@ class Scene{
 		void fillCell( int i, int j, double one, std::vector<meshjoin::Start>& all );
 		bool meshOwns( int i, const gmVector3& D, surface_t* s, double time, const meshjoin::Land& f );
 		bool meshJoinable( surface_t* s );
-		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o );
+		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o, lampimage::Exit* out = nullptr,
+			const meshjoin::Land* o0 = nullptr, const lampimage::Exit* out0 = nullptr );
+		void chainEnd( const gmVector3& from, const gmVector3& dir, bool past, double time, meshjoin::Land& o, lampimage::Exit& out );
+		// a lamp seen through glass alone (lamp_image.cc)
+		friend struct LampImageFinder;
+		lampimage::Table lampImages;
+		double lampImageDensity( int pixel, uint64_t key, int len, int light, double x, double y, uint32_t& bits, bool& any ) const;
+		double lampImageWeight( Light* l, const gmVector3& camDir, uint64_t key, int len, double time, double light );
 		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );
 		void meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const meshjoin::Land&, double, double )>& add );
 		double meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time );
