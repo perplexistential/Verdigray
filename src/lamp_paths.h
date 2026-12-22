@@ -68,6 +68,7 @@
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
 #include "gpu/shared/lamp_lens.h"
+#include "gpu/shared/lamp_glare.h"
 #include "gpu/shared/lens_lamps.h"
 #include "gpu/shared/glass_join.h"
 
@@ -80,10 +81,14 @@ typedef mrt::lamp::LensCam<mrt::mnee::D3, double> LampCam;
 typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
 typedef mrt::glassjoin::Ball<mrt::mnee::D3, double> JoinBall;
 
+// mrt-189 (gpu/shared/lamp_glare.h): the camera's patterns, for LampCam::turn
+struct LampGlare { optics::GlareView glare;  double share;  optics::PsfView psf;  double kPsf; };
+
 struct LampTracer {
 	bool on = false;
 	LampCam cam;
 	const optics::LensSystem* lens = nullptr;	// cam.lens LENS_TRACED: its glass
+	LampGlare glare = {};				// cam.turn: mrt-189
 	std::vector<LampTarget> targets;
 	std::vector<surface_t*> objects;	// targets' surfaces
 	std::vector<Light*> lights;
@@ -203,7 +208,8 @@ private:
 // a traced light's radiance, the same toward every point
 gmVector3 lampRadianceOf( Light* l );
 // where a point's light reaches the film: at most one pixel a wavelength
-struct LampSeen { int n = 0;  double fx[optics::HERO_N], fy[optics::HERO_N];  gmVector3 c[optics::HERO_N]; };
+struct LampSeen { int n = 0;  double ux = 0, uy = 0;		// where it is without glare: the texture filter's
+	double fx[optics::HERO_N], fy[optics::HERO_N];  gmVector3 c[optics::HERO_N]; };
 
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );

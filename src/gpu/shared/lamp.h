@@ -60,7 +60,10 @@ template<class V, class R> struct LensCam : Cam<V, R> {
 	// traced: a pixel's light, and the camera's density (its pupil bounds at the film's centre;
 	//  any constant is right, this one shares the light well), over cos / area: mray.cc
 	R gain, dens;
+	int turn;		// mrt-189, TURN_*: what else moves the camera's rays (gpu/shared/lamp_glare.h)
+	R least;		// traced, with TURN_GLARE: past this cosine to the axis the light stays the camera's
 };
+enum { TURN_GLARE = 1, TURN_DIFFRACT = 2 };
 // the directions ds pixels over in x and in y from film point (fx, fy): the camera ray's
 //  differentials, so that a texture is filtered here as the path tracer sees it
 template<class V, class R>
@@ -133,7 +136,7 @@ template<class V, class R>
 MRT_LP R lensDensity( const LensCam<V, R>& c, const V& q, const V& x, const V& n ){
 	const V v = x - q;
 	const R d2 = dot( v, v ), d = root( d2 ), cf = -dot( v, c.W ) / d;
-	if( !( cf > R( 0 ) ) ) return R( 0 );
+	if( !( cf > c.least ) ) return R( 0 );
 	const R g = (R)fabs( dot( n, v ) ) / ( d2 * d );
 	// thin: film -> focus plane (focus / wr)^2 -> solid angle: the pinhole's, with the eye at q
 	return c.lens == LENS_THIN ? c.wr * c.wr / ( c.ru * c.rv * cf * cf * cf ) * g : cf * g;

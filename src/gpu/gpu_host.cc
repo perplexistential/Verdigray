@@ -906,6 +906,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
 		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
 		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
+		lampCam.turn = T.cam.turn;  lampCam.least = (float)T.cam.least;
 		lamps.emitShare = (float)( T.emitPower / T.total );
 		for( const LampTarget& t : T.targets ) lampTargets.push_back( { f( t.c ), (float)t.r } );
 		for( size_t b = 0; b < T.balls.size(); b++ )
@@ -951,6 +952,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		lampCam.lens = T.cam.lens;  lampCam.radius = (float)T.cam.radius;  lampCam.focus = (float)T.cam.focus;
 		lampCam.blades = T.cam.blades;  lampCam.bladeRot = (float)T.cam.bladeRot;
 		lampCam.filmScale = (float)T.cam.filmScale;  lampCam.gain = (float)T.cam.gain;  lampCam.dens = (float)T.cam.dens;
+		lampCam.turn = T.cam.turn;  lampCam.least = (float)T.cam.least;
 		lensLamps.on = 1;
 		lensPick = T.picks;
 		lensLamps.numPicks = (int)T.picks.size();

@@ -4535,6 +4535,7 @@ struct LensJoin {
 	float Pc, gain;		// the camera's density, for the weight; a pixel's light over it
 	int n;				// the film points that see it, and their colours (thin: one, white)
 	float fx[optics::HERO_N], fy[optics::HERO_N];
+	float ux, uy;		// LampSeen's
 	float3 col[optics::HERO_N];
 };
 // Scene::lampSees, with the pick of q. G, N: the face and the smooth normal; false: not seen
@@ -4556,29 +4557,57 @@ static __device__ __noinline__ bool lensJoin( float3 p, float3 G, float3 N, Rng&
 		if( !( x >= 0.0f && y >= 0.0f && x < (float)C.w && y < (float)C.h ) ) return;
 		J.fx[J.n] = x;  J.fy[J.n] = y;  J.col[J.n++] = col;
 	};
+	// mrt-189, as Scene::lampSees: the glare's turn, and the diffraction's shift of the film point at one nm
+	float g[optics::LAMP_TURN_DIMS] = { 1.0f, 0.0f, 0.0f, 0.0f }, sx = 0.0f, sy = 0.0f;
+	if( C.turn ) for( int k = 0; k < optics::LAMP_TURN_DIMS; k++ ) g[k] = rng.uniform();
+	const float F = C.turn & lamp::TURN_GLARE ? params.cam.glareF : 0.0f;
+	if( C.turn & lamp::TURN_DIFFRACT ){
+		optics::samplePsf<float>( params.cam.psfRow, params.cam.psfCol, params.cam.psfN, params.cam.psfPerUnit, g[2], g[3], sx, sy );
+		sx *= params.cam.kPsf;  sy *= params.cam.kPsf;
+	}
 	if( C.lens != lamp::LENS_TRACED ){
 		if( C.lens == lamp::LENS_THIN ) lamp::thinFilm( C, J.q, p, x, y );
-		put( x, y, f3( 1 ) );
+		J.ux = x;  J.uy = y;
+		if( !C.turn ){
+			put( x, y, f3( 1 ) );
+			return J.n > 0;
+		}
+		const optics::V3<float> d = optics::v3<float>( dot( J.c, C.U ), dot( J.c, C.Vv ), dot( J.c, C.W ) ), t = optics::lampTurn<float>( glareView(), F, d, g );
+		if( !( t.z > 0.0f ) ) return false;
+		if( t.x != d.x || t.y != d.y ) lamp::thinFilm( C, J.q, J.q - ( C.U * t.x + C.Vv * t.y + C.W * t.z ), x, y );
+		const float f = d.z / t.z, f3x = f * f * f;
+		if( !( C.turn & lamp::TURN_DIFFRACT ) ){
+			put( x, y, f3( f3x ) );
+			return J.n > 0;
+		}
+		const float u = rng.uniform();
+		for( int k = 0; k < optics::HERO_N; k++ ){
+			float3 col;
+			const float lam = sampleWavelength( params.lambdaW, params.lambdaCdf, optics::heroU( u, k ), col );
+			put( x - sx * lam / C.ru, y - sy * lam / C.rv, col * ( f3x / optics::HERO_N ) );
+		}
 		return J.n > 0;
 	}
 	J.Pc *= C.dens;
 	J.gain = C.gain / C.dens;
 	const optics::LensSystem& L = params.cam.lens;
 	const float3 e = J.q - C.eye;
-	const optics::V3<float> ql = optics::v3<float>( dot( e, C.U ) * L.mmPerUnit, dot( e, C.Vv ) * L.mmPerUnit, L.pupilZ );
-	const optics::V3<float> d = optics::v3<float>( dot( J.c, C.U ), dot( J.c, C.Vv ), dot( J.c, C.W ) );
-	float back;
+	optics::V3<float> ql = optics::v3<float>( dot( e, C.U ) * L.mmPerUnit, dot( e, C.Vv ) * L.mmPerUnit, L.pupilZ );
+	optics::V3<float> d = optics::v3<float>( dot( J.c, C.U ), dot( J.c, C.Vv ), dot( J.c, C.W ) );
+	float back, f = 1.0f;
 	if( !( d.z > 0.0f ) || !optics::lampFront<float>( L, ql, d, back ) ) return false;
 	const float dist = length( J.q - p ) - back / L.mmPerUnit;
 	if( !( dist > 0.0f ) ) return false;		// inside the lens
 	J.q = p + J.c * dist;
+	if( C.turn && !optics::lampTurnFront<float>( L, glareView(), F, ql, d, g, f ) ) return false;
 	const float u = rng.uniform();
 	for( int k = 0; k < optics::HERO_N; k++ ){
 		float3 col;
 		const float lam = sampleWavelength( params.lambdaW, params.lambdaCdf, optics::heroU( u, k ), col );
 		if( !optics::lampFilm<float>( L, ql, d, lam, x, y ) ) continue;
-		put( ( -x / C.filmScale - C.llu ) / C.ru, ( -y / C.filmScale - C.llv ) / C.rv, col * ( 1.0f / optics::HERO_N ) );
+		put( ( -( x - sx * lam ) / C.filmScale - C.llu ) / C.ru, ( -( y - sy * lam ) / C.filmScale - C.llv ) / C.rv, col * ( f / optics::HERO_N ) );
 	}
+	J.ux = J.fx[0];  J.uy = J.fy[0];
 	return J.n > 0;
 }
 static __device__ void lampAdd( const LensJoin& J, float3 e ){
@@ -5018,7 +5047,7 @@ extern "C" __global__ void __raygen__lamps(){
 						rd.valid = 1;
 #ifdef MRT_LAMP_LENS
 						rd.ox = rd.oy = J.q;
-						lamp::lensRays( params.lampCam, J.fx[0], J.fy[0], J.q, -c, rd.dx, rd.dy );
+						lamp::lensRays( params.lampCam, J.ux, J.uy, J.q, -c, rd.dx, rd.dy );
 #else
 						rd.ox = rd.oy = P.cam.eye;
 						lamp::pixelRays( P.cam, fx, fy, rd.dx, rd.dy );

@@ -1591,7 +1591,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1727,6 +1727,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliGlareWavelengths = 0;
 			else { cerr << "--glare-wavelengths: on or off" << endl; return 1; }
 		}
+		else if( a == "--glare-lamp-paths" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGlareLampPaths = 1;
+			else if( m == "off" )	cliGlareLampPaths = 0;
+			else { cerr << "--glare-lamp-paths: on or off" << endl; return 1; }
+		}
 		else if( a == "--glare-aimed" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliGlareAimed = 1;
@@ -1842,7 +1848,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1974,6 +1980,7 @@ int main( int argc, char* argv[] )
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
 		if( cliGlossLightSamples >= 0 )	rs.glossLightSamples = cliGlossLightSamples == 1;
 		if( cliEvenLightSamples >= 0 )	rs.evenLightSamples = cliEvenLightSamples == 1;
+		if( cliGlareLampPaths >= 0 )	rs.glareLampPaths = cliGlareLampPaths == 1;
 		if( cliGlareAimed >= 0 )	rs.glareAimed = cliGlareAimed == 1;
 		if( cliGlareWavelengths >= 0 )	rs.glareWavelengths = cliGlareWavelengths == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
@@ -2157,7 +2164,7 @@ int main( int argc, char* argv[] )
 		// paths from the lamps through glass (mrt-160): joined to a pinhole camera or (mrt-171) a lens
 		LampCam lampCam = { { toLampD( cam.eye ), toLampD( cam.U ), toLampD( cam.V ), toLampD( cam.W ),
 			cam.llu, cam.llv, cam.ru, cam.rv, cam.wr, (int)cam.numX, (int)cam.numY,
-			std::max( 0.125, sampling_size ) }, mrt::lamp::LENS_NONE, 0, 0, 0, 0, 0, 0, 0 };
+			std::max( 0.125, sampling_size ) }, mrt::lamp::LENS_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 		const char* lensWhyNot = nullptr;
 		if( cam.traced ){
 			lampCam.lens = mrt::lamp::LENS_TRACED;
@@ -2170,11 +2177,18 @@ int main( int argc, char* argv[] )
 			lampCam.blades = cam.blades;  lampCam.bladeRot = cam.bladeRot;
 			lensWhyNot = !rs.lampLens ? "an aperture" : cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : nullptr;
 		}
+		// mrt-189: and spread by the camera's glare. A pinhole then is a thin lens of no size
+		LampGlare lampGlare = { glareTable.view(), cam.glareF, { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit }, cam.kPsf };
+		LampCam turnCam = lampCam;
+		if( rs.glareLampPaths ) turnCam.turn = ( cam.glareF > 0.0 ? mrt::lamp::TURN_GLARE : 0 ) | ( cam.diffract ? mrt::lamp::TURN_DIFFRACT : 0 );
+		if( turnCam.turn && !turnCam.lens ){ turnCam.lens = mrt::lamp::LENS_THIN;  turnCam.focus = 1.0; }
+		// (light turned so far may come from behind the rim of the front glass, where no lamp path arrives)
+		if( turnCam.turn & mrt::lamp::TURN_GLARE && cam.traced ) turnCam.least = 0.4;
 		// (gpu_host.cc: the lens's programs go on from glossy surfaces)
-		if( lampCam.lens && !lensWhyNot && gpuImage && !rs.glossLampPaths && !rs.lampPathsEverywhere ) lensWhyNot = "a lens, --gpu and `gloss_lamp_paths off` together";
-		scene.buildLampPaths( lampCam, cam.traced ? &tracedLens.L : nullptr, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : lensWhyNot ? lensWhyNot
-			: cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
-			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
+		if( turnCam.lens && !lensWhyNot && gpuImage && !rs.glossLampPaths && !rs.lampPathsEverywhere ) lensWhyNot = "a lens, --gpu and `gloss_lamp_paths off` together";
+		scene.buildLampPaths( turnCam, cam.traced ? &tracedLens.L : nullptr, lampGlare, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : lensWhyNot ? lensWhyNot
+			: !( turnCam.turn & mrt::lamp::TURN_DIFFRACT ) && ( cam.diffract || ( cam.pickLambda && !cam.traced ) ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
+			: cam.glareF > 0.0 && !turnCam.turn ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
 		// the lamps seen through the lens (mrt-181)
 		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
 			: !cam.traced && cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"

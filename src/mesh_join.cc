@@ -514,7 +514,7 @@ void Scene::buildMeshJoin( int threads ){
 	if( settings.meshJoinFill ) meshJoin.maxLen = meshjoin::FILL_LEN;
 	if( !settings.meshJoin || !lamp.on || lamp.targets.empty() ) return;
 	if( lamp.cam.lens ){		// they are ways from the eye, and the camera's rays start all over the lens (as mrt-170's balls)
-		cerr << "mesh join: off (not with a lens)" << endl;
+		cerr << "mesh join: off (not with a lens or glare)" << endl;
 		return;
 	}
 	const auto t0 = std::chrono::steady_clock::now();
