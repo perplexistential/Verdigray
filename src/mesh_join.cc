@@ -502,10 +502,17 @@ void Scene::fillCell( int i, int j, double one, std::vector<Start>& all ){
 	}
 }
 
+bool Scene::ownAccel( void ){
+	if( accel ) return false;
+	accel = makeAccel( defaultAccelName(), *getSurfaceList() );
+	return true;
+}
+void Scene::dropAccel( void ){ delete accel;  accel = NULL; }
+
 void Scene::buildMeshJoin( int threads ){
 	meshJoin = Table();
 	if( settings.meshJoinFill ) meshJoin.maxLen = meshjoin::FILL_LEN;
-	if( !settings.meshJoin || !lamp.on ) return;
+	if( !settings.meshJoin || !lamp.on || lamp.targets.empty() ) return;
 	const auto t0 = std::chrono::steady_clock::now();
 	// with --gpu no picture is traced here, so there is no tree yet: one for the grid alone
 	struct Own {

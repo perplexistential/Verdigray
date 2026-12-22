@@ -306,6 +306,19 @@ static __forceinline__ __device__ bool mneeTakes( const GpuLight& Lt, const Mnee
 	return mn::solverTakes( from.p, from.ns, y, G.c, G.r, params.numMneeGlass, Lt.traced ? lightSampleArea( Lt ) : 0.0f );
 }
 
+#ifdef MRT_LAMP_ALL
+// path.cc mirrorSides: a smooth-normal mirror's true face on the bounce's side both ways, as tracePath
+//  asks (lampG); wi: the way there from x0, y: on the light
+static __device__ bool mneeMirrorSides( const MneeTracer& t, const mn::Vtx& v, float3 wi, const mn::D3& y ){
+	mn::D3 n = v.n, G = n;
+	if( t.kind[0] == HIT_TRIANGLE ){ mn::D3 a, b, c;  mneeTriAt( params.triangles[t.prim[0]], t.time, a, b, c, G ); }
+	const mn::D3 w = mnD( wi );
+	if( mn::dot( n, w ) > 0.0 ) n = n * -1.0;
+	if( mn::dot( G, n ) < 0.0 ) G = G * -1.0;
+	return mn::dot( G, w ) < 0.0 && mn::dot( G, y - v.p ) > 0.0;
+}
+#endif
+
 // the callable's arguments: the diffuse vertex x0 (geometric normal gn), one light,
 //  the path's decisions for it (tracePath draws them, PSLOT_MNEE*)
 struct MneeIn {
@@ -327,6 +340,9 @@ struct MneeIn {
 	int lampK;		// and of them those of at most this many glass vertices
 #ifdef MRT_MESH_JOIN
 	bool lampAsk;	// mrt-174: whether they do share them only a lookup tells: it stops at the first and says so (MneeOut::ask)
+#endif
+#ifdef MRT_LAMP_ALL
+	bool lampMirror;	// mrt-180 (MneeFrom::lampMirror): chains off a sharp mirror too
 #endif
 };
 // what it found: up to one chain per kind (glass, mirror), each as its direction at x0
@@ -511,7 +527,12 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 			if( !( sum3( w ) > 0.0f ) ) break;
 			// mrt-160: shared by the path tracer and the lamp paths (tracePath's lampQ)
 			if( dot( in->lampG, in->lampG ) > 0.0f && dot( wi, in->lampG ) > 0.0f && kk <= in->lampK && ( params.lamp.surf[t.surf[kk - 1]].bits & LAMP_AIMED )
-					&& ( kk < 2 || ( params.lamp.surf[t.surf[0]].bits & LAMP_GLASS ) ) )
+					&& ( kk < 2 || ( params.lamp.surf[t.surf[0]].bits & LAMP_GLASS ) )
+#ifdef MRT_LAMP_ALL
+					|| pass && in->lampMirror && dot( in->lampG, in->lampG ) > 0.0f && dot( wi, in->lampG ) > 0.0f && kk <= in->lampK
+						&& ( params.lamp.surf[t.surf[0]].bits & LAMP_MIRROR ) && mneeMirrorSides( t, wx[0], wi, y )
+#endif
+					)
 #ifdef MRT_MESH_JOIN
 			{
 				if( !in->lampAsk ) break;

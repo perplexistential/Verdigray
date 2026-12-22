@@ -113,6 +113,37 @@ MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
 	return f / ( R( 6.283185307179586 ) * R( k ) );
 }
 
+// mrt-180, `lamp_paths_everywhere`: a lamp path leaves y towards everything: by the cosine, or
+//  (share g, where there is glass) at a target as above. pAim: aimPdf's
+template<class R>
+MRT_LP R startPdf( R g, R pAim, R cosL ){
+	return g * pAim + ( R( 1 ) - g ) * cosL * R( 0.3183098861837907 );
+}
+// mrt-180, the third maker of a path whose last surface x before the lamp is no mirror and not
+//  the first the camera sees: the light sample at x. Light samples expected over bounces
+//  expected: pl, their density of the direction to the lamp, over the bounce's, cos / pi x dens
+//  (dens: glossySeen's factor with Pc = 1; matt: 1). The mirror's pick is left out, as in ratio().
+//  The weights: bounce 1 / (1 + s + r), light sample s / (1 + s + r), lamp path r / (1 + s + r)
+template<class R>
+MRT_LP R sampledRatio( R pl, R cosI, R dens ){
+	return cosI > R( 0 ) && dens > R( 0 ) ? pl * R( 3.141592653589793 ) / ( cosI * dens ) : R( 0 );
+}
+
+// mrt-180: `lamp_paths_everywhere`: lamp paths a camera sample of every pixel (docs: topics/verdigray-light-path-bounds)
+static const int EACH = 8;
+// mrt-180: what ratio() leaves out where normals are smooth. A lamp path is weighed by the shading
+//  normal but moves by the true face (Veach 1997, 5.3.2), and so carries, at each surface, this:
+//  tilt( |i.n|, |i.g| ), i the light coming in, n the shading normal, g the face's; off a sharp
+//  mirror or glass also tilt( |o.g|, |o.n| ), o the light going out; through glass also eta^2.
+//  Their product F, over all surfaces from the lamp to the first the camera sees, has no limit.
+//  The lamp paths truly expected are ratio() / F, so every maker puts seen x F in the place of
+//  seen; the camera's paths go the other way: their way out is i. With that no hit brings more
+//  than the bounce would alone (topics: verdigray-light-path-bounds). 0: a lamp path stops there
+template<class R>
+MRT_LP R tilt( R over, R under, R least ){
+	return over > least && under > least ? over / under : R( 0 );
+}
+
 // lamp paths expected over camera paths expected (see the top). pA: y's density per unit
 //  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1. (Where x1 is partly a
 //  mirror its matt pick is left out: any weight both sides compute alike is right, and the pick
