@@ -77,7 +77,8 @@ SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_w
 	programs_split_join programs_motion_split_join programs_split_wax_join programs_motion_split_wax_join \
 	programs_split_wax_gloss_join programs_motion_split_wax_gloss_join \
 	programs_split_rough programs_motion_split_rough programs_split_wax_gloss_rough programs_motion_split_wax_gloss_rough \
-	programs_split_join_rough programs_motion_split_join_rough programs_split_wax_gloss_join_rough programs_motion_split_wax_gloss_join_rough
+	programs_split_join_rough programs_motion_split_join_rough programs_split_wax_gloss_join_rough programs_motion_split_wax_gloss_join_rough \
+	programs_split_aim programs_motion_split_aim programs_split_rough_aim programs_motion_split_rough_aim
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
   OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o $(SWITCH_IR:%=build/gpu/%_ir.o)
@@ -102,7 +103,7 @@ mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 # GPU=1: programs.cu -> OptiX-IR -> a C array linked into mray (no file to ship beside it)
-build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h) src/camera_optics.h
+build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h) src/camera_optics.h src/glare_aim.h
 	@mkdir -p $(dir $@)
 	@mkdir -p $(NVCC_FIXED_DIR) && printf '#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
 		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs.cu
@@ -126,10 +127,11 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 #  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _wax: lamp paths that walk through wax
 #  (MRT_LAMP_WAX, mrt-173). _gloss: and go on from glossy and waxy surfaces (MRT_LAMP_GLOSS, mrt-176; only
 #  with _wax). _join: lamp paths joined through glass (MRT_MESH_JOIN, mrt-174; only with _split).
-#  _rough: light samples for rough mirrors (MRT_GLOSS_LIGHTS, mrt-184; only with _split). The words
-#  of a name are its defines
+#  _rough: light samples for rough mirrors (MRT_GLOSS_LIGHTS, mrt-184; only with _split).
+#  _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM, mrt-186; only with _split). The words of a
+#  name are its defines
 $(SWITCH_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
-	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _rough,$*),#define MRT_GLOSS_LIGHTS 1\n)#include "programs.cu"\n' \
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _rough,$*),#define MRT_GLOSS_LIGHTS 1\n)$(if $(findstring _aim,$*),#define MRT_CAMERA_AIM 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 $(SWITCH_IR:%=build/gpu/%_ir.c): build/gpu/%_ir.c: build/gpu/%.optixir

@@ -736,10 +736,12 @@ void AimMap::add( const optics::AimHit* h, size_t n ){
 		rays++;
 	}
 }
-// S of a cell is pooled over the 3 x 3 cells about it, of the finest level where AIM_POOL rays
-//  fell in those
+// S^2 of a cell, level by level from the top: the mean over the rays in the 3 x 3 cells about it and
+//  AIM_PRIOR more that brought what the cell above it brings on average (a posterior mean). So a cell
+//  few rays reached takes its surroundings' light, and one with many its own. A lacquer shows the lamp
+//  in one sample of 25: a cell whose rays all missed it does not count as dark beside cells that found it
 void AimMap::build( void ){
-	const int L = optics::AIM_LEVELS, N = 1 << L, AIM_POOL = 8;
+	const int L = optics::AIM_LEVELS, N = 1 << L, AIM_PRIOR = 8;
 	auto up = [&]( auto& a ){
 		for( int l = L - 1; l >= 0; l-- )
 			for( int y = 0; y < 1 << l; y++ )
@@ -748,24 +750,46 @@ void AimMap::build( void ){
 					a[optics::aimLevelStart( l ) + ( y << l ) + x] = a[c] + a[c + 1] + a[c + d] + a[c + d + 1];
 				}
 	};
-	up( cnt );  up( sq );  up( sqOwn );
+	up( cnt );  up( sq );
 	sum.assign( cnt.size(), 0.0f );
 	own.assign( (size_t)N * N, 0.0f );
-	for( int y = 0; y < N; y++ )
-		for( int x = 0; x < N; x++ )
-			for( int l = L; l >= 0; l-- ){
-				double c = 0.0, s = 0.0, o = 0.0;
-				const int n = 1 << l, cx = x >> ( L - l ), cy = y >> ( L - l );
-				for( int j = std::max( 0, cy - 1 ); j <= std::min( n - 1, cy + 1 ); j++ )
-					for( int i = std::max( 0, cx - 1 ); i <= std::min( n - 1, cx + 1 ); i++ ){
+	std::vector<double> s2( 1, 0.0 ), above;		// one level's S^2
+	for( int l = 0; l <= L; l++ ){
+		const int n = 1 << l;
+		above.swap( s2 );
+		s2.assign( (size_t)n * n, 0.0 );
+		for( int y = 0; y < n; y++ )
+			for( int x = 0; x < n; x++ ){
+				double c = 0.0, s = 0.0;
+				for( int j = std::max( 0, y - 1 ); j <= std::min( n - 1, y + 1 ); j++ )
+					for( int i = std::max( 0, x - 1 ); i <= std::min( n - 1, x + 1 ); i++ ){
 						const size_t at = optics::aimLevelStart( l ) + ( j << l ) + i;
-						c += cnt[at];  s += sq[at];  o += sqOwn[at];
+						c += cnt[at];  s += sq[at];
 					}
-				if( c < AIM_POOL && l > 0 ) continue;
-				sum[optics::aimLevelStart( L ) + ( y << L ) + x] = c > 0.0 ? (float)sqrt( s / c ) : 0.0f;
-				own[( y << L ) + x] = c > 0.0 ? (float)sqrt( o / c ) : 0.0f;
-				break;
+				const size_t up1 = l > 0 ? ( (size_t)( y >> 1 ) << ( l - 1 ) ) + ( x >> 1 ) : 0;
+				const double prior = l > 0 ? AIM_PRIOR : 0.0, all = std::max( c + prior, 1.0 );
+				s2[( (size_t)y << l ) + x] = ( s + prior * above[up1] ) / all;
 			}
+	}
+	for( size_t i = 0; i < s2.size(); i++ ) sum[optics::aimLevelStart( L ) + i] = (float)sqrt( s2[i] );
+	// what a pixel's own rays bring: the darkest of the four 2 x 2 blocks its cell is in. One of them
+	//  lies on the cell's side of an edge: a dark pixel beside a mirrored lamp must not count as
+	//  bright, or it would send few rays far, each with a large weight
+	for( int y = 0; y < N; y++ )
+		for( int x = 0; x < N; x++ ){
+			double least = -1.0;
+			for( int b = 0; b < 4; b++ ){
+				double c = 0.0, o = 0.0;
+				for( int k = 0; k < 4; k++ ){
+					const int i = x - ( b & 1 ) + ( k & 1 ), j = y - ( b >> 1 ) + ( k >> 1 );
+					if( i < 0 || j < 0 || i >= N || j >= N ) continue;
+					const size_t at = optics::aimLevelStart( L ) + ( (size_t)j << L ) + i;
+					c += cnt[at];  o += sqOwn[at];
+				}
+				if( c > 0.0 && ( least < 0.0 || o / c < least ) ) least = o / c;
+			}
+			own[( (size_t)y << L ) + x] = (float)sqrt( std::max( least, 0.0 ) );
+		}
 	up( sum );
 	cnt.clear();  sq.clear();  sqOwn.clear();
 	cnt.shrink_to_fit();  sq.shrink_to_fit();  sqOwn.shrink_to_fit();

@@ -1279,7 +1279,13 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 	}
 	// the lamp rays
 	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
+#ifdef MRT_CAMERA_AIM
+		float u, v;
+		if( ps.stratify && params.aim.sum ) ps.stratified2D( DIM_GLARE_RAYS, j, optics::GLARE_RAYS, u, v );
+		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+#else
 		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+#endif
 		float g;
 		const optics::V3<float> w = optics::glareScatter<float>( G, w0v, u, v, g );
 		if( !( g > 0.0f ) ) continue;
@@ -3132,7 +3138,14 @@ struct CamRay {
 };
 // mrt-92: the glare raygens' camera sample: is it scattered by the optics (glScat), and
 //  the wings' draw (glU: the angle, glV: the azimuth); the others keep CamRay as it was
-struct CamRayG : CamRay { int glScat; float glU, glV; };
+struct CamRayG : CamRay {
+	int glScat;
+	float glU, glV;
+#ifdef MRT_CAMERA_AIM
+	int glFar;			// mrt-186: scattered far, by the map (glare_aim.h)
+	float glW;			//  this sample's weight
+#endif
+};
 template<bool GLARE> struct CamOf { typedef CamRay T; };
 template<> struct CamOf<true> { typedef CamRayG T; };
 
@@ -3143,7 +3156,7 @@ template<> struct CamOf<true> { typedef CamRayG T; };
 //  (a template on the raygen's GLARE only so that each raygen has its own copy: a
 //  second call site could change how it is inlined into the stars' raygen, mrt-92)
 template<bool GLARE>
-static __device__ float3 starNee( float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
+static __device__ float3 starNee( const float* rect, float fx0, float fy0, const float* lams, const float* lbs, float u, float v, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	float e0, e1, e2, unused;
 	if( ps.stratify ){ ps.stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  ps.stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
@@ -3156,7 +3169,14 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 	if( !params.emitters[picked].star || !( pA > 0.0f ) ) return f3( 0 );	// the camera rays' (Scene::starEmitter)
 	const optics::LensSystem& L = cam.lens;
 	float area0;
+#ifdef MRT_CAMERA_AIM
+	const bool box = params.aim.psfSums != nullptr;		// mrt-186 (mray.cc starNee)
+	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, box ? 0.5f * ( rect[0] + rect[2] ) : fx0,
+		box ? 0.5f * ( rect[1] + rect[3] ) : fy0, u, v, area0 );
+#else
+	const bool box = false;
 	const optics::V3<float> pr = optics::sampleExitPupil<float>( L, fx0, fy0, u, v, area0 );
+#endif
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
 	optics::LensFrame<float> F;
 	// relative to the eye: float keeps its precision far from the origin
@@ -3169,7 +3189,7 @@ static __device__ float3 starNee( float fx0, float fy0, const float* lams, const
 		optics::V3<float> ow, dw, o2, d2;
 		if( !optics::solveFilmFor<float>( L, F, V( y - cam.eye ), V( ny ), pr.x, pr.y, lams[k], fx0, fy0, fx, fy, ow, dw, jac ) )
 			continue;
-		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy );
+		const float pd = optics::psfTail<float>( P, cam.kPsf, lams[k], (float)optics::STAR_CORE, fx0, fy0, fx, fy, box );
 		if( !( pd > 0.0f ) ) continue;
 		const optics::V3<float> pf = optics::v3<float>( fx, fy, 0.0f );
 		if( !optics::traceFromFilm<float>( L, pf, optics::normalized( pr - pf ), lams[k], o2, d2 ) ) continue;
@@ -3197,7 +3217,12 @@ template<bool STARS, bool GLARE>
 static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned py, PixelSampler& ps ){
 	const GpuCamera& cam = params.cam;
 	int cell = 0, slice = 0;
+#ifdef MRT_CAMERA_AIM
+	// (the first pass may take more samples than the grid has cells)
+	if( !params.noiseMode ) samplePlan( ps.pixel, params.aim.hits ? params.sampleIndex % ( params.nGrid * params.nGrid ) : params.sampleIndex, cell, slice );
+#else
 	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
+#endif
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;
@@ -3275,6 +3300,27 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	bool glScat = false;
 	if constexpr( GLARE ){
 		r.glU = r.glV = 0.0f;
+#ifdef MRT_CAMERA_AIM
+		// mrt-186 (mray.cc samplePixel; glare_aim.h): far with chance Pf, else near or not at all
+		r.glFar = 0;  r.glW = 1.0f;
+		if( params.aim.hits ) glScat = true;		// the first pass: as a scattered ray (glareCamera)
+		else if( params.aim.sum ){
+			float uSel;
+			if( ps.stratify ) ps.stratified2D( DIM_GLARE, 0, 1, uSel, r.glV );
+			else{ uSel = (float)ps.rng.uniformD();  r.glV = (float)ps.rng.uniformD(); }
+			const float m = cam.glCdf[optics::aimNearBin( glareView() )], Ff = cam.glareF * ( 1.0f - m );
+			float& Pf = params.aim.share[ps.pixel];
+			if( Pf == 0.0f ){
+				const float3 mid = normalize( cam.U * (float)( cam.llu + ( px + 0.5 ) * cam.ru ) + cam.V * (float)( cam.llv + ( py + 0.5 ) * cam.rv ) + cam.W * cam.wr );
+				Pf = optics::aimFarShare<float>( { params.aim.sum, params.aim.own }, glareView(), optics::v3<float>( mid.x, mid.y, mid.z ), Ff );
+			}
+			r.glFar = uSel < Pf;
+			r.glW = r.glFar ? Ff / Pf : ( 1.0f - Ff ) / ( 1.0f - Pf );
+			r.glU = r.glFar ? uSel / Pf : ( uSel - Pf ) / ( 1.0f - Pf ) * ( 1.0f - Ff ) / cam.glareF;
+			glScat = r.glFar || r.glU < m;
+		}
+		else
+#endif
 		if( cam.glareF > 0.0f ){
 			float uSel;
 			if( ps.stratify ) ps.stratified2D( DIM_GLARE, 0, 1, uSel, r.glV );
@@ -3300,13 +3346,20 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 			(float)( -ur0 * cam.filmScale ), (float)( -vr0 * cam.filmScale ) };
 		const float fx0 = (float)( -ur * cam.filmScale ), fy0 = (float)( -vr * cam.filmScale );
 		// the stars first: they don't depend on the camera ray getting through
-		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( fx0, fy0, lams, lbs, u, v, ps );
+		if( STARS && cam.stars && !glScat ) r.stars = starNee<GLARE>( rect, fx0, fy0, lams, lbs, u, v, ps );
 		optics::V3<float> lo, ld;
 		float w, wh[3], wm[3], ws[3];
 		if( !optics::heroLens<float>( cam.lens, cam.diffract ? &psfView : nullptr, cam.kPsf, fx0, fy0, rect, lams, lbs,
 				u, v, su, sv, lo, ld, w, wh, wm, cam.stars && !glScat ? (float)optics::STAR_CORE : 0.0f, ws,
-				camLanes ? wLane : nullptr ) ){
+				camLanes ? wLane : nullptr
+#ifdef MRT_CAMERA_AIM
+				, params.aim.psfSums
+#endif
+				) ){
 			r.weight = 0.0f;		// the lens blocks it: vignetting (the stars stay)
+#ifdef MRT_CAMERA_AIM
+			if constexpr( GLARE ) r.stars = r.stars * r.glW;
+#endif
 			r.diff = noDiff();
 			return r;
 		}
@@ -3322,7 +3375,14 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	//  aperture's pattern on the film, before the lens
 	else if( cam.diffract ){
 		float dx, dy, wh[3], wm[3];
+#ifdef MRT_CAMERA_AIM
+		const double ur0 = cam.llu + (double)px * cam.ru, vr0 = cam.llv + (double)py * cam.rv;
+		const float rect[4] = { (float)ur0, (float)vr0, (float)( ur0 + cam.ru ), (float)( vr0 + cam.rv ) };
+		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr,
+			params.aim.psfSums, rect, (float)ur, (float)vr );
+#else
 		optics::heroPsf<float>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr );
+#endif
 		setLanes();		// (r.weight is 1 here, as mray.cc's camWeight)
 		r.wHero = f3( wh[0], wh[1], wh[2] );  r.wMis = f3( wm[0], wm[1], wm[2] );
 		r.dRaw = cam.U * (float)( ur + dx ) + cam.V * (float)( vr + dy ) + cam.W * cam.wr;
@@ -3443,10 +3503,38 @@ static __device__ bool inkSample( const CamRay& r, float time, float3& c, Aov& a
 static __device__ void glareCamera( CamRayG& r, PixelSampler& ps, bool nee, float lambda, float3& glNee ){
 	auto V = []( float3 a ){ return optics::v3<float>( a.x, a.y, a.z ); };
 	const float3 w0 = normalize( r.dRaw );
+#ifdef MRT_CAMERA_AIM
+	if( params.aim.hits ){		// mrt-186, the first pass (mray.cc aimSample); glW 0: a ray not to trace
+		if( !optics::aimOutside( params.sampleIndex ) ) return;
+		const GpuCamera& cam = params.cam;
+		float pg;
+		const float u = (float)ps.rng.uniformD(), v = (float)ps.rng.uniformD();
+		const optics::V3<float> t = optics::glareScatter<float>( glareView(), V( w0 ), u, v, pg );
+		r.dRaw = f3( t.x, t.y, t.z );
+		r.diff = noDiff();
+		const float z = dot( r.dRaw, cam.W ) / cam.wr;
+		if( z > 0.0f ){
+			const float x = ( dot( r.dRaw, cam.U ) / z - cam.llu ) / cam.ru, y = ( dot( r.dRaw, cam.V ) / z - cam.llv ) / cam.rv;
+			if( x >= 0.0f && x < (float)cam.numX && y >= 0.0f && y < (float)cam.numY ) r.glW = 0.0f;
+		}
+		return;
+	}
+#endif
 	if( nee ) glNee = glareDirect( r.o, w0, lambda, ps );
 	if( r.glScat ){
+#ifdef MRT_CAMERA_AIM
+		float pg;
+		optics::V3<float> w;
+		if( r.glFar ){
+			const int bin = optics::aimNearBin( glareView() );
+			w = optics::aimScatter<float>( { params.aim.sum, params.aim.own }, glareView(), V( w0 ), r.glU, r.glV, bin, params.cam.glCdf[bin], pg );
+			r.glW *= pg;
+		}
+		else w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
+#else
 		float pg;
 		const optics::V3<float> w = optics::glareScatter<float>( glareView(), V( w0 ), r.glU, r.glV, pg );
+#endif
 		r.dRaw = f3( w.x, w.y, w.z );
 		if( r.diff.valid ){
 			auto turn = [&]( float3 a ){
@@ -3565,8 +3653,17 @@ static __device__ __forceinline__ void renderSample(){
 	Aov aov;
 	aov.albedo = params.bgBottom;  aov.normal = f3( 0 );  aov.ink = 0.0f;
 	aov.filmX = r.x;  aov.filmY = r.y;
+#ifdef MRT_CAMERA_AIM
+	const bool looking = params.aim.hits != nullptr;		// mrt-186: the first pass
+	if( looking ){
+		params.aim.hits[(unsigned long long)idx.y * cam.numX + px] = { -1, 0.0f, 0.0f };
+		if( r.weight <= 0.0f ) return;
+	}
+#else
+	const bool looking = false;
+#endif
 	if( r.weight <= 0.0f ){ accumulate( pixel, r.stars, aov );  return; }	// the lens blocked it
-	if( params.inkOn ){
+	if( params.inkOn && !looking ){
 		float3 c;
 		if( inkSample( r, ps.time, c, aov ) ){ accumulate( pixel, c, aov );  return; }
 	}
@@ -3578,6 +3675,12 @@ static __device__ __forceinline__ void renderSample(){
 		if( cam.glareF > 0.0f ) glareCamera( r, ps, cam.glareNee != 0, cam.hero ? r.lambda : 0.0f, glNee );
 		glScat = r.glScat != 0;
 		glMis = glScat && cam.glareNee;
+#ifdef MRT_CAMERA_AIM
+		if( !( r.glW > 0.0f ) ){		// mrt-186: this ray brings nothing
+			if( !looking ) accumulate( pixel, cam.pickLambda && cam.hero ? mul( r.wMis, glNee ) : glNee * r.weight, aov );
+			return;
+		}
+#endif
 	}
 	const float dl = length( r.dRaw );
 	// mrt-85 (mray.cc samplePixel): radiance the four wavelengths share takes wMis, what
@@ -3588,9 +3691,20 @@ static __device__ __forceinline__ void renderSample(){
 	typename DirectOf<GLARE>::T direct;
 	if constexpr( GLARE ){ direct.c = f3( 0 );  direct.pdf = 0.0f;  direct.pdfOn = glMis; }
 	else direct = f3( 0 );
-	const float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
+	float3 c = tracePath( r.o, r.dRaw / dl, dl, ps.time, ps, aov, r.diff, r.lambda, hero ? f3( 1 ) : r.lbeta,
 		hero ? &pre : nullptr, ( hero && cam.stars && !glScat ) || glMis ? &direct : nullptr,
 		r.lanes.n > 1 ? &r.lanes : nullptr );
+#ifdef MRT_CAMERA_AIM
+	if constexpr( GLARE ){
+		if( looking ){
+			const float3 l = c - direct.c, w = r.dRaw / dl;
+			params.aim.hits[(unsigned long long)idx.y * cam.numX + px] = { optics::aimCell<float>( optics::v3<float>( w.x, w.y, w.z ) ),
+				fmaxf( l.x, fmaxf( l.y, l.z ) ), fmaxf( c.x, fmaxf( c.y, c.z ) ) };
+			return;
+		}
+		c = c * r.glW;  pre = pre * r.glW;  direct.c = direct.c * r.glW;  r.stars = r.stars * r.glW;
+	}
+#endif
 	if constexpr( GLARE ){
 		// (pdfOn has tracePath report the traced lights too; direct.pdf is unused now)
 		if( hero ){

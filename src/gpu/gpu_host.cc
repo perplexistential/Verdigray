@@ -91,6 +91,10 @@ extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_g
 extern "C" unsigned char mrt_programs_split_rough_ir[], mrt_programs_motion_split_rough_ir[], mrt_programs_split_wax_gloss_rough_ir[], mrt_programs_motion_split_wax_gloss_rough_ir[], mrt_programs_split_join_rough_ir[], mrt_programs_motion_split_join_rough_ir[], mrt_programs_split_wax_gloss_join_rough_ir[], mrt_programs_motion_split_wax_gloss_join_rough_ir[];
 extern "C" unsigned int mrt_programs_split_rough_ir_len, mrt_programs_motion_split_rough_ir_len, mrt_programs_split_wax_gloss_rough_ir_len, mrt_programs_motion_split_wax_gloss_rough_ir_len, mrt_programs_split_join_rough_ir_len, mrt_programs_motion_split_join_rough_ir_len, mrt_programs_split_wax_gloss_join_rough_ir_len, mrt_programs_motion_split_wax_gloss_join_rough_ir_len;
 
+// ... and MRT_CAMERA_AIM (mrt-186), with MRT_GLASS_SPLIT
+extern "C" unsigned char mrt_programs_split_aim_ir[], mrt_programs_motion_split_aim_ir[], mrt_programs_split_rough_aim_ir[], mrt_programs_motion_split_rough_aim_ir[];
+extern "C" unsigned int mrt_programs_split_aim_ir_len, mrt_programs_motion_split_aim_ir_len, mrt_programs_split_rough_aim_ir_len, mrt_programs_motion_split_rough_aim_ir_len;
+
 static const double BAND_SECONDS = 0.25;
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
@@ -1218,6 +1222,7 @@ struct PipeSet {
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
 	bool join = false;		// mrt-174: and lamp paths joined through glass (MRT_MESH_JOIN)
 	bool rough = false;		// mrt-184: light samples for rough mirrors (MRT_GLOSS_LIGHTS)
+	bool aim = false;		// mrt-186: glare_aimed, glare_wavelengths (MRT_CAMERA_AIM)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[16] = {};
@@ -1327,8 +1332,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		  { { mrt_programs_split_wax_gloss_rough_ir, mrt_programs_split_wax_gloss_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_rough_ir, mrt_programs_motion_split_wax_gloss_rough_ir_len } } },
 		{ { { mrt_programs_split_join_rough_ir, mrt_programs_split_join_rough_ir_len }, { mrt_programs_motion_split_join_rough_ir, mrt_programs_motion_split_join_rough_ir_len } },
 		  { { mrt_programs_split_wax_gloss_join_rough_ir, mrt_programs_split_wax_gloss_join_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_join_rough_ir, mrt_programs_motion_split_wax_gloss_join_rough_ir_len } } } };
-	const unsigned char* ir = P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	const struct { const unsigned char* ir; size_t len; } aimIrs[2][2] = {		// [rough][motion], all with split
+		{ { mrt_programs_split_aim_ir, mrt_programs_split_aim_ir_len }, { mrt_programs_motion_split_aim_ir, mrt_programs_motion_split_aim_ir_len } },
+		{ { mrt_programs_split_rough_aim_ir, mrt_programs_split_rough_aim_ir_len }, { mrt_programs_motion_split_rough_aim_ir, mrt_programs_motion_split_rough_aim_ir_len } } };
+	const unsigned char* ir = P.aim ? aimIrs[P.rough][P.motion].ir : P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.aim ? aimIrs[P.rough][P.motion].len : P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1909,12 +1917,24 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( needs ){ cerr << "gloss light samples: off (with --gpu they need " << needs << " here)" << endl;  roughLights = false; }
 		else bothWays = true;
 	}
+	// mrt-186: glare_aimed, glare_wavelengths. Their IRs have the code of both ways at glass, and none
+	//  of the lamp paths' (which a traced lens, an aperture or glare turn off)
+	bool aim = !whitted && ( ( glare && camIn.glareAimed ) || ( camIn.diffract && camIn.psfSums ) );
+	if( aim ){
+		bool glass = false;
+		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) glass = true;
+		if( ( glass && !bothWays ) || joining || B.throughWax ){
+			cerr << "glare_aimed, glare_wavelengths: off (with --gpu they need " << ( joining || B.throughWax ? "lamp_paths off" : "glass_split on" ) << " here)" << endl;
+			aim = false;
+		}
+		else bothWays = true;
+	}
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.join == joining && w.rough == roughLights && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joining && w.rough == roughLights && w.aim == aim && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.rough = roughLights;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.rough = roughLights;  ownPipe.aim = aim;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -2089,7 +2109,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned maxBand = !bothWays ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, (unsigned)split::POOL_PIXELS / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
-	const size_t paramsSize = joining ? sizeof( LaunchParams ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
+	const size_t paramsSize = aim ? sizeof( LaunchParams ) : joining ? offsetof( LaunchParams, aim ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
 	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joining ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
 		cerr << "gpu: out of device memory (glass_split)" << endl;
@@ -2131,6 +2151,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		C.glareF = (float)camIn.glareF;  C.glareNee = camIn.glareNee;
 		C.glCdf = dGlCdf.as<float>();  C.glH = dGlH.as<float>();  C.glDens = dGlDens.as<float>();
 		C.glN = camIn.glare->n;  C.glA = camIn.glare->a;  C.glDs = camIn.glare->ds;
+	}
+	DevBuf dPsfSums;
+	if( aim && camIn.diffract && camIn.psfSums ){		// mrt-186
+		if( !dPsfSums.upload( *camIn.psfSums ) ){ cerr << "gpu: out of device memory (glare_wavelengths)" << endl;  return false; }
+		P.aim.psfSums = dPsfSums.as<double>();
 	}
 	P.handle = hTop;
 	P.materials = dMat.as<GpuMaterial>();
@@ -2392,6 +2417,58 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
 		return true;
 	};
+	// one camera sample of every pixel, band by band; after( L ) after each
+	auto launchRows = [&]( LaunchParams& L, auto&& after ) -> bool {
+		for( unsigned row = 0; row < camIn.numY; ){
+			L.rowStart = row;
+			L.rowCount = std::min( band, camIn.numY - row );
+			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaEventRecord( e0 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
+			CUDA_CHECK( cudaEventRecord( e1 ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			float launchMs = 0.0f;
+			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+			if( !after( L ) ) return false;
+			row += L.rowCount;
+			if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
+				band = std::max( 8u, band / 2 );
+			else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < maxBand )
+				band = std::min( maxBand, band * 2 );
+		}
+		return true;
+	};
+	// mrt-186, `glare_aimed`: the first pass (mray.cc glareFirstPass)
+	DevBuf dAimHits, dAimSum, dAimOwn, dAimShare;
+	if( aim && glare && camIn.glareAimed ){
+		const auto tAim = clock::now();
+		std::vector<optics::AimHit> hits( (size_t)maxBand * camIn.numX );
+		if( !dAimHits.alloc( hits.size() * sizeof( hits[0] ) ) ){ cerr << "gpu: out of device memory (glare_aimed)" << endl;  return false; }
+		LaunchParams L = P;
+		L.seed = P.seed ^ AIM_SEED;
+		L.adaptive = 0;  L.wantAov = 0;
+		L.aim.hits = dAimHits.as<optics::AimHit>();
+		AimMap map;
+		map.start();
+		const int passes = optics::aimPassSamples( P.sampleCount );
+		for( int k = 0; k < passes; k++ ){
+			L.sampleIndex = k;
+			if( !launchRows( L, [&]( const LaunchParams& B ) -> bool {
+				const size_t n = (size_t)B.rowCount * camIn.numX;
+				CUDA_CHECK( cudaMemcpy( hits.data(), dAimHits.p, n * sizeof( hits[0] ), cudaMemcpyDeviceToHost ) );
+				map.add( hits.data(), n );
+				return true;
+			} ) ) return false;
+		}
+		map.build();
+		if( !dAimSum.upload( map.sum ) || !dAimOwn.upload( map.own ) || !dAimShare.alloc( numPix * sizeof( float ) ) ){
+			cerr << "gpu: out of device memory (glare_aimed)" << endl;
+			return false;
+		}
+		CUDA_CHECK( cudaMemset( dAimShare.p, 0, dAimShare.bytes ) );
+		P.aim.sum = dAimSum.as<float>();  P.aim.own = dAimOwn.as<float>();  P.aim.share = dAimShare.as<float>();
+		cerr << "glare_aimed: a first pass of " << passes << " samples per pixel, " << map.rays << " rays kept, " << (int)ms( tAim ) << " ms" << endl;
+	}
 	size_t active = numPix;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
@@ -2427,22 +2504,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				L.accum = dDec.as<float4>();  L.accumA = dDecA.as<float4>();
 				L.wantAov = 0;  L.filmCells = nullptr;
 			}
-			for( unsigned row = 0; row < camIn.numY; ){
-				L.rowStart = row;
-				L.rowCount = std::min( band, camIn.numY - row );
-				CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
-				CUDA_CHECK( cudaEventRecord( e0 ) );
-				OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
-				CUDA_CHECK( cudaEventRecord( e1 ) );
-				CUDA_CHECK( cudaEventSynchronize( e1 ) );
-				float launchMs = 0.0f;
-				CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
-				row += L.rowCount;
-				if( launchMs > 1000.0 * BAND_SECONDS && band > 8 )
-					band = std::max( 8u, band / 2 );
-				else if( launchMs < 250.0 * BAND_SECONDS && L.rowCount == band && band < maxBand )
-					band = std::min( maxBand, band * 2 );
-			}
+			if( !launchRows( L, []( const LaunchParams& ){ return true; } ) ) return false;
 		}
 		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }

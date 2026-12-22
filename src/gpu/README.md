@@ -214,6 +214,10 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   light (`ROUGH_LIGHT_SAMPLES`, the same number as path.cc; more with a finer `shadow_samples`), at any depth, and shares the light with its
   own bounce by the balance heuristic (`Bsdf::mirrorF`). A scene with glass needs `glass_split`, and one with wax
   on a lamp path `gloss_lamp_paths`; without them it is off and the log says so.
+- **Glare aimed at bright places, wavelengths over the pixel** (`glare_aimed`, `glare_wavelengths`; glare_aim.h,
+  camera_optics.h `psfPixelDensity`): programs of their own (`MRT_CAMERA_AIM`, the `_aim` ones) with both. The first
+  pass runs through the same raygen (`GpuCameraAim::hits`: one ray a pixel into a buffer), the host makes the map
+  (`AimMap`), and each pixel works out its share of far rays once. A scene with glass needs `glass_split`.
 - **Lamp paths joined through glass** (`mesh_join`, mesh_join.h and gpu/mesh_join.cuh): the host makes
   the table of starts (it builds a CPU tree for that) and sends it; continuation callable 2 solves one start in doubles,
   with every ray at one call site. Programs of its own (`MRT_MESH_JOIN`, only with `glass_split`), loaded when the scene
