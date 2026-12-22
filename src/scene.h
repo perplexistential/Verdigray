@@ -231,6 +231,9 @@ typedef list<surface_t*> surfaceList;
 //   gloss_light_samples on|off   (path only; mrt-184) off (the default); on: a rough mirror
 //     (`gloss`) also takes light samples, weighted against its own bounce, so a lamp in the
 //     edge of its blur is not left to rare hits
+//   glare_aimed on|off   (path only, with traced `bloom`; mrt-186, glare_aim.h) off (the default); on:
+//     the camera rays the optics scatter are aimed at the bright places, found by a first pass, and
+//     weighted against the scatter pattern's own draw, so those are not left to rare hits
 //   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
 //     lamp paths also reach surfaces the camera sees in a clear glass ball, mirrored or through it
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
@@ -316,6 +319,7 @@ struct RenderSettings {
 	bool       glassSplit = true;
 	// path: light samples for rough mirrors, `gloss` (mrt-184, path.cc roughMirror)
 	bool       glossLightSamples = false;
+	bool       glareAimed = false;	// the veiling glare's rays aimed at the bright places (mrt-186, glare_aim.h)
 	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
 	bool       glassJoin = true;
