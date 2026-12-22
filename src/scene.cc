@@ -585,6 +585,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glossLightSamples = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_light_samples: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "even_light_samples" ){
+		ins >> v;
+		if( v == "on" )			rs.evenLightSamples = true;
+		else if( v == "off" )	rs.evenLightSamples = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "mesh_join" ){
 		ins >> v;
 		if( v == "on" )			rs.meshJoin = true;

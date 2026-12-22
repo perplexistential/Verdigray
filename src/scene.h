@@ -226,6 +226,8 @@ typedef list<surface_t*> surfaceList;
 //     one clear ball alone is glass_join's, where that is on
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
 //     first matt surface a path follows both the reflection and the refraction at glass; off: one of them
+//   even_light_samples on|off   (mrt-184, sampler.h stratified2D) on: `shadow_samples` that are no power of two
+//     (9, 25) leave no strip of the light out; off (the default): each pixel misses the same strips for good
 //   gloss_light_samples on|off   (path only; mrt-184) off (the default); on: a rough mirror
 //     (`gloss`) also takes light samples, weighted against its own bounce, so a lamp in the
 //     edge of its blur is not left to rare hits
@@ -314,6 +316,7 @@ struct RenderSettings {
 	bool       glassSplit = true;
 	// path: light samples for rough mirrors, `gloss` (mrt-184, path.cc roughMirror)
 	bool       glossLightSamples = false;
+	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
 	bool       glassJoin = true;
 	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).

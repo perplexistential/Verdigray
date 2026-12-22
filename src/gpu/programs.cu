@@ -1303,6 +1303,19 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 //  the pre-lanes one (825-842 s vs 473 s). The code is tracePath's as it was, the same
 //  arithmetic in the same order (the same bits); the lanes share each sample with the hero,
 //  so the two cannot be split.
+// has the last bounce a density to weigh a light it meets with? mrt-184: a rough mirror's too, where
+//  it took light samples (MRT_GLOSS_LIGHTS, Bsdf::mirrorF); every other specular bounce has pdfPrev 0
+#ifdef MRT_GLOSS_LIGHTS
+#define MRT_WEIGHED ( !specular || pdfPrev > 0.0f )
+// the light samples a vertex took of an area light (path.cc lampSamples)
+enum { ROUGH_LIGHT_SAMPLES = 32 };		// path.cc's
+static __forceinline__ __device__ int lampSamples( const GpuLight& Lt, bool first, bool rough ){
+	const int n = first ? Lt.grid * Lt.grid : 1;
+	return rough ? max( (int)nextPow2( (uint32_t)n ), (int)ROUGH_LIGHT_SAMPLES ) : n;
+}
+#else
+#define MRT_WEIGHED !specular
+#endif
 struct DirectIn {
 	bool last;		// a bounce limit ends the path here: the light samples take full weight
 	Bsdf* bs;			// tracePath's, built in place (lanesF swaps a lane's kd, f0 in and back)
@@ -1348,6 +1361,12 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		if( relief && reliefTerminator( ngs, ns, cosNgNs, wi ) <= 0.0f ) return 0.0f;
 		return bs.highlight( wi );
 	};
+#ifdef MRT_GLOSS_LIGHTS
+	auto mirrorF = [&]( float3 wi, float& pm ) -> float {
+		const float f = bs.mirrorF( wi, pm );
+		return relief && f > 0.0f ? f * reliefTerminator( ngs, ns, cosNgNs, wi ) : f;
+	};
+#endif
 	// mrt-102: the secondaries' f and the dye's ffl toward wi (lane j's kd, f0 and kfl in
 	//  bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f). True:
 	//  none of them reflects anything (lane 0's skip test; h the highlight)
@@ -1414,7 +1433,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			continue;
 		}
 		// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+#ifdef MRT_GLOSS_LIGHTS
+		const int nL = lampSamples( Lt, rdepth == 0, bs.mirrorA > 0.0f );
+#else
 		const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
+#endif
 		if( !lightEmitsToward( Lt, p ) ) continue;
 		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
 		const float3 LeS = Cs * ( PI / lightSolidAngle( Lt, p ) );
@@ -1428,6 +1451,9 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		for( int k = 0; k < nL; k++ ){
 			float u, v;
 			if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
+#ifdef MRT_GLOSS_LIGHTS
+			else if( ps.stratify )           ps.stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, k, nL, u, v );
+#endif
 			else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
 			const float3 y = lightPointAt( Lt, p, u, v );
 			float3 wi = y - p;
@@ -1441,7 +1467,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			const float3 ffl = fl ? evalFl( wi ) : f3( 0 );
 			float3 fX[3], fflX[3];
 			const bool offX = lanesF( wi, f, hl, fX, fflX );
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX && !( fm > 0.0f ) ) continue;
+#else
 			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
+#endif
 			const float pl = lightPdfToward( Lt, p, wi, dist );
 			if( pl <= 0.0f ) continue;
 			float3 tr = f3( 1 );
@@ -1462,6 +1494,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				const float3 clj = mul( fX[j], LeX[j] ) * ( w / pl ) + CX[j] * hs + mul( fflX[j], LeSX[j] ) * ( w / pl );
 				sumX[j] += mul( clj * spk, tr ) * mt;
 			}
+#ifdef MRT_GLOSS_LIGHTS
+			if( fm > 0.0f ){
+				const float3 k = mul( bs.R, tr ) * ( fm * nL / ( nL * pl + pm ) * spk * mt );
+				sum += mul( k, Le );
+				for( int j = 0; j < nS; j++ ) sumX[j] += mul( k, LeX[j] );
+			}
+#endif
 		}
 		direct += sum / (float)nL;
 		for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
@@ -1496,6 +1535,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			//  wall lit it up to a third too dark (the CPU's shadow ray starts at p)
 			float3 o, ws;
 			float ds = 0.0f;
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( fm > 0.0f ) someX = true;
+#endif
 			if( cosY > 1e-6f && ( sum3( f ) > 0.0f || someX ) ){
 				o = leave( p, gn, wi );
 				ws = y - o;
@@ -1508,6 +1552,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				const float mt = shadowMedia( p, wi, dist, ps );
 				direct += mul( mul( f, E ) * ( w / pe * mt ), tr );
 				for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], E ) * ( w / pe * mt ), tr );
+#ifdef MRT_GLOSS_LIGHTS
+				if( fm > 0.0f ){
+					const float3 c = mul( mul( bs.R, E ) * ( fm / ( pe + pm ) * mt ), tr );
+					direct += c;
+					for( int j = 0; j < nS; j++ ) directX[j] += c;
+				}
+#endif
 			}
 		}
 	}
@@ -1528,6 +1579,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				if( fl ) fX[j] += fflX[j] * flRatioX[j];
 				if( sum3( fX[j] ) + hl > 0.0f ) someX = true;
 			}
+#ifdef MRT_GLOSS_LIGHTS
+			float pm;
+			const float fm = mirrorF( wi, pm );
+			if( fm > 0.0f ) someX = true;
+#endif
 			float3 tr = f3( 1 );
 			if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
 				const float w = pe / ( pe + ( in->last ? 0.0f : bs.pdf( wi ) ) );
@@ -1535,6 +1591,13 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
 				for( int j = 0; j < nS; j++ )
 					directX[j] += mul( mul( fX[j], Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
+#ifdef MRT_GLOSS_LIGHTS
+				if( fm > 0.0f ){
+					const float3 c = mul( mul( bs.R, Le ) * ( fm / ( pe + pm ) * mt ), tr );
+					direct += c;
+					for( int j = 0; j < nS; j++ ) directX[j] += c;
+				}
+#endif
 			}
 		}
 	}
@@ -1561,6 +1624,9 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 		float3 c, float3 wi, float& dens ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	dens = lampSeen( m, bs, wi );
 	return bs.evalF( wi, m.kind == MAT_PHONG && m.sss > 0.0f ? 1.0f - m.sss : 1.0f );
 }
@@ -1576,6 +1642,9 @@ static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bs
 static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albedo, float3 p, float3 ns, float3 c, float& pS ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	pS = lampPick( m, bs );
 	return bs.ggxSpec ? bs.Eo : 0.0f;
 }
@@ -1594,6 +1663,9 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 		bool wax, float pMirror, Rng& rng, bool& walk, float& pWalk, float3& out, float3& w ){
 	Bsdf bs;
 	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+	bs.setMirrorLights( false );
+#endif
 	const float pS = bs.ggxSpec ? bs.pS : 0.0f, Eo = bs.ggxSpec ? bs.Eo : 0.0f;
 	const float wS = mean3( f3( 1 ) - bs.R ) * Eo, wD = bs.aD * ( 1.0f - Eo );
 	pWalk = wax ? fminf_( 0.85f, m.sss * wD / ( wS + wD ) ) : 0.0f;
@@ -1760,6 +1832,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	}
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
+#ifdef MRT_GLOSS_LIGHTS
+	bool prevRough = false;		// ... a rough mirror that took light samples (Bsdf::mirrorA)
+#endif
 
 #ifdef MRT_GLASS_SPLIT
 	// mrt-168, both ways at glass (glass_split.h, path.cc): the branches left to follow, each
@@ -2023,9 +2098,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 			}
 			float w = 1.0f;
-			if( !specular && !( Lt.traced && !params.lightSampling ) ){
+			if( MRT_WEIGHED && !( Lt.traced && !params.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a medium vertex: 1)
+#ifdef MRT_GLOSS_LIGHTS
+				const int nL = lampSamples( Lt, rdepth == 1 && !prevFog, prevRough && !prevFog );
+#else
 				const int nL = ( rdepth == 1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
+#endif
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 				w = pdfPrev / ( nL * pl + pdfPrev );
 			}
@@ -2046,7 +2125,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( params.env.w > 0 && ( rdepth > 0 || params.envVisible ) ){
 				const float3 Le = envLe( params.env, d );
 				float w = 1.0f;
-				if( !specular ){
+				if( MRT_WEIGHED ){
 					const float pe = envPdf( params.env, d );
 					w = pdfPrev / ( pdfPrev + pe );
 				}
@@ -2107,7 +2186,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// a glowing surface (its front only)
 		if( m.emits && dot( n, wo ) > 0.0f && !( causticCovered && specular && ( !params.causticFallback || causticFb ) && m.emitPdfA > 0.0f ) ){
 			float w = 1.0f;
-			if( !specular && rdepth > 0 && m.emitPdfA > 0.0f ){
+			if( MRT_WEIGHED && rdepth > 0 && m.emitPdfA > 0.0f ){
 				const float cosY = fmaxf_( fabsf( dot( n, d ) ), 1e-9f );
 				const float pe = m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 				w = pdfPrev / ( pdfPrev + pe );
@@ -2523,6 +2602,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
 		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
+#ifdef MRT_GLOSS_LIGHTS
+		// not where no bounce follows: the samples would bring light that the bounces never do
+		bs.setMirrorLights( !( bounces >= maxBounces || depth + 1 >= maxVertices ) );
+#endif
 		// mrt-102: each secondary's kd and F0 at its wavelength (lane 0's: bs.kd, bs.f0). The
 		//  Phong base's colour and a bare metal's Fresnel depend on it; the rest (hair, the
 		//  walk's exit, the film, built from the RGB f0) is lambda-free and reuses lane 0's f
@@ -2865,6 +2948,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					: ( bs.kind == MAT_METAL && !bs.hasFilm ) ? ggx::schlick( f0X[j], b.cosH ) * b.gRatio : b.weight );
 		}
 		prevFog = false;
+#ifdef MRT_GLOSS_LIGHTS
+		prevRough = bs.mirrorA > 0.0f;
+#endif
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
@@ -3463,6 +3549,7 @@ static __device__ __forceinline__ void renderSample(){
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
 	ps.stratify = params.stratify != 0;
+	ps.even = params.stratify == 2;
 	ps.seed = params.seed;  ps.pixel = pixel;
 	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
 	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );

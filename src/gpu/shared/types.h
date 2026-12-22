@@ -436,7 +436,7 @@ struct LaunchParams {
 	float4*  filmCells;
 	int      filmK;
 	unsigned long long seed;
-	int      stratify;
+	int      stratify;		// 0: --stratify off; 2: on, with `even_light_samples on`
 	int      wantAov;
 
 	GpuCamera cam;

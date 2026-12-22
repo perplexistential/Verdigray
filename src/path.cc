@@ -210,6 +210,13 @@ static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double cla
 	L += c;
 }
 
+// mrt-184: the light samples of each area light at a rough mirror (roughMirror), at any depth. A
+//  power of two, or stratified2D never takes some of the pixel's points: 40 left an error of 1.6%
+//  rms, 30% at worst, that more camera samples did not lower; 32 leaves 0.04% at 144 samples. The
+//  rest is the bounce's own spread: with 16, at 3840 x 2160 x 144, about one pixel is over a blurred
+//  lamp (gloss .08) by .01 and by a quarter, with 36 none (topics/verdigray-mirror-both-ways)
+enum { ROUGH_LIGHT_SAMPLES = 32 };
+
 // sample dimensions of the path (sampler.h's DIM_* are below 100)
 enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
@@ -1478,6 +1485,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	const double sigmaT = fogOn ? settings.fogDensity : 0.0;
 	const gmVector3 fogAlbedo = toLinear( settings.fogColor );
 	bool prevFog = false;		// the last vertex was a scattering in the fog
+	bool prevRough = false;		// ... a rough mirror that took light samples (roughMirror)
+	// the light samples a vertex took of an area light: its shadow_samples at the first hit
+	auto lampSamples = [&]( Light* l, bool first, bool rough ){
+		const int n = first ? l->gridN() * l->gridN() : 1;
+		return rough ? std::max( (int)nextPow2( (uint32_t)n ), (int)ROUGH_LIGHT_SAMPLES ) : n;
+	};
 	// caustic photon map: looked up at the first diffuse vertex; from a diffuse
 	//  bounce there, light reached through glass or a mirror is the map's
 	bool causticLooked = false, causticCovered = false;
@@ -1776,7 +1789,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				double w = 1.0;
 				if( ( !specular || pdfPrev > 0.0 ) && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
-					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
+					int nL = lampSamples( hl, rdepth == 1 && !prevFog, prevRough && !prevFog );
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
@@ -2331,8 +2344,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//    the bounce: pMirror p / ( nL pl + pMirror p )    the samples: nL pl / ( the same )
 		//  so no hit is over f cos Le / ( nL pl ), about the light itself. Not at the smallest
 		//  alpha (glossAlpha's floor), a mirror to the eye: there p is far over any pl. Not where no
-		//  bounce follows: the samples would bring light that the bounces never do
-		const double mirrorA = pMirror > 0.0 && settings.glossLightSamples && !settings.glossCone && !last && m->getGloss() > 0.0
+		//  bounce follows: the samples would bring light that the bounces never do. Not where the
+		//  bumped normal faces away from the eye: the bounce there has another density
+		const double mirrorA = pMirror > 0.0 && settings.glossLightSamples && !settings.glossCone && !last && m->getGloss() > 0.0 && dot( wo, ns ) > 0.0
 			? ggx::glossAlpha( m->getGloss() ) : 0.0;
 		const bool roughMirror = mirrorA > 1e-3;
 		// f cos / R toward wi; pm: the bounce's density
@@ -2410,14 +2424,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				continue;
 			}
-			// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
-			const int nL = rdepth == 0 ? light->gridN() * light->gridN() : 1;
+			// area light: nL points (lampSamples), MIS with the bounce
+			const int nL = lampSamples( light, rdepth == 0, roughMirror );
 			const double sa = M_PI / light->solidAngle( p );
 			gmVector3 sum[PathLanes::N];
 			for( int j = 0; j < nL; j++ ){
 				double u, v;
 				if( rdepth == 0 && pixSamp.stratify )
 					stratified2D( DIM_LIGHT + li, j, nL, u, v );
+				else if( pixSamp.stratify )
+					stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, j, nL, u, v );
 				else
 					sample2D( depth, PSLOT_LIGHT + li, u, v );
 				if( !light->emitsToward( p ) ) break;	// p is behind the rectangle
@@ -2891,6 +2907,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		pPrev = p;
 		tShell = 0.0;
 		prevFog = false;
+		prevRough = roughMirror;
 		ray.set_origin( p );
 		ray.set_dir( wi );
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce

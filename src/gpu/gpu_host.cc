@@ -87,6 +87,10 @@ extern "C" unsigned char mrt_programs_wax_gloss_ir[], mrt_programs_motion_wax_gl
 extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_gloss_ir_len, mrt_programs_split_wax_gloss_ir_len,
 	mrt_programs_motion_split_wax_gloss_ir_len;
 
+// ... and MRT_GLOSS_LIGHTS (mrt-184), with MRT_GLASS_SPLIT
+extern "C" unsigned char mrt_programs_split_rough_ir[], mrt_programs_motion_split_rough_ir[], mrt_programs_split_wax_gloss_rough_ir[], mrt_programs_motion_split_wax_gloss_rough_ir[], mrt_programs_split_join_rough_ir[], mrt_programs_motion_split_join_rough_ir[], mrt_programs_split_wax_gloss_join_rough_ir[], mrt_programs_motion_split_wax_gloss_join_rough_ir[];
+extern "C" unsigned int mrt_programs_split_rough_ir_len, mrt_programs_motion_split_rough_ir_len, mrt_programs_split_wax_gloss_rough_ir_len, mrt_programs_motion_split_wax_gloss_rough_ir_len, mrt_programs_split_join_rough_ir_len, mrt_programs_motion_split_join_rough_ir_len, mrt_programs_split_wax_gloss_join_rough_ir_len, mrt_programs_motion_split_wax_gloss_join_rough_ir_len;
+
 static const double BAND_SECONDS = 0.25;
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
@@ -1213,6 +1217,7 @@ struct PipeSet {
 	bool glare = false;		// mrt-92: with the veiling glare (__raygen__renderGlare, ...StarsGlare)
 	bool split = false;		// mrt-168: both ways at glass (the MRT_GLASS_SPLIT IR)
 	bool join = false;		// mrt-174: and lamp paths joined through glass (MRT_MESH_JOIN)
+	bool rough = false;		// mrt-184: light samples for rough mirrors (MRT_GLOSS_LIGHTS)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
 	OptixProgramGroup groups[16] = {};
@@ -1317,8 +1322,13 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_ir, mrt_programs_split_wax_gloss_join_ir_len }, { mrt_programs_motion_split_wax_gloss_join_ir, mrt_programs_motion_split_wax_gloss_join_ir_len } } };
 	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
-	const unsigned char* ir = P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	const struct { const unsigned char* ir; size_t len; } roughIrs[2][2][2] = {		// [join][gloss][motion], all with split
+		{ { { mrt_programs_split_rough_ir, mrt_programs_split_rough_ir_len }, { mrt_programs_motion_split_rough_ir, mrt_programs_motion_split_rough_ir_len } },
+		  { { mrt_programs_split_wax_gloss_rough_ir, mrt_programs_split_wax_gloss_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_rough_ir, mrt_programs_motion_split_wax_gloss_rough_ir_len } } },
+		{ { { mrt_programs_split_join_rough_ir, mrt_programs_split_join_rough_ir_len }, { mrt_programs_motion_split_join_rough_ir, mrt_programs_motion_split_join_rough_ir_len } },
+		  { { mrt_programs_split_wax_gloss_join_rough_ir, mrt_programs_split_wax_gloss_join_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_join_rough_ir, mrt_programs_motion_split_wax_gloss_join_rough_ir_len } } } };
+	const unsigned char* ir = P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -1886,12 +1896,25 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( !whitted && scene.settings.glassSplit )
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) bothWays = true;
 	const bool joining = bothWays && !B.joinNodes.empty();		// mrt-174
+	// mrt-184: light samples for rough mirrors, when the path tracer meets one. Their IRs have the code
+	//  of both ways at glass (never run without glass), and the wax's only with the gloss's
+	bool roughLights = false;
+	if( !whitted && scene.settings.glossLightSamples && !scene.settings.glossCone )
+		for( const GpuMaterial& m : B.materials )
+			if( m.kind == MAT_PHONG && m.gloss > 0.0f && fmaxf( m.reflect.x, fmaxf( m.reflect.y, m.reflect.z ) ) > 0.0f ) roughLights = true;
+	if( roughLights ){
+		bool glass = false;
+		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) glass = true;
+		const char* needs = glass && !bothWays ? "glass_split on" : B.throughWax && !B.onFromGloss ? "gloss_lamp_paths on" : nullptr;
+		if( needs ){ cerr << "gloss light samples: off (with --gpu they need " << needs << " here)" << endl;  roughLights = false; }
+		else bothWays = true;
+	}
 	for( PipeSet& w : warm.pipes )
 		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
-				&& w.glare == glare && w.split == bothWays && w.join == joining && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
+				&& w.glare == glare && w.split == bothWays && w.join == joining && w.rough == roughLights && w.wax == B.throughWax && w.gloss == B.onFromGloss ) ps = &w;
 	if( !ps ){
 		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
-		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
+		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joining;  ownPipe.rough = roughLights;  ownPipe.wax = B.throughWax;  ownPipe.gloss = B.onFromGloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
 		else ps = &ownPipe;
@@ -2075,7 +2098,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.splitPool = dSplit.p;
 	P.sampleCount = std::max( 1, opt.samples );
 	P.seed = opt.seed;
-	P.stratify = opt.stratify;
+	P.stratify = !opt.stratify ? 0 : scene.settings.evenLightSamples ? 2 : 1;
 	P.wantAov = opt.wantAov;
 	GpuCamera& C = P.cam;
 	C.numX = camIn.numX;  C.numY = camIn.numY;

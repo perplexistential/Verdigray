@@ -33,6 +33,7 @@
 
 struct PixelSampler {
 	bool      stratify = false;	// --stratify on (the default)
+	bool      even = false;		// `even_light_samples on`: no gaps between the samples' points (stratified2D)
 	bool      primary  = false;	// shading the camera ray's first hit (set per sample)
 	uint64_t  seed = 0, pixel = 0;
 	int       k = 0;				// this camera sample's index in the pixel
@@ -112,12 +113,16 @@ inline void sobol2D( uint32_t i, uint32_t& a, uint32_t& b ){
 
 // Point j (of m) for this camera sample in dimension dim, in [0,1)^2. The pixel's
 // count x m points are one stretch of the sequence: sample k's m points start at
-// k' * nextPow2(m) (k' = the shuffled k).
+// k' * nextPow2(m) (k' = the shuffled k). With m no power of two that leaves the block's other
+// points out in every sample, and since the shift is the pixel's, those strips of the square for
+// good: an error no number of samples lowers. `even` (mrt-184) starts them at k' * m: the scramble
+// keeps aligned blocks, so 2^a samples are 2^a m points in a row, none left out. The same points
+// where m is a power of two.
 inline void stratified2D( int dim, int j, int m, double& u, double& v ){
 	const uint64_t h = pixelHash( dim );
 	const uint32_t M = nextPow2( (uint32_t)m );
 	uint32_t a, b;
-	sobol2D( shuffledK( h ) * M + (uint32_t)j, a, b );
+	sobol2D( shuffledK( h ) * ( pixSamp.even ? (uint32_t)m : M ) + (uint32_t)j, a, b );
 	a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
 	u = ( a + 0.5 ) * ( 1.0 / 4294967296.0 );
 	v = ( b + 0.5 ) * ( 1.0 / 4294967296.0 );

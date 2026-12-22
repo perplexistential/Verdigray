@@ -83,6 +83,7 @@ MRT_HD uint32_t reverseBits32( uint32_t x ){
 
 struct PixelSampler {
 	bool     stratify = true;
+	bool     even = false;		// `even_light_samples on` (sampler.h stratified2D)
 	uint64_t seed = 0, pixel = 0;
 	int      k = 0, count = 1;
 #ifdef MRT_GLASS_SPLIT
@@ -148,7 +149,7 @@ struct PixelSampler {
 		const uint64_t h = hash( dim );
 		const uint32_t M = nextPow2( (uint32_t)m );
 		uint32_t a, b;
-		sobol2D( shuffledK( h ) * M + (uint32_t)j, a, b );
+		sobol2D( shuffledK( h ) * ( even ? (uint32_t)m : M ) + (uint32_t)j, a, b );
 		a ^= (uint32_t)h;   b ^= (uint32_t)( h >> 32 );
 		u = unit32( a );
 		v = unit32( b );
