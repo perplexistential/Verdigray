@@ -3,7 +3,7 @@
 //  Compiled only into the IRs with MRT_MESH_JOIN (Makefile), and included by programs.cu after
 //  mnee.cuh, whose double hit (mneeHitD) it uses.
 //
-//  The table of starts is the CPU's (gpu_host.cc). One continuation callable (SBT callable 2)
+//  The table of starts is the CPU's (gpu_host.cc). One continuation callable (SBT callable 3)
 //  solves one start: the lamp paths' raygen calls it for each start its lookup picks, tracePath
 //  for the one start of its own cell and chain. In doubles, as the CPU: Newton stops at 1e-5 of a
 //  pixel, and the area of the landing is a small difference of large numbers.
@@ -203,7 +203,7 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 }
 
 static __forceinline__ __device__ int joinSolve( const JoinIn& in, JoinOut& out ){
-	return optixContinuationCall<int, const JoinIn*, JoinOut*>( 2, &in, &out );
+	return optixContinuationCall<int, const JoinIn*, JoinOut*>( 3, &in, &out );
 }
 
 // what is counted for the report (gpu_host.cc): light in 1/1024ths
@@ -269,7 +269,7 @@ struct JoinWalk {
 
 //////////// mrt-182: the lamps' images in glass (src/lamp_image.h, lamp_image.cc) ////////////
 // The boxes are the CPU's (gpu_host.cc). A film point's chain is followed in doubles by one callable
-//  (SBT callable 3), for the boxes' points and for the camera's finds. A find's film point is the one
+//  (SBT callable 4), for the boxes' points and for the camera's finds. A find's film point is the one
 //  its ray gives in floats, some 1e-4 of a pixel off; inside a box that point counts only if
 //  the walk in doubles reaches the lamp from there too, as for the box's own points
 
@@ -282,7 +282,7 @@ extern "C" __device__ int __continuation_callable__image( const ImageIn* in, Ima
 	return 1;
 }
 static __forceinline__ __device__ int imageGo( const ImageIn& in, ImageOut& out ){
-	return optixContinuationCall<int, const ImageIn*, ImageOut*>( 3, &in, &out );
+	return optixContinuationCall<int, const ImageIn*, ImageOut*>( 4, &in, &out );
 }
 static __forceinline__ __device__ void imageCount( int what, float light = -1.0f ){
 	atomicAdd( params.lampSeen.counts + what, light < 0.0f ? 1ull : (unsigned long long)( fminf_( light, 1e12f ) * 1024.0f + 0.5f ) );
