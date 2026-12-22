@@ -127,6 +127,8 @@ private:
 	std::vector<int64_t> sum;
 };
 
+// a traced light's radiance, the same toward every point
+gmVector3 lampRadianceOf( Light* l );
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );
 // mrt-173: still wax of one colour (`subsurface_method random_walk`) that a lamp path walks through
