@@ -720,8 +720,9 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			} );
 
 		// mrt-193: kept for the camera's paths that see this point through glass (merge.h): what the
-		//  joins above cannot reach. The same hits the camera is joined to, with what their weight needs
-		if( merge::sink && !learns && !straight && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && Fx > 0.0 ){
+		//  joins above cannot reach. The same hits the camera is joined to, with what their weight needs.
+		//  (Not their `aD > 0`: the camera takes the surface's colour at its own point, not at the hit)
+		if( merge::sink && !learns && !straight && ( matte || gloss || layer ) && even && matt < most && Fx > 0.0 ){
 			merge::Hit h;
 			for( int c = 0; c < 3; c++ ){ h.p[c] = p[c];  h.wi[c] = (float)-d[c];  h.power[c] = (float)( beta[c] / gi ); }
 			h.kF = (float)( pA * pw * M_PI / ( cosL * Fx ) );

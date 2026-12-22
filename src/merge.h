@@ -102,7 +102,7 @@ struct Store {
 		for( const std::vector<Hit>& c : byChunk ) n += c.size();
 		kept += n;
 		uint32_t size = 1024;
-		while( size < n ) size <<= 1;
+		while( size < n && size < ( 1u << 30 ) ) size <<= 1;
 		mask = size - 1;
 		first.assign( (size_t)size + 1, 0 );
 		auto of = [&]( const Hit& h ){ return bucket( cellOf( h.p[0], cell ), cellOf( h.p[1], cell ), cellOf( h.p[2], cell ) ); };
