@@ -35,8 +35,21 @@ static __forceinline__ __device__ bool joinInPlane( const mn::D3& u, const mn::D
 	return true;
 }
 
-// Table::about: may start w's cell hold a film point that lands on D? The callable asks it too, for
-//  the camera's side. Asked in the walk already, since a start turned down there costs a call
+// Table::about: may start w's cell hold a film point that lands on D? (a, b): that point by w's
+//  derivatives, pixels from w's own
+static __forceinline__ __device__ bool joinAsk( const GpuJoinStart& w, const mn::D3& D, double& a, double& b ){
+	const mn::D3 u = mnD( w.dp0 ), v = mnD( w.dp1 ), p = mnD( w.p );
+	const double cell = params.join.cell;
+	if( !( joinInPlane( u, v, D - p, a, b ) && fabs( a - w.offx ) <= cell && fabs( b - w.offy ) <= cell ) ) return false;
+	// in its own box (mesh_join.cc neighbourhood), whatever box of the tree led here
+	const mn::D3 e = D - ( p + u * (double)w.offx + v * (double)w.offy );
+	const double off = 1e-4 * fmax( 1.0, fmax( fabs( p.x ), fmax( fabs( p.y ), fabs( p.z ) ) ) );
+	return fabs( e.x ) <= cell * ( fabs( u.x ) + fabs( v.x ) ) * 1.05 + off && fabs( e.y ) <= cell * ( fabs( u.y ) + fabs( v.y ) ) * 1.05 + off
+		&& fabs( e.z ) <= cell * ( fabs( u.z ) + fabs( v.z ) ) * 1.05 + off;
+}
+
+// the same for the walk: a start turned down here costs no call of the solver, which asks again
+//  for the camera's side
 static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 D ){
 	// in floats first, a little wider: it turns most of them down (a cell too narrow to tell goes on)
 	const float3 u = w.dp0, v = w.dp1, e = D - w.p;
@@ -46,8 +59,7 @@ static __forceinline__ __device__ bool joinAbout( const GpuJoinStart& w, float3 
 		if( !( fabsf( ( vv * eu - uv * ev ) / det - w.offx ) <= c && fabsf( ( uu * ev - uv * eu ) / det - w.offy ) <= c ) ) return false;
 	}
 	double a, b;
-	return joinInPlane( mnD( u ), mnD( v ), mnD( D ) - mnD( w.p ), a, b )
-		&& fabs( a - w.offx ) <= (double)params.join.cell && fabs( b - w.offy ) <= (double)params.join.cell;
+	return joinAsk( w, mnD( D ), a, b );
 }
 
 // Scene::meshSolve, with Scene::meshChain in it (one place in the program that traces a ray)
@@ -58,9 +70,7 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 	const mn::D3 D = mnD( in->D ), U = mnD( C.U ), V = mnD( C.Vv ), W = mnD( C.W );
 	const double cell = params.join.cell, mx = (double)w.fx + w.offx, my = (double)w.fy + w.offy;		// its cell's middle
 	double gx = w.fx, gy = w.fy, sx, sy, err = mn::len( D - mnD( w.p ) );
-	if( !joinInPlane( mnD( w.dp0 ), mnD( w.dp1 ), D - mnD( w.p ), sx, sy ) ) return 0;
-	// Table::about, the same for both sides (joinAbout asked it for the lamp paths' already)
-	if( !( fabs( sx - w.offx ) <= cell && fabs( sy - w.offy ) <= cell ) ) return 0;
+	if( !joinAsk( w, D, sx, sy ) ) return 0;
 	for( int traced = 0; traced < 12; traced++ ){
 		const double x = gx + sx, y = gy + sy;
 		if( !( fabs( x - mx ) <= 3.0 * cell && fabs( y - my ) <= 3.0 * cell ) ) return 0;

@@ -94,7 +94,13 @@ void Table::build( void ){
 }
 
 bool Table::about( const Start& w, const gmVector3& D, double& a, double& b ) const {
-	return inPlane( w.dp[0], w.dp[1], D - w.p, a, b ) && fabs( a - w.off[0] ) <= cell && fabs( b - w.off[1] ) <= cell;
+	if( !( inPlane( w.dp[0], w.dp[1], D - w.p, a, b ) && fabs( a - w.off[0] ) <= cell && fabs( b - w.off[1] ) <= cell ) ) return false;
+	// and in its own box: D may lie far off the plane, where only a wider box of the tree would lead
+	//  to w. The camera's side asks w without the tree, and must not count on what that gave
+	double lo[3], hi[3];
+	neighbourhood( w, cell, lo, hi );
+	for( int k = 0; k < 3; k++ ) if( !( D[k] >= lo[k] && D[k] <= hi[k] ) ) return false;
+	return true;
 }
 
 void Table::pick( const gmVector3& D, const surface_t* s, std::vector<int>& out ) const {
