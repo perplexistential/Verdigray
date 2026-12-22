@@ -71,7 +71,8 @@ struct Store {
 	std::atomic<uint64_t> kept{ 0 }, asked{ 0 }, taken{ 0 };
 	// the light of eye, glass, first surface, glass, lamp where both sides can make it, unweighted,
 	//  by each alone: two estimates of one number (apart from the blur)
-	std::atomic<double> byBounce{ 0.0 }, byMerge{ 0.0 };
+	//  byBounceW: the part of byBounce whose weight was under 1: what the bounce itself took as shared
+	std::atomic<double> byBounce{ 0.0 }, byBounceW{ 0.0 }, byMerge{ 0.0 };
 	// --merge-tags
 	std::vector<std::atomic<double> > tags;
 	size_t tagPixels = 0;
