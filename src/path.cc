@@ -1527,6 +1527,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  (and for lamp_image.h: the lamp itself, seen so)
 	int eyeLen = meshJoin.on || lampImages.on ? 0 : -1;
 	uint64_t eyeKey = 0;
+	double eyeK = 1.0;		// camera paths that keep to it, expected (glass_split.h along)
 	struct FarSeen { bool on = false, asked = false;  gmVector3 D;  surface_t* s = nullptr;  uint64_t key = 0;  int len = 0;  double seen = 0.0; } far;
 	auto farSeen = [&]() -> double {
 		if( !far.asked ){
@@ -1625,6 +1626,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		bool splitDone, causticLooked, open;
 		uint64_t name, eyeKey;
 		int eyeLen;
+		double eyeK;
 	};
 	static thread_local Branch waiting[mrt::split::MAX_WAITING];
 	int numWaiting = 0, firstDepth = 0;
@@ -1646,7 +1648,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
 		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
 		b.ball = lt.ball;  b.in = lt.in;  b.open = lt.open;
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;
+		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;
 		for( int k = 0; k < nA; k++ ) b.bet[k] = bet[k];
 		return b;
 	};
@@ -1655,7 +1657,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
 		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
 		lt.ball = b.ball;  lt.in = b.in;  lt.open = b.open;
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;
+		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
 		for( int k = 0; k < nA; k++ ) bet[k] = b.bet[k];
 	};
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
@@ -1835,7 +1837,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
 				}
 				if( lampImages.on && eyeLen > 0 && hl->isTraced() )		// mrt-182: by glass alone
-					w = lampImageWeight( hl, camRay.get_dir_norm(), eyeKey, eyeLen, time, mean3( mul( betaSum(), LeK[0] ) ) );
+					w = lampImageWeight( camRay.get_dir_norm(), eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), LeK[0] ) ) );
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 				break;
 			}
@@ -1967,7 +1969,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
 			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
-			if( eyeLen >= 0 && ( eyeLen >= meshJoin.maxLen || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
+			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
 			if( lt.q > 0.0 ){
 				if( lampGlass( s ) ) lt.glass = lamp.startsAt( s );
 				else lt.q = 0.0;
@@ -2050,6 +2052,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				else if( lt.ball >= 0 ){
 					if( !lt.open || entering || lamp.ballObjs[lt.ball] != s || ( reflected && ++lt.in > mrt::glassjoin::MAX_IN ) ) lt.ball = -1;
 					else lt.open = reflected;
+				}
+				if( eyeLen >= 0 ){
+					const double part = reflected ? F : 1.0 - F;
+					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen )
+						: mrt::split::alongOne( eyeK, part, max3( meanBeta() ), eyeLen );
 				}
 				if( eyeLen >= 0 ){ eyeLen++;  eyeKey = meshjoin::nextKey( eyeKey, s, reflected ); }
 				if( mneeTrack ){
@@ -2391,7 +2398,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
 		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
-		const bool lampFar = meshJoin.on && eyeLen > 0 && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
+		const bool lampFar = meshJoin.on && eyeLen > 0 && eyeLen <= meshJoin.maxLen && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
 		eyeLen = -1;
 		const bool lampSeen = lt.seen() || lampFar;
 		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;

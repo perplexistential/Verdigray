@@ -12,7 +12,7 @@
 		//  directly from here on, with that density (asked for when it is needed). Seen in one
 		//  glass ball it is mrt-170's, below (LampTracer::ballTakes)
 		const bool farHere =
-			eyeLen > 0 && !( lampBall >= 0 && !lampOpen ) && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
+			eyeLen > 0 && eyeLen <= JOIN_MAX_LEN && !( lampBall >= 0 && !lampOpen ) && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
 				&& ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
 		if( farHere ){ lampFirst = true;  farD = p;  farSurf = surf;  farLen = eyeLen; }
 		eyeLen = -1;
