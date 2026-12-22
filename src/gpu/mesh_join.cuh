@@ -226,7 +226,7 @@ static __device__ __noinline__ float joinSeen( float3 D, int surf, float3 camD, 
 	joinCount( JOIN_ASKED );
 	bool had = false;
 	for( int k = first[0]; k < first[1]; k++ ){
-		// (mesh_join_fill has several of a chain: the first that finds the path has it, joinOwns)
+		// (mesh_join_fill has several of a chain: the first that finds the path has it, programs.cu joinStep)
 		const GpuJoinStart& w = params.join.starts[k];
 		if( w.key != key || w.len != len ) continue;
 		had = true;
@@ -239,23 +239,6 @@ static __device__ __noinline__ float joinSeen( float3 D, int surf, float3 camD, 
 	}
 	if( !had ) joinCount( JOIN_NO_START );
 	return 0.0f;
-}
-
-// Scene::meshOwns: does no earlier start of its cell find the path that start `start` found (f)?
-static __device__ __noinline__ bool joinOwns( const JoinIn& asked, const JoinOut& f ){
-	const GpuJoinStart& own = params.join.starts[asked.start];
-	const int i = (int)floorf( ( own.fx + own.offx ) / params.join.cell ), j = (int)floorf( ( own.fy + own.offy ) / params.join.cell );
-	if( i < 0 || j < 0 || i >= params.join.nx || j >= params.join.ny ) return true;
-	JoinIn in = asked;
-	in.film = 1;  in.fx = f.fx;  in.fy = f.fy;
-	for( int k = params.join.first[(size_t)j * params.join.nx + i]; k < asked.start; k++ ){
-		const GpuJoinStart& w = params.join.starts[k];
-		if( w.key != own.key || w.len != own.len || w.surf != own.surf || !joinAbout( w, in.D ) ) continue;
-		in.start = k;
-		JoinOut g;
-		if( joinSolve( in, g ) ) return false;
-	}
-	return true;
 }
 
 // Scene::meshFind: goes over the starts that may land on D, each with its own chance
