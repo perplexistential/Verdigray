@@ -95,6 +95,8 @@ extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_g
 	mrt_programs_motion_split_wax_gloss_ir_len;
 
 // ... and MRT_LAMP_ALL (mrt-180, `lamp_paths_everywhere`), with all of those
+extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_lens_ir[], mrt_programs_motion_split_wax_gloss_join_all_lens_ir[];
+extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_lens_ir_len, mrt_programs_motion_split_wax_gloss_join_all_lens_ir_len;
 extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_ir[], mrt_programs_motion_split_wax_gloss_join_all_ir[];
 extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_ir_len, mrt_programs_motion_split_wax_gloss_join_all_ir_len;
 
@@ -1340,7 +1342,8 @@ struct WarmGpu {
 	}
 };
 
-// optixModuleCreate as tasks (mrt-179): MRT_GPU_COMPILE_THREADS=N of them at once; with MRT_GPU_COMPILE_DIR=DIR each
+// optixModuleCreate as tasks (mrt-179): MRT_GPU_COMPILE_THREADS=N of them at once, but none is started beside another
+//  while this process holds over MRT_GPU_COMPILE_MB megabytes (they need a lot of memory); with MRT_GPU_COMPILE_DIR=DIR each
 //  finished task's output is a file there, so a compile that is stopped goes on from them the next time. OptiX
 //  names a task by its key (the code, the options); the file has the whole key before the output
 static OptixResult compileModule( OptixDeviceContext ctx, const OptixModuleCompileOptions* modOpt, const OptixPipelineCompileOptions* pipeOpt,
@@ -1348,6 +1351,8 @@ static OptixResult compileModule( OptixDeviceContext ctx, const OptixModuleCompi
 	const char* asked = getenv( "MRT_GPU_COMPILE_THREADS" );
 	const char* dir = getenv( "MRT_GPU_COMPILE_DIR" );
 	const int threads = asked ? std::min( 64, atoi( asked ) ) : 0;
+	const long most = getenv( "MRT_GPU_COMPILE_MB" ) ? atol( getenv( "MRT_GPU_COMPILE_MB" ) ) : 0;
+	auto held = []{ std::ifstream f( "/proc/self/statm" );  long all = 0, res = 0;  f >> all >> res;  return res * ( sysconf( _SC_PAGESIZE ) / 1024 ) / 1024; };
 	if( threads < 1 ) return optixModuleCreate( ctx, modOpt, pipeOpt, ir, irLen, log, logSize, module );
 	const auto t0 = std::chrono::steady_clock::now();
 	auto since = []( std::chrono::steady_clock::time_point t ){ return std::chrono::duration<double>( std::chrono::steady_clock::now() - t ).count(); };
@@ -1368,7 +1373,8 @@ static OptixResult compileModule( OptixDeviceContext ctx, const OptixModuleCompi
 		unsigned made = 0;
 		std::string key, name, was;
 		size_t size = 0;
-		if( dir && optixTaskGetSerializationKey( task, nullptr, &size ) == OPTIX_SUCCESS && size ){
+		OptixResult named = OPTIX_SUCCESS;
+		if( dir && ( named = optixTaskGetSerializationKey( task, nullptr, &size ) ) == OPTIX_SUCCESS && size ){
 			key.resize( size );
 			if( optixTaskGetSerializationKey( task, &key[0], &size ) != OPTIX_SUCCESS ) key.clear();
 		}
@@ -1407,12 +1413,12 @@ static OptixResult compileModule( OptixDeviceContext ctx, const OptixModuleCompi
 		unsaved += dir && !had && !saved;
 		todo.insert( todo.end(), next, next + made );
 		if( t > 5.0 || made > 1 ) cerr << "gpu: compile: task " << done << ( had ? " read back" : saved ? " done and saved" : " done" ) << ", " << t << " s, gave "
-			<< made << " more; " << todo.size() << " wait, " << since( t0 ) << " s so far" << endl;
+			<< made << " more; " << todo.size() << " wait, " << busy - 1 << " run, " << held() << " MB, key " << key.size() << ( named == OPTIX_SUCCESS ? "" : optixGetErrorName( named ) ) << ", " << since( t0 ) << " s so far" << endl;
 	};
 	auto worker = [&](){
 		std::unique_lock<std::mutex> g( lock );
 		for( ;; ){
-			more.wait( g, [&]{ return !todo.empty() || !busy; } );
+			while( !( todo.empty() ? !busy : !busy || !most || held() < most ) ) more.wait_for( g, std::chrono::seconds( 2 ) );
 			if( todo.empty() ) break;		// none waits, and none runs that could make one
 			const OptixTask task = todo.back();
 			todo.pop_back();
@@ -1472,12 +1478,15 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		{ { mrt_programs_split_join_ir, mrt_programs_split_join_ir_len }, { mrt_programs_motion_split_join_ir, mrt_programs_motion_split_join_ir_len } },
 		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_ir, mrt_programs_split_wax_gloss_join_ir_len }, { mrt_programs_motion_split_wax_gloss_join_ir, mrt_programs_motion_split_wax_gloss_join_ir_len } } };
-	const struct { const unsigned char* ir; size_t len; } allIrs[2] = {		// [motion]
-		{ mrt_programs_split_wax_gloss_join_all_ir, mrt_programs_split_wax_gloss_join_all_ir_len },
-		{ mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } };
+	const struct { const unsigned char* ir; size_t len; } allIrs[2][2] = {		// [stars or glare][motion]
+		{ { mrt_programs_split_wax_gloss_join_all_ir, mrt_programs_split_wax_gloss_join_all_ir_len },
+		  { mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } },
+		{ { mrt_programs_split_wax_gloss_join_all_lens_ir, mrt_programs_split_wax_gloss_join_all_lens_ir_len },
+		  { mrt_programs_motion_split_wax_gloss_join_all_lens_ir, mrt_programs_motion_split_wax_gloss_join_all_lens_ir_len } } };
+	const bool lens = P.stars || P.glare;
 	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
-	const unsigned char* ir = P.all ? allIrs[P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.all ? allIrs[P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	const unsigned char* ir = P.all ? allIrs[lens][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
+	const size_t irLen = P.all ? allIrs[lens][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( compileModule( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
