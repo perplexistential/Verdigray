@@ -1345,6 +1345,9 @@ static __forceinline__ __device__ float lampPdfW( float3 y, float3 w, float cosL
 static __forceinline__ __device__ float lampPaths(){ return (float)params.lamp.cam.w * params.lamp.cam.h * params.lampAll.each; }
 // lamp::tilt as __raygen__lamps cuts it
 static __forceinline__ __device__ float lampTilt( float over, float under ){ return lamp::tilt( fabsf( over ), fabsf( under ), 1e-6f ); }
+// seen or F times one more surface's tilts: 0 stays 0 (a lamp path stops there), but a product that only
+//  leaves a float's range, through hundreds of surfaces, must not become it (mrt-179)
+static __forceinline__ __device__ float lampTimes( float q, float t ){ return q > 0.0f && t > 0.0f ? fmaxf_( q * t, 1e-30f ) : 0.0f; }
 // mrt-180 (path.cc lampSampled): the weight of a light sample toward y (normal ny, density pl, dist away along
 //  wi) on a lamp of density pA, the shadow ray from o along ws, ts long; w: its weight where no lamp path brings it
 static __device__ __noinline__ float lampSampled( const DirectIn* in, float3 wi, float3 y, float3 ny, float dist, float pl, float pA, float w,
@@ -1358,7 +1361,7 @@ static __device__ __noinline__ float lampSampled( const DirectIn* in, float3 wi,
 		if( !Lt.traced && lightHitBy( Lt, in->p, wi, tl ) && tl < dist && lightEmitsToward( Lt, in->p ) ) return w;
 	}
 	const float s = lamp::sampledRatio( pl, ci, in->lampSurf >= 0 ? lampSeen( params.materials[in->lampSurf], *in->bs, wi ) : 1.0f );
-	return s / ( 1.0f + s + lamp::ratio( lampPaths(), pA, lampPdfW( y, -wi, cosL ), cosL, in->lampHere * lampTilt( ci, dot( wi, in->lampG ) ) ) );
+	return lamp::share( s, 1.0f + lamp::ratio( lampPaths(), pA, lampPdfW( y, -wi, cosL ), cosL, in->lampHere * lampTilt( ci, dot( wi, in->lampG ) ) ) );
 }
 #endif
 extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, DirectOut* out ){
@@ -2502,7 +2505,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( bounces > 0 && ( params.lamp.surf[surf].bits & LAMP_GLASS )		// mrt-180 (path.cc)
 					&& !lamp::faceAllows( dot( d, n ), dot( d, gn ), dot( wi, n ), dot( wi, gn ) ) ) return false;
 				if( lampQ > 0.0f ){
-					lampQ *= lampTilt( dot( wi, n ), dot( wi, gn ) ) * lampTilt( dot( d, gn ), dot( d, n ) );
+					lampQ = lampTimes( lampQ, lampTilt( dot( wi, n ), dot( wi, gn ) ) * lampTilt( dot( d, gn ), dot( d, n ) ) );
 					if( !reflected ) lampQ *= entering ? ior * ior : 1.0f / ( ior * ior );
 				}
 #endif
@@ -4135,13 +4138,13 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 			float3 e;
 			if( bits & LAMP_MATT ){
 				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc LAMP_JFX );
-				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * r / ( LAMP_ONE + r ) );
+				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * lamp::share( r, LAMP_ONE ) );
 			}
 			else{
 				float dens;
 				const float3 fc = lampGlossyF( m, seen, J.p, J.N, c, -J.d, dens );
 				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens LAMP_JFX );
-				e = mul( J.beta, fc ) * ( Pc * r / ( J.gi * ( LAMP_ONE + r ) ) );
+				e = mul( J.beta, fc ) * ( Pc / J.gi * lamp::share( r, LAMP_ONE ) );
 			}
 			lampAdd( (unsigned long long)(unsigned)fy * L.cam.w + (unsigned)fx,
 				mul( e, beer( params.materials[B.surf].glass.ext, gj::inside( B.q.n, B.q.r, in, s ) ) ) );
@@ -4291,7 +4294,7 @@ extern "C" __global__ void __raygen__lamps(){
 			if( !( so > 1e-6f ) ) return;
 			beta = beta * ( fabsf( dot( d, face ) ) * si / ( so * gi ) );
 #ifdef MRT_LAMP_ALL
-			F *= lampTilt( si, gi ) * lampTilt( dot( d, face ), so );
+			F = lampTimes( F, lampTilt( si, gi ) * lampTilt( dot( d, face ), so ) );
 #endif
 			o = leave( p, face, d );
 			continue;
@@ -4346,13 +4349,13 @@ extern "C" __global__ void __raygen__lamps(){
 						const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
 						if( bits & LAMP_MATT ){
 							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc LAMP_FX );
-							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * r / ( LAMP_ONE + r ) ) );
+							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * lamp::share( r, LAMP_ONE ) ) );
 						}
 						else{		// mrt-169
 							float dens;
 							const float3 fc = lampGlossyF( m, seen, p, N, c, -d, dens );
 							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * dens LAMP_FX );
-							lampAdd( at, mul( beta, fc ) * ( Pc * r / ( gi * ( LAMP_ONE + r ) ) ) );
+							lampAdd( at, mul( beta, fc ) * ( Pc / gi * lamp::share( r, LAMP_ONE ) ) );
 						}
 					}
 				}
@@ -4390,7 +4393,7 @@ extern "C" __global__ void __raygen__lamps(){
 				if( !isfinite( e.x + e.y + e.z ) ) continue;
 				joinCount( JOIN_ANSWERS );
 				joinCount( JOIN_BY_LAMP, mean3( e ) );
-				lampAdd( (unsigned long long)(unsigned)f.fy * P.cam.w + (unsigned)f.fx, e * ( r / ( LAMP_ONE + r ) ) );
+				lampAdd( (unsigned long long)(unsigned)f.fy * P.cam.w + (unsigned)f.fx, e * lamp::share( r, LAMP_ONE ) );
 			}
 		}
 #endif
@@ -4462,7 +4465,7 @@ extern "C" __global__ void __raygen__lamps(){
 							if( seen > 0.0f && far > 0.0f && mneeVisible( from, ws, far, time ) ){
 								const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_FX );
 								lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx,
-									mul( beta, out0 ) * ( ( 1.0f - Eo ) * INV_PI * Pc * ( r / ( LAMP_ONE + r ) ) ) );
+									mul( beta, out0 ) * ( ( 1.0f - Eo ) * INV_PI * Pc * lamp::share( r, LAMP_ONE ) ) );
 							}
 						}
 					}
@@ -4518,7 +4521,7 @@ extern "C" __global__ void __raygen__lamps(){
 				if( !( far > 0.0f && mneeVisible( from, ws, far, time ) ) ) return;
 				const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_FX );
 				lampAdd( (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx, mul( mul( beta, T ), f3( 1 ) - R )
-					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * ( r / ( LAMP_ONE + r ) ) ) );
+					* ( si / ( gi * PI * ( 1.0f - pMirror ) ) * m.sss * ( 1.0f - Eo ) * ( cosS / cosG ) * Pc * lamp::share( r, LAMP_ONE ) ) );
 				return;
 			}
 #endif

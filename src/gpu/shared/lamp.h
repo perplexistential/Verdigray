@@ -162,6 +162,12 @@ MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 	if( !( seen > R( 0 ) && cosL > R( 0 ) ) ) return R( 0 );
 	return pixels * pA * pw * R( 3.141592653589793 ) / ( cosL * seen );
 }
+// a lamp path's share, r / ( one + r ). Always made first: through hundreds of surfaces F, and with it
+//  1 / r, may leave a float's range, and x * r / ( one + r ) is then infinite, a white dot (mrt-179)
+template<class R>
+MRT_LP R share( R r, R one ){
+	return r < R( 1e30 ) ? r / ( one + r ) : R( 1 );
+}
 
 // mrt-169, a glossy x1 (the Phong highlight's GGX lobe over a coupled diffuse, path.cc ggxSpec):
 //  the camera's bounce there is not cos / pi but (1 - pS) cos / pi + pS D(wi), so its density
