@@ -31,6 +31,7 @@ this is compiled, and the CPU build and its images are unchanged.
 | `shared/lamp.h` | lamp paths (mrt-160): the aim into a glass object's sphere and its pdf, the camera's pixel density at a point, and the balance heuristic's ratio; one copy for CPU and GPU |
 | `shared/lamp_draw.h` | `lamp_wavelengths` (mrt-185): a wavelength drawn from the eye times the lamps' spectra; one copy for CPU and GPU, spectral.h `LampDraw` fills its tables |
 | `lamp_here.cuh` | a piece of `tracePath`: can a lamp path come to this vertex, and with what density; included before the light samples with `MRT_LAMP_ALL`, after them in every other program |
+| `shared/lens_lamps.h` | lamps seen through the lens (mrt-181): how many joins a pixel gets, the even points, the lens's density by direction, and the balance heuristic's ratio; one copy for CPU and GPU |
 | `whitted.cuh` | group D: the Whitted integrator (scene.cc castRay / calcPointColor) as OptiX ray type 1, recursing from `__closesthit__whitted`: Phong, metal, reflection with gloss, refraction, shadows through `occluded()`, and the NPR materials (tone shading, edges, hatching with its ink AOV, copper ink, stippling). Included by programs.cu |
 | `shared/photon.h` | group A: the caustic map's k-NN cone-filtered irradiance over the balanced kd-tree (photon.h). The photons are traced on the GPU (`__raygen__photons`, a port of Scene::tracePhoton) and the tree is balanced on the host by the CPU's own `CausticMap::build` |
 
@@ -220,6 +221,9 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`--lamp-paths-each`, no compile of its own). There the light samples ask for the lamp paths'
   share too, so tracePath works it out before them (lamp_here.cuh, included in one of two places). Every other
   picture runs the programs it did.
+- **The join to a camera with a lens** (`lamp_lens`, `lens_lamps`; `MRT_LAMP_LENS`): the programs of `lamp_paths_everywhere` have it;
+  without that switch it is four more (`_eye`, `PipeSet::lens`), with the code of both ways at glass, wax, glossy surfaces, rough mirrors
+  and (those for stars or glare) the aimed glare, each switched by `LaunchParams` as there.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
   taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu

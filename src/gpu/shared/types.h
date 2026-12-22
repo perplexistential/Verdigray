@@ -15,10 +15,25 @@
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
-#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+// a program whose LaunchParams has a late member has all before it too, so that they stand where the host puts them
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS )
+#define MRT_PARAMS_LENS 1		// mrt-171
+#endif
+#if defined( MRT_PARAMS_LENS ) || defined( MRT_CAMERA_AIM )
+#define MRT_PARAMS_AIM 1		// mrt-186
+#endif
+#if defined( MRT_PARAMS_AIM ) || defined( MRT_LAMP_ALL )
+#define MRT_PARAMS_ALL 1		// mrt-180
+#endif
+#if defined( MRT_PARAMS_ALL ) || defined( MRT_MESH_JOIN )
+#define MRT_PARAMS_JOIN 1		// mrt-174
+#endif
+#ifdef MRT_PARAMS_AIM
 #include "../../glare_aim.h"		// mrt-186
 #endif
 #include "lamp.h"			// mrt-160: paths from the lamps
+#include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
+#include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
 
@@ -333,7 +348,7 @@ struct GpuLamps {
 	unsigned long long first;	// this launch: paths first .. first + launch size
 };
 
-// mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs, which have the code of all the other
+// mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs (and the MRT_LAMP_LENS ones), which have the code of all the other
 //  switches too: gloss, split, rough (`gloss_light_samples`): whether the picture has those on
 struct GpuLampAll { float aimShare;  int gloss, split, rough;  float each; };		// LampTracer::aimShare, each
 // mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
@@ -353,7 +368,7 @@ struct GpuAim {
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
+#ifdef MRT_PARAMS_JOIN
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
 	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
 	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
@@ -479,7 +494,7 @@ struct GpuCamera {
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
 enum { ADAPT_BASE = 4 };
 
-#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#ifdef MRT_PARAMS_AIM
 // mrt-186, `glare_aimed` and `glare_wavelengths` (mray.cc samplePixel)
 struct GpuCameraAim {
 	const float*     sum;		// glare_aim.h AimView; NULL: off (or the first pass)
@@ -489,6 +504,27 @@ struct GpuCameraAim {
 	const double*    psfSums;	// camera_optics.h psfPixelDensity; NULL: off
 };
 #endif
+
+// mrt-181: the lamps the camera sees through its lens (lamp_paths.h LensLamps), joined to their
+//  pixels by __raygen__lamps when `joining`
+struct GpuLensLamp {
+	int    surf, light;			// one of them, the other -1
+	float3 c, Le;
+	float  r, area;				// area 0: a ball, drawn as its cone
+	float  p;
+};
+struct GpuLensLamps {
+	int   on, joining;
+	int   numPicks;
+	float perPixel, unit;
+	const GpuLensLamp* lamps;
+	const lenslamps::Pick* picks;
+	const int* ofSurf;			// per surface, per light: its number in lamps, or -1
+	const int* ofLight;
+	long long* out;				// the picture: 3 sums a pixel
+	unsigned long long first;	// this launch: joins first .. first + launch size
+	unsigned long long shift[lenslamps::DIMS];
+};
 
 // everything a launch reads
 struct LaunchParams {
@@ -602,22 +638,26 @@ struct LaunchParams {
 	const float3*        deformNormals;
 	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
 	// mrt-168: glass_split.h's waiting branches, MAX_WAITING of BRANCH_BYTES per pixel of the
-	//  launch. Only the MRT_GLASS_SPLIT IR and the host have it: the other IRs stay as they
+	//  launch. Only the MRT_GLASS_SPLIT IRs and the host have it: the other IRs stay as they
 	//  were, and get the struct up to here (gpu_host.cc paramsSize)
 #if !defined( __CUDACC__ ) || defined( MRT_GLASS_SPLIT )
 	void*                splitPool;
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
-	GpuJoin              join;			// mrt-174, likewise (MRT_CAMERA_AIM: for `camAim`'s place only)
+#ifdef MRT_PARAMS_JOIN
+	GpuJoin              join;			// mrt-174, likewise
 	GpuImages            lampSeen;		// mrt-182; on == 0: none
 	GpuJoinQueue         joinQueue;		// mrt-179
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL ) || defined( MRT_CAMERA_AIM )
+#ifdef MRT_PARAMS_ALL
 	GpuLampAll           lampAll;		// mrt-180, likewise
 	GpuAim               aim;			// mrt-179
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#ifdef MRT_PARAMS_AIM
 	GpuCameraAim         camAim;		// mrt-186, likewise
+#endif
+#ifdef MRT_PARAMS_LENS
+	lamp::LensCam<float3, float> lampCam;		// mrt-171, likewise (its Cam is lamp.cam's)
+	GpuLensLamps         lensLamps;		// mrt-181
 #endif
 };
 

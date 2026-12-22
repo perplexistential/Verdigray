@@ -22,7 +22,12 @@
 			const int bits = params.lamp.surf[surf].bits;
 			lampG = ngFront ? gn : -gn;
 			lampOk = ( bits & ( LAMP_BASE | LAMP_GLOSSY ) ) && !walkExit && !relief && dot( lampG, wo ) > 0.0f;
+#ifdef MRT_LAMP_LENS
+#define LAMP_SEEN_FROM lamp::seenFrom( params.lampCam, o, p, lampG )		// mrt-171 (a pinhole too)
+#else
 			float fx, fy;
+#define LAMP_SEEN_FROM lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
+#endif
 #ifdef MRT_LAMP_GLOSS
 			// mrt-176: past the first vertex a glossy or waxy one passes lampQ on, as a matt one
 			if( lampOk && !lampSeenHere && ( bits & LAMP_BASE ) && ( bits & LAMP_GLOSSY ) && !fl && bs.aD > 0.0f LAMP_ALL_GLOSS )
@@ -30,10 +35,10 @@
 			else
 #endif
 			if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f )
-				lampOn = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
+				lampOn = lampFirst ? LAMP_SEEN_FROM
 					: lampSeenHere ? lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) ) : lampQ;
 			else if( lampOk && lampSeenHere && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
-				lampPc = lampFirst ? lamp::pixelDensity( params.lamp.cam, p, lampG, fx, fy )
+				lampPc = lampFirst ? LAMP_SEEN_FROM
 					: lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) );
 #ifdef MRT_MESH_JOIN
 			if( farHere ){

@@ -560,6 +560,30 @@ bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 	return true;
 }
 
+bool lampLensSetup( const LensSystem& L, double pixelMm2, double& radius, double& gain, double& dens ){
+	const int rings = 24, side = 48;
+	double r2 = 0.0;
+	for( int b = 0; b <= rings; b++ )
+		for( int i = 0; i < side * side; i++ )
+			for( double lam : { 587.6, 400.0, 700.0 } ){
+				D3 o, d;
+				double w;
+				if( !generateRay<double>( L, (double)L.filmHalfDiag * b / rings, 0.0, ( i % side + 0.5 ) / side, ( i / side + 0.5 ) / side, lam, o, d, w ) ) continue;
+				if( !( d.z < -0.1 ) ) return false;
+				const D3 q = o + d * ( ( L.pupilZ - o.z ) / d.z );
+				r2 = std::max( r2, q.x * q.x + q.y * q.y );
+			}
+	if( !( r2 > 0.0 ) ) return false;
+	// a little over the grid's largest; a ray outside it stays the camera's (lamp.h seenFrom)
+	radius = sqrt( r2 ) * ( 1.0 + 1.0 / side );
+	double area;
+	sampleExitPupil<double>( L, 0.0, 0.0, 0.5, 0.5, area );
+	const double disc = M_PI * radius * radius / pixelMm2;
+	gain = L.weightNorm * disc;
+	dens = disc * L.rearZ * L.rearZ / area;		// 1 / ( area x rayJacobianExact )
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // The diffraction table. The far-field (Fraunhofer) pattern of an aperture A is
 // |F{A}|^2 at spatial frequency (fx, fy) = angle / lambda (Goodman, Introduction to
