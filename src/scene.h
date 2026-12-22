@@ -224,6 +224,8 @@ typedef list<surface_t*> surfaceList;
 //     a glossy or waxy surface to the next one; off: they end there
 //   lamp_paths_everywhere on|off   (path only; mrt-180) off (the default): those paths are aimed at
 //     glass alone; on: at everything, with or without glass in the scene, and off sharp mirrors
+//   glow_along_ray on|off   (path only; mrt-187, volume.h) off (the default): a glowing volume's light
+//     is found where a ray happens to stop in the gas; on: every ray through it adds it up
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
 //     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
 //     one clear ball alone is glass_join's, where that is on
@@ -315,6 +317,8 @@ struct RenderSettings {
 	bool       glossLampPaths = true;
 	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH
 	bool       lampPathsEverywhere = false;
+	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
+	bool       glowAlongRay = false;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
@@ -661,6 +665,9 @@ class Scene{
 		std::vector<Volume> volumes;
 		bool   mediaOn = false;		// fog or any volume
 		double volumesTr( const gmVector3& o, const gmVector3& d, double tMax );
+		// the glow of the volumes from o to o + tMax d, as it reaches o (`glow_along_ray`);
+		//  proxied: also of those with a light_proxy
+		gmVector3 volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied );
 		double mediaTr( const gmVector3& o, const gmVector3& d, double tMax ){
 			double tr = fogOn ? fogTr( o, d, tMax ) : 1.0;
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );

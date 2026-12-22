@@ -63,6 +63,9 @@
 // estimator of Novak et al.'s 2018 STAR). pbrt-v4's VolPathIntegrator instead
 // adds beta sigma_a Le / sigma_maj at every tentative collision (pbrt-v4 chapter
 // 14), lower in variance; ours costs nothing extra and needs no sigma_a.
+// With `glow_along_ray on` (mrt-187, Scene::volumeGlow in path.cc) collisions add no
+// glow: every ray through the gas brings all of it, added up along the ray. A thin
+// flame is then no longer found by luck.
 //
 // Flame sheets (`flame_sheet T W I`, needs density_noise): a flame's light comes
 // from its thin reaction zone, which folds and twists like ribbons, not from a
@@ -146,10 +149,16 @@ struct Volume {
 	// sigma_t at p (0..density)
 	double sigmaT( const gmVector3& p ) const;
 	// the glow at p per unit of sigma_t: `emission`, or the fire's (above)
-	gmVector3 emissionAt( const gmVector3& p ) const;
+	//  (known > 0: a fire's temperature there, if it has been worked out)
+	gmVector3 emissionAt( const gmVector3& p, double known = 0.0 ) const;
+	// both at once; Le is only set where sigma_t > 0 (a fire's costs one look at the field)
+	double sigmaGlow( const gmVector3& p, gmVector3& Le ) const;
 	// the temperature at p (kelvin; tBase > 0)
 	double temperature( const gmVector3& p ) const;
+	// how fine to step through the glow along a stretch of this length (Scene::volumeGlow)
+	double glowStep( double length ) const;
 private:
+	double temperatureOf( double h, double n, double e ) const;
 	// sigma_t, and the height h, the noise n (before the edges and threshold)
 	//  and the edge fade e (0..1) at p
 	double field( const gmVector3& p, double& h, double& n, double& e ) const;

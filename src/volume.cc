@@ -263,11 +263,32 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 double Volume::temperature( const gmVector3& p ) const {
 	double h, n, e;
 	field( p, h, n, e );
+	return temperatureOf( h, n, e );
+}
+
+double Volume::temperatureOf( double h, double n, double e ) const {
 	const double heat = std::max( 0.0, std::min( 1.0, e * ( 1.0 - h ) + tNoise * ( 2.0 * n - 1.0 ) ) );
 	return tTop + ( tBase - tTop ) * heat;
 }
 
-gmVector3 Volume::emissionAt( const gmVector3& p ) const {
+double Volume::sigmaGlow( const gmVector3& p, gmVector3& Le ) const {
+	double h, n, e;
+	const double s = field( p, h, n, e );
+	if( s > 0.0 ) Le = emissionAt( p, tBase > 0.0 ? temperatureOf( h, n, e ) : 0.0 );
+	return s;
+}
+
+// 32 steps through it; for flame sheets no step longer than a sheet is thick:
+//  exp(-((n - T) / W)^2) is as wide as a slab of sqrt(pi) W, and the noise n changes by
+//  about 1 over 1 / (scale x stretch)
+double Volume::glowStep( double length ) const {
+	double step = length / 32.0;
+	if( noise && sheetW > 0.0 )
+		step = std::min( step, 1.77 * sheetW / ( noiseScale * std::max( 1e-6, std::max( stretch[0], std::max( stretch[1], stretch[2] ) ) ) ) );
+	return step;
+}
+
+gmVector3 Volume::emissionAt( const gmVector3& p, double known ) const {
 	if( tBase <= 0.0 ){
 		if( shape != TEARDROP )
 			return emission;
@@ -290,7 +311,7 @@ gmVector3 Volume::emissionAt( const gmVector3& p ) const {
 		const gmVector3 tint = gmVector3( 1, 1, 1 ) * ( 1.0 - q ) + rim * q;
 		return gmVector3( emission[0] * k[0] * tint[0], emission[1] * k[1] * tint[1], emission[2] * k[2] * tint[2] );
 	}
-	const double T = temperature( p );
+	const double T = known > 0.0 ? known : temperature( p );
 	const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
 	if( glow <= 0.0 )
 		return gmVector3();

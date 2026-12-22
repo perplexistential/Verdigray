@@ -1426,7 +1426,7 @@ int main( int argc, char* argv[] )
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
 	string cliLampImagesSave, cliLampImagesFrom;	// --lamp-images-save F: search, write, no picture; --lamp-images-from F: no search
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1, cliLampImagesFiner = -1, cliLampImagesEdges = -1, cliLampImagesCheck = 0;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1, cliLampImagesFiner = -1, cliLampImagesEdges = -1, cliLampImagesCheck = 0;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1553,6 +1553,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliGlassJoin = 0;
 			else { cerr << "--glass-join: on or off" << endl; return 1; }
 		}
+		else if( a == "--glow-along-ray" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGlowAlongRay = 1;
+			else if( m == "off" )	cliGlowAlongRay = 0;
+			else { cerr << "--glow-along-ray: on or off" << endl; return 1; }
+		}
 		else if( a == "--lamp-paths-everywhere" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliLampEverywhere = 1;
@@ -1626,7 +1632,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off|N[,F[,E]]] [--lamp-images-save F] [--lamp-images-from F] [--lamp-images-check N]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off|N[,F[,E]]] [--lamp-images-save F] [--lamp-images-from F] [--lamp-images-check N]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1750,6 +1756,7 @@ int main( int argc, char* argv[] )
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
 		if( cliGlossLampPaths >= 0 )	rs.glossLampPaths = cliGlossLampPaths == 1;
 		if( cliLampEverywhere >= 0 )	rs.lampPathsEverywhere = cliLampEverywhere == 1;
+		if( cliGlowAlongRay >= 0 )	rs.glowAlongRay = cliGlowAlongRay == 1;
 		if( cliLampEach > 0 )	rs.lampPathsEach = cliLampEach;
 		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
