@@ -72,7 +72,8 @@ ifeq ($(GPU),1)
   SRCS     += src/gpu/gpu_host.cc
   $(info mray: GPU=1: building mray --gpu (CUDA $(CUDA_DIR), OptiX $(OPTIX_DIR)))
 endif
-SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_wax programs_split_wax programs_motion_split_wax
+SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_wax programs_split_wax programs_motion_split_wax \
+	programs_split_join programs_motion_split_join programs_split_wax_join programs_motion_split_wax_join
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
   OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o $(SWITCH_IR:%=build/gpu/%_ir.o)
@@ -119,9 +120,10 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 # programs.cu with a switch's code, for the pictures that use it; all others keep the IRs above,
 #  without that code (gpu_host.cc makePipeline; topics/gpu-byte-identity-merged-branch-codegen).
 #  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _wax: lamp paths that walk through wax
-#  (MRT_LAMP_WAX, mrt-173). The words of a name are its defines
+#  (MRT_LAMP_WAX, mrt-173). _join: lamp paths joined through glass (MRT_MESH_JOIN, mrt-174; only
+#  with _split). The words of a name are its defines
 $(SWITCH_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
-	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)#include "programs.cu"\n' \
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 $(SWITCH_IR:%=build/gpu/%_ir.c): build/gpu/%_ir.c: build/gpu/%.optixir

@@ -579,6 +579,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glassSplit = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glass_split: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "mesh_join" ){
+		ins >> v;
+		if( v == "on" )			rs.meshJoin = true;
+		else if( v == "off" )	rs.meshJoin = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": mesh_join: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "wax_lamp_paths" ){
 		ins >> v;
 		if( v == "on" )			rs.waxLampPaths = true;
