@@ -364,6 +364,9 @@ template<class T> OPT_HD T psfDensity( const PsfView& P, T sx, T sy ){
 	return ( (T)P.row[r + 1] - (T)P.row[r] ) * ( (T)cc[c + 1] - (T)cc[c] ) * (T)P.perUnit * (T)P.perUnit;
 }
 
+// The card's older programs keep their text, and so their bytes, without this
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#define OPT_PIXEL_SHARES 1
 // mrt-186 `glare_wavelengths`: the same density averaged over the film points x0 of the pixel
 //  (rect: x0, y0, x1, y1), the density of landing at (qx, qy) when x0 is drawn evenly in the
 //  pixel: the pattern's mass in a box, over the pixel's area. s: film units per (lambda / D).
@@ -394,6 +397,7 @@ template<class T> OPT_HD T psfPixelDensity( const PsfView& P, const double* sat,
 	const double mass = psfSumAt( sat, P.n, x1, y1 ) - psfSumAt( sat, P.n, x0, y1 ) - psfSumAt( sat, P.n, x1, y0 ) + psfSumAt( sat, P.n, x0, y0 );
 	return mass > 0.0 ? (T)( mass / ( ( (double)rect[2] - (double)rect[0] ) * ( (double)rect[3] - (double)rect[1] ) ) ) : T( 0 );
 }
+#endif
 
 // pbrt-v4 TraceLensesFromScene at wavelength lambda: a ray in lens space from in
 //  front of the lens (d toward the film) traced back through every interface. Out:
@@ -566,7 +570,11 @@ template<class T> OPT_HD T heroStratU( T u, T v ){
 //  too: the core a square, the exit pupil bounds those of the pixel's middle (starNee the same).
 template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf, T kPsf, T fx0, T fy0, const T* rect,
 		const T* lambda, const T* lbeta, T u, T v, T su, T sv, V3<T>& o, V3<T>& d, T& weight, T* wHero, T* wMis,
-		T rhoCore = T( 0 ), T* wSkip = nullptr, T* wLane = nullptr, const double* sat = nullptr ){
+		T rhoCore = T( 0 ), T* wSkip = nullptr, T* wLane = nullptr
+#ifdef OPT_PIXEL_SHARES
+		, const double* sat = nullptr
+#endif
+		){
 	if( wSkip ) wSkip[0] = wSkip[1] = wSkip[2] = T( 0 );
 	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = T( 0 );
 	T sx = 0, sy = 0, fx = fx0, fy = fy0;
@@ -582,15 +590,20 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 	for( int c = 0; c < 3; c++ ) wHero[c] = wMis[c] = weight * lbeta[c];
 	T den = 0, num[3] = { 0, 0, 0 }, skip[3] = { 0, 0, 0 };
 	bool heroIn = false;		// the hero's own term counted (its Jacobian can fail near a rim)
+#ifdef OPT_PIXEL_SHARES
 	const bool box = psf && sat, tails = wSkip && rhoCore > T( 0 );
 	const T mx = T( 0.5 ) * ( rect[0] + rect[2] ), my = T( 0.5 ) * ( rect[1] + rect[3] );
 	T heroTail = 0;				// box: the tail's share of the hero's density
+#endif
 	for( int k = 0; k < HERO_N; k++ ){
 		T q[4], F, A, sk2 = 0;
 		if( k == 0 ){
 			q[0] = fx;  q[1] = fy;  q[2] = pR.x;  q[3] = pR.y;  A = area;
+#ifdef OPT_PIXEL_SHARES
 			if( box ) F = psfPixelDensity<T>( *psf, sat, lambda[0] * kPsf, rect, fx, fy );
-			else if( psf ){
+			else
+#endif
+			if( psf ){
 				const T s = lambda[0] * kPsf;
 				F = psfDensity<T>( *psf, sx, sy ) / ( s * s );
 				sk2 = sx * sx + sy * sy;
@@ -601,8 +614,11 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 			V3<T> qF, qR;
 			if( !traceToFilm<T>( L, o + d, d * T( -1 ), lambda[k], qF, qR ) ) continue;
 			q[0] = qF.x;  q[1] = qF.y;  q[2] = qR.x;  q[3] = qR.y;
+#ifdef OPT_PIXEL_SHARES
 			if( box ) F = psfPixelDensity<T>( *psf, sat, lambda[k] * kPsf, rect, q[0], q[1] );
-			else if( psf ){
+			else
+#endif
+			if( psf ){
 				const T s = lambda[k] * kPsf, ax = ( q[0] - fx0 ) / s, ay = ( q[1] - fy0 ) / s;
 				F = psfDensity<T>( *psf, ax, ay ) / ( s * s );
 				sk2 = ax * ax + ay * ay;
@@ -613,12 +629,14 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 			if( !( A > T( 0 ) ) ) continue;
 		}
 		if( !( F > T( 0 ) ) ) continue;
+#ifdef OPT_PIXEL_SHARES
 		T tail = 0;
 		if( box && tails && pupilArea<T>( L, mx, my, q[2], q[3] ) > T( 0 ) ){
 			tail = T( 1 ) - psfPixelDensity<T>( *psf, sat, lambda[k] * kPsf, rect, q[0], q[1], rhoCore ) / F;
 			if( tail < T( 0 ) ) tail = T( 0 );
 			if( k == 0 ) heroTail = tail;
 		}
+#endif
 		// mrt-115: |J| in closed form (rayJacobianExact): exact, and no traces
 		const T J = rayJacobianExact<T>( L, q[0], q[1], q[2], q[3] );
 		if( !( J > T( 0 ) ) ) continue;
@@ -627,10 +645,13 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 		const T g = F * (T)L.weightNorm;		// F x filmWeight / J: filmWeight is J x weightNorm
 		if( wLane ) wLane[k] = g;
 		for( int c = 0; c < 3; c++ ) num[c] += g * lbeta[3 * k + c];
+#ifdef OPT_PIXEL_SHARES
 		if( box ){
 			if( tails ) for( int c = 0; c < 3; c++ ) skip[c] += g * tail * lbeta[3 * k + c];
 		}
-		else if( wSkip && rhoCore > T( 0 ) && sk2 > rhoCore * rhoCore && pupilArea<T>( L, fx0, fy0, q[2], q[3] ) > T( 0 ) )
+		else
+#endif
+		if( wSkip && rhoCore > T( 0 ) && sk2 > rhoCore * rhoCore && pupilArea<T>( L, fx0, fy0, q[2], q[3] ) > T( 0 ) )
 			for( int c = 0; c < 3; c++ ) skip[c] += g * lbeta[3 * k + c];
 	}
 	// without the hero's term the others alone would drop its share: the hero alone
@@ -645,9 +666,11 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 		for( int k = 1; k < HERO_N; k++ ) wLane[k] = T( 0 );
 		wLane[0] = weight;
 	}
+#ifdef OPT_PIXEL_SHARES
 	else if( box ){
 		if( tails ) for( int c = 0; c < 3; c++ ) wSkip[c] = heroTail * wHero[c];
 	}
+#endif
 	else if( wSkip && rhoCore > T( 0 ) && psf && sx * sx + sy * sy > rhoCore * rhoCore
 			&& pupilArea<T>( L, fx0, fy0, pR.x, pR.y ) > T( 0 ) )
 		for( int c = 0; c < 3; c++ ) wSkip[c] = wHero[c];
@@ -661,15 +684,22 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 //  sat, rect, (x0, y0) (mrt-186): by the pattern averaged over the pixel rect, as heroLens;
 //  (x0, y0) the point drawn in it.
 template<class T> OPT_HD void heroPsf( const PsfView& P, T kPsf, const T* lambda, const T* lbeta, T su, T sv,
-		T& dx, T& dy, T* wHero, T* wMis, T* wLane = nullptr, const double* sat = nullptr, const T* rect = nullptr,
-		T x0 = T( 0 ), T y0 = T( 0 ) ){
+		T& dx, T& dy, T* wHero, T* wMis, T* wLane = nullptr
+#ifdef OPT_PIXEL_SHARES
+		, const double* sat = nullptr, const T* rect = nullptr, T x0 = T( 0 ), T y0 = T( 0 )
+#endif
+		){
 	T sx, sy;
 	samplePsf<T>( P.row, P.col, P.n, P.perUnit, su, sv, sx, sy );
 	dx = sx * lambda[0] * kPsf;  dy = sy * lambda[0] * kPsf;
 	T den = 0, num[3] = { 0, 0, 0 };
 	for( int k = 0; k < HERO_N; k++ ){
 		const T s = lambda[k] * kPsf;
+#ifdef OPT_PIXEL_SHARES
 		const T F = sat ? psfPixelDensity<T>( P, sat, s, rect, x0 + dx, y0 + dy ) : psfDensity<T>( P, dx / s, dy / s ) / ( s * s );
+#else
+		const T F = psfDensity<T>( P, dx / s, dy / s ) / ( s * s );
+#endif
 		den += F;
 		if( wLane ) wLane[k] = F;
 		for( int c = 0; c < 3; c++ ) num[c] += F * lbeta[3 * k + c];
@@ -760,9 +790,17 @@ template<class T> OPT_HD bool solveFilmFor( const LensSystem& L, const LensFrame
 // The PSF tail's weight for one wavelength once solveFilmFor has found (fx, fy):
 //  PSF density on the film (per mm^2) if the offset from (fx0, fy0) is in the tail, else 0.
 //  square (mrt-186): the core is a square of half side rhoCore, as psfPixelDensity's
-template<class T> OPT_HD T psfTail( const PsfView& P, T kPsf, T lambda, T rhoCore, T fx0, T fy0, T fx, T fy, bool square = false ){
+template<class T> OPT_HD T psfTail( const PsfView& P, T kPsf, T lambda, T rhoCore, T fx0, T fy0, T fx, T fy
+#ifdef OPT_PIXEL_SHARES
+		, bool square = false
+#endif
+		){
 	const T s = lambda * kPsf, ax = ( fx - fx0 ) / s, ay = ( fy - fy0 ) / s;
+#ifdef OPT_PIXEL_SHARES
 	if( square ? ofabs( ax ) <= rhoCore && ofabs( ay ) <= rhoCore : ax * ax + ay * ay <= rhoCore * rhoCore ) return T( 0 );
+#else
+	if( ax * ax + ay * ay <= rhoCore * rhoCore ) return T( 0 );
+#endif
 	return psfDensity<T>( P, ax, ay ) / ( s * s );
 }
 
