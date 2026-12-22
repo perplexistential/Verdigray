@@ -2635,8 +2635,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 			CUDA_CHECK( cudaMemcpy( state, dImageState.p, sizeof( state ), cudaMemcpyDeviceToHost ) );
-			if( launchMs > 1000.0 * BAND_SECONDS && L.lampSeen.rays > 8 ) L.lampSeen.rays /= 2;
-			else if( launchMs < 250.0 * BAND_SECONDS && L.lampSeen.rays < 1 << 14 ) L.lampSeen.rays *= 2;
+			if( launchMs > mostMs && L.lampSeen.rays > 8 ) L.lampSeen.rays /= 2;
+			else if( launchMs < fewMs && L.lampSeen.rays < 1 << 14 ) L.lampSeen.rays *= 2;
 		}
 		sbt.raygenRecord = dRg.dptr();
 		std::vector<float3> brought( P.lampSeen.jobs );
