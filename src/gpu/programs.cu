@@ -27,9 +27,7 @@
 #include "shared/sss.h"
 #include "shared/sss_walk.h"
 #include "shared/glass.h"
-#ifdef MRT_GLASS_SPLIT
 #include "shared/glass_split.h"
-#endif
 #include "shared/texture.h"
 #include "shared/photon.h"
 #include "shared/spectral_gpu.h"
@@ -1299,8 +1297,8 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #endif
 #endif
 #ifdef MRT_LAMP_ALL		// (tracePath's roulette)
-// (path.cc ends: a path aimed goes on; from its vertex 32 on 1 in 20 ends)
-#define AIM_ENDS( q ) ( aimed ? ( depth < 32 ? 0.0f : 0.05f ) : ( q ) )
+// (path.cc ends: a path aimed goes on)
+#define AIM_ENDS( q ) ( aimed ? split::least<float>( depth ) : ( q ) )
 #define AIM_SHARE * ( fanned ? (float)AIM_RAYS : 1.0f )
 #else
 #define AIM_ENDS( q ) ( q )
@@ -2378,11 +2376,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
+				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
+					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2613,11 +2611,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
+				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
+					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -3172,13 +3170,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
-			const float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / w ) AIM_SHARE ) );
+			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( betaSum() / w ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 		}
 		else if( depth >= 3 ){
-			const float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
+			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}

@@ -17,9 +17,14 @@
 //
 // Total reflection and mirrors can keep a branch over the floor for ever, and in a closed
 // room of them up to 1 / FLOOR branches would go on at once. So from its vertex LONG on a
-// branch goes back to the pick, and at least 5% end at each vertex, as in the path tracer's
-// roulette: none gets to the limit where light is cut (RenderSettings::PATH_SAFETY). That
-// roulette starts at vertex 3; here it would bring back noise that the splitting removes.
+// branch goes back to the pick. The path tracer's roulette starts at vertex 3; here it would
+// bring back noise that the splitting removes.
+//
+// No path ends at glass or a mirror while it loses no light there (mrt-179). Until then at least
+// 5% ended at each such vertex, and those that went on were made 1 / 0.95 stronger: light led
+// round 140 times inside a wine glass by total reflection came out at 300 times its strength, as
+// bright dots, in the glass and on all it lights. Only from vertex ROUND on do 5% end: none gets to
+// the limit where light is cut (RenderSettings::PATH_SAFETY).
 //
 // The weaker of the two is followed first, which keeps the list of waiting branches short:
 // where the two shares add up to the whole (a colourless reflectance), a path with k
@@ -44,12 +49,15 @@
 namespace mrt {
 namespace split {
 
-enum { MAX_WAITING = 8, LONG = 16, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
+enum { MAX_WAITING = 8, LONG = 16, ROUND = 512, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
+
+// the least share of the paths that end at glass or a mirror, vertex number depth
+template<class R> MRT_GS R least( int depth ){ return depth < ROUND ? R( 0 ) : R( 0.05 ); }
 
 // what a branch of throughput w (its brightest channel) is multiplied by to go on; 0: it
 //  ends. u: a random number in [0, 1); depth: of this vertex
 template<class R> MRT_GS R keep( R w, R u, int depth ){
-	const R FLOOR = R( 0.01 ), most = depth < LONG ? R( 1 ) : R( 0.95 );
+	const R FLOOR = R( 0.01 ), most = R( 1 ) - least<R>( depth );
 	const R p = w < most * FLOOR ? w / FLOOR : most;		// it goes on with probability p
 	return u < p ? R( 1 ) / p : R( 0 );
 }
