@@ -2207,7 +2207,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					w = specular ? lampWeight( y, ny, lampPA ) : lampWeight3( y, ny, lampPA, hl->pdfToward( pPrev, d, tShell + tl ), w );
 					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), LeK[0] ) ) );
 					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
-					if( merges.on && far.on && specular && bounces == 1 ) merge::Store::add( merges.byBounce, mean3( mul( betaSum(), LeK[0] ) ) );
+					if( merges.on && far.on && specular && bounces == 1 ){
+						merge::Store::add( merges.byBounce, mean3( mul( betaSum(), LeK[0] ) ) );
+						if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), LeK[0] ) ) );
+					}
 				}
 				if( lampImages.on && eyeLen > 0 && hl->isTraced() )		// mrt-182: by glass alone
 					w = lampImageWeight( camRay.get_dir_norm(), eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), LeK[0] ) ) );
@@ -2322,7 +2325,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					: lampWeight3( p, face, pA, emitterPdfArea( s ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w );
 				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), m->getEmission() ) ) );
 				if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), m->getEmission() ) ) );
-				if( merges.on && far.on && pA > 0.0 && specular && bounces == 1 ) merge::Store::add( merges.byBounce, mean3( mul( betaSum(), m->getEmission() ) ) );
+				if( merges.on && far.on && pA > 0.0 && specular && bounces == 1 ){
+					merge::Store::add( merges.byBounce, mean3( mul( betaSum(), m->getEmission() ) ) );
+					if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), m->getEmission() ) ) );
+				}
 			}
 			if( depth == 0 && lensLamps.on && dot( ng, wo ) > 0.0 && lampFace( s, hit, ng, face ) && dot( face, wo ) > 0.0 )		// mrt-181, as above
 				w = lensLampShare( lensLamps.of( s ), camRay.get_origin(), d, p, face );

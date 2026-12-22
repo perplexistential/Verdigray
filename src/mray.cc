@@ -1467,7 +1467,7 @@ static void renderMerged( int numThreads, int numTiles ){
 	const int chunks = (int)( ( mergeEach + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
 	finalImage.assign( size, gmVector3() );
 	scene.merges.kept = scene.merges.asked = scene.merges.taken = 0;
-	scene.merges.byBounce = scene.merges.byMerge = 0.0;
+	scene.merges.byBounce = scene.merges.byBounceW = scene.merges.byMerge = 0.0;
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
 	double tLamp = 0.0, tGrid = 0.0;
@@ -1494,7 +1494,7 @@ static void renderMerged( int numThreads, int numTiles ){
 		<< (double)m.kept / nSqrd << " lamp hits kept a pass, " << (double)m.asked / n << " of the camera's samples looked, "
 		<< ( m.asked ? (double)m.taken / (double)m.asked : 0.0 ) << " hits taken a look" << endl;
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
-	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << ", merged " << m.byMerge / n << endl;
+	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
 	scene.merges.on = false;
 }
 static gmVector3 lampPixel( size_t i ){
