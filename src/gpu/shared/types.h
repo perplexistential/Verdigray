@@ -15,6 +15,9 @@
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#include "../../glare_aim.h"		// mrt-186
+#endif
 #include "lamp.h"			// mrt-160: paths from the lamps
 #include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
@@ -331,7 +334,7 @@ struct GpuLamps {
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
 	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
 	JOIN_MAX_LEN = 12 };		// meshjoin::MAX_LEN
@@ -417,6 +420,17 @@ struct GpuCamera {
 
 // mray.cc BASE_SAMPLES: the adaptive first pass's samples per pixel
 enum { ADAPT_BASE = 4 };
+
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+// mrt-186, `glare_aimed` and `glare_wavelengths` (mray.cc samplePixel)
+struct GpuCameraAim {
+	const float*     sum;		// glare_aim.h AimView; NULL: off (or the first pass)
+	const float*     own;
+	float*           share;		// a pixel's far share (aimFarShare), 0 until its first sample
+	optics::AimHit*  hits;		// not NULL: the first pass, one ray a pixel into these
+	const double*    psfSums;	// camera_optics.h psfPixelDensity; NULL: off
+};
+#endif
 
 // everything a launch reads
 struct LaunchParams {
@@ -535,8 +549,11 @@ struct LaunchParams {
 #if !defined( __CUDACC__ ) || defined( MRT_GLASS_SPLIT )
 	void*                splitPool;
 #endif
-#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN )
-	GpuJoin              join;			// mrt-174, likewise
+#if !defined( __CUDACC__ ) || defined( MRT_MESH_JOIN ) || defined( MRT_CAMERA_AIM )
+	GpuJoin              join;			// mrt-174, likewise (MRT_CAMERA_AIM: for `aim`'s place only)
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+	GpuCameraAim         aim;			// mrt-186, likewise
 #endif
 };
 

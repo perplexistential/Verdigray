@@ -2094,6 +2094,8 @@ int main( int argc, char* argv[] )
 			gc.hero = cam.hero;  gc.stars = cam.stars;  gc.kPsf = cam.kPsf;
 			gc.lens = &tracedLens.L;  gc.psf = &psfTable;
 			gc.glareF = cam.glareF;  gc.glareNee = cam.glareNee;  gc.glare = &glareTable;
+			gc.glareAimed = scene.settings.glareAimed && cam.glareF > 0.0 && scene.settings.integrator == INTEGRATOR_PATH;
+			gc.psfSums = psfSums.empty() ? nullptr : &psfSums;
 			GpuRenderOptions go;
 			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
 			go.adaptive = adaptive;  go.pilotSeed = pilotSeed();  go.threshold = thrSample;  go.warm = seqList.is_open();
