@@ -52,8 +52,14 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <strings.h>
+#include <thread>
+#include <unistd.h>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -1334,6 +1340,102 @@ struct WarmGpu {
 	}
 };
 
+// optixModuleCreate as tasks (mrt-179): MRT_GPU_COMPILE_THREADS=N of them at once; with MRT_GPU_COMPILE_DIR=DIR each
+//  finished task's output is a file there, so a compile that is stopped goes on from them the next time. OptiX
+//  names a task by its key (the code, the options); the file has the whole key before the output
+static OptixResult compileModule( OptixDeviceContext ctx, const OptixModuleCompileOptions* modOpt, const OptixPipelineCompileOptions* pipeOpt,
+		const char* ir, size_t irLen, char* log, size_t* logSize, OptixModule* module ){
+	const char* asked = getenv( "MRT_GPU_COMPILE_THREADS" );
+	const char* dir = getenv( "MRT_GPU_COMPILE_DIR" );
+	const int threads = asked ? std::min( 64, atoi( asked ) ) : 0;
+	if( threads < 1 ) return optixModuleCreate( ctx, modOpt, pipeOpt, ir, irLen, log, logSize, module );
+	const auto t0 = std::chrono::steady_clock::now();
+	auto since = []( std::chrono::steady_clock::time_point t ){ return std::chrono::duration<double>( std::chrono::steady_clock::now() - t ).count(); };
+	OptixTask first = nullptr;
+	const OptixResult made = optixModuleCreateWithTasks( ctx, modOpt, pipeOpt, ir, irLen, log, logSize, module, &first );
+	if( made != OPTIX_SUCCESS ) return made;
+	std::mutex lock;
+	std::condition_variable more;
+	std::vector<OptixTask> todo;
+	if( first ) todo.push_back( first );
+	int busy = 0, done = 0, read = 0, unsaved = 0;
+	double longest = 0.0, work = 0.0;
+	OptixResult bad = OPTIX_SUCCESS;
+	auto run = [&]( OptixTask task ){
+		const auto t1 = std::chrono::steady_clock::now();
+		enum { MOST = 64 };
+		OptixTask next[MOST];
+		unsigned made = 0;
+		std::string key, name, was;
+		size_t size = 0;
+		if( dir && optixTaskGetSerializationKey( task, nullptr, &size ) == OPTIX_SUCCESS && size ){
+			key.resize( size );
+			if( optixTaskGetSerializationKey( task, &key[0], &size ) != OPTIX_SUCCESS ) key.clear();
+		}
+		if( !key.empty() ){
+			uint64_t h[2] = { 0xcbf29ce484222325ULL, 0x9e3779b97f4a7c15ULL };
+			for( unsigned char c : key ) for( uint64_t& x : h ) x = ( x ^ c ) * 0x100000001b3ULL;
+			char n[48];
+			snprintf( n, sizeof( n ), "/%016llx%016llx", (unsigned long long)h[0], (unsigned long long)h[1] );
+			name = std::string( dir ) + n;
+			std::ifstream f( name, std::ios::binary );
+			was.assign( std::istreambuf_iterator<char>( f ), std::istreambuf_iterator<char>() );
+		}
+		bool had = false, saved = false;
+		OptixResult r = OPTIX_SUCCESS;
+		if( was.size() > key.size() && !key.empty() && !was.compare( 0, key.size(), key ) )
+			had = optixTaskDeserializeOutput( task, was.data() + key.size(), was.size() - key.size(), next, MOST, &made ) == OPTIX_SUCCESS;
+		if( !had ){
+			made = 0;
+			r = optixTaskExecute( task, next, MOST, &made );
+			size = 0;
+			if( r == OPTIX_SUCCESS && !key.empty() && optixTaskSerializeOutput( task, nullptr, &size ) == OPTIX_SUCCESS && size ){
+				std::string out( size, 0 );
+				if( optixTaskSerializeOutput( task, &out[0], &size ) == OPTIX_SUCCESS ){
+					const std::string part = name + ".part" + std::to_string( (long)getpid() );		// (whole or not there at all)
+					std::ofstream f( part, std::ios::binary );
+					f << key << out;
+					f.close();
+					saved = f && !rename( part.c_str(), name.c_str() );
+				}
+			}
+		}
+		std::lock_guard<std::mutex> g( lock );
+		const double t = since( t1 );
+		if( r != OPTIX_SUCCESS && bad == OPTIX_SUCCESS ) bad = r;
+		done++;  read += had;  work += t;  longest = std::max( longest, t );
+		unsaved += dir && !had && !saved;
+		todo.insert( todo.end(), next, next + made );
+		if( t > 5.0 || made > 1 ) cerr << "gpu: compile: task " << done << ( had ? " read back" : saved ? " done and saved" : " done" ) << ", " << t << " s, gave "
+			<< made << " more; " << todo.size() << " wait, " << since( t0 ) << " s so far" << endl;
+	};
+	auto worker = [&](){
+		std::unique_lock<std::mutex> g( lock );
+		for( ;; ){
+			more.wait( g, [&]{ return !todo.empty() || !busy; } );
+			if( todo.empty() ) break;		// none waits, and none runs that could make one
+			const OptixTask task = todo.back();
+			todo.pop_back();
+			busy++;
+			g.unlock();
+			run( task );
+			g.lock();
+			busy--;
+			more.notify_all();
+		}
+	};
+	std::vector<std::thread> pool;
+	for( int i = 1; i < threads; i++ ) pool.emplace_back( worker );
+	worker();
+	for( std::thread& t : pool ) t.join();
+	cerr << "gpu: compiled as " << done << " tasks (" << read << " read back, " << unsaved << " not saved) by " << threads << " threads: " << since( t0 )
+		<< " s, " << work << " s of work, the longest " << longest << " s" << endl;
+	if( bad != OPTIX_SUCCESS ) return bad;
+	OptixModuleCompileState state;
+	const OptixResult asks = optixModuleGetCompilationState( *module, &state );
+	return asks != OPTIX_SUCCESS ? asks : state == OPTIX_MODULE_COMPILE_STATE_COMPLETED ? OPTIX_SUCCESS : OPTIX_ERROR_INTERNAL_ERROR;
+}
+
 static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	auto stage = [&]( const char* what ){ if( trace ) cerr << "gpu: [trace] " << what << endl; };
 	OptixModuleCompileOptions modOpt = {};
@@ -1378,7 +1480,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	const size_t irLen = P.all ? allIrs[P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
-	OPTIX_CHECK( optixModuleCreate( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
+	OPTIX_CHECK( compileModule( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
 		log, &logSize, &P.module ) );
 	stage( "module compiled" );
 	if( P.curves ){
