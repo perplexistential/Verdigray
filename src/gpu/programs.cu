@@ -3662,7 +3662,17 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 	return params.cam.pickLambda ? mul( c, r.wMis ) : c;
 }
 
+#ifdef MRT_LAMP_ALL
+// light that is no finite number, for the report; by the bits: fast maths may take a comparison for granted
+static __forceinline__ __device__ void countBad( float3 c, int what, float limit = INF ){
+	const float x = fabsf( c.x ) + fabsf( c.y ) + fabsf( c.z );
+	if( params.join.counts && ( ( __float_as_uint( x ) & 0x7f800000u ) == 0x7f800000u || x > limit ) ) joinCount( what );
+}
+#endif
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
+#ifdef MRT_LAMP_ALL
+	countBad( c, JOIN_BAD_CAMERA );
+#endif
 	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's pilot samples, and the sum of their squares
 	if( params.pilot ){
 		float4& lo = params.sampleLo[pixel];
@@ -4010,6 +4020,9 @@ extern "C" __global__ void __raygen__photons(){
 // the lamp paths' picture, x 1 / unit: integers, so the threads' order does not change it
 static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3 c ){
 	long long* at = params.lamp.out + 3 * pixel;
+#ifdef MRT_LAMP_ALL
+	countBad( c, JOIN_BAD_LAMP, 4.6e18f * params.lamp.unit );
+#endif
 	for( int k = 0; k < 3; k++ ){
 		const float v = comp( c, k ) / params.lamp.unit;
 		if( v > 0.0f ) atomicAdd( (unsigned long long*)at + k, (unsigned long long)( v < 4.6e18f ? v + 0.5f : 4.6e18f ) );

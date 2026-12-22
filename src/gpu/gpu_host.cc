@@ -2580,6 +2580,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< c[JOIN_ASKED] - c[JOIN_FOUND] - c[JOIN_NO_START] << " no answer)" << endl;
 		cerr << "mesh join: the shared light, unweighted: by the camera's paths " << c[JOIN_BY_CAMERA] / 1024.0
 			<< ", by the lamp's " << c[JOIN_BY_LAMP] / 1024.0 / numPix << endl;
+		if( everywhere ) cerr << "gpu: light that is no finite number: " << c[JOIN_BAD_LAMP] << " times from a lamp path, " << c[JOIN_BAD_CAMERA] << " from a camera sample" << endl;
 	}
 	cudaEventDestroy( e0 );  cudaEventDestroy( e1 );
 	const double tTrace = ms( tRender );

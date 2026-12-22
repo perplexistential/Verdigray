@@ -354,7 +354,8 @@ struct GpuAim {
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
 	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
 	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
-enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP, JOIN_COUNTS };	// meshjoin::Counts
+enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP,
+	JOIN_BAD_LAMP, JOIN_BAD_CAMERA, JOIN_COUNTS };		// (MRT_LAMP_ALL) light that is no finite number, or over the lamp film's limit	// meshjoin::Counts
 struct GpuJoinStart {			// meshjoin::Start
 	unsigned long long key;
 	float3   p, dp0, dp1;
