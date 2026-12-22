@@ -397,7 +397,7 @@ struct GpuJoinQueue {
 //  for the next launch. So no launch waits for a point that goes through hundreds of surfaces
 enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_COUNTS };	// lampimage::Counts
 enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
-#define IMAGE_FAINT 1.0f		// lampimage::FAINT
+#define IMAGE_FAINT 0.1f		// lampimage::FAINT
 struct GpuImages {
 	int                 on, run;	// run: this launch is over the points (__raygen__lamps)
 	float               n, limit;	// lampimage::Table's
