@@ -52,49 +52,100 @@ static void neighbourhood( const Start& q, double cell, double lo[3], double hi[
 	}
 }
 
+// The tree. A node is entered with its `often` over its parent's, the most of any start in it, so one
+//  start that is wanted often keeps a branch open for all that are not: split by place alone, a
+//  lookup in the wine opened 265 nodes for 0.09 starts picked. So starts are told apart by how often
+//  they are wanted as well: the split that costs least, (its box's surface) x often x (starts) summed
+//  over both sides (the surface area heuristic, MacDonald & Booth 1990, with the chance of
+//  entering in it), of BINS places along x, y, z and log2 often
 void Table::build( void ){
+	enum { BINS = 32, LEAF = 8, DEEP = 40 };		// DEEP: the lookups' stacks hold more (JoinWalk::DEEP)
 	nodes.clear();
 	order.resize( starts.size() );
 	for( size_t i = 0; i < order.size(); i++ ) order[i] = (int)i;
 	if( starts.empty() ) return;
-	struct Job { int node, from, to; };
+	struct Box {
+		double lo[3] = { 1e300, 1e300, 1e300 }, hi[3] = { -1e300, -1e300, -1e300 }, often = 0.0;
+		int n = 0;
+		void add( const Box& b ){
+			for( int k = 0; k < 3; k++ ){ lo[k] = std::min( lo[k], b.lo[k] );  hi[k] = std::max( hi[k], b.hi[k] ); }
+			often = std::max( often, b.often );
+			n += b.n;
+		}
+		double area( void ) const {
+			const double x = hi[0] - lo[0], y = hi[1] - lo[1], z = hi[2] - lo[2];
+			return n ? x * y + y * z + z * x : 0.0;
+		}
+		double cost( void ) const { return area() * often * n; }
+	};
+	struct Item { Box b;  double at[4]; };
+	std::vector<Item> items( starts.size() );
+	for( size_t i = 0; i < items.size(); i++ ){
+		Item& t = items[i];
+		neighbourhood( starts[i], cell, t.b.lo, t.b.hi );
+		t.b.often = starts[i].often;
+		t.b.n = 1;
+		for( int k = 0; k < 3; k++ ) t.at[k] = 0.5 * ( t.b.lo[k] + t.b.hi[k] );
+		t.at[3] = log2( std::max( starts[i].often, 1e-300 ) );
+	}
+	struct Job { int node, from, to, depth; };
 	std::vector<Job> jobs;
 	nodes.push_back( Node() );
-	jobs.push_back( { 0, 0, (int)starts.size() } );
+	jobs.push_back( { 0, 0, (int)starts.size(), 0 } );
 	while( !jobs.empty() ){
 		const Job j = jobs.back();
 		jobs.pop_back();
-		Node n;
-		double cl[3], ch[3];
-		n.often = 0.0;
-		for( int k = 0; k < 3; k++ ){ n.lo[k] = cl[k] = 1e300;  n.hi[k] = ch[k] = -1e300; }
+		const int count = j.to - j.from;
+		Box all;
+		double lo[4], hi[4];
+		for( int k = 0; k < 4; k++ ){ lo[k] = 1e300;  hi[k] = -1e300; }
 		for( int i = j.from; i < j.to; i++ ){
-			double lo[3], hi[3];
-			neighbourhood( starts[order[i]], cell, lo, hi );
-			n.often = std::max( n.often, starts[order[i]].often );
-			for( int k = 0; k < 3; k++ ){
-				n.lo[k] = std::min( n.lo[k], lo[k] );  n.hi[k] = std::max( n.hi[k], hi[k] );
-				cl[k] = std::min( cl[k], starts[order[i]].p[k] );  ch[k] = std::max( ch[k], starts[order[i]].p[k] );
+			const Item& t = items[order[i]];
+			all.add( t.b );
+			for( int k = 0; k < 4; k++ ){ lo[k] = std::min( lo[k], t.at[k] );  hi[k] = std::max( hi[k], t.at[k] ); }
+		}
+		int halvings = 0;		// from here to leaves by halves: they must still fit
+		while( ( LEAF << halvings ) < count ) halvings++;
+		int by = -1, bin = 0;
+		auto binOf = [&]( int start, int k ){ return std::min( BINS - 1, (int)( ( items[start].at[k] - lo[k] ) / ( hi[k] - lo[k] ) * BINS ) ); };
+		if( count > 1 && j.depth + halvings < DEEP ){
+			// (two more boxes to look at against the starts left together)
+			double best = count <= LEAF ? all.cost() - 2.0 * all.area() * all.often : 1e300;
+			for( int k = 0; k < 4; k++ ) if( hi[k] > lo[k] ){
+				Box b[BINS], right[BINS], left;
+				for( int i = j.from; i < j.to; i++ ) b[binOf( order[i], k )].add( items[order[i]].b );
+				for( int i = BINS - 1; i > 0; i-- ){ right[i] = b[i];  if( i < BINS - 1 ) right[i].add( right[i + 1] ); }
+				for( int i = 1; i < BINS; i++ ){
+					left.add( b[i - 1] );
+					if( left.n && right[i].n && left.cost() + right[i].cost() < best ){ best = left.cost() + right[i].cost();  by = k;  bin = i; }
+				}
 			}
 		}
-		int ax = 0;
-		for( int k = 1; k < 3; k++ ) if( ch[k] - cl[k] > ch[ax] - cl[ax] ) ax = k;
-		if( j.to - j.from <= 4 || !( ch[ax] > cl[ax] ) ){ n.left = j.from;  n.count = j.to - j.from;  nodes[j.node] = n;  continue; }
-		const int mid = ( j.from + j.to ) / 2;
-		std::nth_element( order.begin() + j.from, order.begin() + mid, order.begin() + j.to,
-			[&]( int a, int b ){ return starts[a].p[ax] < starts[b].p[ax]; } );
-		n.left = (int)nodes.size();
-		n.count = 0;
+		int mid = -1;
+		if( by >= 0 ) mid = (int)( std::partition( order.begin() + j.from, order.begin() + j.to, [&]( int s ){ return binOf( s, by ) < bin; } ) - order.begin() );
+		else if( count > LEAF ) mid = ( j.from + j.to ) / 2;		// all in one place, or too deep
+		Node n;
+		for( int k = 0; k < 3; k++ ){ n.lo[k] = all.lo[k];  n.hi[k] = all.hi[k]; }
+		n.often = all.often;
+		n.left = mid < 0 ? j.from : (int)nodes.size();
+		n.count = mid < 0 ? count : 0;
 		nodes[j.node] = n;
+		if( mid < 0 ) continue;
 		nodes.push_back( Node() );
 		nodes.push_back( Node() );
-		jobs.push_back( { n.left, j.from, mid } );
-		jobs.push_back( { n.left + 1, mid, j.to } );
+		jobs.push_back( { n.left, j.from, mid, j.depth + 1 } );
+		jobs.push_back( { n.left + 1, mid, j.to, j.depth + 1 } );
 	}
 }
 
 bool Table::about( const Start& w, const gmVector3& D, double& a, double& b ) const {
-	return inPlane( w.dp[0], w.dp[1], D - w.p, a, b ) && fabs( a - w.off[0] ) <= cell && fabs( b - w.off[1] ) <= cell;
+	if( !( inPlane( w.dp[0], w.dp[1], D - w.p, a, b ) && fabs( a - w.off[0] ) <= cell && fabs( b - w.off[1] ) <= cell ) ) return false;
+	// and in its own box: D may lie far off the plane, where only a wider box of the tree would lead
+	//  to w. The camera's side asks w without the tree, and must not count on what that gave
+	double lo[3], hi[3];
+	neighbourhood( w, cell, lo, hi );
+	for( int k = 0; k < 3; k++ ) if( !( D[k] >= lo[k] && D[k] <= hi[k] ) ) return false;
+	return true;
 }
 
 void Table::pick( const gmVector3& D, const surface_t* s, std::vector<int>& out ) const {
