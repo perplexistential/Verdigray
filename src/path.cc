@@ -2108,6 +2108,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( wi.length() <= gmEPSILON )
 					return false;
+				if( lamp.everywhere && bounces > 0 && lampGlass( s ) ){		// mrt-180
+					gmVector3 face;
+					if( lampFace( s, hit, n, face ) && !mrt::lamp::faceAllows( dot( d, n ), dot( d, face ), dot( wi, n ), dot( wi, face ) ) ) return false;
+				}
 				if( lamp.everywhere && lt.q > 0.0 ){		// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
 					gmVector3 face;
 					lt.q = lampFace( s, hit, n, face ) ? lt.q * lamp.tilt( dot( wi, n ), dot( wi, face ) ) * lamp.tilt( dot( d, face ), dot( d, n ) )
