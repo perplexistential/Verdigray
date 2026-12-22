@@ -1705,12 +1705,12 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		if( !glowAim( p, depth, ps, wi ) ) return;
 		if( in->glowWhole ) dShare = 1.0f;
 		float3 f = evalF( wi );
-		if( fl ) f += evalFl( wi ) * flRatio;		// the glow at lamS
+		if( fl ) f += evalFl( wi ) * ( flRatio * dShare );		// the glow at lamS (evalFl leaves the share out)
 		float3 fflX[3];
 		lanesF( wi, f, 0.0f, out->glowFX, fflX );
 		bool some = sum3( f ) > 0.0f;
 		for( int j = 0; j < nS; j++ ){
-			if( fl ) out->glowFX[j] += fflX[j] * flRatioX[j];
+			if( fl ) out->glowFX[j] += fflX[j] * ( flRatioX[j] * dShare );
 			if( sum3( out->glowFX[j] ) > 0.0f ) some = true;
 		}
 		if( !some ) return;
