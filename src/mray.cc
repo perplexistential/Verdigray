@@ -1466,6 +1466,8 @@ static void renderMerged( int numThreads, int numTiles ){
 	lampUnit = scene.lampUnit( (double)lampCount );
 	const int chunks = (int)( ( mergeEach + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
 	finalImage.assign( size, gmVector3() );
+	scene.merges.kept = scene.merges.asked = scene.merges.taken = 0;
+	scene.merges.byBounce = scene.merges.byMerge = 0.0;
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
 	double tLamp = 0.0, tGrid = 0.0;
@@ -2119,6 +2121,7 @@ int main( int argc, char* argv[] )
 		// --gpu renders the image on the GPU, which builds its own accelerator
 		const bool gpuImage = useGpu && ir.path.empty();
 		bool merged = false;		// mrt-193: this picture is made a pass at a time (renderMerged)
+		if( mergeStart > 0.0 && gpuImage ){ cerr << "--merge: not with --gpu yet" << endl;  return 1; }
 
 		// build the ray-query accelerator over the scene's surfaces
 		Accel* accel = NULL;
@@ -2374,12 +2377,14 @@ int main( int argc, char* argv[] )
 
 		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
 		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
-		if( mergeStart > 0.0 && !merged ) cerr << "merge: off (it needs lamp paths, `integrator path` and fixed sampling)" << endl;
+		// (--merge has turned the joins through glass off: a picture without either would be neither's)
+		if( mergeStart > 0.0 && !merged ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's cells: rad at the distance looked at
 			scene.merges.c0 = mergeStart;
 			scene.merges.pix = sqrt( cam.ru * cam.rv ) / fabs( cam.wr );
 			scene.merges.ref = ( view.getCoi() - view.getEye() ).length();
+			if( !( scene.merges.ref > 0.0 ) ) scene.merges.ref = 1.0;
 			scene.merges.on = true;
 			renderMerged( numThreads, numTiles );
 		}
