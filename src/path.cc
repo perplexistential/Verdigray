@@ -1502,9 +1502,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// Russian roulette on it; true: the path ends
 	enum { AIM_RAYS = 16 };		// mrt-179, the fan (below)
 	bool fanned = false;		// this path has come from one: no other
-	auto roulette = [&]( double c2 ){
+	auto roulette = [&]( double c2, double least = 0.05 ){		// least: of the paths that end (at glass and mirrors none, glass_split.h)
 		const double mx = max3( meanBeta() ) * ( fanned ? AIM_RAYS : 1 );		// (against its share: mrt-179)
-		const double q = std::max( 0.05, 1.0 - mx );
+		const double q = std::max( least, 1.0 - mx );
 		if( c2 < q ) return true;
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
 		return false;
@@ -1730,13 +1730,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
-		if( aimed ){		// (from its vertex 32 on 1 in 20 ends: total reflection can go on for ever)
-			if( depth < 32 ) return false;
-			if( c2 < 0.05 ) return true;
-			scaleAll( 1.0 / 0.95 );
+		const double least = specular ? mrt::split::least<double>( depth ) : 0.05;
+		if( aimed ){
+			if( c2 < least ) return true;
+			if( least > 0.0 ) scaleAll( 1.0 / ( 1.0 - least ) );
 			return false;
 		}
-		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
+		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2, least );
 		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );
 		return k <= 0.0;
