@@ -1388,7 +1388,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1466,11 +1466,23 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliLampPaths = 0;
 			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
 		}
+		else if( a == "--glass-split" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGlassSplit = 1;
+			else if( m == "off" )	cliGlassSplit = 0;
+			else { cerr << "--glass-split: on or off" << endl; return 1; }
+		}
 		else if( a == "--wax-lamp-paths" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliWaxLampPaths = 1;
 			else if( m == "off" )	cliWaxLampPaths = 0;
 			else { cerr << "--wax-lamp-paths: on or off" << endl; return 1; }
+		}
+		else if( a == "--glass-join" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliGlassJoin = 1;
+			else if( m == "off" )	cliGlassJoin = 0;
+			else { cerr << "--glass-join: on or off" << endl; return 1; }
 		}
 		else if( a == "--guiding" && i+1 < argc ){
 			string m = argv[++i];
@@ -1531,7 +1543,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1653,6 +1665,8 @@ int main( int argc, char* argv[] )
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
 		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
+		if( cliGlassSplit >= 0 )	rs.glassSplit = cliGlassSplit == 1;
+		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
