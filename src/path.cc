@@ -1602,6 +1602,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	int numWaiting = 0, firstDepth = 0;
 	bool splitting = false;		// this path has come to glass that way
 	pixSamp.branch = 0;
+	// mrt-179: where a bounce is aimed by the lamp paths (below), AIM_RAYS of them go on, each with
+	//  its share: what one can carry is that much less. One such fan at a time
+	enum { AIM_RAYS = 16 };
+	struct Fan {
+		Branch at;
+		int left = 0, bounces;
+		bool mnee;
+		struct Ray { gmVector3 wi, bet[PathLanes::N]; double pdf; uint64_t name; } ray[AIM_RAYS];
+	};
+	static thread_local Fan fan;
+	fan.left = 0;
+	bool fanned = false;		// this path has come from one: no other
 	auto branchNow = [&]( int depth ) -> Branch {
 		Branch b;
 		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;
@@ -1918,7 +1930,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
 			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
-			if( eyeLen >= 0 && ( eyeLen >= meshjoin::MAX_LEN || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
+			if( eyeLen >= 0 && ( eyeLen >= meshJoin.maxLen || !lampGlass( s ) ) ) eyeLen = -1;	// (but by mrt-174)
 			if( lt.q > 0.0 ){
 				if( lampGlass( s ) ) lt.glass = lamp.aimsAt( s );
 				else lt.q = 0.0;
@@ -2604,37 +2616,72 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			//  direction from the guide (ALPHA) or from the BSDF's non-mirror lobes as the
 			//  branches below sample them, weighed by the whole f cos over the mixture's
 			//  pdf (one-sample MIS, balance heuristic; pdfMix carries the 1 - pMirror)
-			double cc = ( c - pMirror ) / ( 1.0 - pMirror );
-			if( cc < guiding::ALPHA ){
-				double pg;
-				wi = gTree->sample( gLeaf, u, v, pg );
-			}
-			else{
-				cc = ( cc - guiding::ALPHA ) / ( 1.0 - guiding::ALPHA );
-				if( lay ){
-					gmVector3 wiL;
-					if( !lay->sample( u, v, cc, wiL ) ) break;
-					wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
-				}
-				else if( isMetal || ( ggxSpec && cc < pS ) ){
-					const double ax = isMetal ? mp->ax : sA, ay = isMetal ? mp->ay : sA;
-					const gmVector3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
-					const gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
-					wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+			auto aimedAt = [&]( double u, double v, double cc, gmVector3& wi, double& pdf ) -> bool {
+							if( cc < guiding::ALPHA ){
+					double pg;
+					wi = gTree->sample( gLeaf, u, v, pg );
 				}
 				else{
-					double x, y;
-					concentricDisc( u, v, x, y );
-					const double z = sqrt( std::max( 0.0, 1.0 - x * x - y * y ) );
-					gmVector3 a, b;
-					frameAround( ns, a, b );
-					wi = a * x + b * y + ns * z;
+					cc = ( cc - guiding::ALPHA ) / ( 1.0 - guiding::ALPHA );
+					if( lay ){
+						gmVector3 wiL;
+						if( !lay->sample( u, v, cc, wiL ) ) return false;
+						wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+					}
+					else if( isMetal || ( ggxSpec && cc < pS ) ){
+						const double ax = isMetal ? mp->ax : sA, ay = isMetal ? mp->ay : sA;
+						const gmVector3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
+						const gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
+						wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+					}
+					else{
+						double x, y;
+						concentricDisc( u, v, x, y );
+						const double z = sqrt( std::max( 0.0, 1.0 - x * x - y * y ) );
+						gmVector3 a, b;
+						frameAround( ns, a, b );
+						wi = a * x + b * y + ns * z;
+					}
 				}
+				if( dot( wi, ns ) <= 0.0 ) return false;		// below the surface: nothing reflected
+				pdf = pdfMix( wi );
+				if( !( pdf > 0.0 ) ) return false;
+				return true;
+			};
+			double pdf;
+			if( aimHere && bounces > 0 ){
+				// a later one ends by the surface's colour, not by the path's throughput: roulette on
+				//  that would bring a weak path back to full strength
+				const double on = std::min( 0.95, std::max( 0.05, aD + pS ) );
+				if( c2 >= on ) break;
+				scaleAll( 1.0 / on );
 			}
-			if( dot( wi, ns ) <= 0.0 ) break;		// below the surface: nothing reflected
-			const double pdf = pdfMix( wi );
-			if( !( pdf > 0.0 ) ) break;
-			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / pdf;
+			const int rays = aimHere && pMirror <= 0.0 && !fanned && !gRec ? AIM_RAYS : 1;
+			if( rays > 1 ){
+				// the others wait: from the same place, by random numbers of their own
+				const uint64_t own = pixSamp.branch;
+				for( int i = 1; i < rays; i++ ){
+					Fan::Ray& f = fan.ray[fan.left];
+					double ui, vi;
+					f.name = pixSamp.branch = mrt::split::name( own, depth + 1024 * i );
+					sample2D( depth, PSLOT_BSDF, ui, vi );
+					if( !aimedAt( ui, vi, ( i + c ) / rays, f.wi, f.pdf ) ) continue;
+					for( int k = 0; k < nA; k++ ) f.bet[k] = mul( bet[k], evalF( f.wi, 1.0, k ) ) / ( f.pdf * rays );
+					fan.left++;
+				}
+				pixSamp.branch = own;
+				fan.at = branchNow( depth );
+				fan.at.pPrev = p;
+				fan.at.tShell = 0.0;
+				fan.at.eyeLen = -1;
+				fan.at.ray.set_origin( p );
+				fan.at.ray.diff = outDiff;
+				fan.bounces = bounces + 1;
+				fan.mnee = mneeHere;
+				fanned = true;
+			}
+			if( !aimedAt( u, v, rays > 1 ? c / rays : ( c - pMirror ) / ( 1.0 - pMirror ), wi, pdf ) ) break;
+			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / ( pdf * rays );
 			pdfPrev = pdf;
 			specular = false;
 			causticCovered = false;
@@ -2849,6 +2896,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
 			lt.first = lt.glass = false;
 		}
+		if( aimHere && gBounce ) lt.q = 0.0;		// mrt-179: no lamp path shares it
 		lt.ball = -1;
 		if( !specular ){		// a new start for a manifold chain (or none)
 			mneeTrack = mneeHere;
@@ -2896,6 +2944,31 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 		gv.clear();
 	}
+	if( fan.left ){		// mrt-179: the next ray of the fan
+		const Fan::Ray& f = fan.ray[--fan.left];
+		take( fan.at );
+		pixSamp.branch = f.name;
+		ray.set_dir( f.wi );
+		for( int k = 0; k < nA; k++ ) bet[k] = f.bet[k];
+		firstDepth = fan.at.depth + 1;
+		branchL = L;
+		bounces = fan.bounces;
+		specular = false;
+		pdfPrev = f.pdf;
+		prevFog = false;
+		causticCovered = causticFb = false;
+		mneeTrack = fan.mnee;
+		mneeR = false;
+		mneeLen = 0;
+		lt.first = lt.glass = false;
+		lt.ball = -1;
+		lt.q = 0.0;
+		far.on = false;
+		aimed = fanned = true;
+		pixSamp.primary = false;
+		hairSkip::clear();
+		continue;
+	}
 	if( !numWaiting )
 		break;
 	// the next branch, from the glass where it was left. It has made no matt bounce: what
@@ -2914,6 +2987,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	lt.first = lt.glass = false;		// (its ball: take)
 	lt.q = 0.0;
 	far.on = false;
+	aimed = fanned = false;
 	pixSamp.primary = false;
 	hairSkip::clear();
 	}
