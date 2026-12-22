@@ -15,7 +15,7 @@
 //   - the lamp: traced sphere and rectangle lights without a spot, still `emission` surfaces;
 //   - next to the lamp: one of the aimed-at glass objects;
 //   - between: smooth glass, sharp mirrors, matt surfaces;
-//   - the surface the camera sees, directly: matt; or (mrt-169) glossy or waxy, the Phong
+//   - the surface the camera sees, directly or (mrt-170) in one clear glass ball: matt; or (mrt-169) glossy or waxy, the Phong
 //     highlight's GGX lobe and a random walk's share: joined with its whole f, but no path
 //     goes on from it as matt;
 //   - or (mrt-173, `wax_lamp_paths`) a waxy one the light walked through: a lamp path that
@@ -44,6 +44,7 @@
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
 #include "gpu/shared/lamp_lens.h"
+#include "gpu/shared/glass_join.h"
 
 class surface_t;
 class hit_t;
@@ -52,6 +53,7 @@ class Light;
 
 typedef mrt::lamp::LensCam<mrt::mnee::D3, double> LampCam;
 typedef mrt::lamp::Target<mrt::mnee::D3, double> LampTarget;
+typedef mrt::glassjoin::Ball<mrt::mnee::D3, double> JoinBall;
 
 struct LampTracer {
 	bool on = false;
@@ -64,6 +66,27 @@ struct LampTracer {
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	bool wax = false;					// mrt-173: lampWax() surfaces let them through
+	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);
+	//  a lamp path tries one of them at a vertex, or none: each as often as the share of the
+	//  picture it covers, so that a pixel there gets about as many joined paths as any other
+	//  pixel. More would cost time and clean only the balls. ballObjs: their surfaces.
+	//  Ball i where ballUpTo[i - 1] <= u 2^32 < ballUpTo[i], u even in [0, 1): whole numbers, so
+	//  that the chance is exactly 1 / ballOneIn[i] (glassjoin::density's K) on the GPU too
+	std::vector<JoinBall> balls;
+	std::vector<uint64_t> ballUpTo;
+	std::vector<double> ballOneIn;
+	int pickBall( double u ) const {
+		const double x = u * 4294967296.0;
+		size_t i = 0;
+		while( i < ballUpTo.size() && x >= (double)ballUpTo[i] ) i++;
+		return i < ballUpTo.size() ? (int)i : -1;
+	}
+	std::vector<surface_t*> ballObjs;
+	std::vector<char> ballEmpty;		// nothing else in it: its inside needs no shadow ray
+	int ballOf( const surface_t* s ) const {
+		for( size_t i = 0; i < ballObjs.size(); i++ ) if( ballObjs[i] == s ) return (int)i;
+		return -1;
+	}
 	double top = 0.0;					// the brightest lamp's radiance
 	double unit = 1.0;					// one step of the integer picture: start()
 	// before a picture of `paths` paths: a pixel may reach 2^10 times the brightest lamp's
