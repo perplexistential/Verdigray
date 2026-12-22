@@ -1403,6 +1403,7 @@ struct DirectIn {
 	const GpuFluor* fl;	// the dye, or null
 	float3 p, gn, ns, ngs, kfl;
 	float cosNgNs, dShare, lambda, lamS, flRatio;
+	float src, srcX[3];		// mrt-185: the weight of lamS's draw (path.cc srcK)
 	int depth, rdepth, skip, nS;
 	bool relief, laneSurf;
 	bool glowWhole;		// mrt-167 (path.cc): the bounce carries the whole albedo
@@ -1522,8 +1523,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			for( int j = 0; j < nS; j++ ) CX[j] = CX[j] * sp;
 		}
 		// the dye's share: this light at lamS
-		const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * sp : f3( 0 );
-		for( int j = 0; j < nS; j++ ) CsX[j] = fl ? lightAt( S, Lt, li, lamSX[j], lamX[j] ) * sp : f3( 0 );
+		const float3 Cs = fl ? lightAt( S, Lt, li, lamS, lambda ) * ( sp * in->src ) : f3( 0 );
+		for( int j = 0; j < nS; j++ ) CsX[j] = fl ? lightAt( S, Lt, li, lamSX[j], lamX[j] ) * ( sp * in->srcX[j] ) : f3( 0 );
 		if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
 		if( !lightIsArea( Lt ) ){
 			float3 wi = Lt.directional ? Lt.direction : Lt.position - p;
@@ -1862,12 +1863,24 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		for( int j = 0; j < nS; j++ ) b = b + betX[j] * cwX[j];
 		return b;
 	};
+	// mrt-185 (path.cc plainSum): that throughput as the surfaces left it, for the roulette: the
+	//  wavelength's own factor out of it. plain0: the hero's (a dye changes it); 1: off
+	const bool lampDrawn = params.spectral.draw >= 0;
+	float plain0 = 1.0f;
+	auto plainSum = [&]() -> float3 {
+		if( !lampDrawn ) return betaSum();
+		if( nS == 0 ) return beta * plain0;
+		float3 b = beta * ( cw0 * plain0 );
+		for( int j = 0; j < nS; j++ ) b = b + betX[j] * ( cwX[j] * specPlain( params.spectral, lamX[j] ) );
+		return b;
+	};
+	auto plainBeta = [&]() -> float3 { return lampDrawn ? beta * plain0 : beta; };
 	// path.cc lastVertex: no vertex left after this one; the safety limit's are counted
 	auto lastVertex = [&]( int depth ) -> bool {
 		if( depth + 1 < maxVertices ) return false;
 		if( params.cutPaths ){
 			atomicAdd( params.cutPaths, 1u );
-			atomicAdd( params.cutLeft, max3( betaSum() ) );
+			atomicAdd( params.cutLeft, max3( plainSum() ) );
 		}
 		return true;
 	};
@@ -1967,6 +1980,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 		}
 	}
+	if( lampDrawn ) plain0 = specPlain( S, lambda );
 	const GpuMedia& M = params.media;
 	bool prevFog = false;		// the last vertex was a scattering in a medium
 	// mrt-167: the rays aimed at the glowing gas so far; glowNow (path.cc): they do not wait
@@ -2041,6 +2055,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
 #endif
 	};
+	// (mrt-185: plain0 after both: branches are left before any dye, so it is the camera's)
 	// swaps the path's state with b's
 	auto trade = [&]( Branch& b ){
 		auto sw = []( auto& x, auto& y ){ const auto t = x;  x = y;  y = t; };
@@ -2057,10 +2072,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	};
 	// the lanes' mean throughput
 	auto meanBeta = [&]() -> float3 {
-		if( nS == 0 ) return beta;
+		if( nS == 0 ) return plainBeta();
 		float cs = cw0;
 		for( int j = 0; j < nS; j++ ) cs += cwX[j];
-		return betaSum() / cs;
+		return plainSum() / cs;
 	};
 	// both ways at a reflectance R: each one's part of the throughput (0: it ends here), both:
 	//  both go on, and reflectLast: the reflection is the weaker, followed now (or the only one)
@@ -2209,11 +2224,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				d = normalize( wi );
 				rd = noDiff();
 				if( depth >= 3 ){
-					float q = fmaxf_( 0.05f, 1.0f - max3( beta ) );
+					float q = fmaxf_( 0.05f, 1.0f - max3( plainBeta() ) );
 					if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 						float cs = cw0;
 						for( int j = 0; j < nS; j++ ) cs += cwX[j];
-						q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) );
+						q = fmaxf_( 0.05f, 1.0f - max3( plainSum() / cs ) );
 					}
 					if( c2 < q ) break;
 					beta = beta / ( 1.0f - q );
@@ -2508,11 +2523,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) AIM_SHARE ) );
+				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
+					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2750,11 +2765,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( beta ) AIM_SHARE ) );
+				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
+					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2833,23 +2848,24 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		//  wavelengths, read at lamS (one wavelength drawn for the light samples here)
 		const GpuFluor* fl = ( !walkExit && spec && m.kind == MAT_PHONG && S.mat[surf].fluor >= 0 ) ? &S.fluors[S.mat[surf].fluor] : nullptr;
 		float3 kfl = f3( 0 );
+		float src = 1.0f, srcX[3] = { 1.0f, 1.0f, 1.0f };		// mrt-185: the draw's weight
 		float lamS = 0.0f, flRatio = 0.0f;		// flRatio: an RGB source at lamS, W(lamS) / W(lambda)
 		if( fl ){
 			bs.kd = bs.kd * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
 			float u1, u2;
 			ps.sample2D( depth, PSLOT_FLUOR, u1, u2 );
-			lamS = fluorSampleSource( S, *fl, u1, lambda );
+			lamS = fluorSource( S, *fl, u1, lambda, src );
 			if( lamS > 0.0f ){
 				kfl = ( f3( 1 ) - bs.R ) * fluorReemission( S, *fl, lambda );
-				flRatio = specWhite( S, lamS ) / specWhite( S, lambda );
+				flRatio = specWhite( S, lamS ) / specWhite( S, lambda ) * src;
 			}
 			// mrt-102: the secondaries' dye, from the same draw u1
 			for( int j = 0; j < nS; j++ ){
 				kdX[j] = kdX[j] * ( 1.0f - fluorAbsorb( S, *fl, lamX[j] ) );
-				lamSX[j] = fluorSampleSource( S, *fl, u1, lamX[j] );
+				lamSX[j] = fluorSource( S, *fl, fl->draw >= 0 ? optics::heroU( u1, j + 1 ) : u1, lamX[j], srcX[j] );
 				if( lamSX[j] > 0.0f ){
 					kflX[j] = ( f3( 1 ) - bs.R ) * fluorReemission( S, *fl, lamX[j] );
-					flRatioX[j] = specWhite( S, lamSX[j] ) / specWhite( S, lamX[j] );
+					flRatioX[j] = specWhite( S, lamSX[j] ) / specWhite( S, lamX[j] ) * srcX[j];
 				}
 			}
 			const float aR = mean3( bs.R );
@@ -2889,7 +2905,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		DirectIn din;
 		din.bs = &bs;  din.ps = &ps;  din.fl = fl;
 		din.p = p;  din.gn = gn;  din.ns = ns;  din.ngs = ngs;  din.kfl = kfl;
-		din.cosNgNs = cosNgNs;  din.dShare = dShare;  din.lambda = lambda;  din.lamS = lamS;  din.flRatio = flRatio;
+		din.cosNgNs = cosNgNs;  din.dShare = dShare;  din.lambda = lambda;  din.lamS = lamS;  din.flRatio = flRatio;  din.src = src;
 		din.depth = depth;  din.rdepth = rdepth;  din.skip = skip;  din.nS = nS;
 		din.last = bounces >= maxBounces || depth + 1 >= maxVertices;
 		din.relief = relief;  din.laneSurf = laneSurf;
@@ -2912,7 +2928,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		for( int j = 0; j < 3; j++ ){
 			din.lamX[j] = lamX[j];
 			if( j >= nS ) continue;
-			din.lamSX[j] = lamSX[j];  din.flRatioX[j] = flRatioX[j];
+			din.lamSX[j] = lamSX[j];  din.flRatioX[j] = flRatioX[j];  din.srcX[j] = srcX[j];
 			din.kdX[j] = kdX[j];  din.f0X[j] = f0X[j];  din.kflX[j] = kflX[j];
 		}
 		DirectOut dout;
@@ -3186,10 +3202,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			else{
 				terminateSecondary();
-				const float ls = fluorSampleSource( S, *fl, uw, lambda );
+				float moved;
+				const float ls = fluorSource( S, *fl, uw, lambda, moved );
 				if( ls <= 0.0f ) break;
-				beta = mul( beta, kfl ) * ( specWhite( S, ls ) / specWhite( S, lambda )
+				moved = specWhite( S, ls ) / specWhite( S, lambda ) * moved;
+				beta = mul( beta, kfl ) * ( moved
 					/ ( ( 1.0f - pE ) * ( 1.0f - bs.pMirror ) ) );
+				if( lampDrawn ) plain0 = plain0 / moved;
 				lambda = ls;
 			}
 		}
@@ -3203,10 +3222,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( ul < pE )
 				beta = mul( beta, bs.kd ) / ( pE * ( 1.0f - bs.pMirror ) );
 			else{
-				const float ls = fluorSampleSource( S, *fl, uw, lambda );
+				float moved;
+				const float ls = fluorSource( S, *fl, uw, lambda, moved );
 				if( ls <= 0.0f ) break;
-				beta = mul( beta, kfl ) * ( specWhite( S, ls ) / specWhite( S, lambda )
+				moved = specWhite( S, ls ) / specWhite( S, lambda ) * moved;
+				beta = mul( beta, kfl ) * ( moved
 					/ ( ( 1.0f - pE ) * ( 1.0f - bs.pMirror ) ) );
+				if( lampDrawn ) plain0 = plain0 / moved;
 				lambda = ls;
 			}
 		}
@@ -3321,13 +3343,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
-			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( betaSum() / w ) AIM_SHARE ) );
+			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainSum() / w ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 		}
 		else if( depth >= 3 ){
-			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
+			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainBeta() ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}
@@ -3370,6 +3392,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// the next branch, from the glass where it was left (path.cc)
 		const Branch& next = waiting[--numWaiting];
 		take( next );
+		if( lampDrawn ) plain0 = specPlain( S, lambda );
 		depth = next.depth;
 		if( camSplit && !splitDone ) *camSplit = *camSplit - L;
 		bounces = 0;
