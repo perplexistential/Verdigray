@@ -1660,7 +1660,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
-		if( aimed ) return false;
+		if( aimed ){		// (from its vertex 32 on 1 in 20 ends: total reflection can go on for ever)
+			if( depth < 32 ) return false;
+			if( c2 < 0.05 ) return true;
+			scaleAll( 1.0 / 0.95 );
+			return false;
+		}
 		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2 );
 		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );

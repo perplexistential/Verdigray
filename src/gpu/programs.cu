@@ -1299,10 +1299,11 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #endif
 #endif
 #ifdef MRT_LAMP_ALL		// (tracePath's roulette)
-#define AIM_NOT_AIMED && !aimed
+// (path.cc ends: a path aimed goes on; from its vertex 32 on 1 in 20 ends)
+#define AIM_ENDS( q ) ( aimed ? ( depth < 32 ? 0.0f : 0.05f ) : ( q ) )
 #define AIM_SHARE * ( fanned ? (float)AIM_RAYS : 1.0f )
 #else
-#define AIM_NOT_AIMED
+#define AIM_ENDS( q ) ( q )
 #define AIM_SHARE
 #endif
 
@@ -2331,7 +2332,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( splitting && bounces == 0 ){
 				if( !two && floorEnds( c2, depth ) ) break;
 			}
-			else if( depth >= 3 AIM_NOT_AIMED ){
+			else if( depth >= 3 ){
 #else
 			const bool reflected = c < F;
 			if( mneeTrack ){		// mrt-108: a sheet's reflection is a mirror chain's (path.cc)
@@ -2366,11 +2367,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE );
+				float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE );
+					q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -2534,7 +2535,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( splitting && bounces == 0 ){
 				if( !two && floorEnds( c2, depth ) ) break;
 			}
-			else if( depth >= 3 AIM_NOT_AIMED ){
+			else if( depth >= 3 ){
 #else
 			float3 wi;
 			bool reflected;
@@ -2599,11 +2600,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE );
+				float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE );
+					q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / cs ) AIM_SHARE ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -3151,20 +3152,20 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( splitting && bounces == 0 ){		// mirrors and glass only so far
 			if( floorEnds( c2, depth ) ) break;
 		}
-		else if( depth >= 3 && nS > 0 AIM_NOT_AIMED ){
+		else if( depth >= 3 && nS > 0 ){
 #else
 		if( depth >= 3 && nS > 0 ){
 #endif
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
-			const float q = fmaxf_( 0.05f, 1.0f - max3( betaSum() / w ) AIM_SHARE );
+			const float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( betaSum() / w ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 		}
-		else if( depth >= 3 AIM_NOT_AIMED ){
-			const float q = fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE );
+		else if( depth >= 3 ){
+			const float q = AIM_ENDS( fmaxf_( 0.05f, 1.0f - max3( beta ) AIM_SHARE ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}
