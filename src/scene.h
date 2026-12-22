@@ -14,6 +14,7 @@
 #include <vector>
 #include <gm.h>
 #include "lamp_paths.h"
+#include "merge.h"
 #include "mesh_join.h"
 #include "lamp_image.h"
 #include "surfaces.h"
@@ -548,6 +549,8 @@ class Scene{
 		// mrt-179: the tree of where lamp paths come from (null: off); lampAimLearns: they only teach it
 		guiding::SDTree* lampAim = nullptr;
 		bool lampAimLearns = false;
+		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
+		merge::Store merges;
 		// builds the accelerator if there is none yet (--gpu); true: it did, and dropAccel is due
 		bool ownAccel( void );
 		void dropAccel( void );
