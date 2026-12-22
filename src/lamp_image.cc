@@ -7,11 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
-#include <fstream>
 #include <functional>
 #include <iostream>
-#include <map>
 #include <string>
 #include <thread>
 
@@ -474,108 +471,6 @@ struct LampImageFinder {
 		return false;
 	}
 };
-
-// The boxes in a file (mrt-179), so that one search serves every run of a scene from one camera,
-//  whatever its seed and samples (a box of another sample count costs noise, never light). A
-//  chain's key is made of addresses, so the file has its surfaces' numbers
-static const char FILE_MARK[8] = { 'm', 'r', 'a', 'y', 'b', 'o', 'x', '1' };
-template<class T> static void put( std::ostream& o, const T& v ){ o.write( (const char*)&v, sizeof( T ) ); }
-template<class T> static bool get( std::istream& i, T& v ){ return (bool)i.read( (char*)&v, sizeof( T ) ); }
-
-// what a file must agree on: the film, the camera, the lamps, the number of surfaces
-static std::vector<double> filedFor( const LampCam& c, const std::vector<Light*>& lights, size_t surfaces ){
-	std::vector<double> v = { (double)c.w, (double)c.h, c.llu, c.llv, c.ru, c.rv, c.wr, (double)surfaces, (double)lights.size() };
-	for( const auto& a : { c.eye, c.U, c.Vv, c.W } ){ v.push_back( a.x );  v.push_back( a.y );  v.push_back( a.z ); }
-	for( Light* l : lights ){
-		gmVector3 n;
-		double area;
-		const gmVector3 p = l->surfacePoint( 0.25, 0.25, n, area );
-		for( int k = 0; k < 3; k++ ) v.push_back( p[k] );
-		v.push_back( area );
-	}
-	return v;
-}
-
-bool Scene::saveLampImages( const std::string& name ){
-	std::map<const surface_t*, int> number;
-	for( surface_t* s : *getSurfaceList() ){ const int i = (int)number.size();  number[s] = i; }
-	std::map<uint64_t, int> at;			// each chain's place in the file
-	std::vector<std::vector<int> > chains;
-	size_t lost = 0;
-	for( const Box& b : lampImages.boxes ){
-		if( at.count( b.key ) ) continue;
-		Land o;
-		Exit out;
-		if( !meshChain( b.at[0], b.at[1], b.bits, b.len, 0.5, o, &out ) || o.chain.key != b.key ) continue;
-		at[b.key] = (int)chains.size();
-		chains.push_back( { (int)b.bits } );
-		for( int i = 0; i < b.len; i++ ) chains.back().push_back( number[o.via[i]] );
-	}
-	std::ofstream f( name, std::ios::binary );
-	f.write( FILE_MARK, sizeof( FILE_MARK ) );
-	const std::vector<double> scene = filedFor( lamp.cam, lamp.lights, number.size() );
-	put( f, (int)scene.size() );
-	for( double v : scene ) put( f, v );
-	put( f, lampImages.n );
-	put( f, (int)chains.size() );
-	for( const std::vector<int>& c : chains ){ put( f, (int)c.size() );  for( int v : c ) put( f, v ); }
-	put( f, (int)lampImages.boxes.size() );
-	for( const Box& b : lampImages.boxes ){
-		const auto k = at.find( b.key );
-		lost += k == at.end();
-		Box w = b;
-		w.key = k == at.end() ? ~(uint64_t)0 : (uint64_t)k->second;
-		put( f, w );
-	}
-	put( f, (int)lampImages.first.size() );
-	for( int v : lampImages.first ) put( f, v );
-	f.close();
-	if( !f ){ cerr << "lamp images: cannot write " << name << endl;  return false; }
-	cerr << "lamp images: " << lampImages.boxes.size() << " boxes of " << chains.size() << " chains written to " << name;
-	if( lost ) cerr << " (" << lost << " without their chain, of no use)";
-	cerr << endl;
-	return true;
-}
-
-bool Scene::loadLampImages( const std::string& name, double samples ){
-	lampImages = lampimage::Table();
-	if( !settings.lampImages || !lamp.on || lamp.lights.empty() ) return true;
-	std::ifstream f( name, std::ios::binary );
-	auto bad = [&]( const char* why ){ cerr << "lamp images: " << name << ": " << why << endl;  lampImages = lampimage::Table();  return false; };
-	char mark[sizeof( FILE_MARK )];
-	if( !f.read( mark, sizeof( mark ) ) || memcmp( mark, FILE_MARK, sizeof( mark ) ) ) return bad( "not such a file" );
-	std::vector<surface_t*> surfaces;
-	for( surface_t* s : *getSurfaceList() ) surfaces.push_back( s );
-	int n = 0;
-	double was = 0.0;
-	const std::vector<double> scene = filedFor( lamp.cam, lamp.lights, surfaces.size() );
-	if( !get( f, n ) || n != (int)scene.size() ) return bad( "made for another scene" );
-	for( double v : scene ){ double w = 0.0;  if( !get( f, w ) || w != v ) return bad( "made for another scene or camera" ); }
-	if( !get( f, was ) || !get( f, n ) || n < 0 ) return bad( "cut short" );
-	std::vector<uint64_t> keys( n, 0 );
-	for( uint64_t& key : keys ){
-		int len = 0, bits = 0, v = 0;
-		if( !get( f, len ) || len < 1 || len > meshjoin::MAX_LEN + 1 || !get( f, bits ) ) return bad( "cut short" );
-		for( int i = 0; i + 1 < len; i++ ){
-			if( !get( f, v ) || v < 0 || v >= (int)surfaces.size() ) return bad( "cut short" );
-			key = meshjoin::nextKey( key, surfaces[v], (uint32_t)bits >> i & 1 );
-		}
-	}
-	if( !get( f, n ) || n < 0 ) return bad( "cut short" );
-	lampImages.boxes.resize( n );
-	for( Box& b : lampImages.boxes ){
-		if( !get( f, b ) || b.lamp < 0 || b.lamp >= (int)lamp.lights.size() ) return bad( "cut short" );
-		b.key = b.key < keys.size() ? keys[b.key] : 0;
-	}
-	if( !get( f, n ) || n != lamp.cam.w * lamp.cam.h + 1 ) return bad( "cut short" );
-	lampImages.first.resize( n );
-	int last = 0;
-	for( int& v : lampImages.first ){ if( !get( f, v ) || v < last || v > (int)lampImages.boxes.size() ) return bad( "cut short" );  last = v; }
-	lampImages.n = samples;
-	lampImages.on = !lampImages.boxes.empty();
-	cerr << "lamp images: " << lampImages.boxes.size() << " boxes of " << keys.size() << " chains read from " << name << " (searched for " << was << " samples a pixel)" << endl;
-	return true;
-}
 
 void Scene::buildLampImages( double samples, int threads ){
 	lampImages = lampimage::Table();

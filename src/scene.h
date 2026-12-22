@@ -529,8 +529,6 @@ class Scene{
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// after buildLampPaths; samples: the camera's a pixel
 		void buildLampImages( double samples, int threads );
-		bool saveLampImages( const std::string& name );		// (mrt-179)
-		bool loadLampImages( const std::string& name, double samples );
 		bool lampImagesOn( void ) const { return lampImages.on; }
 		gmVector3 lampImagePixel( uint64_t seed, size_t pixel );
 		void lampImageReport( void );
