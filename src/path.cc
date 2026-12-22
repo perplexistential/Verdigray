@@ -1752,6 +1752,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * hl->pdfToward( pPrev, d, tShell + tl );
 				}
 				double w = 1.0;
+				if( depth == 0 && lensLamps.on ){		// mrt-181: the joins through the lens bring the rest
+					const gmVector3 y = pPrev + d * ( tShell + tl );
+					gmVector3 ny = hl->isRect() ? hl->sampleNormal( pPrev ) : y - hl->getVector();
+					ny.normalize();
+					w = lensLampShare( lensLamps.of( hl ), pPrev, d, y, ny );
+				}
 				if( !specular && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
 					int nL = ( rdepth == 1 && !prevFog ) ? hl->gridN() * hl->gridN() : 1;
@@ -1870,6 +1876,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			gmVector3 face;
 			if( lampShared() && lampFace( s, hit, ng, face ) )
 				w = lampWeight( p, face, lampDensity( s ) );
+			if( depth == 0 && lensLamps.on && dot( ng, wo ) > 0.0 && lampFace( s, hit, ng, face ) && dot( face, wo ) > 0.0 )		// mrt-181, as above
+				w = lensLampShare( lensLamps.of( s ), camRay.get_origin(), d, p, face );
 			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){

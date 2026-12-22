@@ -218,6 +218,9 @@ typedef list<surface_t*> surfaceList;
 //     a lamp through glass is also traced from the lamp, where the scene has both
 //   lamp_lens on|off   (mrt-171) on (the default): with a thin or traced lens too;
 //     off: no lamp paths in a view with a lens
+//   lens_lamps on|off   (path only; mrt-181, gpu/shared/lens_lamps.h) on (the default): with a
+//     thin or traced lens, a lamp seen through it, sharp or blurred, is also joined to its
+//     pixels from the lamp; off: only the camera rays that happen to hit it show it
 //   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   glass_split on|off   (path only; mrt-168, gpu/shared/glass_split.h) on (the default): until its
@@ -303,6 +306,8 @@ struct RenderSettings {
 	bool       lampLens = true;
 	// ... and through wax to the camera (mrt-173)
 	bool       waxLampPaths = true;
+	// path: join the lamps the camera sees through its lens to their pixels (mrt-181, gpu/shared/lens_lamps.h)
+	bool       lensLamps = true;
 	// path: follow both ways at glass the camera sees (mrt-168, gpu/shared/glass_split.h)
 	bool       glassSplit = true;
 	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
@@ -491,7 +496,15 @@ class Scene{
 		// paths from the lamps (lamp_paths.h); after buildEmitters and buildMnee.
 		//  cameraWhyNot: what in the camera they cannot be joined to, NULL: nothing
 		void buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const char* cameraWhyNot );
-		void lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w, LampSeen& at, double& dist );
+		void lampSees( const LampCam& cam, const optics::LensSystem* lens, const gmVector3& p, const gmVector3& q, const gmVector3& w,
+			LampSeen& at, double& dist, const double* uLambda = nullptr );
+		// mrt-181 (lamp_paths.h LensLamps): the lamps seen through the lens; after buildEmitters.
+		//  focus: the focus plane's distance (<= 0: infinity)
+		void buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, double focus, const char* cameraWhyNot );
+		bool lensLampsOn( void ) const { return lensLamps.on; }
+		uint64_t lensLampJoins( uint64_t samples ) const { return (uint64_t)std::ceil( lensLamps.perPixel * samples ); }
+		double lensLampUnit( double joins ){ lensLamps.start( joins );  return lensLamps.unit; }
+		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
@@ -649,6 +662,9 @@ class Scene{
 		// paths from the lamps (lamp_paths.cc): a point's density on a lamp, per unit area
 		//  (0: not a lamp they start from)
 		LampTracer lamp;
+		LensLamps lensLamps;
+		// the camera ray's share of lamp number i's light, met at y (unit normal ny, on its side) along w from o
+		double lensLampShare( int i, const gmVector3& o, const gmVector3& w, const gmVector3& y, const gmVector3& ny ) const;
 		double lampDensity( Light* l );
 		double lampDensity( surface_t* s );
 		// caustic photon map (photon.cc); NULL = off
