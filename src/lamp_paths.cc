@@ -253,8 +253,8 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 // mrt-171: the film points that see p by way of the lens point q, w the unit direction to it,
 //  and their colours (the pinhole and the thin lens: one, white). dist: to where the camera's
 //  rays start, the eye or q, or a traced lens's front glass
-void Scene::lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w, LampSeen& at, double& dist ){
-	const LampCam& cam = lamp.cam;
+void Scene::lampSees( const LampCam& cam, const optics::LensSystem* lens, const gmVector3& p, const gmVector3& q, const gmVector3& w,
+		LampSeen& at, double& dist, const double* uLambda ){
 	at.n = 0;
 	auto put = [&]( double fx, double fy, const gmVector3& c ){
 		if( !( fx >= 0.0 && fy >= 0.0 && fx < cam.w && fy < cam.h ) ) return;
@@ -267,7 +267,7 @@ void Scene::lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w
 		put( fx, fy, gmVector3( 1, 1, 1 ) );
 		return;
 	}
-	const optics::LensSystem& L = *lamp.lens;
+	const optics::LensSystem& L = *lens;
 	const gmVector3 e = q - toG( cam.eye );
 	const optics::V3<double> ql = optics::v3<double>( dot( e, toG( cam.U ) ) * L.mmPerUnit, dot( e, toG( cam.Vv ) ) * L.mmPerUnit, L.pupilZ );
 	const optics::V3<double> d = optics::v3<double>( dot( w, toG( cam.U ) ), dot( w, toG( cam.Vv ) ), dot( w, toG( cam.W ) ) );
@@ -275,7 +275,7 @@ void Scene::lampSees( const gmVector3& p, const gmVector3& q, const gmVector3& w
 	if( !( d.z > 0.0 ) || !optics::lampFront<double>( L, ql, d, back ) ) return;
 	dist -= back / L.mmPerUnit;
 	if( !( dist > 0.0 ) ) return;		// inside the lens
-	const double u = randDouble();
+	const double u = uLambda ? *uLambda : randDouble();
 	for( int k = 0; k < optics::HERO_N; k++ ){
 		gmVector3 c;
 		const double lam = cameraWavelength( optics::heroU( u, k ), c );
@@ -534,7 +534,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				double gain = 1.0;
 				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
 				LampSeen at;
-				if( Pc > 0.0 ) lampSees( p, q, c, at, dist );
+				if( Pc > 0.0 ) lampSees( cam, lamp.lens, p, q, c, at, dist );
 				if( at.n > 0 ){
 					fx = at.fx[0];  fy = at.fy[0];
 					ray_t sr;
@@ -628,7 +628,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( cam.lens == mrt::lamp::LENS_TRACED ){ Pc *= cam.dens;  gain = cam.gain / cam.dens; }
 				if( !( Pc > 0.0 ) ) return;
 				LampSeen at;
-				lampSees( x, q, c, at, dist );
+				lampSees( cam, lamp.lens, x, q, c, at, dist );
 				if( !at.n ) return;
 				const double k = m->getSubsurfaceStrength(), Eo = lampCoat( m, R, std::max( 1e-4, dot( c, nx ) ), linear, settings.shadingPhong, pS );
 				const double cosS = dot( e.out, nx ), cosG = dot( e.out, e.face );
@@ -663,5 +663,171 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		}
 		ray.set_origin( p );
 		ray.set_dir( d );
+	}
+}
+
+///////////// mrt-181: the lamps seen through the lens (gpu/shared/lens_lamps.h) /////////////
+
+void Scene::buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, double focus, const char* cameraWhyNot ){
+	lensLamps = LensLamps();
+	if( settings.integrator != INTEGRATOR_PATH || !settings.lensLamps || !cam.lens ) return;
+	std::vector<LensLamps::Lamp> all;
+	for( size_t i = 0; i < emitters.size(); ){		// a surface's faces are in a row
+		const Emitter& e = emitters[i];
+		size_t j = i;
+		LensLamps::Lamp l;
+		gmVector3 lo = e.a, hi = e.a;
+		for( ; j < emitters.size() && emitters[j].surface == e.surface; j++ ){
+			const Emitter& f = emitters[j];
+			if( !f.sphere ) for( const gmVector3& x : { f.a, f.b, f.c } )
+				for( int k = 0; k < 3; k++ ){ lo[k] = std::min( lo[k], x[k] );  hi[k] = std::max( hi[k], x[k] ); }
+			l.area += f.area;
+		}
+		l.surface = e.surface;  l.Le = e.emission;
+		l.from = i ? emitterCdf[i - 1] / emitterPower : 0.0;  l.to = emitterCdf[j - 1] / emitterPower;
+		if( e.sphere ){ l.c = e.a;  l.r = e.b[0];  l.area = 0.0; }
+		else{ l.c = ( lo + hi ) * 0.5;  l.r = ( hi - lo ).length() * 0.5; }
+		i = j;
+		if( starSampled( l.surface ) && reliefFree( l.surface->getMaterial() ) ) all.push_back( l );
+	}
+	for( Light* t : tracedLights ){
+		if( t->getIsSpot() ) continue;
+		LensLamps::Lamp l;
+		gmVector3 n;
+		double area;
+		const gmVector3 corner = t->surfacePoint( 0.0, 0.0, n, area );
+		l.light = t;  l.Le = lampRadiance( t );  l.c = t->getVector();
+		l.r = ( corner - l.c ).length();		// a sphere's radius, a rectangle's half diagonal
+		l.area = t->isRect() ? area : 0.0;
+		all.push_back( l );
+	}
+	if( all.empty() ) return;
+	const char* why = cameraWhyNot ? cameraWhyNot : mediaOn ? "fog or volumes" : spectralOn ? "lamps or materials with spectra"
+		: settings.guiding ? "`guiding on`" : nullptr;
+	if( why ){
+		cerr << "lens lamps: off (not with " << why << ")" << endl;
+		return;
+	}
+	lensLamps.cam = cam;
+	lensLamps.lens = lens;
+	if( cam.lens == mrt::lamp::LENS_TRACED ){
+		double r;
+		if( !lampLensSetup( *lens, cam.ru * cam.rv * cam.filmScale * cam.filmScale, r, lensLamps.cam.gain, lensLamps.cam.dens ) ){
+			cerr << "lens lamps: off (not with a lens this wide)" << endl;
+			return;
+		}
+		lensLamps.cam.radius = r / lens->mmPerUnit;
+	}
+	double sum = 0.0;
+	for( LensLamps::Lamp& l : all ){
+		l.p = max3( l.Le ) > 0.0 && l.r > 0.0 ? mrt::lenslamps::covers( lensLamps.cam, toD( l.c ), l.r, focus ) : 0.0;
+		if( !( l.p > 0.0 ) ) continue;		// not in the picture
+		lensLamps.upTo.push_back( sum += l.p );
+		lensLamps.lamps.push_back( l );
+		lensLamps.top = std::max( lensLamps.top, max3( l.Le ) );
+	}
+	if( !( sum > 0.0 ) ) return;
+	for( LensLamps::Lamp& l : lensLamps.lamps ) l.p /= sum;
+	for( double& x : lensLamps.upTo ) x /= sum;
+	lensLamps.perPixel = std::min( 1.0, mrt::lenslamps::JOINS * sum / lensLamps.pixels() );
+	lensLamps.on = true;
+	cerr << "lens lamps: " << lensLamps.lamps.size() << " of " << all.size() << " joined to the camera through its lens, about " << sum
+		<< " pixels show them; " << lensLamps.perPixel << " join(s) a camera sample" << endl;
+}
+
+double Scene::lensLampShare( int i, const gmVector3& o, const gmVector3& w, const gmVector3& y, const gmVector3& ny ) const {
+	namespace ll = mrt::lenslamps;
+	mrt::mnee::D3 q;
+	if( i < 0 || !ll::lensPointOf( lensLamps.cam, toD( o ), toD( w ), q ) ) return 1.0;
+	const LensLamps::Lamp& l = lensLamps.lamps[i];
+	double pw;
+	if( l.area > 0.0 ){
+		const gmVector3 e = y - toG( q );
+		const double cosY = fabs( dot( ny, w ) );
+		if( !( cosY > 0.0 ) ) return 1.0;
+		pw = dot( e, e ) / ( l.area * cosY );
+	}
+	else{
+		const double m = mrt::lamp::coneSize( LampTarget{ toD( l.c ), l.r }, q );
+		if( !( m < 1.0 ) ) return 1.0;		// q inside it
+		pw = 1.0 / ( 2.0 * M_PI * m );
+	}
+	const double g = ll::dirDensity( lensLamps.cam, -dot( w, toG( lensLamps.cam.W ) ) );
+	return 1.0 / ( 1.0 + ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) );
+}
+
+// Join number `index` of the seed's picture, its light added to `out`
+void Scene::lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out ){
+	namespace ll = mrt::lenslamps;
+	double u[ll::DIMS];
+	rngSeed( seed ^ 0x5D1C0A7E33B94F61ULL, 0 );		// the picture's shift
+	for( int k = 0; k < ll::DIMS; k++ ) u[k] = (double)( ( ( rngNext() + index * ll::evenStep( k ) ) ) >> 11 ) * std::ldexp( 1.0, -53 );
+	const LampCam& cam = lensLamps.cam;
+	const size_t i = std::min( lensLamps.lamps.size() - 1,
+		(size_t)( std::upper_bound( lensLamps.upTo.begin(), lensLamps.upTo.end(), u[0] ) - lensLamps.upTo.begin() ) );
+	const LensLamps::Lamp& l = lensLamps.lamps[i];
+	const gmVector3 q = toG( mrt::lamp::lensPoint( cam, u[1], u[2] ) );
+	// the direction to a point of the lamp, and how far that is (a sphere: a bound)
+	gmVector3 w;
+	double far, pw = 0.0;
+	if( l.area > 0.0 ){
+		gmVector3 y, ny;
+		double unused;
+		// where the pick fell inside the lamp's share picks its face
+		const double lo = i ? lensLamps.upTo[i - 1] : 0.0, in = std::min( 1.0, std::max( 0.0, ( u[0] - lo ) / ( lensLamps.upTo[i] - lo ) ) );
+		if( l.light ) y = l.light->surfacePoint( u[3], u[4], ny, unused );
+		else{
+			surface_t* s = nullptr;
+			sampleEmitter( gmVector3(), l.from + in * ( l.to - l.from ), u[3], u[4], y, ny, unused, &s );
+			if( s != l.surface ) return;		// rounding, at the end of its faces
+		}
+		w = y - q;
+		far = w.length();
+		w = w / far;
+		const double cosY = fabs( dot( ny, w ) );		// (its front: from the hit below)
+		if( !( cosY > 0.0 ) ) return;
+		pw = far * far / ( l.area * cosY );
+	}
+	else{
+		const LampTarget t = { toD( l.c ), l.r };
+		const double m = mrt::lamp::coneSize( t, toD( q ) ), ph = 2.0 * M_PI * u[4];
+		if( !( m < 1.0 ) ) return;
+		w = toG( mrt::lamp::aim( t, toD( q ), u[3], sin( ph ), cos( ph ) ) );
+		w.normalize();
+		far = ( l.c - q ).length() + l.r;
+		pw = 1.0 / ( 2.0 * M_PI * m );
+	}
+	const double g = ll::dirDensity( cam, -dot( w, toG( cam.W ) ) );
+	if( !( g > 0.0 ) ) return;
+	LampSeen at;
+	double dist = far;
+	lampSees( cam, lensLamps.lens, q + w * far, q, -w, at, dist, &u[5] );
+	if( !at.n ) return;
+	// what the camera's ray along w meets must be this lamp, at this point, by its front
+	const gmVector3 o = q + w * ( far - dist );
+	ray_t ray;
+	ray.set_origin( o );
+	ray.set_dir( w );
+	hit_t hit;
+	const double inf = std::numeric_limits<double>::infinity();
+	surface_t* s = checkIntersections( ray, 0.0, inf, hit, u[6] );
+	const double tHit = s ? hit.getT() : inf;
+	double tl;
+	bool front;
+	Light* met = tracedLights.empty() ? nullptr : nearestLight( o, w, 0.0, tHit, tl, front );
+	if( l.light ? met != l.light || !front : met || s != l.surface ) return;
+	if( l.area > 0.0 && fabs( ( met ? tl : tHit ) - dist ) > 1e-6 * far ) return;		// another of its faces
+	if( !met ){
+		gmVector3 n = hit.getNormal();
+		if( !( dot( n, w ) < 0.0 ) ) return;
+		gmVector3 face;
+		if( !lampFace( s, hit, n, face ) || !( dot( face, w ) < 0.0 ) ) return;
+	}
+	const double r = ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g );
+	const double gain = cam.lens == mrt::lamp::LENS_TRACED ? cam.gain / cam.dens : 1.0;
+	const gmVector3 e = l.Le * ( g * gain / ( l.p * pw ) * r / ( 1.0 + r ) );
+	for( int k = 0; k < at.n; k++ ){
+		const double rgb[3] = { e[0] * at.c[k][0], e[1] * at.c[k][1], e[2] * at.c[k][2] };
+		out.add( (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w, rgb, lensLamps.unit );
 	}
 }
