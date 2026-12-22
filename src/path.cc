@@ -1524,7 +1524,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  surfaces from the camera on, nothing else yet (-1: something else), eyeKey: which. far:
 	//  lt.q lacks the density of the camera's paths at D, which a lookup gives (0: a lamp path does
 	//  not find this one), made only when the lamp is met
-	int eyeLen = meshJoin.on ? 0 : -1;
+	//  (and for lamp_image.h: the lamp itself, seen so)
+	int eyeLen = meshJoin.on || lampImages.on ? 0 : -1;
 	uint64_t eyeKey = 0;
 	struct FarSeen { bool on = false, asked = false;  gmVector3 D;  surface_t* s = nullptr;  uint64_t key = 0;  int len = 0;  double seen = 0.0; } far;
 	auto farSeen = [&]() -> double {
@@ -1833,6 +1834,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), LeK[0] ) ) );
 					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
 				}
+				if( lampImages.on && eyeLen > 0 && hl->isTraced() )		// mrt-182: by glass alone
+					w = lampImageWeight( hl, camRay.get_dir_norm(), eyeKey, eyeLen, time, mean3( mul( betaSum(), LeK[0] ) ) );
 				addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 				break;
 			}
@@ -2388,7 +2391,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
 		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
-		const bool lampFar = eyeLen > 0 && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
+		const bool lampFar = meshJoin.on && eyeLen > 0 && !lampBall && !walkExit && meshJoinable( s );		// mrt-174: seen through glass
 		eyeLen = -1;
 		const bool lampSeen = lt.seen() || lampFar;
 		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;

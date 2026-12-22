@@ -168,6 +168,8 @@ private:
 	std::vector<int64_t> sum;
 };
 
+// a traced light's radiance, the same toward every point
+gmVector3 lampRadianceOf( Light* l );
 // smooth, clear, still glass that a lamp path goes through as the path tracer does
 bool lampGlass( surface_t* s );
 // mrt-180: a sharp mirror a lamp path is reflected by as the path tracer's is
