@@ -73,7 +73,8 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 	if( !joinAsk( w, D, sx, sy ) ) return 0;
 	for( int traced = 0; traced < 12; traced++ ){
 		const double x = gx + sx, y = gy + sy;
-		if( !( fabs( x - mx ) <= 3.0 * cell && fabs( y - my ) <= 3.0 * cell ) ) return 0;
+		const double far = ( traced == 11 ? 0.5 : 3.0 ) * cell;		// an answer lies in the cell, so the last step has to
+		if( !( fabs( x - mx ) <= far && fabs( y - my ) <= far ) ) return 0;
 
 		// the camera's ray at film point (x, y) through w's chain, with its derivatives by x and y
 		const mn::D3 fu = U * (double)C.ru, fv = V * (double)C.rv;
