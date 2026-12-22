@@ -353,23 +353,25 @@ struct GpuJoin {
 	float               cell;
 	int                 nx, ny;
 };
-// mrt-182: the lamps' images in glass (lamp_image.h): the CPU's boxes, for the same IRs
-enum { IMAGE_BY_CAMERA, IMAGE_BY_BOXES, IMAGE_WHOLE, IMAGE_MISSED, IMAGE_OFF, IMAGE_FINDS, IMAGE_MISSES, IMAGE_HITS, IMAGE_COUNTS };	// lampimage::Counts; OFF: finds the walk in doubles does not make
-struct GpuImageBox {			// lampimage::Box; light: in LaunchParams::lights
-	unsigned long long key;
-	double   c[2], e[4];
-	unsigned bits;
-	int      pixel, light, len, count;
-};
-enum { IMAGE_POINTS = 256 };	// points a launch index does
+// mrt-182: lamps seen through glass alone (lamp_image.h), in the same IRs. The points of all the open pixels are
+//  one list, cut into jobs of IMAGE_JOB points of one pixel. A launch index (a lane) takes the next job when it is
+//  done with one, and stops after `rays` rays, wherever it is: its walk is kept in `lanes`
+//  for the next launch. So no launch waits for a point that goes through hundreds of surfaces
+enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_COUNTS };	// lampimage::Counts
+enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
+#define IMAGE_FAINT 0.1f		// lampimage::FAINT
 struct GpuImages {
-	int                 on, run;	// run: this launch is over the boxes (__raygen__lamps)
-	const int2*         work;		//  ... which box each index does, and from which point on (IMAGE_POINTS of them)
-	float               n;
-	const GpuImageBox*  boxes;		// by pixel: first[p] .. first[p + 1] - 1
-	const int*          first;
+	int                 on, run;	// run: this launch is over the points (__raygen__lamps)
+	float               n, limit;	// lampimage::Table's
+	int                 points, rays;
+	unsigned            jobs;		// pixels x jobsEach
+	int                 jobsEach;
+	const char*         open;		// by pixel
+	const int*          pixels;
 	unsigned long long* counts;
-	float3*             out;		// what each index brings its box's pixel
+	unsigned*           state;		// the next job; the lanes still at work after this launch
+	char*               lanes;		// IMAGE_LANE_BYTES each; all 0: no job
+	float3*             out;		// what each job brings its pixel
 };
 // meshjoin::nextKey, with the surface's number
 MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){

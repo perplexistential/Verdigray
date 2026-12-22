@@ -1257,7 +1257,7 @@ static gmVector3 lampPixel( size_t i ){
 		* ( lampUnit / (double)lampCount );
 }
 
-// The lamps' images in glass (mrt-182, lamp_image.h): what their boxes bring, a row of pixels at a time
+// Lamps seen through glass alone (mrt-182, lamp_image.h): what the pixels' own points bring, a row at a time
 static void lampImageRow( int y ){
 	for( size_t i = (size_t)y * cam.numX; i < (size_t)( y + 1 ) * cam.numX; i++ ) finalImage[i] += scene.lampImagePixel( seed, i );
 }
@@ -1393,7 +1393,7 @@ int main( int argc, char* argv[] )
 	int numThreads = (int)std::thread::hardware_concurrency();
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliLampImages = -1, cliLampImagesFiner = -1, cliLampImagesEdges = -1, cliLampImagesCheck = 0;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliGlassSplit = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliLampImages = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1480,13 +1480,11 @@ int main( int argc, char* argv[] )
 			else if( often > 0.0 ){ cliMeshJoin = 1;  cliMeshJoinOften = often; }
 			else { cerr << "--mesh-join: on, off, or how many times the default number of joined paths" << endl; return 1; }
 		}
-		else if( a == "--lamp-images-check" && i+1 < argc ) cliLampImagesCheck = atoi( argv[++i] );
 		else if( a == "--lamp-images" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliLampImages = 1;
 			else if( m == "off" )	cliLampImages = 0;
-			else if( atoi( m.c_str() ) > 0 ){ cliLampImages = std::min( 16, atoi( m.c_str() ) );  const size_t at = m.find( ',' );  if( at != string::npos ) sscanf( m.c_str() + at, ",%d,%d", &cliLampImagesFiner, &cliLampImagesEdges ); }
-			else { cerr << "--lamp-images: on, off, or N[,F[,E]]: film points a pixel's side the search starts from, and how often at most it doubles them where it finds something new, and at the glass's edges" << endl; return 1; }
+			else { cerr << "--lamp-images: on or off" << endl; return 1; }
 		}
 		else if( a == "--glass-split" && i+1 < argc ){
 			string m = argv[++i];
@@ -1571,7 +1569,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--lamp-images on|off|N[,F[,E]]] [--lamp-images-check N]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -1699,10 +1697,6 @@ int main( int argc, char* argv[] )
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
 		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
 		if( cliLampImages >= 0 )	rs.lampImages = cliLampImages > 0;
-		if( cliLampImages > 1 )		rs.lampImageGrid = cliLampImages;
-		rs.lampImageCheck = cliLampImagesCheck;
-		if( cliLampImagesFiner >= 0 )	rs.lampImageFiner = std::min( 6, cliLampImagesFiner );
-		if( cliLampImagesEdges >= 0 )	rs.lampImageEdges = std::min( 6, cliLampImagesEdges );
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
 		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
