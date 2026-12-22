@@ -1428,6 +1428,7 @@ int main( int argc, char* argv[] )
 	bool reliefCheck = false;	// --relief-check
 	double cliExposure = NAN, cliClamp = NAN;
 	int cliLanes = 0;		// --spectral-lanes (0: the scene's)
+	int cliLampWavelengths = -1;	// --lamp-wavelengths (-1: the scene's)
 	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
 	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
 	bool cliBloomEye = false;
@@ -1543,6 +1544,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliLampEverywhere = 0;
 			else { cerr << "--lamp-paths-everywhere: on or off" << endl; return 1; }
 		}
+		else if( a == "--lamp-wavelengths" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliLampWavelengths = 1;
+			else if( m == "off" )	cliLampWavelengths = 0;
+			else { cerr << "--lamp-wavelengths: on or off" << endl; return 1; }
+		}
 		else if( a == "--lamp-paths-each" && i+1 < argc ) cliLampEach = std::max( 0, atoi( argv[++i] ) );		// lamp paths a camera sample
 		else if( a == "--lamp-check" ) lampCheck.on = true;		// (CPU) the shared light by each of its makers alone
 		else if( a == "--gloss-lamp-paths" && i+1 < argc ){
@@ -1611,7 +1618,7 @@ int main( int argc, char* argv[] )
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
 				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off]\n"
-				"            [--spectral-lanes 1|4] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
+				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
 				"            [--lens-model traced|thin]\n"
@@ -1747,6 +1754,7 @@ int main( int argc, char* argv[] )
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
 		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
 		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
+		if( cliLampWavelengths >= 0 )		rs.lampWavelengths = cliLampWavelengths == 1;
 		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
 		if( cliBloomImage >= 0 )				rs.post.image = cliBloomImage == 1;
 		if( cliGlareImage >= 0 )				rs.post.glareImage = cliGlareImage == 1;
@@ -1768,6 +1776,7 @@ int main( int argc, char* argv[] )
 			scene.buildEmitters();
 			scene.buildFog();
 			scene.buildEnvironment();
+			scene.buildLampDraw();
 		}
 		else{
 			if( rs.fogDensity > 0.0 )
