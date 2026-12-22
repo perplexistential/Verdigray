@@ -2017,6 +2017,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		////////// the fog and volumes: does the ray scatter before what it reaches? //////////
 		if( M.on ){
+			if( M.glowAlongRay ){		// mrt-187: the glow of all the gas on the way; collisions add none
+				const float3 G = volumeGlow( M, o, d, tl, specular, ps.rng );
+				addRadiance( L, mul( nS == 0 ? beta : betaSum(), G ), depth );
+			}
 			float tc = INF;
 			int med = -2;		// -1: the fog; 0..: that volume
 			if( M.fog ){
@@ -2039,7 +2043,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float3 alb = ( S.on && lambda > 0.0f ) ? f3( specReflectance( S, albRGB, lambda ) ) : albRGB;
 				// a glowing volume: the collision estimator of its emission (per unit sigma_t);
 				//  with a light_proxy only where its light cannot stand in (volume.h)
-				if( med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
+				if( !M.glowAlongRay && med >= 0 && M.volumes[med].emits && ( specular || !M.volumes[med].lightProxy ) ){
 					if( nS == 0 ) addRadiance( L, mul( beta, volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 					else addRadiance( L, mul( betaSum(), volEmissionAt( M.volumes[med], M.blackbody, pm ) ), depth );
 				}

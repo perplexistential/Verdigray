@@ -1072,6 +1072,7 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 		volumes.push_back( g );
 	}
 	media.numVolumes = (int)volumes.size();
+	for( const GpuVolume& g : volumes ) if( g.emits && rs.glowAlongRay ) media.glowAlongRay = 1;
 	if( fire ){		// spectrum.h blackbodyRGB's table, as the CPU builds it
 		static const spectrum::BlackbodyTable bb;
 		static_assert( spectrum::BlackbodyTable::N == BLACKBODY_N, "groupc_types.h's table size is spectrum.h's" );

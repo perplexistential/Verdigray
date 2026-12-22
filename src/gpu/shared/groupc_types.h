@@ -88,6 +88,7 @@ struct GpuMedia {
 	const GpuVolume* volumes;
 	int              numVolumes;
 	const float*     blackbody;		// BLACKBODY_N x 3 (spectrum.h blackbodyRGB)
+	int              glowAlongRay;	// RenderSettings::glowAlongRay, and some volume glows (mrt-187)
 };
 
 } // namespace mrt
