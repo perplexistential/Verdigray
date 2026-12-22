@@ -203,6 +203,9 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`gloss_lamp_paths`) is one more such compile (`MRT_LAMP_GLOSS`, with the wax's code in it),
   loaded for a scene that has such a surface. Past the first vertex the camera's path
   passes its weight on there as at a matt surface, with nothing more to evaluate.
+- **The first compile of a program** can take many minutes. `MRT_GPU_COMPILE_THREADS=N` (environment) makes it as OptiX tasks on N threads,
+  and with `MRT_GPU_COMPILE_DIR=DIR` each finished task is kept as a file there, so a compile that is stopped goes on from them (mrt-179).
+  Without them it is one `optixModuleCreate`, as before. The files are of no use once the program or the driver changes; delete them then.
 - **Lamp paths towards everything** (`lamp_paths_everywhere`, mrt-180): one compile more (`MRT_LAMP_ALL`,
   `PipeSet::all`, with and without `MRT_MESH_KEYS`), with the code of all the switches above and below in it;
   `LaunchParams::lampAll` says which of them the picture has on, and how many lamp paths go with a camera sample
