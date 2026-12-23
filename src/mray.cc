@@ -2277,7 +2277,7 @@ int main( int argc, char* argv[] )
 		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
 		else scene.buildMeshJoin( numThreads );
 		if( scene.settings.lampImages && gpuImage && !scene.settings.glassSplit ) cerr << "lamp images: off (with --gpu they need glass_split on)" << endl;
-		else scene.buildLampImages( nSqrd, numThreads );
+		else scene.buildLampImages( nSqrd, numThreads, !gpuImage );		// (mrt-193: the card's points do not go by a mirror share)
 		// mrt-193: the marking points, now: the camera's weight reads their marks from its first sample on (the card makes its own)
 		if( !gpuImage ) scene.markLampImages( seed, numThreads );
 

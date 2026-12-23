@@ -53,6 +53,17 @@ bool lampMirror( surface_t* s, bool glossCone ){
 		&& !photonFallbackCaster( m, glossCone ) && reliefFree( m ) && !s->movesWithTime() && !whittedShades( m );
 }
 
+// mrt-193: what is true of a surface where path.cc's bounce comes to `c < pMirror` with no gloss
+bool lampMirrorShare( surface_t* s ){
+	material* m = s->getMaterial();
+	return m->isReflective() && max3( m->getReflect() ) > 0.0 && m->getGloss() <= 0.0 && !m->isMetal() && !m->isLayered()
+		&& !( m->isHair() && !strcmp( s->name(), "hair" ) ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && !whittedShades( m );
+}
+bool lampImageMirror( surface_t* s ){
+	material* m = s->getMaterial();
+	return lampMirrorShare( s ) && !m->isTextureMapped() && !m->usesUVs() && !m->hasProcTexture() && !s->movesWithTime();
+}
+
 bool lampWax( surface_t* s ){
 	material* m = s->getMaterial();
 	return m->hasSubsurface() && m->subsurfaceWalk() && !m->isMetal() && !m->isLayered() && !m->isHair()

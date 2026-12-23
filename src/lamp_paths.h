@@ -61,6 +61,7 @@
 #ifndef LAMP_PATHS_H
 #define LAMP_PATHS_H
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -215,6 +216,17 @@ struct LampSeen { int n = 0;  double ux = 0, uy = 0;		// where it is without gla
 bool lampGlass( surface_t* s );
 // mrt-180: a sharp mirror a lamp path is reflected by as the path tracer's is
 bool lampMirror( surface_t* s, bool glossCone );
+// mrt-193: a surface with a sharp mirror share: a body, matt, glossy or wax, under a mirror without gloss, which
+//  path.cc's bounce takes with the chance mirrorPick() and counts as no bounce (its eyeMirror)
+bool lampMirrorShare( surface_t* s );
+// ... by which the lamp images' points go too (lamp_image.h): the chance of the share is the material's own, the
+//  same for the camera and a point. Not where the body's colour is a texture's, which the camera reads over
+//  its ray's footprint (texfilter.h) and may tilt the normal by, and not on what moves
+bool lampImageMirror( surface_t* s );
+// path.cc's chance of the mirror share (pMirror); aR, aD: the mean of the mirror's reflectance and of the body's albedo
+inline double mirrorPick( double aR, double aD ){
+	return aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+}
 // mrt-173: still wax of one colour (`subsurface_method random_walk`) that a lamp path walks through
 bool lampWax( surface_t* s );
 // the true face normal at a hit, turned to the side of n, the (perhaps interpolated)

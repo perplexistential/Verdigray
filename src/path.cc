@@ -1886,6 +1886,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	bool behind = false, eyeMirror = false, behindM = false, mirrorSince = false;
 	uint64_t eyeKey = 0;
 	double eyeK = 1.0;		// camera paths that keep to it, expected (glass_split.h along)
+	//  mrt-193: past a sharp mirror share too (lamp_image.h alongMirror); 0: by one that no point of the lamp images goes by
 	struct FarSeen { bool on = false, asked = false, mirror = false;  gmVector3 D;  surface_t* s = nullptr;  uint64_t key = 0;  int len = 0;  double seen = 0.0; } far;
 	auto farSeen = [&]() -> double {
 		if( !far.asked ){
@@ -2220,8 +2221,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), LeK[0] ) ) );
 					}
 				}
-				if( lampImages.on && eyeLen > 0 && !eyeMirror && hl->isTraced() )		// mrt-182: by glass alone (no mirror share: the points do not go that way)
-					w = lampImageWeight( camRay.get_dir_norm(), eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), LeK[0] ) ) );
+				// mrt-182: by glass alone; mrt-193: or by sharp mirror shares that the points go by too (eyeK, above; else the camera's alone)
+				if( lampImages.on && eyeLen > 0 && ( !eyeMirror || eyeK > 0.0 ) && hl->isTraced() )
+					w = lampImageWeight( camRay.get_dir_norm(), eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), LeK[0] ) ), eyeMirror );
 				if( ( behind || behindM ) && specular && bounces == 1 ){
 				merges.tag( pixSamp.pixel, behindM ? merge::TAG_MIRROR_BOUNCE : merge::TAG_BOUNCE, mean3( mul( betaSum(), LeK[0] ) ) * w );
 				if( behindM && merges.on && !mirrorSince ){		// (shared or not: with the look off it is the camera's alone)
@@ -2630,8 +2632,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			aD /= nA;
 		}
 		const double aR = mean3( R );
-		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
-			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+		const double pMirror = mirrorPick( aR, aD );		// (lamp_paths.h: the lamp images' points read it too, mrt-193)
 		// subsurface: its share of the diffuse. The random walk (default) takes it at
 		//  every vertex, as a lobe of the bounce; the profile takes its share of the
 		//  first hit's direct light only
@@ -3361,7 +3362,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// mrt-193: a sharp mirror share is glass to the look (eyeMirror, above): the next surface that is
 			//  neither merges the lamp paths' hits. The path's length goes on through it, as the pixel's width does
 			//  (without the look, MRT_MERGE_MIRROR=0, the tags still say which light went this way)
-			if( g <= 0.0 && ( merges.mirror ? merges.on : merges.tagPixels > 0 ) && eyeWas >= 0 && eyeWas < lampimage::FAR ){
+			//  The lamp images' points go by it as well (lamp_image.h), where its chance is the material's own: pointsGo
+			const bool pointsGo = lampImages.mirror && eyeWas >= 0 && lampImageMirror( s );
+			if( eyeWas >= 0 && eyeWas < lampimage::FAR && lampMirrorShare( s ) && ( ( merges.mirror ? merges.on : merges.tagPixels > 0 ) || pointsGo ) ){
 				eyeLen = eyeWas + 1;  eyeDist += tHit;  eyeMirror = true;
 			}
 			mirrorSince = true;
@@ -3393,6 +3396,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( roughW != 1.0 )
 					bet[k] = bet[k] * roughW;
 			}
+			// mrt-193: k as the points' (Scene::glassWays): the chance of this share, and that of going on with this
+			//  throughput (ends(), below: no bounce yet, so by `splitting`). 0: no point goes this way
+			if( eyeLen >= 0 ) eyeK = pointsGo ? lampimage::alongMirror( eyeK, pMirror, max3( meanBeta() ), depth, splitting ) : 0.0;
 			pdfPrev = mirrorPdf;
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )

@@ -39,8 +39,19 @@
 // without a mark is at most LIMIT / SHARE: an image that no marking point met is not lost, and
 // not dropped, only coarser.
 //
+// mrt-193: the points behind a sharp mirror share. A grape is wax under a sharp mirror of 7%, which
+// the camera takes with a chance p of the material's (path.cc pMirror) and counts as no bounce. A
+// lamp's own image in it was the camera's alone, at full weight: bright dots. So a way goes on by
+// such a share too, by the reflection only, before glass, after it or by several: T takes the
+// mirror's reflectance R, as the camera's throughput does with R / p, and k takes p and the chance
+// the camera has to go on after it (alongMirror), so that n k is still the camera's finds. A pixel
+// that shows such a surface gets points as one that shows glass. The body under the mirror ends
+// the way: its light is found by other means. Only where p is the same for a point as for the
+// camera (lamp_paths.h lampImageMirror); by any other mirror share the camera's find keeps its
+// whole weight. MRT_POINT_MIRROR=0, for the check: no way by a mirror share, as before.
+//
 // Left to the camera alone: glass so small that no ray of the first pass meets it in the pixel
-// or beside it, and ways of over FAR surfaces.
+// or beside it, ways of over FAR surfaces, and a mirror share over a texture or on what moves.
 // *****************************************************************************
 
 #ifndef LAMP_IMAGE_H
@@ -50,6 +61,7 @@
 #include <cstdint>
 #include <vector>
 #include <gmVec3.h>
+#include "gpu/shared/glass_split.h"
 
 namespace lampimage {
 
@@ -66,11 +78,19 @@ const double SHARE = 1.0 / 16.0;	// of a marked cell's points, what a cell witho
 
 inline double share( double T ){ return T < FAINT ? T / FAINT : 1.0; }
 
+// mrt-193: k past a sharp mirror share at vertex number depth (glass_split.h along, for glass): the camera
+//  takes the share with the chance p and then, with throughput w, goes on as path.cc's ends() says. split:
+//  it has come to glass before with glass_split on, so the floor; else the roulette from vertex 3 on
+inline double alongMirror( double k, double p, double w, int depth, bool split ){
+	return split ? k * p * mrt::split::chance( w, depth ) : mrt::split::alongOne( k, p, w, depth );
+}
+
 // a way through glass alone from a film point to a lamp (LampPaths::lights)
-struct Way { int lamp;  gmVector3 T;  double k; };	// k: camera branches that keep to it, expected
+struct Way { int lamp;  gmVector3 T;  double k;  bool mirror; };	// k: camera branches that keep to it, expected; mirror: or by a sharp mirror share (mrt-193)
 
 struct Table {
 	bool on = false;
+	bool mirror = false;		// mrt-193: the points go by sharp mirror shares too (MRT_POINT_MIRROR=0: not)
 	double n = 0.0;				// camera samples a pixel
 	int points = 0;				// an open pixel's own, if all its cells are marked: full x cells^2
 	double limit = 0.0;			// the most one find brings, linear (in a cell without a mark: x full / few)
@@ -112,6 +132,9 @@ struct Counts {
 	std::atomic<uint64_t> finds{ 0 }, misses{ 0 }, strong{ 0 }, hits{ 0 };	// strong: misses that brought their pixel over the limit
 	// mrt-193: the points traced and their rays, marking and counting; the open pixels' cells with a mark
 	std::atomic<uint64_t> markPoints{ 0 }, markRays{ 0 }, points{ 0 }, rays{ 0 }, cellsMarked{ 0 };
+	// mrt-193: byCamera, byPoints, finds and hits of the ways that hold a sharp mirror share (the others': glass alone)
+	std::atomic<double> byCameraM{ 0.0 }, byPointsM{ 0.0 };
+	std::atomic<uint64_t> findsM{ 0 }, hitsM{ 0 };
 };
 extern Counts counts;
 
