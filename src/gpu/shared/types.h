@@ -35,7 +35,6 @@
 #include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "lamp_glare.h"		// mrt-189: ... and spread by the camera's glare
-#include "glass_join.h"	// mrt-170: and their join to the camera through a glass ball
 #include <optix_types.h>		// OptixTraversableHandle
 
 namespace mrt {
@@ -342,8 +341,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 							//  a walk's exit there may be looked at (path.cc walkLook)
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
-struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
-struct GpuLampBall { glassjoin::Ball<float3, float> q;  int surf, empty;  float oneIn;  unsigned long long upTo; };		// LampTracer::balls; empty: nothing in it, no lamp either
+struct GpuLampSurf { int bits;  float pA; };		// pA: Scene::lampDensity( surface )
 struct GpuLampLight { int light;  float upTo, pA; };	// LampTracer::lightPower, over its total
 typedef lamp::Target<float3, float> GpuLampTarget;
 struct GpuLamps {
@@ -355,8 +353,6 @@ struct GpuLamps {
 	const GpuLampLight*  lights;	// those they start from
 	const GpuLampTarget* targets;
 	int   numLights, numTargets;
-	const GpuLampBall* balls;		// mrt-170: joined to the camera through them (glass_join.h)
-	int   numBalls;
 	float emitShare;			// the emitters' part of all the lamps' power
 	float unit;					// one step of the integer picture
 	long long* out;				// the picture: 3 sums a pixel
