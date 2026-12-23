@@ -223,6 +223,14 @@ class GpuSceneBuilder {
 		std::vector<GpuSphere>   spheres;
 		std::vector<GpuCurveSeg> curveSegs;		// begin_hair strands, all blocks
 		std::vector<float4>      curvePoints;	// x y z radius
+		std::vector<float>       lobeTables;	// mrt-194 (skin.h): LaunchParams::lobeTables
+		std::vector<float3>      curveColors;	// mrt-194: `curves` colours, per control point (x < 0: none); empty: no block has any
+		// mrt-194: moving strands (hair.h, shutter keys). curveKeys > 1: curvePoints holds
+		//  that many copies of curvePointCount points, key after key (finishCurveKeys)
+		int                      curveKeys = 1;
+		size_t                   curvePointCount = 0;
+		std::vector<std::pair<hairSurface*, unsigned>> curveBlocks;		// each block and its first point
+		void finishCurveKeys( void );
 		std::vector<GpuLight>    lights;
 		std::vector<GpuEmitter>  emitters;
 		std::vector<float>       emitterCdf;
@@ -319,6 +327,9 @@ class GpuSceneBuilder {
 		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
 		std::vector<std::pair<polygon*, int>> shells;	// edge shell, its polygon's surface
 		int addImage( const image_texture* t );
+		// mrt-194 (skin.h): the lobes' tables, each once (lobeTables)
+		std::map<const void*, int>       lobeIndex;
+		int addLobeTable( const skin::Table* t );
 		int addImageEntry( const void* key, const GpuImage& g, const image_texture* t, std::vector<float> rgb );
 		int addLegacyImage( ::material* m );
 		int addProc( const procedural_texture& t );
@@ -371,6 +382,15 @@ int GpuSceneBuilder::addImageEntry( const void* key, const GpuImage& g, const im
 	imageTex.push_back( t );
 	imageData.push_back( std::move( rgb ) );
 	return imageIndex[key] = (int)images.size() - 1;
+}
+int GpuSceneBuilder::addLobeTable( const skin::Table* t ){
+	auto it = lobeIndex.find( t );
+	if( it != lobeIndex.end() ) return it->second;
+	for( int j = 0; j < skin::Table::NR; j++ ){
+		for( int i = 0; i < SPEC_E_N; i++ ) lobeTables.push_back( (float)t->E[j][i] );
+		lobeTables.push_back( (float)t->Eavg[j] );
+	}
+	return lobeIndex[t] = (int)lobeIndex.size();
 }
 int GpuSceneBuilder::addImage( const image_texture* t ){
 	auto it = imageIndex.find( t );
@@ -498,6 +518,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	if( onHair )								g.kind = MAT_HAIR;
 	else if( m->isMetal() && !m->isLayered() )	g.kind = MAT_METAL;
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
+	else if( m->isCloth() && !g.w.pathWhitted )	g.kind = MAT_CLOTH;		// (cloth.h; NPR words: Whitted draws it)
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
 	// a thin-walled sheet (path.cc's glass branch with `sheet`): reflect or straight through
@@ -520,6 +541,16 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.specEavg = (float)m->getSpecEavg();
 	for( int i = 0; i < SPEC_E_N; i++ )
 		g.specE[i] = (float)m->getSpecE()[i];
+	// mrt-194 (skin.h): the lobes' table; skin's second lobe and its share
+	g.lobeTable = -1;  g.skin = 0;  g.lobeF0 = 0.04f;  g.skinA2 = 1.0f;  g.skinW1 = 1.0f;
+	if( g.kind == MAT_PHONG && m->hasLobes() ){
+		g.lobeTable = addLobeTable( m->getLobeTable() );
+		g.lobeF0 = (float)m->lobeF0();
+		if( m->isSkin() ){
+			const skin_params* sk = m->getSkin();
+			g.skin = 1;  g.skinA2 = (float)( sk->a2 / sk->a1 );  g.skinW1 = (float)sk->w1;
+		}
+	}
 	if( m->hasEmission() ){
 		g.emits = 1;
 		g.emission = F3( m->getEmission() );
@@ -550,6 +581,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.filmD = (float)tf->thickness;  g.filmIor = (float)tf->ior;
 	g.filmNoiseScale = (float)tf->noiseScale;  g.filmNoiseAmount = (float)tf->noiseAmount;
 	g.refractIndex = (float)m->getRefractIndex();
+	g.clothF = (float)m->getCloth()->through;
 	// surface_t::objectPoint (t = 0) is affine: its origin and the images of the axes
 	const gmVector3 o = s->objectPoint( gmVector3( 0, 0, 0 ), 0.0 );
 	g.objO = F3( o );
@@ -582,6 +614,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	// textures and relief (Scene::surfaceAlbedo)
 	GpuSurfTex& T = g.tex;
 	T.legacy = T.colorMap = T.normalMap = T.proc = -1;
+	T.roughMap = T.specMap = T.slopeMap = -1;
 	if( m->isTextureMapped() ){
 		T.legacy = addLegacyImage( m );
 		if( T.legacy >= 0 && strcmp( s->name(), "sphere" ) ) wantTriTex = true;
@@ -589,6 +622,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	if( m->usesUVs() ){
 		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t );
 		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t );
+		if( image_texture* t = m->getRoughMap() )  T.roughMap = addImage( t );
+		if( image_texture* t = m->getSpecMap() )   T.specMap = addImage( t );
+		if( image_texture* t = m->getSlopeMap() )  T.slopeMap = addImage( t );
 		T.normalStrength = (float)m->getNormalStrength();
 		T.uScale = (float)m->getUScale();  T.vScale = (float)m->getVScale();
 		wantTriTex = true;
@@ -749,8 +785,17 @@ void GpuSceneBuilder::build( Scene& scene ){
 			const std::vector<int>* str = hs->curveSegmentStrands();
 			if( !cp || !seg || !str ) continue;		// no strands (built without Embree)
 			const unsigned base = (unsigned)curvePoints.size();
+			curveBlocks.push_back( std::make_pair( hs, base ) );
 			for( size_t k = 0; k + 3 < cp->size(); k += 4 )
 				curvePoints.push_back( make_float4( (*cp)[k], (*cp)[k + 1], (*cp)[k + 2], (*cp)[k + 3] ) );
+			// a `curves` file's colours (hair.h); blocks without get x = -1
+			const std::vector<float>* cc = hs->curveColors();
+			if( cc && !cc->empty() ){
+				curveColors.resize( base, make_float3( -1.0f, 0.0f, 0.0f ) );
+				for( size_t k = 0; k + 2 < cc->size(); k += 3 )
+					curveColors.push_back( make_float3( (*cc)[k], (*cc)[k + 1], (*cc)[k + 2] ) );
+			}
+			if( !curveColors.empty() ) curveColors.resize( curvePoints.size(), make_float3( -1.0f, 0.0f, 0.0f ) );
 			for( size_t k = 0; k < seg->size(); k++ ){
 				GpuCurveSeg c;
 				c.first = base + (*seg)[k];
@@ -763,6 +808,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		else
 			note( std::string( "surface type '" ) + kind + "'", "D" );
 	}
+	finishCurveKeys();
 
 	// edge lines (polygon::getEdgePoly): the shell, its faces pushed out by the edge width,
 	//  shaded with its own material (the edge colour). accel.h: shadow rays see it; a
@@ -941,6 +987,13 @@ void GpuSceneBuilder::build( Scene& scene ){
 		}
 		std::sort( lampLights.begin(), lampLights.end(), []( const GpuLampLight& a, const GpuLampLight& b ){ return a.upTo < b.upTo; } );
 		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f, -1 } );		// (an edge shell: none)
+		// mrt-194, part 6: the card's lamp paths know skin's lobes and fuzz (programs.cu lampSkinPicks) but have
+		//  not been run on a card yet: skin takes them only with MRT_SKIN_LAMP=1 until a card picture has been
+		//  seen beside the CPU's (scenes/film_skin_lamp.ray). Else skin stays the camera's there (the same light)
+		const char* skinEnv = getenv( "MRT_SKIN_LAMP" );
+		const bool skinLamps = skinEnv && atoi( skinEnv ) != 0;
+		auto cameraOnly = [&]( ::material* m ){ return skinLamps ? m->cameraOnly() : m->cameraOnlyCard(); };
+		auto lobed = [&]( ::material* m ){ return m->hasLobes() && !scene.settings.shadingPhong; };		// (never matt: lamp_paths.cc `lobed`)
 		size_t i = 0;
 		for( surface_t* s : *scene.getSurfaceList() ){
 			::material* m = s->getMaterial();
@@ -949,14 +1002,14 @@ void GpuSceneBuilder::build( Scene& scene ){
 			o.pA = (float)scene.lampDensity( s );
 			if( ( o.ball = T.ballOf( s ) ) >= 0 ) lampBalls[o.ball].surf = (int)i - 1;
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 );
-			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
-				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
+			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !cameraOnly( m ) )		// (mrt-194: material.h, the camera's paths' alone)
+				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() && !lobed( m ) ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
 					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
 					| ( reliefFree( m ) ? LAMP_EVEN : 0 )		// mrt-193 (path.cc waxLook: the CPU's own question)
 					| ( T.everywhere && lampMirror( s, scene.settings.glossCone ) ? LAMP_MIRROR : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
-					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
+					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !cameraOnly( m ) )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
 			if( scene.meshJoin.on && ( o.bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && scene.meshJoinable( s ) ) o.bits |= LAMP_JOIN;
 			if( T.gloss && ( o.bits & LAMP_BASE ) && ( o.bits & LAMP_GLOSSY ) ) onFromGloss = true;
@@ -1169,6 +1222,33 @@ static void optixLog( unsigned level, const char* tag, const char* msg, void* ){
 	if( getenv( "MRT_GPU_TRACE" ) ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
 }
 
+// The strands' shutter keys (hair.h): all blocks go into one GAS, which has one number of
+//  keys, so every block is given at the most keys any block has: a block with fewer (or
+//  none) at those times, blended between its own keys (exact when its keys are among them,
+//  as when every block follows the same mesh)
+void GpuSceneBuilder::finishCurveKeys( void ){
+	curvePointCount = curvePoints.size();
+	curveKeys = 1;
+	for( const auto& b : curveBlocks ) curveKeys = std::max( curveKeys, b.first->numVertexKeys() );
+	if( curveKeys < 2 ) return;
+	const size_t n = curvePointCount;
+	curvePoints.resize( n * curveKeys );
+	for( const auto& b : curveBlocks ){
+		const int kb = std::max( 1, b.first->numVertexKeys() );
+		const size_t count = b.first->curvePoints()->size() / 4;
+		for( int k = 1; k < curveKeys; k++ ){
+			const double x = kb > 1 ? (double)k / ( curveKeys - 1 ) * ( kb - 1 ) : 0.0;
+			const int i = std::min( std::max( 0, kb - 2 ), (int)x );
+			const float f = kb > 1 ? (float)( x - i ) : 0.0f;
+			const std::vector<float>& A = *b.first->curvePoints( i );
+			const std::vector<float>& Bk = *b.first->curvePoints( kb > 1 ? i + 1 : 0 );
+			for( size_t j = 0; j < count; j++ )
+				curvePoints[ n * k + b.second + j ] = make_float4( A[4*j] + ( Bk[4*j] - A[4*j] ) * f,
+					A[4*j+1] + ( Bk[4*j+1] - A[4*j+1] ) * f, A[4*j+2] + ( Bk[4*j+2] - A[4*j+2] ) * f, A[4*j+3] );
+		}
+	}
+}
+
 // a GAS over one build input; out keeps its memory. keys > 1: a motion GAS (a keyed
 //  mesh's triangles, GpuDeform: the build input has a vertex buffer per key, spread
 //  evenly over the shutter, time 0..1)
@@ -1327,6 +1407,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool curveMotion = false;	// mrt-194: the strands have shutter keys (the curve module's own motion blur)
 	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
 	bool gloss = false;		// mrt-176: and on from glossy and waxy surfaces (MRT_LAMP_GLOSS)
 	bool lens = false;		// mrt-171: lamp paths join a camera with a lens (MRT_LAMP_LENS), without `all`
@@ -1570,6 +1651,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
 		cOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
 		cOpt.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;	// as the curve GAS
+		cOpt.usesMotionBlur = P.curveMotion ? 1 : 0;
 		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &P.curveModule ) );
 	}
 
@@ -1869,7 +1951,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		i = j;
 	}
 	stage( "OptiX up" );
-	const bool hasMotion = !B.motions.empty() || !B.deforms.empty();
+	const bool hasMotion = !B.motions.empty() || !B.deforms.empty() || B.curveKeys > 1;
 	std::deque<DevBuf> runBufs;		// motion transforms
 	std::vector<WarmGas> gasNow;	// this frame's runs (warm: kept for the next)
 	gasNow.reserve( runs.size() );
@@ -1977,42 +2059,54 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		std::vector<float3> v;
 		std::vector<float> w;
 		std::vector<unsigned> idx;
-		v.reserve( B.curvePoints.size() );  w.reserve( B.curvePoints.size() );
-		for( const float4& c : B.curvePoints ){ v.push_back( make_float3( c.x, c.y, c.z ) );  w.push_back( c.w ); }
+		//  mrt-194: moving strands: a vertex buffer per shutter key (B.curvePoints holds the
+		//  keys one after the other), the radii the same at every key
+		const unsigned cKeys = (unsigned)B.curveKeys;
+		const size_t nPts = B.curvePointCount;
+		v.reserve( B.curvePoints.size() );  w.reserve( nPts );
+		for( const float4& c : B.curvePoints ) v.push_back( make_float3( c.x, c.y, c.z ) );
+		for( size_t i = 0; i < nPts; i++ ) w.push_back( B.curvePoints[i].w );
 		for( const GpuCurveSeg& c : B.curveSegs ) idx.push_back( c.first );
 		if( !dCurveVerts.upload( v ) || !dCurveWidths.upload( w ) || !dCurveIndex.upload( idx ) ){
 			cerr << "gpu: out of device memory (hair)" << endl;
 			return false;
 		}
-		CUdeviceptr vb = dCurveVerts.dptr(), wb = dCurveWidths.dptr();
+		std::vector<CUdeviceptr> vbs, wbs;
+		for( unsigned k = 0; k < cKeys; k++ ){
+			vbs.push_back( dCurveVerts.dptr() + k * nPts * sizeof( float3 ) );
+			wbs.push_back( dCurveWidths.dptr() );
+		}
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
 		in.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
 		in.curveArray.numPrimitives = (unsigned)idx.size();
-		in.curveArray.vertexBuffers = &vb;
-		in.curveArray.numVertices = (unsigned)v.size();
+		in.curveArray.vertexBuffers = vbs.data();
+		in.curveArray.numVertices = (unsigned)nPts;
 		in.curveArray.vertexStrideInBytes = sizeof( float3 );
-		in.curveArray.widthBuffers = &wb;		// radii
+		in.curveArray.widthBuffers = wbs.data();		// radii
 		in.curveArray.widthStrideInBytes = sizeof( float );
 		in.curveArray.indexBuffer = dCurveIndex.dptr();
 		in.curveArray.indexStrideInBytes = sizeof( unsigned );
 		in.curveArray.flag = OPTIX_GEOMETRY_FLAG_NONE;
 		in.curveArray.endcapFlags = curveEndcaps;
-		if( !buildGas( ctx, in, hair.gas, hair.h ) ) return false;
+		if( !buildGas( ctx, in, hair.gas, hair.h, cKeys ) ) return false;
 
 		// the inside query: OptiX's curves never report the strand a ray starts inside,
 		//  Embree's report its far wall (hair.cc). A box per segment (its 4 control points
 		//  grown by their widest radius: the B-spline stays in their hull), and
 		//  __intersection__curveInside finds that wall (programs.cu insideStrand)
+		//  (moving strands: the segment's box at every key; between keys its points move in
+		//  straight lines, so the blended boxes hold them)
 		std::vector<OptixAabb> boxes;
-		boxes.reserve( B.curveSegs.size() );
+		boxes.reserve( B.curveSegs.size() * cKeys );
+		for( unsigned key = 0; key < cKeys; key++ )
 		for( const GpuCurveSeg& c : B.curveSegs ){
 			OptixAabb b = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
 			float r = 0.0f;
 			for( int k = 0; k < 4; k++ ) r = std::max( r, B.curvePoints[c.first + k].w );
 			r *= 1.01f;
 			for( int k = 0; k < 4; k++ ){
-				const float4& q = B.curvePoints[c.first + k];
+				const float4& q = B.curvePoints[key * nPts + c.first + k];
 				b.minX = std::min( b.minX, q.x - r );  b.maxX = std::max( b.maxX, q.x + r );
 				b.minY = std::min( b.minY, q.y - r );  b.maxY = std::max( b.maxY, q.y + r );
 				b.minZ = std::min( b.minZ, q.z - r );  b.maxZ = std::max( b.maxZ, q.z + r );
@@ -2023,16 +2117,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "gpu: out of device memory (hair)" << endl;
 			return false;
 		}
-		CUdeviceptr bb = dCurveBoxes.dptr();
+		std::vector<CUdeviceptr> bbs;
+		for( unsigned k = 0; k < cKeys; k++ ) bbs.push_back( dCurveBoxes.dptr() + k * B.curveSegs.size() * sizeof( OptixAabb ) );
 		const unsigned boxFlag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 		OptixBuildInput bin = {};
 		bin.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
-		bin.customPrimitiveArray.aabbBuffers = &bb;
-		bin.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
+		bin.customPrimitiveArray.aabbBuffers = bbs.data();
+		bin.customPrimitiveArray.numPrimitives = (unsigned)B.curveSegs.size();
 		bin.customPrimitiveArray.strideInBytes = sizeof( OptixAabb );
 		bin.customPrimitiveArray.flags = &boxFlag;
 		bin.customPrimitiveArray.numSbtRecords = 1;
-		if( !buildGas( ctx, bin, hair.gasIn, hair.hIn ) ) return false;
+		if( !buildGas( ctx, bin, hair.gasIn, hair.hIn, cKeys ) ) return false;
 	}
 	// the subsurface random walk's boundary (Scene::checkIntersectionsOn: its own surface
 	//  alone). A still polygon with walk SSS gets its triangles in a GAS of their own,
@@ -2166,10 +2261,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		else bothWays = true;
 	}
 	for( PipeSet& w : warm.pipes )
-		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
+		if( w.motion == hasMotion && w.curves == hasCurves && w.curveMotion == ( B.curveKeys > 1 ) && w.depth == traceDepth && w.stars == camIn.stars
 				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.lens == lampLens && w.rough == roughLights && w.aim == aim && w.wax == wax && w.gloss == gloss ) ps = &w;
 	if( !ps ){
-		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
+		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.curveMotion = B.curveKeys > 1;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
 		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joinCode;  ownPipe.all = everywhere;  ownPipe.lens = lampLens;  ownPipe.rough = roughLights;  ownPipe.aim = aim;  ownPipe.wax = wax;  ownPipe.gloss = gloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
@@ -2256,9 +2351,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		out.d = d;
 		return true;
 	};
-	SceneBuf dCurveSegs, dCurvePts, dPerm;
+	SceneBuf dCurveSegs, dCurvePts, dCurveCols, dLobes, dPerm;
 	const int* perm = perlinPermutation();
 	if( !put( dCurveSegs, "CurveSegs", B.curveSegs ) || !put( dCurvePts, "CurvePts", B.curvePoints )
+			|| !put( dCurveCols, "CurveCols", B.curveColors ) || !put( dLobes, "Lobes", B.lobeTables )
 			|| !put( dPerm, "Perm", std::vector<int>( perm, perm + 512 ) ) ){
 		cerr << "gpu: out of device memory (hair data)" << endl;
 		return false;
@@ -2437,6 +2533,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.spheres = dSph.as<GpuSphere>();
 	P.curveSegs = dCurveSegs.as<GpuCurveSeg>();
 	P.curvePoints = dCurvePts.as<float4>();
+	P.curveColors = B.curveColors.empty() ? nullptr : dCurveCols.as<float3>();
+	P.lobeTables = B.lobeTables.empty() ? nullptr : dLobes.as<float>();
+	P.curveKeys = B.curveKeys;
+	P.curvePointCount = (int)B.curvePointCount;
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
 	P.curveInside = hair.hIn ? 1 : 0;

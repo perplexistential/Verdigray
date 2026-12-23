@@ -61,6 +61,14 @@ class image_texture{
 		// the first channel only (height maps)
 		double height( double u, double v ) const { return sample( u, v )[0]; }
 
+		// mrt-194 (skin.h, bump_roughness): from a tangent-space normal map, the map of
+		//  its slopes and their squares: (sx, sy, sx^2 + sy^2), s = -n.xy / max(0.1, n.z)
+		//  (the tilt Scene::surfaceAlbedo gives the normal, at strength 1). Filtered
+		//  over a footprint (filter()) it gives the mean slope and the mean square, so
+		//  the variance the footprint averaged away (Hery, Kass, Ling 2014; LEAN).
+		//  One per normal map, kept while a material holds it
+		static std::shared_ptr<image_texture> slopeMoments( const std::shared_ptr<image_texture>& normal );
+
 		int width( void ) const { return w; }
 		int heightPx( void ) const { return h; }
 		const std::string& path( void ) const { return file; }
@@ -73,6 +81,7 @@ class image_texture{
 		struct StbFree{ void operator()( void* p ) const; };
 		std::unique_ptr<uint8_t[], StbFree>  px8;
 		std::unique_ptr<uint16_t[], StbFree> px16;
+		std::vector<float> pxf;		// or floats as they are (slopeMoments)
 		std::string file;
 		gmVector3 texel( int x, int y ) const;
 

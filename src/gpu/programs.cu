@@ -57,6 +57,25 @@ static __forceinline__ __device__ unsigned primIndex( void ){
 // skip: the hair segment the ray leaves (hair.h's hairSkip; -1: none). It goes in
 //  payload 1, where __anyhit__curve reads it; closest-hit then overwrites it with the prim.
 //  Only the curves run any-hit (triangles and spheres are built without it)
+#ifdef MRT_MESH_KEYS
+// mrt-194: a moving strand's segment (hair.h, shutter keys): its 4 control points where
+//  they are at the ray's time, blended between the two keys around it, as Embree and
+//  OptiX blend a curve's vertices between motion keys. Q: room for them
+static __forceinline__ __device__ const float4* curveAt( unsigned first, float time, float4* Q ){
+	const float4* A = params.curvePoints + first;
+	if( params.curveKeys < 2 || !( time > 0.0f ) ) return A;
+	const float x = fminf_( time, 1.0f ) * ( params.curveKeys - 1 );
+	const int i = min( params.curveKeys - 2, (int)x );
+	const float f = x - i;
+	A += (size_t)i * params.curvePointCount;
+	const float4* B = A + params.curvePointCount;
+	for( int k = 0; k < 4; k++ )
+		Q[k] = make_float4( A[k].x + ( B[k].x - A[k].x ) * f, A[k].y + ( B[k].y - A[k].y ) * f,
+		                    A[k].z + ( B[k].z - A[k].z ) * f, A[k].w );
+	return Q;
+}
+#endif
+
 // a strand the ray starts inside (OptiX's curves never report it; hair.cc's Embree
 //  curves report its far wall): a point query at o on mask 2, the segment boxes, whose
 //  __intersection__curveInside leaves the nearest far wall in payloads 0, 3, 4
@@ -412,7 +431,12 @@ extern "C" __global__ void __intersection__curveInside(){
 	const float dl = length( dRaw );
 	if( !( dl > 0.0f ) ) return;
 	const float3 d = dRaw / dl;
+#ifdef MRT_MESH_KEYS
+	float4 Qk[4];
+	const float4* P = curveAt( params.curveSegs[prim].first, optixGetRayTime(), Qk );
+#else
 	const float4* P = params.curvePoints + params.curveSegs[prim].first;
+#endif
 	float u;
 	float g = hair::tubeDistance( P, o, u );
 	if( !( g < 0.0f ) ) return;
@@ -451,6 +475,20 @@ extern "C" __global__ void __anyhit__curve(){
 }
 
 extern "C" __global__ void __miss__radiance(){ optixSetPayload_2( HIT_MISS ); }
+
+// hairSurface::colorAt (hair.cc): the absorption at this hit of a strand: its `curves`
+//  file's colour there (the control points' colours by the B-spline's weights), else the
+//  material's hair_color
+static __forceinline__ __device__ float3 strandSigma( const GpuMaterial& m, const Hit& h ){
+	if( !params.curveColors || h.kind != HIT_CURVE ) return m.hairSigmaA;
+	const float3* C = params.curveColors + params.curveSegs[h.prim].first;
+	if( C[0].x < 0.0f ) return m.hairSigmaA;
+	const float u = h.b1, t = 1 - u;
+	const float b0 = t * t * t / 6, b1 = ( 3 * u * u * u - 6 * u * u + 4 ) / 6,
+	            b2 = ( -3 * u * u * u + 3 * u * u + 3 * u + 1 ) / 6, b3 = u * u * u / 6;
+	const float3 c = C[0] * b0 + C[1] * b1 + C[2] * b2 + C[3] * b3;
+	return hair::sigmaFromColor( f3( fmaxf_( c.x, 0.0f ), fmaxf_( c.y, 0.0f ), fmaxf_( c.z, 0.0f ) ), m.hairBetaN );
+}
 extern "C" __global__ void __miss__shadow(){ optixSetPayload_0( 0 ); }
 
 // path.cc addRadiance: NaN dropped; past the first vertex, clamped to clampIndirect
@@ -544,7 +582,12 @@ static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float
 	if( h.kind == HIT_CURVE ){
 		// the tube's normal from the centre line at u; x along the strand (hair.cc)
 		const GpuCurveSeg& S = params.curveSegs[h.prim];
+#ifdef MRT_MESH_KEYS
+		float4 Qk[4];
+		const float4* P = curveAt( S.first, h.time, Qk );
+#else
 		const float4* P = params.curvePoints + S.first;
+#endif
 		const float u = h.b1;
 		hairT = hair::bsplineTangent( P[0], P[1], P[2], P[3], u );
 		n = p - hair::bsplineCentre( P[0], P[1], P[2], P[3], u );
@@ -1136,7 +1179,8 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 	return s;
 }
 static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
-	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0;
+	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0
+		|| m.tex.roughMap >= 0 || m.tex.specMap >= 0;
 }
 
 #define PI_D 3.14159265358979323846
@@ -1928,10 +1972,36 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 // mrt-169: the density of a glossy vertex's bounce toward wi, over a matt one's cos / pi
 //  (lamp::glossySeen): bs seen from the camera. A Phong surface's lobe pick is its own colour's,
 //  not its texture's (path.cc lampPS), so tracePath and __raygen__lamps get the same weight
+// mrt-194 (skin_lamp.h skin::lampPicks; part 6): skin's two picks as every weight takes them, from the
+//  material's OWN colour: all: of the lobes and the fuzz against the diffuse or the walk; lobe: of a
+//  lobe's own direction, all x ( 1 - the fuzz's pick ). bs: a `gen` one (init with params.lobeTables)
+static __device__ __noinline__ void lampSkinPicks( const GpuMaterial& m, const Bsdf& bs, float& all, float& lobe ){
+	const float3 base = toLinear( m.color );
+	const float E = bs.specAlbedo( bs.woL.z );
+	float shEs = 0.0f;
+	if( m.skin && m.sheen > 0.0f ){		// the fuzz over the own colour (Bsdf::init has it over the albedo)
+		const float lum = 0.3f * base.x + 0.6f * base.y + 0.1f * base.z;
+		const float3 hue = lum > 0.0f ? base / lum : f3( 1 );
+		float3 cs = f3( 1.0f - m.sheenTint ) + hue * m.sheenTint;
+		cs = f3( fmaxf_( 0.0f, cs.x ), fmaxf_( 0.0f, cs.y ), fmaxf_( 0.0f, cs.z ) );
+		shEs = m.sheen * fminf_( 1.0f, max3( cs ) ) * principled::sheenAlbedo( m, bs.woL.z );
+	}
+	const float shK = 1.0f - shEs, wF = shEs, wS = shK * mean3( bs.kS ) * E,
+		wD = shK * mean3( mul( base, f3( 1 ) - bs.R ) ) * ( 1.0f - bs.ksG * E );
+	all = wD <= 0.0f ? 1.0f : clampf( ( wS + wF ) / ( wS + wF + wD ), 0.15f, 0.85f );
+	const float pSh = wF > 0.0f ? clampf( wF / ( wF + wS ), 0.1f, 0.9f ) : 0.0f;
+	lobe = all * ( 1.0f - pSh );
+}
+
 static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi ){
 	const float c = dot( bs.ns, wi );
 	if( bs.kind != MAT_PHONG ) return lamp::glossySeen( 1.0f, 1.0f, c, bs.pdf( wi ) );
 	if( !bs.ggxSpec ) return lamp::glossySeen( 1.0f, 0.0f, c, 0.0f );
+	if( bs.gen ){		// mrt-194: skin's two lobes and its fuzz (path.cc lampLobe, lampPick)
+		float all, lobe;
+		lampSkinPicks( m, bs, all, lobe );
+		return lamp::glossySeen( 1.0f, lobe, c, bs.lobePdf( bs.toLocal( wi ) ) );
+	}
 	const float pS = lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
 		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
 	return lamp::glossySeen( 1.0f, pS, c, ggx::pdfVNDF( bs.woL, bs.toLocal( wi ), bs.sA, bs.sA ) );
@@ -1943,7 +2013,7 @@ static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf&
 static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 albedo, float3 p, float3 ns,
 		float3 c, float3 wi, float& dens ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );		// (the tables: skin's lobes, mrt-194)
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
@@ -1955,18 +2025,24 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 // lampSeen's pS (written twice: sharing it would change the code of pictures without wax)
 static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bsdf& bs ){
 	if( !bs.ggxSpec ) return 0.0f;
+	if( bs.gen ){		// mrt-194: of all that is not the diffuse or the walk (path.cc lampPW)
+		float all, lobe;
+		lampSkinPicks( m, bs, all, lobe );
+		return all;
+	}
 	return lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
 		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
 }
 // lamp_paths.cc lampCoat: the highlight's albedo toward the camera along c, and its pick there
 static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albedo, float3 p, float3 ns, float3 c, float& pS ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
 	pS = lampPick( m, bs );
-	return bs.ggxSpec ? bs.Eo : 0.0f;
+	// mrt-194 (skin_lamp.h lampOver): under skin the walk loses the fuzz's share too, tracePath's ( 1 - Eo ) shK
+	return !bs.ggxSpec ? 0.0f : bs.gen ? 1.0f - ( 1.0f - bs.Eo ) * bs.shK : bs.Eo;
 }
 #endif
 // mrt-170 (path.cc lampSeenAt): the density at p of the camera's paths that left the eye along w
@@ -1982,10 +2058,11 @@ static __device__ __noinline__ float lampBallDensity( int b, float3 p, float3 w,
 static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 albedo, float3 p, float3 N, float3 G, float3 d,
 		bool wax, float pMirror, Rng& rng, bool& walk, float& pWalk, float3& out, float3& w ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
+	// (skin, mrt-194: Eo is the lobes' alone here, the fuzz's share is the camera's side's: skin_lamp.h lampOver)
 	const float pS = bs.ggxSpec ? bs.pS : 0.0f, Eo = bs.ggxSpec ? bs.Eo : 0.0f;
 	const float wS = mean3( f3( 1 ) - bs.R ) * Eo, wD = bs.aD * ( 1.0f - Eo );
 	pWalk = wax ? fminf_( 0.85f, m.sss * wD / ( wS + wD ) ) : 0.0f;
@@ -1993,7 +2070,11 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 	if( walk ) return true;
 	const bool lobe = pS > 0.0f && rng.uniform() < pS;
 	const float u = rng.uniform(), v = rng.uniform();
-	if( lobe ){
+	if( lobe && bs.gen ){		// mrt-194: one of skin's two lobes, by its share
+		const float3 o = lobesSample( bs.woL, bs.la1, bs.la2, bs.lw1, u, v );
+		out = normalize( bs.tX * o.x + bs.tY * o.y + N * o.z );
+	}
+	else if( lobe ){
 		const float3 wm = ggx::sampleVNDF( bs.woL, bs.sA, bs.sA, u, v ), o = wm * ( 2.0f * dot( bs.woL, wm ) ) - bs.woL;
 		out = normalize( bs.tX * o.x + bs.tY * o.y + N * o.z );
 	}
@@ -2007,8 +2088,15 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 	const float oN = dot( out, N ), oG = dot( out, G );
 	if( !( oN > 1e-6f && oG > 1e-6f ) ) return false;
 	const float pdf = ( 1.0f - pMirror ) * ( 1.0f - pWalk )
-		* ( ( 1.0f - pS ) * oG * INV_PI + ( pS > 0.0f ? pS * ggx::pdfVNDF( bs.woL, bs.toLocal( out ), bs.sA, bs.sA ) : 0.0f ) );
+		* ( ( 1.0f - pS ) * oG * INV_PI + ( pS > 0.0f ? pS * ( bs.gen ? bs.lobePdf( bs.toLocal( out ) ) : ggx::pdfVNDF( bs.woL, bs.toLocal( out ), bs.sA, bs.sA ) ) : 0.0f ) );
 	if( !( pdf > 0.0f ) ) return false;
+	if( bs.gen ){
+		// mrt-194: skin's f is NOT the same both ways (its fuzz takes ( 1 - Es ) at the camera's side alone,
+		//  skin.h), so here it is taken as the camera sees it: from `out`, lit along -d (lamp_paths.cc glossyF)
+		float dens;
+		w = lampGlossyF( m, albedo, p, N, out, -d, dens ) * ( oG / ( fabsf( dot( d, G ) ) * pdf ) );
+		return true;
+	}
 	w = bs.evalF( out, m.sss > 0.0f ? 1.0f - m.sss : 1.0f )
 		* ( fabsf( dot( d, N ) ) * oG / ( oN * fabsf( dot( d, G ) ) * pdf ) );
 	return true;
@@ -2676,7 +2764,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// texture filtering (texfilter.h): this ray's footprint here
 		TexHit th = sh.th;
 		if( params.texFilter ) tfFootprint( th, rd, p );
-		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n ) : m.color;
+		MapOut maps = { -1.0f, 1.0f, 0.0f };		// mrt-194: the highlight's maps here
+		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n, &maps ) : m.color;
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 ){
@@ -3130,7 +3219,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		const float3 ngs = ngFront ? ng : -ng;
 		// relief (bump, normal map): light from below the true surface is dropped and the
 		//  shadow terminator softened (path.cc); no relief: 1
-		const bool relief = n.x != ng.x || n.y != ng.y || n.z != ng.z;
+		//  (cloth.h: light from the far side is the sheet's too: no terminator)
+		const bool relief = ( n.x != ng.x || n.y != ng.y || n.z != ng.z ) && ( walkExit || m.kind != MAT_CLOTH );
 		const float cosNgNs = fmaxf_( 1e-6f, dot( ngs, ns ) );
 		// a spectral scene: the colour's and F0's reflectance at the path's wavelength (spectral.h)
 		const bool spec = S.on && lambda > 0.0f;
@@ -3153,9 +3243,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		Bsdf bs;
 		if( walkExit )                bs.initWalkExit( ns, wo );
-		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
+		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo, strandSigma( m, h ) );
+		else if( m.kind == MAT_CLOTH ) bs.initCloth( albedo, ns, wo, m.clothF );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
-		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
+		                                       params.layersWeighted != 0, params.shadingPhong != 0,
+		                                       params.lobeTables, maps.rough, maps.spec, maps.bumpVar );
 #ifdef MRT_GLOSS_LIGHTS
 		// not where no bounce follows: the samples would bring light that the bounces never do
 		bs.setMirrorLights( MRT_ROUGH_ON && !( bounces >= maxBounces || depth + 1 >= maxVertices ) );
@@ -3163,7 +3255,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// mrt-102: each secondary's kd and F0 at its wavelength (lane 0's: bs.kd, bs.f0). The
 		//  Phong base's colour and a bare metal's Fresnel depend on it; the rest (hair, the
 		//  walk's exit, the film, built from the RGB f0) is lambda-free and reuses lane 0's f
-		const bool laneSurf = spec && !walkExit && ( m.kind == MAT_PHONG || ( m.kind == MAT_METAL && !hasFilm ) );
+		const bool laneSurf = spec && !walkExit && ( m.kind == MAT_PHONG || m.kind == MAT_CLOTH || ( m.kind == MAT_METAL && !hasFilm ) );
 		float3 kdX[3], f0X[3], kflX[3];
 		float lamSX[3], flRatioX[3];
 		for( int j = 0; j < nS; j++ ){
@@ -3308,11 +3400,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
 			if( sum3( E ) > 0.0f && nS == 0 )
-				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
+				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? ( 1.0f - bs.Eo ) * bs.shK : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
 			else if( sum3( E ) > 0.0f ){		// mrt-102: each lane's kd (path.cc kdK)
 				float3 c = mul( beta, mul( bs.kd, E ) ) * cw0;
 				for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], mul( kdX[j], E ) ) * cwX[j];
-				addRadiance( L, c * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );
+				addRadiance( L, c * ( dShare * INV_PI * ( bs.ggxSpec ? ( 1.0f - bs.Eo ) * bs.shK : 1.0f ) ), 0 );
 			}
 		}
 
@@ -3456,7 +3548,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( fl ) kR = kR * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
 			beta = mul( mul( beta, T ), kR ) / ( 1.0f - bs.pMirror );
 			if( bs.ggxSpec )		// the diffuse's albedo under the GGX lobe, over its pick
-				beta = beta * ( ( 1.0f - bs.Eo ) / ( 1.0f - bs.pS ) );
+				beta = beta * ( ( 1.0f - bs.Eo ) * bs.shK / ( 1.0f - bs.pS ) );
 			if( max3( beta ) <= 0.0f ) break;
 			p = pi;
 			gn = gi;
