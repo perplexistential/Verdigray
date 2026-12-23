@@ -60,7 +60,10 @@ BSDF and a Translucent BSDF (either order) becomes `cloth F`, F the Translucent'
 1 - Fac); a Translucent BSDF alone is `cloth 1`. Cycles draws that setup as the same two
 Lambertian lobes. Give both shaders the same colour (or the same image): that colour is all the
 light the sheet scatters, both sides together. Colours that differ are folded into one, with a
-warning. A doubled hem is two faces in the mesh, a few millimetres apart.
+warning (an image among them is then replaced by its mean colour). A share of 0 is written as a
+plain matt surface, a share of 1 takes the Translucent's colour. The shaders' Normal inputs are
+not exported. A doubled hem is two faces in the mesh, 5 mm apart or more (the card starts a ray
+up to 2 mm off its face when the scene is a hundred units from the origin).
 
 Skin and the highlight's maps (mrt-194; src/skin.h, src/material.h), from a Principled BSDF:
   - Subsurface Weight > 0 (not metallic, not glass) makes the material `skin`: the base colour
