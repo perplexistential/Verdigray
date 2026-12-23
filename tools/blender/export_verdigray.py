@@ -385,9 +385,9 @@ class Exporter:
             a, b = self.source(node.inputs[1])[0], self.source(node.inputs[2])[0]
             kinds = (a.type if a else None, b.type if b else None)
             if kinds == ("BSDF_DIFFUSE", "BSDF_TRANSLUCENT"):
-                diff, tran, f = a, b, self.value(node, "Fac", 0.5, where)
+                diff, tran, f = a, b, self.value(node, node.inputs[0].name, 0.5, where)
             elif kinds == ("BSDF_TRANSLUCENT", "BSDF_DIFFUSE"):
-                diff, tran, f = b, a, 1.0 - self.value(node, "Fac", 0.5, where)
+                diff, tran, f = b, a, 1.0 - self.value(node, node.inputs[0].name, 0.5, where)
             else:
                 return None
             f = min(max(f, 0.0), 1.0)
@@ -399,20 +399,31 @@ class Exporter:
                 return tuple(self.mean_colour(src.image))[:3], src
             return tuple(self.value(n, "Color", GREY, where))[:3], None
 
+        for n in (diff, tran):
+            if n is not None and n.inputs.get("Normal") is not None and n.inputs["Normal"].is_linked:
+                warn(where + ": the Normal input of %s is not exported (cloth has no relief)" % n.name)
         ct, tex_t = colour(tran)
         cd, tex_d = colour(diff) if diff else (ct, tex_t)
-        tex = tex_d or tex_t
-        same = (tex_d.image == tex_t.image) if (tex_d and tex_t) else (
-            not tex and max(abs(x - y) for x, y in zip(cd, ct)) < 1e-4)
-        if diff is not None and not same and 0.0 < f < 1.0:
-            # one colour for both sides: all the light the sheet scatters; F its share that goes through
-            warn(where + ": the Diffuse and the Translucent colours differ; the sheet gets one colour "
-                 "(their sum by Fac) and the mean share that goes through")
-            r, t = [(1.0 - f) * x for x in cd], [f * x for x in ct]
-            s = [x + y for x, y in zip(r, t)]
-            f = sum(t) / max(sum(s), 1e-9)
-            cd, tex = s, None
-        lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "specular 0", "cloth " + num(f)]
+        if f <= 0.0:
+            # all of it Diffuse: a plain matt surface (lamp paths and caustics reach it, which cloth has not)
+            lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "phong 1", "specular 0"]
+            tex = tex_d
+        else:
+            if f >= 1.0:
+                cd, tex_d = ct, tex_t           # all of it Translucent: its colour is the sheet's
+            tex = tex_d or tex_t
+            same = (tex_d.image == tex_t.image) if (tex_d and tex_t) else (
+                not tex and max(abs(x - y) for x, y in zip(cd, ct)) < 1e-4)
+            if diff is not None and not same and f < 1.0:
+                # one colour for both sides: all the light the sheet scatters; F its share that goes through
+                warn(where + ": the Diffuse and the Translucent colours differ; the sheet gets one colour "
+                     "(their sum by Fac) and the mean share that goes through"
+                     + ("; an image on them is replaced by its mean colour" if tex else ""))
+                r, t = [(1.0 - f) * x for x in cd], [f * x for x in ct]
+                s = [x + y for x, y in zip(r, t)]
+                f = sum(t) / max(sum(s), 1e-9)
+                cd, tex = s, None
+            lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "specular 0", "cloth " + num(f)]
         if tex is not None:
             lines.append("texture_map " + self.save_image(tex.image))
             uvs = self.uv_scale(tex, where)

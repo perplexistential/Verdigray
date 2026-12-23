@@ -35,6 +35,19 @@
 // the renderer does not thicken one; lamp paths do not end on cloth (the
 // camera's paths carry all of its light, as for hair and skin); Whitted draws
 // it as a plain matt surface.
+// Found by reading, not yet mended (the review of 12-22):
+//  - light that passed solid glass from a point, spot or directional light does
+//    not reach cloth (the caustic map and the traced chains are read by matt and
+//    highlight lobes only): a curtain behind a pane that is not `thin_walled` is
+//    lit by bounces alone;
+//  - the viewer's side is read from the interpolated normal: on a smooth mesh,
+//    in the thin strip at a silhouette where that normal faces away while the
+//    facet faces the viewer, the two lobes change places (a rim F / (1 - F)
+//    times too bright or too dark); a normal map does the same to light that
+//    is behind the sheet yet before the bent normal;
+//  - the card starts a ray 256 float steps off the face (hd.h leave: 0.24 mm at
+//    8 units from the origin, 2 mm at 64 to 128): a doubled hem's two faces
+//    must be further apart than that.
 // *****************************************************************************
 
 #ifndef CLOTH_H
