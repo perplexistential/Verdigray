@@ -482,6 +482,7 @@ struct GpuImages {
 	int                 rounds;
 	int                 reorder;	// mrt-199 (MRT_IMAGE_REORDER=1, to time it): the points' threads put in order between finding a hit and its program
 	unsigned*           jobRays;	// mrt-199 (null: not kept): each job's rays, by its number, written as it ends (gpu_host.cc: the counting jobs' order)
+	int                 inlineLights;	// mrt-199 (MRT_IMAGE_INLINE_LIGHTS=1, to time it): the traced lamps' test inlined (mesh_join.cuh imageNearestLight)
 	int                 probe;		// mrt-199 (with marking): a probe of the marking jobs' cost, this many points a pixel, one job a pixel, random numbers
 									//  of their own, marking nothing: their rays (jobRays) order the marking jobs (gpu_host.cc, MRT_IMAGE_PROBE)
 };

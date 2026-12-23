@@ -343,6 +343,49 @@ template<bool SORT> static __forceinline__ __device__ Hit imageTrace( float3 o, 
 	}
 }
 
+// mrt-199: lights.h's nearestTracedLight with lightIntersect inlined, for the points alone (GpuImages::inlineLights): there it
+//  is one called copy (MRT_HD_CALL), so each lamp's test is a call, around which the lane's live registers are kept and
+//  read back. The same arithmetic, line for line (what is changed there is to be changed here); the same bytes is checked
+//  by the picture's md5, as inlining may join a multiply and an add another way
+static __forceinline__ __device__ bool imageLightIntersect( const GpuLight& L, float3 o, float3 d, float t0, float t1, float& t, bool& front ){
+	if( !L.traced ) return false;
+	if( L.shape == LIGHT_RECT ){
+		const float denom = dot( d, L.normal );
+		if( fabsf( denom ) < 1e-6f ) return false;		// in the panel's plane (scene.cc)
+		t = dot( L.position - o, L.normal ) / denom;
+		if( !( t > t0 && t < t1 ) ) return false;
+		const float3 q = o + d * t - L.position;
+		if( fabsf( dot( q, L.rectU ) ) > 0.5f * L.width || fabsf( dot( q, L.rectV ) ) > 0.5f * L.height )
+			return false;
+		front = denom < 0.0f;
+		return true;
+	}
+	const float3 oc = o - L.position;
+	const float b = dot( oc, d ), c = dot( oc, oc ) - L.radius * L.radius;
+	const float3 perp = oc - d * b;
+	const float disc = L.radius * L.radius - dot( perp, perp );
+	if( disc < 0.0f ) return false;
+	const float sq = sqrtf( disc );
+	const float q = b > 0.0f ? -( b + sq ) : -( b - sq );
+	float tn = q, tf = c / q;
+	if( q == 0.0f ){ tn = -sq;  tf = sq; }
+	if( tn > tf ){ const float x = tn;  tn = tf;  tf = x; }
+	if( tn > t0 && tn < t1 ) t = tn;
+	else if( tf > t0 && tf < t1 ) t = tf;
+	else return false;
+	front = c > 0.0f;
+	return true;
+}
+static __forceinline__ __device__ int imageNearestLight( float3 o, float3 d, float t0, float t1, float& t, bool& front ){
+	int hit = -1;
+	for( int i = 0; i < params.numLights; i++ ){
+		float tl;
+		bool fl;
+		if( imageLightIntersect( params.lights[i], o, d, t0, t1, tl, fl ) ){ t1 = tl;  t = tl;  front = fl;  hit = i; }
+	}
+	return hit;
+}
+
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
 //  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
 //  wait: the lane's waiting branches, in the lanes' buffer (ImageHot)
@@ -356,7 +399,8 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 	active = __popc( __activemask() );
 	float t = h.kind == HIT_MISS ? INF : h.t, tl;
 	bool front = false;
-	const int hl = params.numTraced > 0 ? nearestTracedLight( params, o, dir, 0.0f, t, tl, front ) : -1;
+	const int hl = params.numTraced <= 0 ? -1 : params.lampSeen.inlineLights ? imageNearestLight( o, dir, 0.0f, t, tl, front )
+		: nearestTracedLight( params, o, dir, 0.0f, t, tl, front );
 	if( hl >= 0 ) t = tl;
 	for( int k = 0; a.len && k < params.numLights; k++ ){
 		const GpuLight& Lt = params.lights[k];
