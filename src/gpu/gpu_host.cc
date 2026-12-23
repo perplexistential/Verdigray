@@ -2985,9 +2985,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			sbtFew.missRecordBase = dMsImages.dptr();  sbtFew.hitgroupRecordBase = dHgImages.dptr();
 			sbtFew.callablesRecordBase = 0;  sbtFew.callablesRecordStrideInBytes = 0;  sbtFew.callablesRecordCount = 0;
 		}
+		L.lampSeen.reorder = !byCallable && getenv( "MRT_IMAGE_REORDER" ) && !strcmp( getenv( "MRT_IMAGE_REORDER" ), "1" );		// (mrt-199: mesh_join.cuh imageTrace)
 		static bool told = false;
 		if( !told ){ told = true;  cerr << "gpu: lamp images: their points by " << ( byCallable ? "the lamp paths' raygen and a callable (MRT_IMAGE_CC=1)" : "their own raygen" )
-			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << endl; }
+			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << ( L.lampSeen.reorder ? ", their threads put in order at each hit (MRT_IMAGE_REORDER=1)" : "" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		const unsigned dealt = L.lampSeen.order ? L.lampSeen.orderCount : L.lampSeen.jobs;		// (mrt-199: the jobs to hand out)

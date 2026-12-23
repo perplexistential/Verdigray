@@ -313,15 +313,40 @@ struct ImageLane {
 };
 static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
 
+// mrt-199: the hint the points' threads are put in order by (OptiX 9.1 guide 8: optixReorder, from a ray generation program
+//  only): bit 7 a hit, bit 6 a surface the way goes on at (glass, or a sharp mirror share the points take), bits 5-0 the
+//  primitive's number / 256 (the lathe meshes are numbered ring by ring, so near numbers lie near). A hint and no more
+static __device__ __noinline__ unsigned imageHint(){
+	if( !optixHitObjectIsHit() ) return 0u;
+	if( optixGetPrimitiveType( optixHitObjectGetHitKind() ) != OPTIX_PRIMITIVE_TYPE_TRIANGLE ) return 1u << 7;
+	const unsigned prim = optixHitObjectGetPrimitiveIndex() + (unsigned)params.instBase[optixHitObjectGetInstanceId()];
+	const unsigned bits = params.lamp.surf[params.triangles[prim].surface].bits;
+	return 1u << 7 | ( bits & ( LAMP_GLASS | LAMP_IMAGE_MIRROR ) ? 1u << 6 : 0u ) | ( prim >> 8 & 63u );
+}
+// traceClosest, with the threads put in order between the hit and its program (only from __raygen__images): the same ray,
+//  payloads and Hit as traceMask's. Not where traceClosest has steps of its own (strands, edge shells)
+template<bool SORT> static __forceinline__ __device__ Hit imageTrace( float3 o, float3 d, float time ){
+	if( !SORT || !params.lampSeen.reorder || params.curveInside || params.hasShells ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (strands, edge shells: as before)
+	unsigned p0 = 0, p1 = (unsigned)-1, p2 = HIT_MISS, p3 = 0, p4 = 0;
+	optixTraverse( params.handle, o, d, 0.0f, INF, time, OptixVisibilityMask( 1 ), OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
+	optixReorder( imageHint(), 8 );
+	optixInvoke( p0, p1, p2, p3, p4 );
+	Hit h;
+	h.time = time;
+	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
+	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	return h;
+}
+
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
 //  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
 //  wait: the lane's waiting branches, in the lanes' buffer (ImageHot)
-static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
+template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
 	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	L.going = false;
 	const float3 dir = mnF( a.d ), o = a.len ? leave( mnF( a.from ), a.gn, dir ) : C.eye;
-	const Hit h = traceClosest( o, dir, 0.0f, INF, -1, L.time );
+	const Hit h = imageTrace<SORT>( o, dir, L.time );
 	tTrace = tLights = clock64();
 	active = __popc( __activemask() );
 	float t = h.kind == HIT_MISS ? INF : h.t, tl;
@@ -408,7 +433,7 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, lon
 
 // a lane's share of a launch: run by the points' own ray generation program (__raygen__images), or with MRT_IMAGE_CC=1
 //  as SBT callable 4, as before mrt-199 (gpu_host.cc launchImages)
-static __forceinline__ __device__ void imageRun( ImageLane* lane ){
+template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	ImageHot L = lane->h;
@@ -495,7 +520,7 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 		long long tTrace = 0, tLights = 0;
 		unsigned active = 0;
 		const long long c0 = clk ? clock64() : 0;
-		imageRay( L, lane->wait, tTrace, tLights, active );
+		imageRay<SORT>( L, lane->wait, tTrace, tLights, active );
 		if( clk ){
 			const long long c1 = clock64();
 			cTrace += tTrace - c0;  cLights += tLights - tTrace;  cShade += c1 - tLights;
@@ -515,9 +540,9 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	lane->h = L;
 }
 static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
-extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun( lane ); }
+extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun<false>( lane ); }
 static __forceinline__ __device__ void imageLane(){ optixContinuationCall<void, ImageLane*>( 4, imageLaneAt() ); }
 // mrt-199: the points' launches by a ray generation program of their own. OptiX 9.1 guide, 15.2: continuation callables
 //  "need to be executed by the scheduler to support recursive rays with optixTrace. This support of recursion may result in
 //  additional overhead"; a ray generation program traces with no callable between
-extern "C" __global__ void __raygen__images(){ imageRun( imageLaneAt() ); }
+extern "C" __global__ void __raygen__images(){ imageRun<true>( imageLaneAt() ); }

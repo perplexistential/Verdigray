@@ -480,6 +480,7 @@ struct GpuImages {
 	const unsigned*     order;		// mrt-199: the jobs in the order they are dealt, orderCount of them (null: by number, as before), each
 	unsigned            orderCount;	//  lane taking the next as it comes, or with rounds, lane i numbers i, i + width, ... of the launch
 	int                 rounds;
+	int                 reorder;	// mrt-199 (MRT_IMAGE_REORDER=1, to time it): the points' threads put in order between finding a hit and its program
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
