@@ -78,8 +78,11 @@ struct Table {
 	//  Not asked by the joins through glass by a table (mesh_join.h), on neither side: the picture is made by
 	//  passes (--merge) wherever counts differ, and there they are off
 	double share( size_t pixel ) const { return holds( pixel ) ? (double)at( pixel ) / passes : 1.0; }
-	// a pixel's samples (off: `other`): n in the density of a lamp seen through glass alone (lamp_image.cc)
-	double count( size_t pixel, double other ) const { return holds( pixel ) ? (double)at( pixel ) : other; }
+	// n in the density of a lamp seen through glass alone (lamp_image.cc): a pixel's samples (off: `other`).
+	//  In the pilot it is the picture's count (weighAs): the points' number is the picture's, and the pilot is to
+	//  show the camera's grain under the picture's weights, not under those of its own few samples
+	double weighAs = 0.0;
+	double count( size_t pixel, double other ) const { return !holds( pixel ) ? other : weighAs > 0.0 ? weighAs : (double)at( pixel ); }
 
 	void size( int W, int H, int P ){
 		w = W;  h = H;  passes = P;
@@ -89,7 +92,7 @@ struct Table {
 	void even( int W, int H, int P, int count ){
 		size( W, H, P );
 		n.assign( (size_t)cols * rows, (uint16_t)count );
-		on = true;
+		on = true;  weighAs = 0.0;
 	}
 	// pixels of block (bx, by)
 	int pixelsOf( int bx, int by ) const {
@@ -112,16 +115,19 @@ struct Report {
 	uint64_t samples = 0;
 };
 
-// one sample's spread in each block, in the screen's steps, from the pilot's two pictures (linear, `half` samples each).
+// one sample's spread in each block, in the screen's steps, from the pilot's two pictures A and B (linear, `half`
+//  samples each): of the part a of A and b of B (the whole: A and B again; the camera's samples alone; the lamp
+//  paths' alone), seen at the whole pictures' mean.
 //  shown( c ): what the screen shows of linear c, in its steps of 255 (tonemap.h apply x 255)
 template<class Shown>
-inline std::vector<double> spreads( const Table& t, const std::vector<gmVector3>& A, const std::vector<gmVector3>& B, int half, Shown shown ){
+inline std::vector<double> spreads( const Table& t, const std::vector<gmVector3>& A, const std::vector<gmVector3>& B,
+		const std::vector<gmVector3>& a, const std::vector<gmVector3>& b, int half, Shown shown ){
 	std::vector<double> s( (size_t)t.cols * t.rows, 0.0 );
-	const double e = 1.0 / 64.0;		// the slope's step, of A - B: small beside the tone map's bends (no light is changed by it)
+	const double e = 1.0 / 64.0;		// the slope's step, of a - b: small beside the tone map's bends (no light is changed by it)
 	for( int y = 0; y < t.h; y++ ) for( int x = 0; x < t.w; x++ ){
 		const size_t i = (size_t)y * t.w + x;
-		const gmVector3 m = ( A[i] + B[i] ) * 0.5, d = ( A[i] - B[i] ) * e;
-		// (A, B >= 0, so m - d and m + d are too)
+		const gmVector3 m = ( A[i] + B[i] ) * 0.5, d = ( a[i] - b[i] ) * e;
+		// (0 <= a <= A and 0 <= b <= B, so m - d and m + d are not under 0)
 		const gmVector3 up = shown( m + d ), dn = shown( m - d );
 		// the mean of the three channels, as the grain's tables take it
 		const double v = fabs( ( up[0] - dn[0] ) + ( up[1] - dn[1] ) + ( up[2] - dn[2] ) ) / ( 3.0 * 2.0 * e );
@@ -156,7 +162,7 @@ inline Report allot( Table& t, const std::vector<double>& own, double least ){
 	for( double v : s ) top = std::max( top, v );
 	Report r;
 	t.n.assign( N, (uint16_t)t.passes );
-	t.on = true;
+	t.on = true;  t.weighAs = 0.0;
 	if( top > 0.0 && lo < t.passes ){
 		double a0 = 0.0, a1 = 1.0;
 		while( total( a1 ) <= all && a1 * top * top < hi ) a1 *= 2.0;
