@@ -49,6 +49,7 @@ enum MatKind : int {
 	MAT_HAIR = 8,		// a hair fibre (hair_bsdf.h; gpu/shared/hair.h): begin_hair strands only
 	MAT_SHEET = 9,		// a thin-walled sheet (`thin_walled on` glass; thin_film.h): reflects or
 						//  lets light straight through, no inside (soap bubbles, panes)
+	MAT_CLOTH = 10,		// a thin sheet of cloth (`cloth F`; cloth.h): matt toward both sides
 };
 
 enum { SHEEN_E_N = 32, SPEC_E_N = 32 };
@@ -84,11 +85,15 @@ struct GpuProcTex {
 	float3 stopC[PROC_STOPS];
 };
 
+// mrt-194: skin::Table's rows (skin.h), one of LOBE_ROW floats per roughness j / (LOBE_NR - 1)
+enum { LOBE_NR = 16, LOBE_ROW = SPEC_E_N + 1 };
+
 // a surface's textures (Scene::surfaceAlbedo); image and proc indices, -1 none
 struct GpuSurfTex {
 	int   legacy;				// `texture FILE`: sphere or quad mapping, material::getColor(u, v)
 	int   colorMap, normalMap;	// UV images (meshes with OBJ vt)
 	float normalStrength, uScale, vScale;
+	int   roughMap, specMap, slopeMap;	// mrt-194 (material.h): roughness_map, specular_map, bump_roughness's slopes
 	int   proc;					// begin_texture
 	float objFrame[12];			// world -> object, 3 rows of 4 (surface_t::objectPoint at t = 0)
 };
@@ -191,6 +196,11 @@ struct GpuMaterial {
 	// mrt-97: the highlight's GGX lobe (microfacet.h): alpha, E(mu) of GGX(F0 0.04), Eavg
 	float  specAlpha, specEavg;
 	float  specE[SPEC_E_N];
+	// mrt-194 (skin.h): the highlight by the lobes' table (LaunchParams::lobeTables + lobeTable;
+	//  -1: none): skin's two lobes (the second's alpha = skinA2 x the first's, skinW1 of the
+	//  first) with the sheen below as its fuzz, or one lobe whose roughness the maps give
+	int    lobeTable, skin;
+	float  lobeF0, skinA2, skinW1;
 	// emission (any kind)
 	int    emits;
 	float3 emission;
@@ -216,6 +226,7 @@ struct GpuMaterial {
 	int    film;
 	float  filmD, filmIor, filmNoiseScale, filmNoiseAmount;
 	float  refractIndex;	// a sheet without a film: a pane of this index
+	float  clothF;			// MAT_CLOTH (cloth.h): the share of the scattered light that goes through
 	// the surface's object frame (surface_t::objectPoint at t = 0, an affine map):
 	//  object point = objO + objX p.x + objY p.y + objZ p.z
 	float3 objO, objX, objY, objZ;
@@ -701,6 +712,15 @@ struct LaunchParams {
 	const float3*        deformVerts;
 	const float3*        deformNormals;
 	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
+	// mrt-194 (hair.h): a `curves` file's colours, r g b per control point (x < 0: that
+	//  block has none; NULL: no block has); and the strands' shutter keys: curveKeys > 1:
+	//  curvePoints holds that many copies of curvePointCount points, key after key
+	const float3*        curveColors;
+	int                  curveKeys;
+	int                  curvePointCount;
+	// mrt-194 (skin.h): skin::Table after skin::Table, each LOBE_NR rows of SPEC_E_N E(mu)
+	//  and the row's Eavg
+	const float*         lobeTables;
 	// mrt-168: glass_split.h's waiting branches, MAX_WAITING of BRANCH_BYTES per pixel of the
 	//  launch. Only the MRT_GLASS_SPLIT IRs and the host have it: the other IRs stay as they
 	//  were, and get the struct up to here (gpu_host.cc paramsSize)

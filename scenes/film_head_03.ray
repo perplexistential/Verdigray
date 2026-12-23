@@ -1,0 +1,89 @@
+# scenes/film_head_03.ray: the turning head, frame 3 of a shot (14 degrees a frame, the shutter open 0.5 of it,
+#  3 keys): `skin` (two lobes over the subsurface walk; Jensen 2001 Skin2), groomed strands and a fuzz of
+#  60000 short strands, both tied to the mesh. All frames: python3 scenes/make_film_materials.py 4
+# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        phong 10
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file film/head_2.7500.obj
+      motion_file film/head_3.0000.obj
+      motion_file film/head_3.2500.obj
+      smooth 1
+      deforming
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        subsurface 0.661 0.315 0.225 0.001 1
+      end_material
+    end_mesh
+    begin_hair
+      on_previous
+      rest_file film/head_rest.obj
+      count 60000
+      length 0.0025
+      length_jitter 0.4
+      root_width 0.00006
+      tip_width 0.00002
+      spread 0.5
+      segments 4
+      seed 3
+      begin_material
+        hair_color 0.85 0.75 0.6
+        hair_roughness 0.4
+        hair_azimuthal_roughness 0.4
+      end_material
+    end_hair
+    begin_hair
+      curves film/groom.vcrv
+      rest_file film/head_rest.obj
+      begin_material
+        hair_color 0.3 0.18 0.08
+        hair_roughness 0.3
+        hair_azimuthal_roughness 0.3
+      end_material
+    end_hair
+  end_scene
+
+  begin_view
+    eye 0.26 0.07 0.40
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.62
+    focal 1
+    aspect 1.33333333
+    xres 800
+    n 8
+  end_view
+end_frame
