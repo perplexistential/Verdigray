@@ -1468,6 +1468,7 @@ static void renderMerged( int numThreads, int numTiles ){
 	finalImage.assign( size, gmVector3() );
 	scene.merges.kept = scene.merges.asked = scene.merges.taken = scene.merges.cells = scene.merges.tried = scene.merges.limited = 0;
 	scene.merges.byBounce = scene.merges.byBounceW = scene.merges.byMerge = 0.0;
+	scene.merges.byBounceM = scene.merges.byBounceWM = scene.merges.byMergeM = 0.0;
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
 	double tLamp = 0.0, tGrid = 0.0;
