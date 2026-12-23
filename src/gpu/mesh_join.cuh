@@ -278,7 +278,7 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 	}
 	imageCount( IMAGE_BY_CAMERA, brings );
 	imageCount( IMAGE_FINDS );
-	const float cam = params.lampSeen.n * k;
+	const float cam = imageN( (int)x + (int)y * C.w ) * k;		// (mrt-197: the pixel's own count)
 	return cam / ( cam + params.lampSeen.points * imageShare( T ) );
 }
 
@@ -315,7 +315,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		const GpuLight& Lt = params.lights[hl];
 		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
 		const float own = params.lampSeen.points * imageShare( max3( a.T ) );
-		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
+		L.sum = L.sum + E / ( imageN( params.lampSeen.pixels[( L.job - 1 ) / params.lampSeen.jobsEach] ) * a.k + own );
 		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
 		imageCount( IMAGE_HITS );
 		return;

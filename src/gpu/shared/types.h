@@ -16,7 +16,10 @@
 #include "groupc_types.h"	// feature group C: spectra and media
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 // a program whose LaunchParams has a late member has all before it too, so that they stand where the host puts them
-#if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS )
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_ALL )
+#define MRT_PARAMS_BLOCKS 1		// mrt-197: the last member
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS ) || defined( MRT_PARAMS_BLOCKS )
 #define MRT_PARAMS_LENS 1		// mrt-171
 #endif
 #if defined( MRT_PARAMS_LENS ) || defined( MRT_CAMERA_AIM )
@@ -32,6 +35,7 @@
 #include "../../glare_aim.h"		// mrt-186
 #endif
 #include "lamp.h"			// mrt-160: paths from the lamps
+#include "blocks.h"			// mrt-197: camera samples by block
 #include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "lamp_glare.h"		// mrt-189: ... and spread by the camera's glare
@@ -559,6 +563,16 @@ struct GpuLensLamps {
 	unsigned long long shift[lenslamps::DIMS];
 };
 
+// mrt-197 (src/blocks.h): camera samples by block. A pass's camera samples go in launches of one sample a pixel:
+//  launch `sub` takes the pixels whose share of this pass (blocks.h firstOf) has a sample numbered sub
+struct GpuBlocks {
+	const unsigned short* n;	// a block's samples a pixel; null: every pixel the picture's count, as before mrt-197
+	int   cols;					// of blocks
+	int   passes;				// of the picture being made (the pilot's pictures: their own)
+	int   sub;
+	float weighAs;				// over 0 (the pilot): n in the density of a lamp seen through glass alone (blocks::Table::count)
+};
+
 // everything a launch reads
 struct LaunchParams {
 	// output: per-pixel sums over the samples so far (host divides)
@@ -692,6 +706,9 @@ struct LaunchParams {
 #ifdef MRT_PARAMS_LENS
 	lamp::LensCam<float3, float> lampCam;		// mrt-171, likewise (its Cam is lamp.cam's)
 	GpuLensLamps         lensLamps;		// mrt-181
+#endif
+#ifdef MRT_PARAMS_BLOCKS
+	GpuBlocks            blocks;		// mrt-197, likewise
 #endif
 };
 

@@ -49,6 +49,10 @@
 			else if( lampOk && lampSeenHere && ( bits & LAMP_GLOSSY ) && !fl && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) )
 				lampPc = lampFirst ? LAMP_SEEN_FROM
 					: lampBallDensity( lampBall, p, lampD0, lampIn, dot( lampG, d ) );
+#ifdef MRT_LAMP_ALL
+			// mrt-197 (path.cc lampSeenAt): times this pixel's samples over the picture's; the lamp path asks the same
+			if( lampSeenHere ){ const float own = blockShare( ps.pixel );  lampOn *= own;  lampPc *= own; }
+#endif
 #ifdef MRT_MESH_JOIN
 			if( farHere ){
 				if( lampOk && ( bits & LAMP_MATT ) && bs.aD > 0.0f ) lampOn = 1.0f;
