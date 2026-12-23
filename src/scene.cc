@@ -609,6 +609,10 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.evenLightSamples = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "wax_lamp_paths" || cmd == "gloss_lamp_paths" || cmd == "lamp_paths_everywhere" ){		// mrt-193: always on now
+		ins >> v;
+		if( v != "on" ) cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is always on (mrt-193); '" << v << "' ignored" << endl;
+	}
 	else if( cmd == "lamp_aim" || cmd == "glass_join" || cmd == "mesh_join" || cmd == "mesh_join_fill" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
 		ins >> v;
 		cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone (mrt-193); ignored" << endl;
@@ -625,18 +629,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lensLamps = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lens_lamps: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "wax_lamp_paths" ){
-		ins >> v;
-		if( v == "on" )			rs.waxLampPaths = true;
-		else if( v == "off" )	rs.waxLampPaths = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": wax_lamp_paths: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "gloss_lamp_paths" ){
-		ins >> v;
-		if( v == "on" )			rs.glossLampPaths = true;
-		else if( v == "off" )	rs.glossLampPaths = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_lamp_paths: on or off, not '" << v << "'" << endl;
-	}
 	else if( cmd == "glow_along_ray" ){
 		ins >> v;
 		if( v == "on" )			rs.glowAlongRay = true;
@@ -648,12 +640,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( v == "on" )			rs.aimAtGlow = true;
 		else if( v == "off" )	rs.aimAtGlow = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": aim_at_glow: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "lamp_paths_everywhere" ){
-		ins >> v;
-		if( v == "on" )			rs.lampPathsEverywhere = true;
-		else if( v == "off" )	rs.lampPathsEverywhere = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_paths_everywhere: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "lamp_wavelengths" ){
 		ins >> v;
