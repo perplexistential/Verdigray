@@ -1796,8 +1796,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampImages = -1;
-	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliLampImages = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1882,20 +1881,6 @@ int main( int argc, char* argv[] )
 			if( m == "on" )			cliLampPaths = 1;
 			else if( m == "off" )	cliLampPaths = 0;
 			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
-		}
-		else if( a == "--mesh-join" && i+1 < argc ){
-			string m = argv[++i];
-			const double often = atof( m.c_str() );
-			if( m == "on" )			cliMeshJoin = 1;
-			else if( m == "off" )	cliMeshJoin = 0;
-			else if( often > 0.0 ){ cliMeshJoin = 1;  cliMeshJoinOften = often; }
-			else { cerr << "--mesh-join: on, off, or how many times the default number of joined paths" << endl; return 1; }
-		}
-		else if( a == "--mesh-join-fill" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliMeshJoinFill = 1;
-			else if( m == "off" )	cliMeshJoinFill = 0;
-			else { cerr << "--mesh-join-fill: on or off" << endl; return 1; }
 		}
 		else if( a == "--merge" && i+1 < argc ){		// mrt-193: X: rad at the first pass, in pixel widths; off
 			string m = argv[++i];
@@ -2055,7 +2040,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -2191,10 +2176,6 @@ int main( int argc, char* argv[] )
 		if( cliGlareLampPaths >= 0 )	rs.glareLampPaths = cliGlareLampPaths == 1;
 		if( cliGlareAimed >= 0 )	rs.glareAimed = cliGlareAimed == 1;
 		if( cliGlareWavelengths >= 0 )	rs.glareWavelengths = cliGlareWavelengths == 1;
-		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
-		if( mergeStart > 0.0 ) rs.meshJoin = false;		// mrt-193: merging has their paths
-		if( cliMeshJoinFill >= 0 )	rs.meshJoinFill = cliMeshJoinFill == 1;
-		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
 		if( cliLampImages >= 0 )	rs.lampImages = cliLampImages > 0;
 		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
 		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
@@ -2426,8 +2407,6 @@ int main( int argc, char* argv[] )
 		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
 			: !cam.traced && cam.lens.catEye > 0.0 ? "`bokeh_cat_eye`" : cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
-		if( scene.settings.meshJoin && gpuImage && !scene.settings.glassSplit ) cerr << "mesh join: off (with --gpu it needs glass_split on)" << endl;
-		else scene.buildMeshJoin( numThreads );
 		if( scene.settings.lampImages && gpuImage && !scene.settings.glassSplit ) cerr << "lamp images: off (with --gpu they need glass_split on)" << endl;
 		else scene.buildLampImages( nSqrd, numThreads, true );		// (mrt-193: by sharp mirror shares too, CPU and card)
 		// mrt-193: the marking points, now: the camera's weight reads their marks from its first sample on (the card makes its own)
@@ -2439,7 +2418,7 @@ int main( int argc, char* argv[] )
 
 		// mrt-193: merging (on by default) makes the picture a pass at a time, which adaptive sampling's pilot
 		//  pass does not fit: where it would run, sampling is fixed. A scene's `sampling adaptive` is a speed
-		//  setting; the light method is not (the joins through glass it replaces are off all the same)
+		//  setting; the light method is not
 		if( adaptive && !mergeAsked && mergeStart > 0.0 && !noiseMode && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH
 				&& !( gpuImage && !scene.lampPathsEverywhere() ) ){
 			cerr << "sampling: fixed (merging needs it; --merge off for adaptive sampling)" << endl;
@@ -2487,15 +2466,14 @@ int main( int argc, char* argv[] )
 
 		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
 		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
-		// (--merge has turned the joins through glass off: a picture without either would be neither's)
 		if( merged && gpuImage && !scene.lampPathsEverywhere() ){
 			if( mergeAsked ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
 			merged = false;
 		}
 		if( mergeStart > 0.0 && !merged ){
 			if( mergeAsked ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
-			// (the default: said, not refused. Where lamp paths run, the joins through glass are off all the same)
-			if( scene.lampPathsOn() ) cerr << "merge: off (" << ( adaptive ? "adaptive sampling" : "--gpu with `lamp_paths_everywhere off`" ) << "), and the joins through glass with it" << endl;
+			// (the default: said, not refused. Light seen through glass is then the camera paths' and the lamp images' alone)
+			if( scene.lampPathsOn() ) cerr << "merge: off (" << ( adaptive ? "adaptive sampling" : "--gpu with `lamp_paths_everywhere off`" ) << ")" << endl;
 		}
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
@@ -2593,7 +2571,7 @@ int main( int argc, char* argv[] )
 			runTiles( std::min( numThreads, (int)cam.numY ), (int)cam.numY, "lamp images", lampImageRow );
 		if( scene.lensLampsOn() && !gpuImage ) joinLensLamps( nSqrd, numThreads );
 		scene.mneeReport();
-		if( !gpuImage ){ scene.meshJoinReport();  scene.lampImageReport(); }
+		if( !gpuImage ) scene.lampImageReport();
 		scene.pathReport();
 		// --merge-tags (mrt-193): each pixel's light of merge::TAGS kinds
 		if( !mergeTagsOut.empty() && !gpuImage ){

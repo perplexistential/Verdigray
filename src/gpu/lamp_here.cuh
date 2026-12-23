@@ -8,18 +8,15 @@
 		//  joins here too, with the whole f; its weight takes the bounce's density (lampSeen)
 		float lampOn = 0.0f, lampPc = 0.0f;
 #ifdef MRT_MESH_JOIN
-		// mrt-174: seen through glass, and a lamp path finds this point from there: as if seen
-		//  directly from here on, with that density (asked for when it is needed)
+		// seen through glass: as if seen directly from here on, with the merge's density
 #ifdef MRT_LAMP_ALL
 		// mrt-193 (path.cc lampMerged): or the lamp paths' hits near here are merged (merge_here.cuh), through any number of surfaces
 		const bool mergeHere = params.merge.hits && eyeLen > 0 && !walkExit;
 #else
 		const bool mergeHere = false;
 #endif
-		const bool farHere = mergeHere ? !relief && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f :
-			eyeLen > 0 && eyeLen <= JOIN_MAX_LEN && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
-				&& ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
-		if( farHere ){ lampFirst = true;  farD = p;  farSurf = surf;  farLen = eyeLen; }
+		const bool farHere = mergeHere && !relief && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
+		if( farHere ) lampFirst = true;
 #ifdef MRT_LAMP_ALL
 		const int eyeWas = walkExit ? -1 : eyeLen;		// mrt-193: a sharp mirror share goes on from it (programs.cu, after the bounce)
 #endif

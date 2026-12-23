@@ -65,6 +65,9 @@
 
 namespace lampimage {
 
+// a += v, for the report's sums (mrt-193: from mesh_join.h, gone)
+inline void addTo( std::atomic<double>& a, double v ){ double o = a.load( std::memory_order_relaxed );  while( !a.compare_exchange_weak( o, o + v, std::memory_order_relaxed ) ); }
+
 const double LIMIT = 0.02;		// the most one find brings its pixel, of white at the picture's exposure
 const double FAINT = 0.1;		// (sets the cost and the noise, not the limit; at 1, with 2.3 times fewer rays, a faint dot was left)
 const int MOST = 1 << 20;		// points a pixel; a lamp too bright for them has a higher limit, which the report gives

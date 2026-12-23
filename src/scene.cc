@@ -609,21 +609,9 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.evenLightSamples = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "mesh_join" ){
-		ins >> v;
-		if( v == "on" )			rs.meshJoin = true;
-		else if( v == "off" )	rs.meshJoin = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": mesh_join: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "lamp_aim" || cmd == "glass_join" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
+	else if( cmd == "lamp_aim" || cmd == "glass_join" || cmd == "mesh_join" || cmd == "mesh_join_fill" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
 		ins >> v;
 		cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone (mrt-193); ignored" << endl;
-	}
-	else if( cmd == "mesh_join_fill" ){
-		ins >> v;
-		if( v == "on" )			rs.meshJoinFill = true;
-		else if( v == "off" )	rs.meshJoinFill = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": mesh_join_fill: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "lamp_images" ){
 		ins >> v;

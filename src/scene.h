@@ -15,7 +15,6 @@
 #include <gm.h>
 #include "lamp_paths.h"
 #include "merge.h"
-#include "mesh_join.h"
 #include "lamp_image.h"
 #include "surfaces.h"
 #include "accel.h"
@@ -238,8 +237,6 @@ typedef list<surface_t*> surfaceList;
 //   lamp_wavelengths on|off   (path only, scenes with spectra; mrt-185, spectral.h LampDraw) off (the
 //     default): a path's wavelengths are drawn from the eye's curves; on: from those times what the
 //     scene's lamps send, so that a sodium lamp's lines are always met
-//   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
-//     reach surfaces the camera sees through glass or mirrored in it; off: not
 //   lamp_images on|off   (path only; mrt-182, lamp_image.h) on (the default): a lamp seen through
 //     glass alone is found on purpose, by film points of its own in every pixel that shows glass,
 //     where lamp_paths are on; off: the camera's paths find it by chance
@@ -356,12 +353,6 @@ struct RenderSettings {
 	bool       glareWavelengths = false;	// a camera ray's wavelengths compared by the pixel's averaged pattern (mrt-186)
 	bool       glareAimed = false;	// the veiling glare's rays aimed at the bright places (mrt-186, glare_aim.h)
 	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
-	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).
-	//  meshJoinOften: how often against the default (buildMeshJoin)
-	bool       meshJoin = true;
-	double     meshJoinOften = 1.0;
-	//  meshJoinFill: as many starts a grid cell as it needs (mrt-179)
-	bool       meshJoinFill = false;
 	// path: film points of their own for the lamps seen through glass alone (mrt-182, lamp_image.h)
 	bool       lampImages = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
@@ -541,9 +532,6 @@ class Scene{
 		const float* guidePixel = nullptr;
 		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
 		merge::Store merges;
-		// builds the accelerator if there is none yet (--gpu); true: it did, and dropAccel is due
-		bool ownAccel( void );
-		void dropAccel( void );
 		size_t guidePixels = 0;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
@@ -570,8 +558,6 @@ class Scene{
 		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
 		bool lampPathsEverywhere( void ) const { return lamp.everywhere; }		// mrt-180, 193
-		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
-		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// after buildLampPaths; samples: the camera's a pixel
 		void buildLampImages( double samples, int threads, bool mirror = true );		// mirror: mrt-193, the points go by sharp mirror shares too
 		void markLampImages( uint64_t seed, int threads );		// mrt-193: the CPU's, after it and before any camera sample
@@ -734,7 +720,7 @@ class Scene{
 		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
 		//  of a vertex such a path can come from; zero: none
 		//  lampMirror (mrt-180): chains off a sharp mirror too
-		//  shared: asks whether they do share it, where only a lookup tells (mesh_join.h); null: they do
+		//  shared: asks whether they do share it (merged there: far.seen > 0, path.cc); null: they do
 		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; bool lampMirror = false; const std::function<bool()>* shared = nullptr; };
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
@@ -749,20 +735,10 @@ class Scene{
 		double lensLampShare( int i, const gmVector3& o, const gmVector3& w, const gmVector3& y, const gmVector3& ny ) const;
 		double lampDensity( Light* l );
 		double lampDensity( surface_t* s );
-		// joined to the camera through glass (mesh_join.cc)
-		meshjoin::Table meshJoin;
-		bool meshStarts( double fx, double fy, std::vector<meshjoin::Start>& out, double* plain = nullptr );
-		void fillCell( int i, int j, double one, std::vector<meshjoin::Start>& all );
-		bool meshOwns( int i, const gmVector3& D, surface_t* s, double time, const meshjoin::Land& f );
-		bool meshJoinable( surface_t* s );
-		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o );
 		// a lamp seen through glass alone (lamp_image.cc)
 		lampimage::Table lampImages;
 		double lampImageWeight( const gmVector3& camDir, double k, double T, double light, bool mirror );
 		int glassWays( double fx, double fy, double time, const std::function<void( const lampimage::Way& )>& found );
-		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );
-		void meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const meshjoin::Land&, double, double )>& add );
-		double meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		bool causticFallback = false;

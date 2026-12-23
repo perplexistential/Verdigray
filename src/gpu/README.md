@@ -211,10 +211,6 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   (`MRT_GPU_COMPILE_MB=M`: no further one beside others while the process holds over M megabytes),
   and with `MRT_GPU_COMPILE_DIR=DIR` each finished task is kept as a file there, so a compile that is stopped goes on from them (mrt-179).
   Without them it is one `optixModuleCreate`, as before. The files are of no use once the program or the driver changes; delete them then.
-- **The mesh join's trials wait in a queue** (mrt-179, `GpuJoinQueue`, programs.cu joinStep): a lamp path only notes which starts it would
-  try; launches of their own try one start a job, and jobs with more to ask go round again. Tried on the spot, one path in millions
-  needed 131,000 rays, all the others of its launch waited for it, and the wine took 479 s where it now shares the work. The picture
-  is a sum of integers, so the order of the jobs does not change it.
 - **Lamp paths towards everything** (`lamp_paths_everywhere`, mrt-180): one compile more (`MRT_LAMP_ALL`,
   `PipeSet::all`, with and without `MRT_MESH_KEYS`; and the same again for cameras with stars or glare, `MRT_CAMERA_LENS`), with the code of all the switches above and below in it;
   `LaunchParams::lampAll` says which of them the picture has on, and how many lamp paths go with a camera sample
@@ -244,16 +240,10 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   camera_optics.h `psfPixelDensity`): programs of their own (`MRT_CAMERA_AIM`, the `_aim` ones) with both. The first
   pass runs through the same raygen (`GpuCameraAim::hits`: one ray a pixel into a buffer), the host makes the map
   (`AimMap`), and each pixel works out its share of far rays once. A scene with glass needs `glass_split`.
-- **Lamp paths joined through glass** (`mesh_join`, mesh_join.h and gpu/mesh_join.cuh): the host makes
-  the table of starts (it builds a CPU tree for that) and sends it; continuation callable 3 solves one start in doubles,
-  with every ray at one call site. Programs of its own (`MRT_MESH_JOIN`, only with `glass_split`), loaded when the scene
-  has something to join; every other picture runs the programs it did. A camera path asks for its lookup only when it
-  meets a lamp, or when the light solver finds a chain the lamp paths may share (`MneeOut::ask`: the call is then made
-  again, from the same random numbers).
 - **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host picks the pixels; the
-  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 4. A
+  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 3. A
   launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
-  hundreds of surfaces hold nothing up. In the same programs as the mesh join (`MRT_MESH_JOIN`).
+  hundreds of surfaces hold nothing up. In programs of their own (`MRT_MESH_JOIN`, named for mrt-174's join through glass meshes, gone with mrt-193), only with `glass_split`.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames

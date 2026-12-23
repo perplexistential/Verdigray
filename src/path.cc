@@ -1877,12 +1877,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
 	};
 	lt.first = lamp.on;
-	// mrt-174 (mesh_join.h): or was its first vertex D seen through glass? eyeLen: the glass
-	//  surfaces from the camera on, nothing else yet (-1: something else), eyeKey: which. far:
-	//  lt.q lacks the density of the camera's paths at D, which a lookup gives (0: a lamp path does
-	//  not find this one), made only when the lamp is met
-	//  (and for lamp_image.h: the lamp itself, seen so)
-	int eyeLen = meshJoin.on || lampImages.on || merges.on || merges.tagPixels ? 0 : -1;
+	// or was its first vertex D seen through glass? eyeLen: the glass surfaces from the camera on,
+	//  nothing else yet (-1: something else); for merging (merge.h) and lamp_image.h (the lamp itself,
+	//  seen so). far: D was merged at, and lt.q lacks the density of the camera's paths there: far.seen,
+	//  1 / (pi rad^2)
+	int eyeLen = lampImages.on || merges.on || merges.tagPixels ? 0 : -1;
 	// mrt-193 (merge.h): eyeDist: the path's length through that glass, up to its last surface;
 	//  behind: the first surface that is no glass was seen through glass (the tags)
 	//  eyeMirror: one of those surfaces was no glass but a sharp mirror share (a grape's 7%), which is glass
@@ -1898,20 +1897,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  waxBounce (the check of the look where a walk comes out, below): the last bounce that was no glass's left the exit
 	//  of a walk that went in where a look was made through glass alone
 	bool waxBounce = false;
-	uint64_t eyeKey = 0;
 	double eyeK = 1.0;		// camera paths that keep to it, expected (glass_split.h along)
 	//  mrt-193: past a sharp mirror share too (lamp_image.h alongMirror); 0: by one that no point of the lamp images goes by
-	struct FarSeen { bool on = false, asked = false, mirror = false;  gmVector3 D;  surface_t* s = nullptr;  uint64_t key = 0;  int len = 0;  double seen = 0.0; } far;
-	auto farSeen = [&]() -> double {
-		if( !far.asked ){
-			far.asked = true;
-			gmVector3 w = camRay.get_dir_norm();
-			far.seen = meshSeen( far.D, far.s, w, far.key, far.len, time );
-		}
-		return far.seen;
-	};
+	struct FarSeen { bool on = false, mirror = false;  double seen = 0.0; } far;
+	auto farSeen = [&]() -> double { return far.seen; };
 	std::function<bool()> farShared;
-	if( meshJoin.on || merges.on ) farShared = [&](){ return farSeen() > 0.0; };
+	if( merges.on ) farShared = [&](){ return farSeen() > 0.0; };
 	// the path tracer's share of lamp light from y, met along d past such a glass (1: all of it)
 	auto lampShared = [&](){ return lt.q > 0.0 && ( specular ? lt.glass : lt.deep ) && ( !far.on || farSeen() > 0.0 ); };
 	auto lampWeight = [&]( const gmVector3& y, const gmVector3& ny, double pA ){
@@ -1996,7 +1987,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		double lambda, tShell, plain;
 		int nA, depth, shellHops;
 		bool splitDone, causticLooked, eyeMirror, mirrorSince;
-		uint64_t name, eyeKey;
+		uint64_t name;
 		int eyeLen;
 		double eyeK, eyeDist;
 	};
@@ -2009,7 +2000,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;  b.plain = plain[0];
 		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
 		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;  b.eyeMirror = eyeMirror;  b.mirrorSince = mirrorSince;
+		b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;  b.eyeMirror = eyeMirror;  b.mirrorSince = mirrorSince;
 		for( int k = 0; k < nA; k++ ) b.bet[k] = bet[k];
 		return b;
 	};
@@ -2017,7 +2008,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray = b.ray;  pPrev = b.pPrev;  lambda = b.lambda;  tShell = b.tShell;  plain[0] = b.plain;
 		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
 		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;  eyeMirror = b.eyeMirror;  mirrorSince = b.mirrorSince;
+		eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;  eyeMirror = b.eyeMirror;  mirrorSince = b.mirrorSince;
 		for( int k = 0; k < nA; k++ ) bet[k] = b.bet[k];
 	};
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
@@ -2215,7 +2206,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					ny.normalize();
 					w = specular ? lampWeight( y, ny, lampPA ) : lampWeight3( y, ny, lampPA, hl->pdfToward( pPrev, d, tShell + tl ), w );
 					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), LeK[0] ) ) );
-					if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), LeK[0] ) ) );
 					if( merges.on && far.on && !far.mirror && specular && bounces == 1 && !mirrorSince ){
 						merge::Store::add( merges.byBounce, mean3( mul( betaSum(), LeK[0] ) ) );
 						if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), LeK[0] ) ) );
@@ -2344,7 +2334,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				w = specular ? lampWeight( p, face, pA )
 					: lampWeight3( p, face, pA, emitterPdfArea( s ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w );
 				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular ? 1 : 0], mean3( mul( betaSum(), m->getEmission() ) ) );
-				if( far.on ) meshjoin::addTo( meshjoin::counts.byCamera, mean3( mul( betaSum(), m->getEmission() ) ) );
 				if( merges.on && far.on && !far.mirror && pA > 0.0 && specular && bounces == 1 && !mirrorSince ){
 					merge::Store::add( merges.byBounce, mean3( mul( betaSum(), m->getEmission() ) ) );
 					if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), m->getEmission() ) ) );
@@ -2469,7 +2458,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen )
 						: mrt::split::alongOne( eyeK, part, max3( meanBeta() ), eyeLen );
 				}
-				if( eyeLen >= 0 ){ eyeLen++;  eyeDist += tHit;  eyeKey = meshjoin::nextKey( eyeKey, s, reflected ); }
+				if( eyeLen >= 0 ){ eyeLen++;  eyeDist += tHit; }
 				if( mneeTrack ){
 					if( !reflected && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
 						if( mneeLen++ == 0 ) mneeSurf = s;
@@ -2902,9 +2891,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
 		// mrt-193: seen through glass, any number of surfaces: the lamp paths' hits near here are merged (below)
-		//  (or by a sharp mirror share, eyeMirror: the table's key of the mesh join knows none)
+		//  (or by a sharp mirror share, eyeMirror)
 		const bool lampMerged = merges.on && eyeLen > 0 && ( !eyeMirror || merges.mirror ) && !walkExit;
-		const bool lampFar = lampMerged || ( meshJoin.on && eyeLen > 0 && !eyeMirror && eyeLen <= meshJoin.maxLen && !walkExit && meshJoinable( s ) );		// mrt-174: seen through glass
+		const bool lampFar = lampMerged;		// seen through glass
 		if( eyeLen >= 0 ){ behind = eyeLen > 0 && !eyeMirror;  behindM = eyeLen > 0 && eyeMirror; }
 		const int eyeWas = walkExit ? -1 : eyeLen;		// (the mirror share below goes on from it)
 		mirrorSince = false;
@@ -2961,8 +2950,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		if( lampFar ){
-			far.on = true;  far.asked = false;  far.mirror = eyeMirror;
-			far.D = p;  far.s = s;  far.key = eyeKey;  far.len = depth;
+			far.on = true;  far.mirror = eyeMirror;  far.seen = 0.0;
 		}
 		// mrt-193 (merge.h): every lamp path's hit within rad of here stands for a lamp path that came
 		//  here: its light toward the camera, weighed as a joined one's with 1 / (pi rad^2) in the place
@@ -2972,7 +2960,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( lampMerged ){
 			const double at[3] = { p[0], p[1], p[2] };
 			const double rad = mrt::merge::radius( merges.coef, eyeDist + tHit, merges.fromEye( at ) );
-			far.asked = true;
 			far.seen = rad > 0.0 ? 1.0 / ( M_PI * rad * rad ) : 0.0;
 			if( far.seen > 0.0 && lampOk && ( lampQ > 0.0 || lampGloss ) ){
 				const double norm = far.seen / merges.paths;
