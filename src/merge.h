@@ -55,13 +55,14 @@ struct Hit {
 // where this thread's lamp paths put their hits (null: nowhere)
 extern thread_local std::vector<Hit>* sink;
 
-// (--merge-tags) a picture's light of four kinds, a pixel's mean
+// (--merge-tags) a picture's light of TAGS kinds, a pixel's mean (TAGS floats a pixel, no header)
 enum { TAG_BOUNCE = 0,		// camera: eye, glass, first surface, glass, lamp, by its bounce
 	TAG_MERGED,				// the same, merged
 	TAG_MERGED_MORE,		// merged, other surfaces on the lamp's way too
 	TAG_MESH,				// joined through glass by the table (mesh_join.h)
 	TAG_MIRROR_BOUNCE,		// camera: eye, a sharp mirror share (glass too), first surface, glass, lamp, by its bounce
-	TAG_MIRROR_MERGED,		// the first surface seen by a sharp mirror share, merged (whatever the lamp's way)
+	TAG_MIRROR_MERGED,		// the same, merged
+	TAG_MIRROR_MERGED_MORE,	// merged behind a sharp mirror share, other surfaces on the lamp's way too
 	TAGS };
 
 struct Store {
@@ -84,9 +85,11 @@ struct Store {
 	//  by each alone: two estimates of one number (apart from the blur)
 	//  byBounceW: the part of byBounce whose weight was under 1: what the bounce itself took as shared
 	std::atomic<double> byBounce{ 0.0 }, byBounceW{ 0.0 }, byMerge{ 0.0 };
-	// the same where the first surface was seen by a sharp mirror share (path.cc eyeMirror)
+	// the same where the first surface was seen by a sharp mirror share (path.cc eyeMirror). Its bounce is counted
+	//  whether a lamp path shares it or not (and so with lamps that send none): with the look off the line reads
+	//  the camera's light against 0, not 0 against 0
 	std::atomic<double> byBounceM{ 0.0 }, byBounceWM{ 0.0 }, byMergeM{ 0.0 };
-	// the look is made behind a sharp mirror share too. false (MRT_MERGE_MIRROR=0): as before, to see its check fail
+	// the look is made behind a sharp mirror share too. false (MRT_MERGE_MIRROR=0): as before, to see its check fail. The CPU alone: the card always looks
 	bool mirror = true;
 	// --merge-tags
 	std::vector<std::atomic<double> > tags;
