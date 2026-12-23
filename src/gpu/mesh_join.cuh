@@ -366,7 +366,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 	if( hl >= 0 ){
 		if( !front || !a.len ) return;
 		if( params.lampSeen.marking ){		// mrt-193: a marking point's find is its cell's mark, and no light (many lanes may write the same 1)
-			if( max3( a.T ) > 0.0f ) params.lampSeen.marks[L.markAt] = 1;
+			if( max3( a.T ) > 0.0f && !params.lampSeen.probe ) params.lampSeen.marks[L.markAt] = 1;		// (mrt-199: a probe's points mark nothing)
 			return;
 		}
 		const GpuLight& Lt = params.lights[hl];
@@ -481,8 +481,9 @@ template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* 
 			L.waiting = 0;  L.going = false;
 			const int pixel = G.pixels[j / G.jobsEach], r = (int)( j % G.jobsEach );
 			// mrt-193: the marking points have random numbers of their own, as Scene::markLampImages'
-			const unsigned long long stream = params.seed ^ ( G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
-			int count = G.markEach, cell = 0;
+			//  mrt-199: and a probe's points (GpuImages::probe) their own again: the marking points' are as they were
+			const unsigned long long stream = params.seed ^ ( G.probe ? 0x2545F4914F6CDD1DULL : G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
+			int count = G.probe ? G.probe : G.markEach, cell = 0;
 			L.point = r * IMAGE_JOB;
 			L.own = 0.0f;  L.markAt = 0;
 			if( !G.marking ){

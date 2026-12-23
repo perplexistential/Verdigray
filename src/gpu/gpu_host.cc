@@ -3074,10 +3074,48 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.marking = 1;
 			L.lampSeen.jobsEach = ( T.markEach + IMAGE_JOB - 1 ) / IMAGE_JOB;
 			L.lampSeen.jobs = (unsigned)( T.pixels.size() * L.lampSeen.jobsEach );
+			// mrt-199 (ORDER 3): a probe first, MRT_IMAGE_PROBE points a pixel (default 16), with random numbers of their own and
+			//  marking nothing: the rays they take a point order the marking jobs as the marking points' order the counting ones.
+			//  Its rays, launches and clocks are its own (reported, then taken out of the marking's)
+			std::vector<float> probeRays;
+			const int probe = imageOrderMode == 3 && dImageJobRays.p ? ( getenv( "MRT_IMAGE_PROBE" ) ? atoi( getenv( "MRT_IMAGE_PROBE" ) ) : 16 ) : 0;
+			if( probe > 0 ){
+				const double tProbe = ms( tRender );
+				LaunchParams Q = L;
+				Q.lampSeen.probe = std::min( probe, IMAGE_JOB );  Q.lampSeen.jobsEach = 1;  Q.lampSeen.jobs = (unsigned)T.pixels.size();
+				const std::vector<unsigned> zq = imageZ( T, w );
+				CUDA_CHECK( cudaMemcpy( dImageOrder.p, zq.data(), zq.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+				Q.lampSeen.order = dImageOrder.as<unsigned>();  Q.lampSeen.orderCount = Q.lampSeen.jobs;  Q.lampSeen.rounds = 0;
+				const int launches0 = imageLaunches;
+				if( !launchImages( Q ) ) return false;
+				unsigned long long probeRaysAll = 0;
+				CUDA_CHECK( cudaMemcpy( &probeRaysAll, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( probeRaysAll ), cudaMemcpyDeviceToHost ) );
+				CUDA_CHECK( cudaMemset( dImageCounts.p, 0, dImageCounts.bytes ) );
+				if( dImageClocks.p ) CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
+				std::vector<unsigned> jr( Q.lampSeen.jobs );
+				CUDA_CHECK( cudaMemcpy( jr.data(), dImageJobRays.p, jr.size() * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
+				CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
+				probeRays.resize( jr.size() );
+				for( size_t q = 0; q < jr.size(); q++ ) probeRays[q] = (float)jr[q] / Q.lampSeen.probe;
+				cerr << "gpu: lamp images: a probe of the marking points' cost, " << Q.lampSeen.probe << " points a pixel (MRT_IMAGE_PROBE): " << probeRaysAll << " rays in "
+					<< imageLaunches - launches0 << " launches, " << (int)( ms( tRender ) - tProbe ) << " ms" << endl;
+				imageLaunches = launches0;  imageTailMs = 0.0;  imageTail = 0;
+			}
 			if( imageOrder ){		// mrt-199: in their own order, dealt in rounds
 				std::vector<unsigned> order;
 				order.reserve( L.lampSeen.jobs );
 				for( unsigned q : imageZ( T, w ) ) for( int r = 0; r < L.lampSeen.jobsEach; r++ ) order.push_back( q * L.lampSeen.jobsEach + r );
+				if( !probeRays.empty() ){		// (ORDER 3: the costliest first, in buckets of 2x, each in Z order)
+					std::vector<std::pair<int, unsigned>> key( order.size() );
+					for( size_t i = 0; i < order.size(); i++ ){
+						const unsigned q = order[i] / L.lampSeen.jobsEach;
+						const int r = (int)( order[i] % L.lampSeen.jobsEach );
+						const double cost = (double)std::min( IMAGE_JOB, T.markEach - r * IMAGE_JOB ) * probeRays[q];
+						key[i] = { cost < 1.0 ? 0 : -1 - (int)std::log2( cost ), order[i] };
+					}
+					std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
+					for( size_t i = 0; i < order.size(); i++ ) order[i] = key[i].second;
+				}
 				CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
 				L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = L.lampSeen.jobs;  L.lampSeen.rounds = imageOrderMode == 2;
 			}
