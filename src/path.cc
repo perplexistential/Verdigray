@@ -2893,6 +2893,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm ); }, rdepth );
 				} );
 				merges.asked.fetch_add( 1, std::memory_order_relaxed );
+				if( eyeDist + tHit > mrt::merge::LONGEST * merges.fromEye( at ) ) merges.limited.fetch_add( 1, std::memory_order_relaxed );
 				merges.taken.fetch_add( took, std::memory_order_relaxed );
 			}
 		}
