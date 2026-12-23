@@ -1832,7 +1832,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	const gmVector3 fogAlbedo = toLinear( settings.fogColor );
 	bool prevFog = false;		// the last vertex was a scattering in the fog
 	bool prevRough = false;		// ... a rough mirror that took light samples (roughMirror)
-	// the light samples a vertex took of an area light: its shadow_samples at the first hit
+	// mrt-193: ... the path's x1, its first surface that is no sharp glass and no sharp mirror share (none of
+	//  the camera's bounces before it: bounces 0 there, 1 after its own)
+	bool prevX1 = false;
+	// the light samples a vertex took of an area light: its shadow_samples at x1, seen directly as before,
+	//  and since mrt-193 through glass or by a sharp mirror share too. There the lamp straight onto x1 is the
+	//  light samples' and the bounce's alone (no lamp path keeps that hit), and with one sample the bounce
+	//  kept a weight of 0.1 to 0.4 on the wine's table close under the window, seen through the glass: dots
+	//  (MEASURED, mrt-193 worker 8). Balance heuristic with nL samples (Veach and Guibas 1995)
 	auto lampSamples = [&]( Light* l, bool first, bool rough ){
 		const int n = first ? l->gridN() * l->gridN() : 1;
 		return rough ? std::max( (int)nextPow2( (uint32_t)n ), (int)ROUGH_LIGHT_SAMPLES ) : n;
@@ -2213,7 +2220,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( ( !specular || pdfPrev > 0.0 ) && !( hl->isTraced() && !settings.lightSampling ) ){
 					// the previous vertex took nL samples of this light (a fog vertex: 1)
-					int nL = lampSamples( hl, rdepth == 1 && !prevFog, prevRough && !prevFog );
+					int nL = lampSamples( hl, prevX1 && !prevFog, prevRough && !prevFog );
 					double pl = hl->pdfToward( pPrev, d, tShell + tl );
 					w = pdfPrev / ( nL * pl + pdfPrev );
 				}
@@ -3074,7 +3081,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				continue;
 			}
 			// area light: nL points (lampSamples), MIS with the bounce
-			const int nL = lampSamples( light, rdepth == 0, roughMirror );
+			const int nL = lampSamples( light, bounces == 0, roughMirror );		// (x1: prevX1)
 			const double sa = M_PI / light->solidAngle( p );
 			const double lampPA = lampHere > 0.0 && !last ? lampDensity( light ) : 0.0;		// (the last vertex: no bounce, no lamp path)
 			gmVector3 sum[PathLanes::N];
@@ -3612,6 +3619,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		tShell = 0.0;
 		prevFog = false;
 		prevRough = roughMirror;
+		prevX1 = bounces == 1;		// (its bounce is counted above; a sharp vertex after x1 leaves pdfPrev 0, so nL goes unread)
 		ray.set_origin( p );
 		ray.set_dir( wi );
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
@@ -3654,6 +3662,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		specular = false;
 		pdfPrev = f.pdf;
 		prevFog = prevRough = false;		// (a fan's vertex has no mirror share)
+		prevX1 = fan.bounces == 1;
 		causticCovered = causticFb = false;
 		mneeTrack = fan.mnee;
 		mneeR = false;
