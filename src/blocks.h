@@ -162,7 +162,11 @@ enum Rule {
 	RULE_LEAST_SUM = 2	// the least summed variance of the picture for its budget: one more sample gains the same in
 						//  every block, s^2 answer'( t ) alike (Neyman 1934's allocation, here with answer() for 1 / n)
 };
-const Rule RULE = RULE_EVEN;		// NOT settled: to be set from the wine's two-seed grain table
+// MEASURED (mrt-197, the wine at 480x270, 576 passes, seeds 8107 and 8108, no points, CPU and card alike): against
+//  fixed counts, rule 2 takes the worst half-area's grain from 2.14 to 1.5 screen steps, the pear's darker half from
+//  2.1 to 1.0, the dots from 41 to 15; the calm table and wall lose 3 to 10%; every area's mean holds. Rule 0 does less
+//  in the glass (1.88), rule 1 is worse than fixed counts in the glass, the bottle and the wall
+const Rule RULE = RULE_LEAST_SUM;
 inline Rule ruleByEnv( Rule other ){
 	const char* e = getenv( "MRT_BLOCK_RULE" );
 	return e && e[0] >= '0' && e[0] <= '2' ? (Rule)( e[0] - '0' ) : other;
