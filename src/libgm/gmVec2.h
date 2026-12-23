@@ -138,7 +138,7 @@ inline gmVector2& gmVector2::operator *=(double c)
 
 inline gmVector2& gmVector2::operator /=(double c)
 {
-  assert(!gmIsZero(c));
+  assert(c != 0.0);		// (see gmVec3.h: not gmIsZero)
   v_[0] /= c; v_[1] /= c;
   return *this;
 }
@@ -165,7 +165,7 @@ inline gmVector2 gmVector2::operator *(double c) const
 
 inline gmVector2 gmVector2::operator /(double c) const
 {
-  assert(!gmIsZero(c));
+  assert(c != 0.0);		// (see gmVec3.h: not gmIsZero)
   return gmVector2(v_[0] / c, v_[1] / c);
 }
 
@@ -205,7 +205,7 @@ inline double gmVector2::lengthSquared() const
 inline gmVector2& gmVector2::normalize()
 {
   double len = length();
-  assert(!gmIsZero(len));
+  assert(len != 0.0);		// (see gmVec3.h: not gmIsZero)
   *this /= len;
   return *this;
 }
