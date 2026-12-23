@@ -32,7 +32,7 @@
 namespace mrt {
 namespace lamp {
 
-enum { MAX_TARGETS = 64 };		// glass objects aimed at: the largest ones (the rest stay the path tracer's)
+enum { MAX_TARGETS = 64 };		// objects aimed at: the largest glass ones, then (mrt-193) the largest with a sharp mirror share (the rest stay the path tracer's)
 
 // mrt-171, a camera with a lens. A path to it has one more vertex, the point q where its ray
 //  crosses the plane through the eye (the thin lens itself; a traced lens's entrance pupil,
@@ -219,7 +219,7 @@ MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
 }
 
 // mrt-180, `lamp_paths_everywhere`: a lamp path leaves y towards everything: by the cosine, or
-//  (share g, where there is glass) at a target as above. pAim: aimPdf's
+//  (share g, where there are targets: glass and, mrt-193, sharp mirror shares) at a target as above. pAim: aimPdf's
 template<class R>
 MRT_LP R startPdf( R g, R pAim, R cosL ){
 	return g * pAim + ( R( 1 ) - g ) * cosL * R( 0.3183098861837907 );
