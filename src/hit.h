@@ -33,6 +33,13 @@ class hit_t
 		void setUV( double u, double v ){ uv_u = u; uv_v = v; uvValid = true; }
 		void clearUV( void ){ uvValid = false; tangentValid = false; face = NULL; sphereR = 0; fpNormalSet = false; }
 
+		// mrt-194 (material.h): what the material's maps say here; Scene::surfaceAlbedo
+		//  sets all three on every call. mapRough: roughness_map's roughness (< 0: no
+		//  map); mapSpec: specular_map's factor on the highlight; bumpVar: the variance
+		//  of the normal map's slopes that the pixel's footprint averaged away, per
+		//  axis (bump_roughness; skin.h)
+		double mapRough = -1.0, mapSpec = 1.0, bumpVar = 0.0;
+
 		// the tangent dP/du at the hit (interpolated, not normalised) and the
 		//  bitangent's sign: B = sign * cross(N, T) (normal maps; mesh.cc)
 		bool hasTangent( void ){ return tangentValid; }

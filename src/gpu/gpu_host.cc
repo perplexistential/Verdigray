@@ -202,6 +202,7 @@ class GpuSceneBuilder {
 		std::vector<GpuSphere>   spheres;
 		std::vector<GpuCurveSeg> curveSegs;		// begin_hair strands, all blocks
 		std::vector<float4>      curvePoints;	// x y z radius
+		std::vector<float>       lobeTables;	// mrt-194 (skin.h): LaunchParams::lobeTables
 		std::vector<float3>      curveColors;	// mrt-194: `curves` colours, per control point (x < 0: none); empty: no block has any
 		// mrt-194: moving strands (hair.h, shutter keys). curveKeys > 1: curvePoints holds
 		//  that many copies of curvePointCount points, key after key (finishCurveKeys)
@@ -305,6 +306,9 @@ class GpuSceneBuilder {
 		std::map<const void*, int> imageIndex;		// image_texture* or a material's texMap
 		std::vector<std::pair<polygon*, int>> shells;	// edge shell, its polygon's surface
 		int addImage( const image_texture* t );
+		// mrt-194 (skin.h): the lobes' tables, each once (lobeTables)
+		std::map<const void*, int>       lobeIndex;
+		int addLobeTable( const skin::Table* t );
 		int addImageEntry( const void* key, const GpuImage& g, const image_texture* t, std::vector<float> rgb );
 		int addLegacyImage( ::material* m );
 		int addProc( const procedural_texture& t );
@@ -357,6 +361,15 @@ int GpuSceneBuilder::addImageEntry( const void* key, const GpuImage& g, const im
 	imageTex.push_back( t );
 	imageData.push_back( std::move( rgb ) );
 	return imageIndex[key] = (int)images.size() - 1;
+}
+int GpuSceneBuilder::addLobeTable( const skin::Table* t ){
+	auto it = lobeIndex.find( t );
+	if( it != lobeIndex.end() ) return it->second;
+	for( int j = 0; j < skin::Table::NR; j++ ){
+		for( int i = 0; i < SPEC_E_N; i++ ) lobeTables.push_back( (float)t->E[j][i] );
+		lobeTables.push_back( (float)t->Eavg[j] );
+	}
+	return lobeIndex[t] = (int)lobeIndex.size();
 }
 int GpuSceneBuilder::addImage( const image_texture* t ){
 	auto it = imageIndex.find( t );
@@ -506,6 +519,16 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.specEavg = (float)m->getSpecEavg();
 	for( int i = 0; i < SPEC_E_N; i++ )
 		g.specE[i] = (float)m->getSpecE()[i];
+	// mrt-194 (skin.h): the lobes' table; skin's second lobe and its share
+	g.lobeTable = -1;  g.skin = 0;  g.lobeF0 = 0.04f;  g.skinA2 = 1.0f;  g.skinW1 = 1.0f;
+	if( g.kind == MAT_PHONG && m->hasLobes() ){
+		g.lobeTable = addLobeTable( m->getLobeTable() );
+		g.lobeF0 = (float)m->lobeF0();
+		if( m->isSkin() ){
+			const skin_params* sk = m->getSkin();
+			g.skin = 1;  g.skinA2 = (float)( sk->a2 / sk->a1 );  g.skinW1 = (float)sk->w1;
+		}
+	}
 	if( m->hasEmission() ){
 		g.emits = 1;
 		g.emission = F3( m->getEmission() );
@@ -568,6 +591,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	// textures and relief (Scene::surfaceAlbedo)
 	GpuSurfTex& T = g.tex;
 	T.legacy = T.colorMap = T.normalMap = T.proc = -1;
+	T.roughMap = T.specMap = T.slopeMap = -1;
 	if( m->isTextureMapped() ){
 		T.legacy = addLegacyImage( m );
 		if( T.legacy >= 0 && strcmp( s->name(), "sphere" ) ) wantTriTex = true;
@@ -575,6 +599,9 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	if( m->usesUVs() ){
 		if( image_texture* t = m->getColorMap() )  T.colorMap = addImage( t );
 		if( image_texture* t = m->getNormalMap() ) T.normalMap = addImage( t );
+		if( image_texture* t = m->getRoughMap() )  T.roughMap = addImage( t );
+		if( image_texture* t = m->getSpecMap() )   T.specMap = addImage( t );
+		if( image_texture* t = m->getSlopeMap() )  T.slopeMap = addImage( t );
 		T.normalStrength = (float)m->getNormalStrength();
 		T.uScale = (float)m->getUScale();  T.vScale = (float)m->getVScale();
 		wantTriTex = true;
@@ -945,7 +972,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 			o.pA = (float)scene.lampDensity( s );
 			if( ( o.ball = T.ballOf( s ) ) >= 0 ) lampBalls[o.ball].surf = (int)i - 1;
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 );
-			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
+			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !m->hasLobes() )		// (mrt-194: skin.h's lobes are the camera's paths' alone)
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
 					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
@@ -2291,10 +2318,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		out.d = d;
 		return true;
 	};
-	SceneBuf dCurveSegs, dCurvePts, dCurveCols, dPerm;
+	SceneBuf dCurveSegs, dCurvePts, dCurveCols, dLobes, dPerm;
 	const int* perm = perlinPermutation();
 	if( !put( dCurveSegs, "CurveSegs", B.curveSegs ) || !put( dCurvePts, "CurvePts", B.curvePoints )
-			|| !put( dCurveCols, "CurveCols", B.curveColors )
+			|| !put( dCurveCols, "CurveCols", B.curveColors ) || !put( dLobes, "Lobes", B.lobeTables )
 			|| !put( dPerm, "Perm", std::vector<int>( perm, perm + 512 ) ) ){
 		cerr << "gpu: out of device memory (hair data)" << endl;
 		return false;
@@ -2474,6 +2501,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.curveSegs = dCurveSegs.as<GpuCurveSeg>();
 	P.curvePoints = dCurvePts.as<float4>();
 	P.curveColors = B.curveColors.empty() ? nullptr : dCurveCols.as<float3>();
+	P.lobeTables = B.lobeTables.empty() ? nullptr : dLobes.as<float>();
 	P.curveKeys = B.curveKeys;
 	P.curvePointCount = (int)B.curvePointCount;
 	P.perm = dPerm.as<int>();

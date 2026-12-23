@@ -2634,25 +2634,61 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// the Phong highlight: by default a GGX lobe ks (1 - R) GGX(F0 0.04) over the
 		//  diffuse, the diffuse coupled to it (Kelemen & Szirmay-Kalos 2001; mrt-97,
 		//  microfacet.h); `shading phong` keeps the 2007 direct-light highlight (ks)
-		const double ksAll = ( isMetal || layered || onHair || walkExit ) ? 0.0 : m->getSpecularStrength();
-		const bool ggxSpec = ksAll > 0.0 && !settings.shadingPhong;
+		//  mrt-194 (skin.h): `gen`: the highlight by the lobes' table: skin's two lobes and
+		//  its fuzz, or one lobe whose roughness the maps give here (hit.h)
+		const bool phongKind = !( isMetal || layered || onHair || walkExit );
+		const double ksAll = phongKind ? m->getSpecularStrength() * hit.mapSpec : 0.0;
+		const bool gen = phongKind && m->hasLobes() && !settings.shadingPhong;
+		const bool ggxSpec = ( ksAll > 0.0 || gen ) && !settings.shadingPhong;
 		const double ks = ggxSpec ? 0.0 : ksAll;
 		const double ksG = ggxSpec ? std::min( 1.0, ksAll ) : 0.0;
 		const double sA = ggxSpec ? m->getSpecAlpha() : 0.0;
 		const gmVector3 kS = gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) * ksG;
 		double Eo = 0.0, cplN = 1.0, pS = 0.0;		// ks E(wo), 1 / (1 - ks Eavg), the lobe's pick
+		skin::Lobes lobes;
+		//  skin's fuzz (the sheen of principled.h on top): its strength, alpha and colour, its
+		//  albedo at wo, what it leaves for the rest (1 - Es), and its pick within the lobe's
+		double shW = 0.0, shA = 0.5, shEs = 0.0, shK = 1.0, pSh = 0.0;
+		gmVector3 cSheenK[PathLanes::N];
+		auto specE = [&]( double mu ) -> double { return gen ? lobes.E( mu ) : m->specAlbedo( mu ); };
 		if( ggxSpec ){
 			frameAround( ns, tX, tY );
 			woL = gmVector3( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
 			if( woL[2] < 1e-4 ){ woL[2] = 1e-4; woL.normalize(); }
-			Eo = ksG * m->specAlbedo( woL[2] );
-			cplN = 1.0 / ( 1.0 - ksG * m->getSpecEavg() );
-			const double wS = mean3( kS ) * m->specAlbedo( woL[2] ), wD = aD * ( 1.0 - Eo );
+			if( gen ){
+				const skin_params* sk = m->isSkin() ? m->getSkin() : nullptr;
+				double a1 = hit.mapRough >= 0.0 ? metal_params::toAlpha( hit.mapRough ) : m->getSpecAlpha();
+				double a2 = sk ? a1 * sk->a2 / sk->a1 : a1;
+				if( hit.bumpVar > 0.0 ){ a1 = skin::widened( a1, hit.bumpVar );  a2 = skin::widened( a2, hit.bumpVar ); }
+				lobes.init( m->getLobeTable(), m->lobeF0(), a1, a2, sk ? sk->w1 : 1.0 );
+			}
+			Eo = ksG * specE( woL[2] );
+			cplN = 1.0 / ( 1.0 - ksG * ( gen ? lobes.Eavg() : m->getSpecEavg() ) );
+			const double wS = mean3( kS ) * specE( woL[2] ), wD = aD * ( 1.0 - Eo );
 			pS = wD <= 0.0 ? 1.0 : std::min( 0.85, std::max( 0.15, wS / ( wS + wD ) ) );
+			const layer_params* L = m->getLayers();
+			if( gen && m->isSkin() && L->sheen > 0.0 ){
+				shW = L->sheen;  shA = L->sheenAlpha;
+				double top = 0.0;
+				for( int k = 0; k < nA; k++ ){
+					// the fuzz's colour: white to the skin colour's hue (Burley 2012, as principled.h)
+					const gmVector3& al = albedoK[k];
+					const double lum = 0.3 * al[0] + 0.6 * al[1] + 0.1 * al[2];
+					const gmVector3 tint = lum > 0.0 ? al / lum : gmVector3( 1, 1, 1 );
+					cSheenK[k] = gmVector3( 1, 1, 1 ) * ( 1.0 - L->sheenTint ) + tint * L->sheenTint;
+					for( int c = 0; c < 3; c++ ) cSheenK[k][c] = std::max( 0.0, cSheenK[k][c] );
+					top = std::max( top, max3( cSheenK[k] ) );
+				}
+				shEs = shW * std::min( 1.0, top ) * L->sheenAlbedo( woL[2] );
+				shK = 1.0 - shEs;
+				const double wF = shEs, wSk = shK * wS, wDk = shK * wD;
+				pS = wDk <= 0.0 ? 1.0 : std::min( 0.85, std::max( 0.15, ( wSk + wF ) / ( wSk + wF + wDk ) ) );
+				pSh = wF > 0.0 ? std::min( 0.9, std::max( 0.1, wF / ( wF + wSk ) ) ) : 0.0;
+			}
 		}
 		// the diffuse's share toward wi: (1 - ks E(wo)) (1 - ks E(wi)) / (1 - ks Eavg)
 		auto coupling = [&]( const gmVector3& wi ) -> double {
-			return ( 1.0 - Eo ) * ( 1.0 - ksG * m->specAlbedo( dot( ns, wi ) ) ) * cplN; };
+			return ( 1.0 - Eo ) * ( 1.0 - ksG * specE( dot( ns, wi ) ) ) * cplN; };
 		const gmVector3 F04( 0.04, 0.04, 0.04 );
 		auto evalFl = [&]( const gmVector3& wi, double diffuseShare, int k ) -> gmVector3 {
 			const double c = dot( ns, wi );
@@ -2733,6 +2769,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( isMetal )
 				return ggx::evalCos( f0K[k], woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
+			if( gen ){
+				// skin.h: fuzz + (1 - Es) (the lobes + what goes under)
+				if( !( c > 0.0 ) ) return gmVector3();
+				const gmVector3 wiL = toLocal( wi );
+				gmVector3 f = kdK[k] * ( diffuseShare * c / M_PI * coupling( wi ) ) + mul( kS, lobes.evalCos( woL, wiL ) );
+				if( shW > 0.0 ) f = f * shK + cSheenK[k] * ( shW * principled::sheenCos( woL, wiL, shA ) );
+				return f;
+			}
 			if( ggxSpec )
 				return c > 0.0 ? kdK[k] * ( diffuseShare * c / M_PI * coupling( wi ) )
 					+ mul( kS, ggx::evalCos( F04, woL, toLocal( wi ), sA, sA ) ) : gmVector3();
@@ -2752,6 +2796,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( isMetal )
 				return ggx::pdfVNDF( woL, toLocal( wi ), mp->ax, mp->ay );
 			double c = dot( ns, wi );
+			if( gen ){
+				if( !( c > 0.0 ) ) return 0.0;
+				const double pl = lobes.pdf( woL, toLocal( wi ) );
+				return ( 1.0 - pMirror ) * ( ( 1.0 - pS ) * c / M_PI + pS * ( pSh * c / M_PI + ( 1.0 - pSh ) * pl ) );
+			}
 			if( ggxSpec )
 				return c > 0.0 ? ( 1.0 - pMirror ) * ( ( 1.0 - pS ) * c / M_PI
 					+ pS * ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 0.0;
@@ -2778,7 +2827,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		int gLeaf = -1;
 		const guiding::SDTree* gTree = gSamp;
 		bool aimHere = false;		// mrt-179: gTree is the lamp paths' (below)
-		auto gFit = [&](){ return !hb && !tlay && !fl && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
+		auto gFit = [&](){ return !hb && !tlay && !fl && !gen && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
 		if( gSamp && gFit() ){
 			gLeaf = gSamp->leafAt( p );
 			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
@@ -2828,7 +2877,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( eyeLen >= 0 ) behind = eyeLen > 0;
 		eyeLen = -1;
 		const bool lampSeen = lt.seen() || lampFar;
-		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief;
+		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief && !m->hasLobes();		// (mrt-194: skin.h, the camera's paths alone)
 		gmVector3 lampG;
 		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
 		if( lampOk ){
@@ -3174,7 +3223,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const gmVector3 E = caustics->irradiance( p, ns );
 			if( E[0] + E[1] + E[2] > 0.0 )
 				addLanes( [&]( int k ){
-					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * ( ggxSpec ? 1.0 - Eo : 1.0 ) ); }, 0 );
+					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * ( ggxSpec ? ( 1.0 - Eo ) * shK : 1.0 ) ); }, 0 );
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -3379,6 +3428,31 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				else mneeTrack = false;
 			}
 		}
+		else if( gen && ( c - pMirror ) / ( 1.0 - pMirror ) < pS ){
+			// mrt-194 (skin.h): the lobes and the fuzz, one of them picked (pSh the fuzz, by
+			//  the cosine; else a visible normal of one lobe), weighted by all of them over
+			//  the density of the pick: f / ( pS (pSh cos/pi + (1 - pSh) pdf_lobes) )
+			gmVector3 wiL;
+			if( pSh > 0.0 && u < pSh ){
+				double x, y;
+				concentricDisc( u / pSh, v, x, y );
+				wiL = gmVector3( x, y, sqrt( std::max( 0.0, 1.0 - x * x - y * y ) ) );
+			}
+			else
+				wiL = lobes.sample( woL, pSh > 0.0 ? ( u - pSh ) / ( 1.0 - pSh ) : u, v );
+			if( wiL[2] <= 0.0 ) break;		// scattered below the surface: lost
+			const double pl = pSh * wiL[2] / M_PI + ( 1.0 - pSh ) * lobes.pdf( woL, wiL );
+			if( !( pl > 0.0 ) ) break;
+			const gmVector3 fg = mul( kS, lobes.evalCos( woL, wiL ) ) * shK;
+			const double fz = shW > 0.0 ? shW * principled::sheenCos( woL, wiL, shA ) : 0.0;
+			const double over = 1.0 / ( pl * pS * ( 1.0 - pMirror ) );
+			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], fg + cSheenK[k] * fz ) * over;
+			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
+			pdfPrev = pdfB( wi );
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
 		else if( ggxSpec && ( c - pMirror ) / ( 1.0 - pMirror ) < pS ){
 			// the GGX lobe (mrt-97): a visible normal (Heitz 2018), weight
 			//  ks (1 - R) F G2/G1 over the lobe's pick; MIS takes the whole pdfB
@@ -3420,7 +3494,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( fl ) kR = kR * ( 1.0 - fl->absorb( lambda ) );
 				beta = mul( mul( beta, T ), kR ) / ( 1.0 - pMirror );
 				if( ggxSpec )		// the diffuse's albedo under the lobe, over its pick
-					beta = beta * ( ( 1.0 - Eo ) / ( 1.0 - pS ) );
+					beta = beta * ( ( 1.0 - Eo ) * shK / ( 1.0 - pS ) );
 				if( max3( beta ) <= 0.0 )
 					break;
 				p = pi;
@@ -3446,7 +3520,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			frameAround( ns, a, b );
 			wi = a * x + b * y + ns * z;
 			if( ggxSpec )		// the coupled diffuse over its pick (mrt-97)
-				scaleAll( coupling( wi ) / ( 1.0 - pS ) );
+				scaleAll( coupling( wi ) * shK / ( 1.0 - pS ) );
 			if( fl ){
 				// the base's reflection or the dye's light, picked by their albedos; the
 				//  dye's comes from a shorter wavelength, where the path goes on

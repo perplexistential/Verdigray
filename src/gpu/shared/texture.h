@@ -478,10 +478,14 @@ MRT_HD RayDiffG tfTransfer( const RayDiffG& in, const TexHit& h, float3 pw, floa
 
 // Scene::surfaceAlbedo: the colour (as written: sRGB when tone mapped), and n
 //  tilted by the normal map and the bump
+// mrt-194 (hit.h's mapRough, mapSpec, bumpVar): what the highlight's maps say at the hit
+struct MapOut { float rough, spec, bumpVar; };
+
 MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const GpuProcTex* procs,
-		const TexHit& h, float3& n ){
+		const TexHit& h, float3& n, MapOut* mo = nullptr ){
 	const GpuSurfTex& T = m.tex;
 	float3 c = m.color;
+	if( mo ){ mo->rough = -1.0f;  mo->spec = 1.0f;  mo->bumpVar = 0.0f; }
 	if( T.legacy >= 0 ){
 		const GpuImage& I = images[T.legacy];
 		if( h.sphere ){
@@ -499,7 +503,7 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 		}
 		// a face that is not a quad keeps its colour, as on the CPU
 	}
-	if( ( T.colorMap >= 0 || T.normalMap >= 0 ) && h.tri && h.tri->hasUV ){
+	if( ( T.colorMap >= 0 || T.normalMap >= 0 || T.roughMap >= 0 || T.specMap >= 0 ) && h.tri && h.tri->hasUV ){
 		const GpuTriTex& t = *h.tri;
 		const float b0 = 1.0f - h.b1 - h.b2;
 		const float u = ( t.uv0.x * b0 + t.uv1.x * h.b1 + t.uv2.x * h.b2 ) * T.uScale;
@@ -511,6 +515,16 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 		}
 		if( T.colorMap >= 0 )
 			c = filt ? imageFilter( images[T.colorMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.colorMap], u, v );
+		if( mo ){
+			if( T.roughMap >= 0 )
+				mo->rough = clampf( ( filt ? imageFilter( images[T.roughMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.roughMap], u, v ) ).x, 0.0f, 1.0f );
+			if( T.specMap >= 0 )
+				mo->spec = clampf( ( filt ? imageFilter( images[T.specMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.specMap], u, v ) ).x, 0.0f, 1.0f );
+			if( T.slopeMap >= 0 && filt && t.hasTangent ){
+				const float3 s2 = imageFilter( images[T.slopeMap], u, v, dudx, dvdx, dudy, dvdy );
+				mo->bumpVar = 0.5f * T.normalStrength * T.normalStrength * fmaxf_( 0.0f, s2.z - s2.x * s2.x - s2.y * s2.y );
+			}
+		}
 		if( T.normalMap >= 0 && t.hasTangent ){
 			float3 nn = n;
 			const float nl = length( nn );

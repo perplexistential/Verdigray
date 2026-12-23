@@ -16,6 +16,8 @@ says where it is from.
                         from a `curves` file (colour along and between strands), a short
                         fuzz grown with on_previous, both tied to the mesh (rest_file)
   film_strands_still.ray  the same at the shutter's opening only (no keys)
+  film_skin.ray         three heads: the plain material over the subsurface walk, `skin`,
+                        `skin` with the fuzz
 
 The head's motion, t in frames: a turn about Y of TURN degrees a frame plus a nod about X
 that grows up the head (so the mesh bends: it is not one rigid motion). A frame's shutter is
@@ -256,6 +258,38 @@ def curves_scene():
             % (STUDIO, FLOOR.replace("-0.16", "-0.4"), beads, HAIR_MAT, view))
 
 
+def enc(c):
+    """a linear colour as the scene's `color` words (sRGB encoded)"""
+    return " ".join("%.4f" % (12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055) for x in c)
+
+
+# Jensen et al. 2001 Fig. 5(b), "Skin2": diffuse reflectance 0.63 0.44 0.34; its mean free path
+#  1 / (sigma_s' + sigma_a) = 1 / (1.09 + 0.013), 1 / (1.59 + 0.070), 1 / (1.79 + 0.145) mm (derived)
+SKIN_COLOUR = (0.63, 0.44, 0.34)
+SKIN_UNDER = "        subsurface 0.907 0.602 0.517 0.001 1\n"
+
+
+def skin_scene():
+    """three heads: the plain material with the walk and its one highlight; `skin` (two lobes,
+    the index's Fresnel); `skin` with the fuzz"""
+    mats = [
+        "        color %s\n        ambient 0 0 0\n        specular 1\n        phong 31\n%s" % (enc(SKIN_COLOUR), SKIN_UNDER),
+        "        color %s\n        ambient 0 0 0\n        skin\n%s" % (enc(SKIN_COLOUR), SKIN_UNDER),
+        "        color %s\n        ambient 0 0 0\n        skin\n        sheen 1\n        sheen_roughness 0.5\n%s" % (enc(SKIN_COLOUR), SKIN_UNDER),
+    ]
+    body = ""
+    for i, m in enumerate(mats):
+        body += ("    begin_mesh\n      file film/head_rest.obj\n      translate %.3f 0 0\n      smooth 1\n"
+                 "      begin_material\n%s      end_material\n    end_mesh\n" % (0.19 * (i - 1), m))
+    view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0 0.05 0.7").replace("vwidth 0.62", "vwidth 0.95").replace("aspect 1.33333333", "aspect 2").replace("xres 800", "xres 1200")
+    return ("# scenes/film_skin.ray: skin (src/skin.h). Left: the plain material, one highlight lobe (phong 31: alpha 0.126,\n"
+            "#  F0 0.04) over the subsurface walk. Middle: `skin`, its two lobes (alpha 0.25 and 0.125, 85 : 15, index 1.4).\n"
+            "#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2.\n"
+            "# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+            "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s\n%s  end_scene\n\n%send_frame\n"
+            % (STUDIO, FLOOR, body, view))
+
+
 def key_times(frame):
     return [frame + SHUTTER * (k / (KEYS - 1) - 0.5) for k in range(KEYS)]
 
@@ -313,6 +347,8 @@ def main():
                           % (name, " in the shutter (3 keys)" if moving else ", the shutter closed"), 0, moving))
     with open(os.path.join(here, "film_curves.ray"), "w") as o:
         o.write(curves_scene())
+    with open(os.path.join(here, "film_skin.ray"), "w") as o:
+        o.write(skin_scene())
     print("wrote scenes/film_strands*.ray and scenes/film/ (%d strands, %d triangles)" % (len(strands), len(f)))
 
 
