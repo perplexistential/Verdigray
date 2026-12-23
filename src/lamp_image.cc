@@ -5,6 +5,7 @@
 #include "lamp_image.h"
 #include "functions.h"
 #include "rng.h"
+#include "tonemap.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,10 +23,11 @@ lampimage::Counts lampimage::counts;
 using lampimage::counts;
 
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){ return gmVector3( a[0] * b[0], a[1] * b[1], a[2] * b[2] ); }
 
 // which pixels get points, and how many
-void Scene::buildLampImages( double samples, int threads ){
+void Scene::buildLampImages( double samples, int threads, bool mirror ){
 	lampImages = lampimage::Table();
 	if( !settings.lampImages || !lamp.on || lamp.lights.empty() ) return;
 	if( lamp.cam.lens ){		// as the mesh join
@@ -36,6 +38,8 @@ void Scene::buildLampImages( double samples, int threads ){
 	double top = 0.0;
 	for( Light* l : lamp.lights ) top = std::max( top, max3( lampRadianceOf( l ) ) );
 	if( !( top > 0.0 ) ) return;
+	// mrt-193: by sharp mirror shares too (lamp_image.h), or, for the check, as before
+	if( const char* e = getenv( "MRT_POINT_MIRROR" ) ) mirror = mirror && e[0] != '0';
 	// with --gpu: as buildMeshJoin()
 	struct Own {
 		Accel*& a;
@@ -56,7 +60,7 @@ void Scene::buildLampImages( double samples, int threads ){
 				ray.set_dir( G( c.U ) * ( c.llu + fx * c.ru ) + G( c.Vv ) * ( c.llv + fy * c.rv ) + G( c.W ) * c.wr );
 				hit_t hit;
 				surface_t* s = checkIntersections( ray, 0.0, std::numeric_limits<double>::infinity(), hit, 0.5 );
-				glass[(size_t)y * c.w + x] = s && lampGlass( s );		// (a lamp before it: points that find nothing)
+				glass[(size_t)y * c.w + x] = s && ( lampGlass( s ) || ( mirror && lampImageMirror( s ) ) );		// (a lamp before it: points that find nothing)
 			}
 	};
 	std::vector<std::thread> others;
@@ -75,6 +79,7 @@ void Scene::buildLampImages( double samples, int threads ){
 	}
 	if( lampImages.pixels.empty() ) return;
 	lampImages.on = true;
+	lampImages.mirror = mirror;
 	lampImages.n = samples;
 	lampImages.points = (int)std::min( (double)lampimage::MOST, std::max( 1.0, ceil( top / ( lampimage::LIMIT * pow( 2.0, -settings.exposure ) ) ) ) );
 	// mrt-193: the cells (lamp_image.h). The three numbers, or the environment's for a sweep
@@ -165,11 +170,12 @@ void Scene::markLampImages( uint64_t seed, int threads ){
 //  lets through. The weaker first: a way with n others waiting has at most 2^-n of
 //  the light, and under FAINT at most one of the two goes on, so the list is short.
 //  Returns the rays it took (mrt-193, for the report)
+//  mrt-193: and on by a sharp mirror share, one way (lamp_image.h)
 int Scene::glassWays( double fx, double fy, double time, const std::function<void( const lampimage::Way& )>& found ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const LampCam& c = lamp.cam;
 	auto G = []( const mrt::mnee::D3& v ){ return gmVector3( v.x, v.y, v.z ); };
-	struct At { gmVector3 from, d, T;  double k, p;  int len; } wait[24];
+	struct At { gmVector3 from, d, T;  double k, p;  int len;  bool glass, mirror; } wait[24];		// glass, mirror: it has met one
 	int n = 0;
 	At a;
 	a.from = G( c.eye );
@@ -177,6 +183,7 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 	a.d = a.d / a.d.length();
 	a.T = gmVector3( 1.0, 1.0, 1.0 );
 	a.k = a.p = 1.0;  a.len = 0;
+	a.glass = a.mirror = false;
 	for( int rays = 1; ; rays++ ){
 		const double t0 = a.len ? gmEPSILON : 0.0;
 		ray_t ray;
@@ -193,7 +200,7 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 			if( !k->isTraced() && k->hitBy( a.from, d, tl ) && tl < t && k->emitsToward( a.from ) ){ lit = k;  front = false; }
 		if( lit ){
 			if( front && a.len ) for( size_t l = 0; l < lamp.lights.size(); l++ )
-				if( lamp.lights[l] == lit ) found( { (int)l, a.T, a.k } );
+				if( lamp.lights[l] == lit ) found( { (int)l, a.T, a.k, a.mirror } );
 		}
 		else if( s && lampGlass( s ) && a.len < lampimage::FAR ){
 			gmVector3 nn = hit.getNormal();
@@ -230,8 +237,37 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 				b.d = b.d / l;
 				b.from = ray.get_p();
 				b.len = was.len + 1;
+				b.glass = true;
 				if( q && n < 24 ) wait[n++] = b;
 				else if( !q ){ a = b;  on = true; }
+			}
+		}
+		else if( s && lampImages.mirror && lampImageMirror( s ) && a.len < lampimage::FAR && settings.bounceLimit() > 0 ){
+			// mrt-193: a sharp mirror share, as path.cc's bounce takes it (`c < pMirror`): R and the chance from
+			//  the material's own colour, the reflection off the normal turned to the ray. (bounceLimit: with
+			//  `max_bounces 0` the camera ends at every surface but glass)
+			gmVector3 nn = hit.getNormal();
+			nn.normalize();
+			if( dot( nn, d ) > 0.0 ) nn = -nn;
+			material* m = s->getMaterial();
+			gmVector3 R = m->getReflect();
+			for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
+			const gmVector3 base = settings.tonemap != TONEMAP_NONE ? tonemap::srgbDecode( m->getColor() ) : m->getColor();
+			const double pick = mirrorPick( mean3( R ), mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) );
+			At b = a;
+			b.T = mul( a.T, R );
+			b.p = lampimage::share( max3( b.T ) );
+			// (the camera's throughput after the share, T R / ( k pick ), is what its roulette reads)
+			b.k = lampimage::alongMirror( a.k, pick, max3( b.T ) / ( a.k * pick ), a.len, settings.glassSplit && a.glass );
+			b.d = d - nn * ( 2.0 * dot( d, nn ) );
+			const double l = b.d.length();
+			// (kept with the chance share() gives, as a way at glass)
+			if( randDouble() < b.p / a.p && b.k > 0.0 && l > gmEPSILON && dot( b.d, nn ) > 0.0 ){
+				b.d = b.d / l;
+				b.from = ray.get_p();
+				b.len = a.len + 1;
+				b.mirror = true;
+				a = b;  on = true;
 			}
 		}
 		if( on ) continue;
@@ -242,7 +278,8 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 
 // the weight of a camera path along camDir that met a lamp by glass alone, by a way that k of the camera's
 //  branches are expected to keep to and that lets T through (its brightest channel); light: what it brings, for the report
-double Scene::lampImageWeight( const gmVector3& camDir, double k, double T, double light ){
+//  mirror: by a sharp mirror share on the way (mrt-193: counted apart)
+double Scene::lampImageWeight( const gmVector3& camDir, double k, double T, double light, bool mirror ){
 	const LampCam& c = lamp.cam;
 	const mrt::mnee::D3 v = mrt::mnee::d3( camDir[0], camDir[1], camDir[2] );
 	const double t = c.wr / dot( v, c.W );
@@ -253,8 +290,8 @@ double Scene::lampImageWeight( const gmVector3& camDir, double k, double T, doub
 		if( light > lampImages.n * lampImages.limit ) counts.strong.fetch_add( 1, std::memory_order_relaxed );
 		return 1.0;
 	}
-	meshjoin::addTo( counts.byCamera, light );
-	counts.finds.fetch_add( 1, std::memory_order_relaxed );
+	meshjoin::addTo( mirror ? counts.byCameraM : counts.byCamera, light );
+	( mirror ? counts.findsM : counts.finds ).fetch_add( 1, std::memory_order_relaxed );
 	const double cam = lampImages.n * k;
 	// mrt-193: against the points of the cell this sample fell into (the marks: markLampImages, before any sample)
 	const int cells = lampImages.cells;
@@ -273,8 +310,8 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 	rngSeed( seed ^ 0x5D8E3A1B7C4F2069ULL, (uint64_t)pixel );
 	const size_t px = pixel % lamp.cam.w, py = pixel / lamp.cam.w;
 	const int cells = lampImages.cells;
-	uint64_t hits = 0, points = 0, rays = 0;
-	double light = 0.0, weighed = 0.0;
+	uint64_t hits = 0, hitsM = 0, points = 0, rays = 0;
+	double light = 0.0, lightM = 0.0, weighed = 0.0;		// (M: by a sharp mirror share, mrt-193)
 	// mrt-193: cell by cell, each with the points its mark gives it
 	for( int cy = 0; cy < cells; cy++ ) for( int cx = 0; cx < cells; cx++ ){
 		const bool mark = lampImages.marked[( px * cells + cx ) + ( py * cells + cy ) * ( (size_t)lamp.cam.w * cells )] != 0;
@@ -290,8 +327,8 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 				const gmVector3 E = mul( Le[w.lamp], w.T );
 				sum += E / ( lampImages.n * w.k + own );
 				weighed += ( E[0] + E[1] + E[2] ) / 3.0 / ( lampImages.n * w.k + own );
-				light += ( E[0] + E[1] + E[2] ) / 3.0 / own;		// (alone, the cell's points bring the mean of E / share: still the pixel's)
-				hits++;
+				( w.mirror ? lightM : light ) += ( E[0] + E[1] + E[2] ) / 3.0 / own;		// (alone, the cell's points bring the mean of E / share: still the pixel's)
+				( w.mirror ? hitsM : hits )++;
 			} );
 		}
 		points += count;
@@ -299,6 +336,10 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 	meshjoin::addTo( counts.byPoints, light );
 	meshjoin::addTo( counts.pointsWeighed, weighed );
 	counts.hits.fetch_add( hits, std::memory_order_relaxed );
+	if( hitsM ){
+		meshjoin::addTo( counts.byPointsM, lightM );
+		counts.hitsM.fetch_add( hitsM, std::memory_order_relaxed );
+	}
 	counts.points.fetch_add( points, std::memory_order_relaxed );
 	counts.rays.fetch_add( rays, std::memory_order_relaxed );
 	return sum;
@@ -309,8 +350,14 @@ void Scene::lampImageReport( void ){
 	const double n = lampImages.n;
 	cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << counts.byCamera / n << " (" << counts.finds << " finds), by the points "
 		<< counts.byPoints << " (" << counts.hits << "); in pixels without points " << counts.missed / n << " (" << counts.misses << " finds, " << counts.strong << " of them over the limit)" << endl;
-	// mrt-193: what is in the picture. The two weights add to 1 at every film point, so the sum is the light, for any marks
-	cerr << "lamp images: the same with their weights: the camera's " << counts.camWeighed / n << " + the points' " << counts.pointsWeighed << " = " << counts.camWeighed / n + counts.pointsWeighed << endl;
+	// mrt-193: the ways that hold a sharp mirror share (not in the line above; the two agree in the mean)
+	if( lampImages.mirror )
+		cerr << "lamp images: the lamps' light by a sharp mirror share, with glass or without, unweighted: by the camera's paths " << counts.byCameraM / n << " (" << counts.findsM
+			<< " finds), by the points " << counts.byPointsM << " (" << counts.hitsM << ")" << endl;
+	else cerr << "lamp images: no points by a sharp mirror share (MRT_POINT_MIRROR=0): the camera's alone, as before" << endl;
+	// mrt-193: what is in the picture, both kinds. The two weights add to 1 at every film point, so the sum is the light (the points' two unweighted sums together), for any marks
+	cerr << "lamp images: the same with their weights: the camera's " << counts.camWeighed / n << " + the points' " << counts.pointsWeighed << " = " << counts.camWeighed / n + counts.pointsWeighed
+		<< ", against " << counts.byPoints + counts.byPointsM << endl;
 	// mrt-193: the cells. With every cell full (MRT_POINT_SHARE=1) the counting points are `all` and their rays the method's before the cells
 	const lampimage::Table& T = lampImages;
 	const double cellsAll = (double)T.pixels.size() * T.cells * T.cells, all = (double)T.pixels.size() * T.points, part = (double)T.few / T.full;
