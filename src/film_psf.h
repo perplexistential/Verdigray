@@ -28,14 +28,17 @@
 //          linear sRGB weights times spectral.h's reference white (6504 K), in 10 nm
 //          bands, so the channel blurs as a sensor channel does under white light.
 //
-//          Outside the frame the scene is taken as the frame's edge pixels repeated
-//          for MARGIN pixels (then nothing), so the edge is not darkened by the
-//          light it gives away and gets nothing back for.
+//          Outside the frame nothing is known: each pixel's light is what it gets
+//          from the frame over the share of its kernel the frame covers (normalised
+//          convolution), so a uniform picture stays uniform to its edges and a
+//          highlight on the border is not multiplied by made-up copies.
+//          A pixel that is not a finite number is left out of the convolution and put
+//          back in its own pixel (Report.nonFinite counts them).
 //
 // Limits: a perfect round lens (no aberrations, ghosts or blades; the traced `lens`
 //          and `diffraction on` draw those); the pattern is the in-focus one, added
 //          after the depth of field, not traced with it; light from outside the
-//          frame (beyond MARGIN) cannot glow in.
+//          frame cannot glow in (the edge pixels' cover stands in for it).
 // *****************************************************************************
 #ifndef FILM_PSF_H
 #define FILM_PSF_H
@@ -46,12 +49,10 @@
 
 namespace filmpsf {
 
-constexpr int MARGIN = 32;		// pixels of edge repeated outside the frame
-
 // The channel kernels' sizes for a lens of pxPerNm pixels per nm of lambda N
 //  (s = lambda_nm x pxPerNm): each channel's mean s (its far skirt is s / pi^3 r^-3),
 //  and the centre's own share (what a pixel keeps)
-struct Report { double s[3], centre[3], centreDirect[3], ms; int nx, ny; };
+struct Report { double s[3], centre[3], centreDirect[3], ms; int nx, ny; size_t nonFinite; };
 
 // The kernel of one wavelength's s at offset (dx, dy) pixels by Cartesian quadrature,
 //  n points a pixel (slow): the reference the near kernel and the far form are checked by
@@ -62,8 +63,8 @@ double kernelFar( double s, double r );
 void nearKernel( const std::vector<double>& s, const std::vector<double> wt[3], int R0, std::vector<double> out[3], int numThreads );
 
 // Convolves img (w x h, linear light) in place. false (img untouched) if it cannot
-//  get the memory
-bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numThreads, Report& rep );
+//  get the memory. normalise false: the plain convolution, no cover (for checks)
+bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numThreads, Report& rep, bool normalise = true );
 
 }
 

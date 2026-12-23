@@ -1655,16 +1655,24 @@ static void filmDiffraction( RenderSettings& rs, int numThreads ){
 	const char* off = nullptr;
 	if( asked == 0 ) off = cliFilmDiffraction == 0 ? "--film-diffraction off" : "`film_diffraction off`";
 	else if( cam.diffract ) off = "the camera traces it (`diffraction on` or `glare`)";
+	else if( rs.post.glareImage && rs.post.glare > 0.0 ) off = "`glare_image` draws the aperture's stars";
 	else if( asked < 0 && rs.integrator != INTEGRATOR_PATH ) off = "Whitted, a drawing (`film_diffraction on` for it)";
 	else if( asked < 0 && drawnBy() ) off = drawnBy();
 	if( off || !( cam.filmPxPerNm > 0.0 ) ){
 		cerr << "film diffraction: off (" << ( off ? off : "no f-number" ) << ")" << endl;
 		return;
 	}
-	// without a tone map the image holds display values (both integrators): to linear
-	//  and back, as the film's grains do
-	const bool enc = rs.tonemap == TONEMAP_NONE;
-	if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
+	// The path tracer's picture is linear light whatever the tone map (`tonemap none`
+	//  only shows it unencoded, clamped): the lens works on it as it is. Whitted's
+	//  colours are display values (at most 1): with a tone map they were decoded above;
+	//  without one, to linear light (exposure x value, as the output shows it) and back
+	//  by the sRGB curve, not clamped
+	const bool enc = rs.tonemap == TONEMAP_NONE && rs.integrator == INTEGRATOR_WHITTED;
+	const double gain = std::pow( 2.0, rs.exposure );
+	auto decode = []( double v ){ v = std::max( 0.0, v );  return v <= 0.04045 ? v / 12.92 : std::pow( ( v + 0.055 ) / 1.055, 2.4 ); };
+	auto encode = []( double v ){ v = std::max( 0.0, v );  return v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow( v, 1.0 / 2.4 ) - 0.055; };
+	if( enc ) for( gmVector3& c : finalImage )
+		for( int ch = 0; ch < 3; ch++ ) c[ch] = decode( c[ch] * gain );
 	filmpsf::Report rep;
 	if( !filmpsf::apply( finalImage, cam.numX, cam.numY, cam.filmPxPerNm, numThreads, rep ) )
 		cerr << "film diffraction: not enough memory for the FFT planes; written without it" << endl;
@@ -1677,7 +1685,9 @@ static void filmDiffraction( RenderSettings& rs, int numThreads ){
 		cerr.precision( 6 );
 	}
 	if( enc ) for( gmVector3& c : finalImage )
-		for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
+		for( int ch = 0; ch < 3; ch++ ) c[ch] = encode( c[ch] ) / gain;
+	if( rep.nonFinite )
+		cerr << "film diffraction: " << rep.nonFinite << " pixel(s) not a finite number: left out of the lens, kept as they were" << endl;
 }
 
 // The output step (moved here by mrt-198 for --develop; it was main's): the linear
@@ -1788,7 +1798,9 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //   --develop F.pfm  no render: the --linear-out picture F (any size; a crop keeps
 //                  the view's pixel size for the lens) through the output step as the
 //                  scene would have it (lens, bloom, vignette, tone map, 8 bits).
-//                  The scene still gives the settings; its surfaces are read, not used
+//                  The scene still gives the settings; its surfaces are read, not used.
+//                  A crop's vignette, chromatic aberration and grain are laid out as if
+//                  it were the frame. No denoiser: --linear-out is written before it
 //   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
@@ -2298,8 +2310,9 @@ int main( int argc, char* argv[] )
 			char tag[3] = { 0, 0, 0 };
 			unsigned w = 0, h = 0;
 			double sc = 0.0;
-			if( !f || fscanf( f, "%2s %u %u %lf", tag, &w, &h, &sc ) != 4 || std::string( tag ) != "PF" || !( sc < 0.0 ) || fgetc( f ) != '\n' ){
-				cerr << "--develop: " << developIn << " is not a little-endian colour PFM (as --linear-out writes)" << endl;
+			if( !f || fscanf( f, "%2s %u %u %lf", tag, &w, &h, &sc ) != 4 || std::string( tag ) != "PF" || !( sc < 0.0 ) || fgetc( f ) != '\n'
+					|| w < 1 || h < 1 || w > 65536 || h > 65536 || (uint64_t)w * h > ( 1ull << 28 ) ){
+				cerr << "--develop: " << developIn << " is not a little-endian colour PFM (as --linear-out writes) of 1 to 2^28 pixels" << endl;
 				return 1;
 			}
 			finalImage.assign( (size_t)w * h, gmVector3( 0, 0, 0 ) );
@@ -2311,7 +2324,7 @@ int main( int argc, char* argv[] )
 			fclose( f );
 			cerr << "develop: " << developIn << ", " << w << " x " << h << " (the view's " << cam.numX << " x " << cam.numY << ")" << endl;
 			cam.numX = w;  cam.numY = h;
-			developPicture( rs, frameOut, numThreads, grainFrame );
+			developPicture( rs, frameOut, std::max( 1, numThreads ), grainFrame );
 			return 0;
 		}
 
