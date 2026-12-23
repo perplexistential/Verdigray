@@ -449,7 +449,7 @@ struct GpuJoinQueue {
 //  mrt-193 (lamp_image.h, the cells): a job is up to IMAGE_JOB points of one cell of one pixel, `parts` jobs a cell, as many
 //  points as the cell's mark gives it. In the marking points' launch (marking) a job is IMAGE_JOB of a pixel's
 //  markEach, and a find writes its cell's mark and adds no light
-enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_COUNTS };	// lampimage::Counts
+enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_CAM_WEIGHED, IMAGE_POINTS_WEIGHED, IMAGE_COUNTS };	// lampimage::Counts
 enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
 #define IMAGE_FAINT 0.1f		// lampimage::FAINT
 struct GpuImages {

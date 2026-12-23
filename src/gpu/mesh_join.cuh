@@ -282,7 +282,9 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 	// mrt-193: against the points of the cell the sample fell into
 	const GpuImages& G = params.lampSeen;
 	const bool mark = G.marks[(size_t)( x * G.cells ) + (size_t)( y * G.cells ) * ( (size_t)C.w * G.cells )] != 0;
-	return cam / ( cam + (float)( ( mark ? G.full : G.few ) * G.cells * G.cells ) * imageShare( T ) );
+	const float w = cam / ( cam + (float)( ( mark ? G.full : G.few ) * G.cells * G.cells ) * imageShare( T ) );
+	imageCount( IMAGE_CAM_WEIGHED, brings * w * 1024.0f );		// (the report's: what is in the picture)
+	return w;
 }
 
 // a branch of a point's way through the glass, and all a lane keeps between launches
@@ -327,6 +329,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		const float own = L.own * imageShare( max3( a.T ) );
 		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
 		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
+		imageCount( IMAGE_POINTS_WEIGHED, mean3( E ) / ( params.lampSeen.n * a.k + own ) * 1024.0f );
 		imageCount( IMAGE_HITS );
 		return;
 	}

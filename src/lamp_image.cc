@@ -118,6 +118,13 @@ void Scene::markLampImages( uint64_t seed, int threads ){
 	const LampCam& c = lamp.cam;
 	const size_t cw = (size_t)c.w * T.cells, ch = (size_t)c.h * T.cells;
 	counts.points = counts.rays = counts.markPoints = counts.markRays = 0;		// (this picture's)
+	if( lampimage::hashedMarks() ){		// (lamp_image.h: for a check)
+		T.marked.assign( cw * ch, 0 );
+		lampimage::hashMarks( T.marked );
+		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
+		cerr << "lamp images: MRT_POINT_HASH: no marking points, " << counts.cellsMarked << " cells marked by their number" << endl;
+		return;
+	}
 	if( T.few == T.full ){		// every cell is full whatever its mark (MRT_POINT_SHARE=1): the points as before the cells, and no marking points
 		T.marked.assign( cw * ch, 1 );
 		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
@@ -259,7 +266,9 @@ double Scene::lampImageWeight( const gmVector3& camDir, double k, double T, doub
 	// mrt-193: against the points of the cell this sample fell into (the marks: markLampImages, before any sample)
 	const int cells = lampImages.cells;
 	const bool mark = lampImages.marked[(size_t)( fx * cells ) + (size_t)( fy * cells ) * ( (size_t)c.w * cells )] != 0;
-	return cam / ( cam + lampImages.perPixel( mark ) * lampimage::share( T ) );
+	const double w = cam / ( cam + lampImages.perPixel( mark ) * lampimage::share( T ) );
+	meshjoin::addTo( counts.camWeighed, light * w );
+	return w;
 }
 
 // what a pixel's own points bring
@@ -272,7 +281,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 	const size_t px = pixel % lamp.cam.w, py = pixel / lamp.cam.w;
 	const int cells = lampImages.cells;
 	uint64_t hits = 0, points = 0, rays = 0;
-	double light = 0.0;
+	double light = 0.0, weighed = 0.0;
 	// mrt-193: cell by cell, each with the points its mark gives it
 	for( int cy = 0; cy < cells; cy++ ) for( int cx = 0; cx < cells; cx++ ){
 		const bool mark = lampImages.marked[( px * cells + cx ) + ( py * cells + cy ) * ( (size_t)lamp.cam.w * cells )] != 0;
@@ -287,6 +296,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 				const double own = P * lampimage::share( max3( w.T ) );
 				const gmVector3 E = mul( Le[w.lamp], w.T );
 				sum += E / ( lampImages.n * w.k + own );
+				weighed += ( E[0] + E[1] + E[2] ) / 3.0 / ( lampImages.n * w.k + own );
 				light += ( E[0] + E[1] + E[2] ) / 3.0 / own;		// (alone, the cell's points bring the mean of E / share: still the pixel's)
 				hits++;
 			} );
@@ -294,6 +304,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 		points += count;
 	}
 	meshjoin::addTo( counts.byPoints, light );
+	meshjoin::addTo( counts.pointsWeighed, weighed );
 	counts.hits.fetch_add( hits, std::memory_order_relaxed );
 	counts.points.fetch_add( points, std::memory_order_relaxed );
 	counts.rays.fetch_add( rays, std::memory_order_relaxed );
@@ -305,6 +316,8 @@ void Scene::lampImageReport( void ){
 	const double n = lampImages.n;
 	cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << counts.byCamera / n << " (" << counts.finds << " finds), by the points "
 		<< counts.byPoints << " (" << counts.hits << "); in pixels without points " << counts.missed / n << " (" << counts.misses << " finds, " << counts.strong << " of them over the limit)" << endl;
+	// mrt-193: what is in the picture. The two weights add to 1 at every film point, so the sum is the light, for any marks
+	cerr << "lamp images: the same with their weights: the camera's " << counts.camWeighed / n << " + the points' " << counts.pointsWeighed << " = " << counts.camWeighed / n + counts.pointsWeighed << endl;
 	// mrt-193: the cells. With every cell full (MRT_POINT_SHARE=1) the counting points are `all` and their rays the method's before the cells
 	const lampimage::Table& T = lampImages;
 	const double cellsAll = (double)T.pixels.size() * T.cells * T.cells, all = (double)T.pixels.size() * T.points, part = (double)T.few / T.full;

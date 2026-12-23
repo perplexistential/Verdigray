@@ -48,6 +48,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 #include <gmVec3.h>
 
@@ -102,9 +103,18 @@ inline uint64_t markedCells( const Table& t, const std::vector<unsigned char>& m
 	return n;
 }
 
+// For a check only (MRT_POINT_HASH=1): no marking points, the marks are a hash of the cell's number. The picture
+//  is exact for any marks, so the report's weighted sum must still be the unweighted one; a camera sample that
+//  read another cell than its points did would move it, which marks made from the images hardly show
+inline bool hashedMarks( void ){ const char* e = getenv( "MRT_POINT_HASH" );  return e && *e && *e != '0'; }
+inline void hashMarks( std::vector<unsigned char>& m ){
+	for( size_t i = 0; i < m.size(); i++ ) m[i] = (unsigned char)( ( (uint64_t)i * 0x9E3779B97F4A7C15ULL ^ (uint64_t)i * 0xBF58476D1CE4E5B9ULL >> 29 ) >> 63 );
+}
+
 // for the report: the light found, unweighted
 struct Counts {
 	std::atomic<double> byCamera{ 0.0 }, byPoints{ 0.0 }, missed{ 0.0 };	// missed: by the camera, in other pixels
+	std::atomic<double> camWeighed{ 0.0 }, pointsWeighed{ 0.0 };			// mrt-193: the same finds with their weights, as they are in the picture
 	std::atomic<uint64_t> finds{ 0 }, misses{ 0 }, strong{ 0 }, hits{ 0 };	// strong: misses that brought their pixel over the limit
 	// mrt-193: the points traced and their rays, marking and counting; the open pixels' cells with a mark
 	std::atomic<uint64_t> markPoints{ 0 }, markRays{ 0 }, points{ 0 }, rays{ 0 }, cellsMarked{ 0 };
