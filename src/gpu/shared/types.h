@@ -597,6 +597,8 @@ struct GpuBlocks {
 	unsigned first;				// the launch's first place in the list (a thread: first + its launch index x)
 	GpuBlockSlot* slots;		// by place in the list
 	int   sums;					// 1: the launch is over the pixels and adds the pass's slots into them
+	int   sub;					// -1: the list. MRT_BLOCK_SLOTS=0, to check the slots: as before b3ff94a, a launch over the pixels
+							//  takes each one's sample firstOf( k ) + sub straight into its sums (none past its share)
 };
 
 // everything a launch reads
