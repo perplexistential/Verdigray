@@ -229,8 +229,8 @@ typedef list<surface_t*> surfaceList;
 //     through `subsurface` wax of one colour; off: that light is the camera paths' alone
 //   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
 //     a glossy or waxy surface to the next one; off: they end there
-//   lamp_paths_everywhere on|off   (path only; mrt-180) off (the default): those paths are aimed at
-//     glass alone; on: at everything, with or without glass in the scene, and off sharp mirrors
+//   lamp_paths_everywhere on|off   (path only; mrt-180) on (the default since mrt-193): those paths are
+//     aimed at everything, with or without glass in the scene, and off sharp mirrors; off: at glass alone
 //   glow_along_ray on|off   (path only; mrt-187, volume.h) off (the default): a glowing volume's light
 //     is found where a ray happens to stop in the gas; on: every ray through it adds it up
 //   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
@@ -345,7 +345,7 @@ struct RenderSettings {
 	// ... and on from glossy and waxy surfaces (mrt-176)
 	bool       glossLampPaths = true;
 	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH (12 aimed at glass and mirror shares both, mrt-193)
-	bool       lampPathsEverywhere = false;
+	bool       lampPathsEverywhere = true;		// mrt-193: the light method's default (topics/verdigray-light-method)
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = false;
 	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)

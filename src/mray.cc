@@ -1470,7 +1470,8 @@ static void teachLampAim( guiding::SDTree& tree, int numThreads ){
 // mrt-193 (merge.h): the picture a pass at a time. A pass: its share of the lamp paths, whose hits
 //  are kept; then one camera sample of every pixel, which merges with them where it sees a surface
 //  through glass. The same lamp paths and camera samples as without, in another order
-static double mergeStart = 0.0;		// --merge X: rad at the first pass, in pixel widths (0: off)
+static double mergeStart = 2.0;		// --merge X: rad at the first pass, in pixel widths (0: off). mrt-193: on by default, c = 2
+static bool mergeAsked = false;		// --merge given: a picture that cannot merge is an error, not a note
 static std::string mergeTagsOut;	// --merge-tags F: a pixel's light of merge::TAGS kinds, floats, rows top to bottom
 static int mergePass = 0;
 static uint64_t mergeEach = 0;		// lamp paths a pass
@@ -1936,6 +1937,7 @@ int main( int argc, char* argv[] )
 		else if( a == "--merge" && i+1 < argc ){		// mrt-193: X: rad at the first pass, in pixel widths; off
 			string m = argv[++i];
 			mergeStart = m == "off" ? 0.0 : atof( m.c_str() );
+			mergeAsked = true;
 			if( !( mergeStart >= 0.0 ) || ( mergeStart == 0.0 && m != "off" && m != "0" ) ){ cerr << "--merge: off, or the first pass's radius in pixel widths" << endl; return 1; }
 		}
 		else if( a == "--merge-tags" && i+1 < argc ) mergeTagsOut = argv[++i];
@@ -2096,7 +2098,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -2480,6 +2482,14 @@ int main( int argc, char* argv[] )
 		if( numThreads > numTiles )		// more threads than tiles would idle
 			numThreads = numTiles;
 
+		// mrt-193: merging (on by default) makes the picture a pass at a time, which adaptive sampling's pilot
+		//  pass does not fit: where it would run, sampling is fixed. A scene's `sampling adaptive` is a speed
+		//  setting; the light method is not (the joins through glass it replaces are off all the same)
+		if( adaptive && !mergeAsked && mergeStart > 0.0 && !noiseMode && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH
+				&& !( gpuImage && !scene.lampPathsEverywhere() ) ){
+			cerr << "sampling: fixed (merging needs it; --merge off for adaptive sampling)" << endl;
+			adaptive = false;
+		}
 		initBaseCount();
 		// noise-target sampling: rounds of doubling sample counts, so a power of 2
 		if( noiseMode ){
@@ -2526,8 +2536,15 @@ int main( int argc, char* argv[] )
 		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
 		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
 		// (--merge has turned the joins through glass off: a picture without either would be neither's)
-		if( mergeStart > 0.0 && !merged ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
-		if( merged && gpuImage && !scene.lampPathsEverywhere() ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
+		if( merged && gpuImage && !scene.lampPathsEverywhere() ){
+			if( mergeAsked ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
+			merged = false;
+		}
+		if( mergeStart > 0.0 && !merged ){
+			if( mergeAsked ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
+			// (the default: said, not refused. Where lamp paths run, the joins through glass are off all the same)
+			if( scene.lampPathsOn() ) cerr << "merge: off (" << ( adaptive ? "adaptive sampling" : "--gpu with `lamp_paths_everywhere off`" ) << "), and the joins through glass with it" << endl;
+		}
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
 			scene.merges.c0 = mergeStart;
