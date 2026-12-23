@@ -2355,7 +2355,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned maxBand = !bothWays && !glowBytes ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
-	const size_t paramsSize = everywhere || lampLens ? sizeof( LaunchParams ) : aim ? offsetof( LaunchParams, lampCam )
+	const size_t paramsSize = everywhere ? sizeof( LaunchParams ) : lampLens ? offsetof( LaunchParams, blocks ) : aim ? offsetof( LaunchParams, lampCam )
 		: joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
 	DevBuf dSplit;
 	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joinCode ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
@@ -3018,7 +3018,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  passes. As on the CPU: a pilot of two pictures of a few passes each, of seeds of their own, lamp paths and all,
 	//  which is thrown away, fixes every block's count. Then a pass's camera samples go in as many launches as the
 	//  largest share of a pixel's count in that pass, each over the rows that have such pixels.
-	//  Not with a lens: a join then lands on several pixels (programs.cu LAMP_BLOCK), and the lens joins hold the count
+	//  Not with a lens or a turn (glare, diffraction): a join then lands on several pixels (programs.cu LAMP_BLOCK), and the lens joins hold the count
 	DevBuf dBlocks;
 	::blocks::Table byBlock;
 	unsigned long long blockLaunches = 0;
@@ -3055,7 +3055,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return true;
 	};
 	P.blocks = { nullptr, 0, 0, 0, 0.0f };
-	if( merging && B.lampCam.lens == 0 && !B.lensLamps.on && !::blocks::offByEnv() ){
+	if( merging && B.lampCam.lens == 0 && B.lampCam.turn == 0 && !B.lensLamps.on && !::blocks::offByEnv() ){		// (a turn: a join on several film points)
 		const int half = ::blocks::halfOf( P.sampleCount ), W = (int)camIn.numX, H = (int)camIn.numY;
 		if( ::blocks::evenByEnv( byBlock, W, H, P.sampleCount, "gpu blocks" ) ){}
 		else if( half >= 1 ){
