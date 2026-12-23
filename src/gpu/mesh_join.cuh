@@ -420,7 +420,12 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 		if( clk ) nActive += __popc( __activemask() );
 		if( !L.job ){
 			unsigned j;
-			if( G.order ){		// mrt-199: dealt in rounds, so that a warp's lanes take neighbouring jobs of the list together
+			if( G.order && !G.rounds ){		// mrt-199: the next of the list
+				const unsigned k = atomicAdd( G.state, 1u );
+				if( k >= G.orderCount ) break;
+				j = G.order[k];
+			}
+			else if( G.order ){		// mrt-199: dealt in rounds, so that a warp's lanes take neighbouring jobs of the list together
 				const unsigned k = L.round * optixGetLaunchDimensions().x + optixGetLaunchIndex().x;
 				if( k >= G.orderCount ) break;
 				L.round++;
