@@ -18,6 +18,8 @@ says where it is from.
   film_strands_still.ray  the same at the shutter's opening only (no keys)
   film_head_NN.ray      the same head with `skin` under the strands and the fuzz, one scene a frame
                         (argument: the number of frames, default 1)
+  film_head_big.ray     that head, still, under a groom of N strands (second argument; 250000 strands
+                        are 2 million pieces): the card's memory
   film_skin.ray         three heads: the plain material over the subsurface walk, `skin`,
                         `skin` with the fuzz
   film_maps.ray         five heads: `roughness_map` (bands) on skin, `specular_map`
@@ -157,6 +159,21 @@ def write_curves(path, strands, t=None):
         o.write(b"VCRV" + struct.pack("<4I", 1, len(strands), sum(counts), 7))
         o.write(counts.tobytes())
         o.write(flat.tobytes())
+
+
+def write_curves_many(path, rng, count, chunk=10000):
+    """the same file for a large groom, made a chunk at a time (little memory)"""
+    flat, counts = array.array("f"), array.array("I")
+    while len(counts) < count:
+        for s in groom(rng, min(chunk, count - len(counts))):
+            counts.append(len(s))
+            for p in s:
+                flat.extend(p)
+    with open(path, "wb") as o:
+        o.write(b"VCRV" + struct.pack("<4I", 1, len(counts), sum(counts), 7))
+        o.write(counts.tobytes())
+        o.write(flat.tobytes())
+    return sum(counts) - len(counts)
 
 
 def write_curves_text(path, strands):
@@ -515,6 +532,14 @@ def main():
                           "#  %d keys): `skin` (two lobes over the subsurface walk; Jensen 2001 Skin2), groomed strands and a fuzz of\n"
                           "#  60000 short strands, both tied to the mesh. All frames: python3 scenes/make_film_materials.py 4"
                           % (fr, fr, TURN, SHUTTER, KEYS), fr, True, material=skin_mat))
+    # the card's memory: the still head under a groom of sys.argv[2] strands (250000 = 2 million pieces)
+    if len(sys.argv) > 2:
+        many = int(sys.argv[2])
+        pieces = write_curves_many(os.path.join(out, "groom_big.vcrv"), random.Random(195), many)
+        with open(os.path.join(here, "film_head_big.ray"), "w") as o:
+            o.write(scene("scenes/film_head_big.ray: the head of film_head_00.ray, the shutter closed, under a groom of %d strands\n"
+                          "#  (%d pieces; with the fuzz's 240000): does it fit the card's memory. python3 scenes/make_film_materials.py 1 %d"
+                          % (many, pieces, many), 0, False, material=skin_mat).replace("film/groom.vcrv", "film/groom_big.vcrv"))
     with open(os.path.join(here, "film_curves.ray"), "w") as o:
         o.write(curves_scene())
     with open(os.path.join(here, "film_skin.ray"), "w") as o:
