@@ -1503,7 +1503,7 @@ static void renderMerged( int numThreads, int numTiles, int passes ){
 	}
 	tilesQuiet = false;
 	for( size_t i = 0; i < size; i++ ){
-		const double cnt = scene.byBlock.count( i, (double)passes );		// the pixel's own samples
+		const double cnt = scene.byBlock.on ? (double)scene.byBlock.at( i ) : (double)passes;		// the pixel's own samples
 		finalImage[i] = guideN ? ( finalImage[i] + guideSum[i] ) / ( cnt + guideN ) : finalImage[i] / cnt;
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / cnt;  aovNormal[i] = aovNormal[i] / cnt;  aovInk[i] = (float)( aovInk[i] / cnt ); }
 	}
@@ -1531,11 +1531,20 @@ static gmVector3 lampPixel( size_t i ){
 //  camera's samples). They are thrown away; what is kept is scene.byBlock, every block's count for the picture.
 //  Environment, for the checks: MRT_BLOCKS=0: no pilot, every pixel the picture's count, as before mrt-197;
 //  MRT_BLOCK_LEAST=X: the least count as a share of the picture's (blocks::LEAST); MRT_BLOCK_OUT=F: the counts as a
-//  16-bit PGM, a pixel a block, rows top to bottom
+//  16-bit PGM, a pixel a block, rows top to bottom; MRT_BLOCK_SPREADS=F: one sample's spread in each block by the
+//  pilot, in the screen's steps, 3 floats a block: the whole, the camera's samples alone, the lamp paths' alone;
+//  MRT_BLOCK_EVEN=X: no pilot, every pixel X times the picture's count in the picture's passes (how an area's grain
+//  answers to the camera's count alone)
 static void blockPilot( int numThreads, int numTiles ){
 	scene.byBlock.on = false;
 	{ const char* e = getenv( "MRT_BLOCKS" );  if( e && e[0] == '0' ){ cerr << "blocks: off (MRT_BLOCKS=0): every pixel takes " << nSqrd << " samples" << endl;  return; } }
 	const int half = blocks::halfOf( nSqrd ), W = (int)cam.numX, H = (int)cam.numY;
+	{ const char* e = getenv( "MRT_BLOCK_EVEN" );  if( e && atof( e ) > 0.0 ){
+		const int c = std::max( 1, std::min( 65535, (int)floor( atof( e ) * nSqrd + 0.5 ) ) );
+		scene.byBlock.even( W, H, nSqrd, c );
+		cerr << "blocks: no pilot (MRT_BLOCK_EVEN): every pixel takes " << c << " samples in " << nSqrd << " passes" << endl;
+		return;
+	} }
 	if( half < 1 ) return;
 	const auto t0 = std::chrono::steady_clock::now();
 	const uint64_t own = seed;
@@ -1543,11 +1552,14 @@ static void blockPilot( int numThreads, int numTiles ){
 	const bool aov = wantAov, check = lampCheck.on;
 	scene.merges.tagPixels = 0;  wantAov = false;  lampCheck.on = false;		// nothing of the pilot is counted
 	scene.byBlock.even( W, H, half, half );
-	std::vector<gmVector3> pic[2];
+	scene.byBlock.weighAs = nSqrd;
+	std::vector<gmVector3> pic[2], byCam[2], byLamp[2];
 	for( int a = 0; a < 2; a++ ){
 		seed = blocks::pilotSeed( a, own );
 		renderMerged( numThreads, numTiles, half );
-		for( size_t i = 0; i < finalImage.size(); i++ ) finalImage[i] += lampPixel( i );
+		byCam[a] = finalImage;
+		byLamp[a].resize( finalImage.size() );
+		for( size_t i = 0; i < finalImage.size(); i++ ){ byLamp[a][i] = lampPixel( i );  finalImage[i] += byLamp[a][i]; }
 		pic[a] = finalImage;
 	}
 	seed = own;  scene.merges.tagPixels = tagPixels;  wantAov = aov;  lampCheck.on = check;
@@ -1559,8 +1571,19 @@ static void blockPilot( int numThreads, int numTiles ){
 	const ToneMap tm = scene.settings.tonemap;
 	const double ev = scene.settings.exposure;
 	scene.byBlock.size( W, H, nSqrd );
-	const blocks::Report r = blocks::allot( scene.byBlock,
-		blocks::spreads( scene.byBlock, pic[0], pic[1], half, [&]( const gmVector3& c ){ return tonemap::apply( c, tm, ev ) * 255.0; } ), least );
+	const auto shown = [&]( const gmVector3& c ){ return tonemap::apply( c, tm, ev ) * 255.0; };
+	const std::vector<double> whole = blocks::spreads( scene.byBlock, pic[0], pic[1], pic[0], pic[1], half, shown );
+	if( const char* e = getenv( "MRT_BLOCK_SPREADS" ) ){
+		const std::vector<double> c = blocks::spreads( scene.byBlock, pic[0], pic[1], byCam[0], byCam[1], half, shown ),
+			l = blocks::spreads( scene.byBlock, pic[0], pic[1], byLamp[0], byLamp[1], half, shown );
+		FILE* f = fopen( e, "wb" );
+		if( f ){
+			for( size_t b = 0; b < whole.size(); b++ ){ const float v[3] = { (float)whole[b], (float)c[b], (float)l[b] };  fwrite( v, sizeof( float ), 3, f ); }
+			fclose( f );
+		}
+		else cerr << "MRT_BLOCK_SPREADS: cannot write " << e << endl;
+	}
+	const blocks::Report r = blocks::allot( scene.byBlock, whole, least );
 	cerr << "blocks: a pilot of 2 x " << half << " samples a pixel, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s; "
 		<< scene.byBlock.cols << " x " << scene.byBlock.rows << " blocks of " << blocks::SIDE << " pixels take " << r.least << " to " << r.most << " samples a pixel, "
 		<< (double)r.samples / ( (double)W * H ) << " in the mean (" << nSqrd << " without); " << r.atLeast << " of the pixels at the least" << endl;
