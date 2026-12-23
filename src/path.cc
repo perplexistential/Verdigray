@@ -1754,10 +1754,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return true;
 	};
 	// Russian roulette on it; true: the path ends
-	enum { AIM_RAYS = 16 };		// mrt-179, the fan (below)
-	bool fanned = false;		// this path has come from one: no other
 	auto roulette = [&]( double c2, double least = 0.05 ){		// least: of the paths that end (at glass and mirrors none, glass_split.h)
-		const double mx = max3( meanBeta() ) * ( fanned ? AIM_RAYS : 1 );		// (against its share: mrt-179)
+		const double mx = max3( meanBeta() );
 		const double q = std::max( least, 1.0 - mx );
 		if( c2 < q ) return true;
 		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
@@ -1985,8 +1983,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  far) and at the end gets the radiance that came back through it
 	const guiding::SDTree* gSamp = ( guide && guide->ready() ) ? guide : nullptr;
 	const bool gRec = guide && guideRecord;
-	const guiding::SDTree* aimTree = ( lampAim && lampAim->ready() ) ? lampAim : nullptr;		// mrt-179
-	bool aimed = false;		// since such a bounce only glass and mirrors: no roulette
 	struct GVert { gmVector3 p, w, L; double pdf, thr; };
 	static thread_local std::vector<GVert> gv;
 	if( gRec ) gv.clear();
@@ -2012,16 +2008,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	int numWaiting = 0, firstDepth = 0;
 	bool splitting = false;		// this path has come to glass that way
 	pixSamp.branch = 0;
-	// mrt-179: where a bounce is aimed by the lamp paths (below), AIM_RAYS of them go on, each with
-	//  its share: what one can carry is that much less. One such fan at a time
-	struct Fan {
-		Branch at;
-		int left = 0, bounces;
-		bool mnee;
-		struct Ray { gmVector3 wi, bet[PathLanes::N]; double pdf; uint64_t name; } ray[AIM_RAYS];
-	};
-	static thread_local Fan fan;
-	fan.left = 0;
 	auto branchNow = [&]( int depth ) -> Branch {
 		Branch b;
 		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;  b.plain = plain[0];
@@ -2044,11 +2030,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
 	auto ends = [&]( double c2, int depth ) -> bool {
 		const double least = specular ? mrt::split::least<double>( depth ) : 0.05;
-		if( aimed ){
-			if( c2 < least ) return true;
-			if( least > 0.0 ) scaleAll( 1.0 / ( 1.0 - least ) );
-			return false;
-		}
 		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2, least );
 		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
 		if( k != 1.0 ) scaleAll( k );
@@ -2890,7 +2871,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const bool caustVertex = caustics && !causticLooked && !walkExit && !isMetal && !layered && aD > 0.0;
 		int gLeaf = -1;
 		const guiding::SDTree* gTree = gSamp;
-		bool aimHere = false;		// mrt-179: gTree is the lamp paths' (below)
 		auto gFit = [&](){ return !hb && !cb && !tlay && !fl && !gen && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
 		if( gSamp && gFit() ){
 			gLeaf = gSamp->leafAt( p );
@@ -3062,16 +3042,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			} );
 			merges.asked.fetch_add( 1, std::memory_order_relaxed );
 			merges.taken.fetch_add( took, std::memory_order_relaxed );
-		}
-
-		// mrt-179, lamp aim (lamp_paths.h): light that no lamp path shares is the bounce's alone, and a
-		//  small lamp behind glass is a direction in thousands: its rare hits were bright dots. So the
-		//  bounce here goes by where the lamp paths' light comes from (its density in pdfMix)
-		if( aimTree && gLeaf < 0 && !last && gFit()
-				&& !( ( walkExit ? walkQ > 0.0 : lampQ > 0.0 || lampGloss ) && ( !far.on || farSeen() > 0.0 ) ) ){
-			gLeaf = aimTree->leafAt( p );
-			if( !aimTree->usable( gLeaf ) ) gLeaf = -1;
-			else{ gTree = aimTree;  aimHere = guided = true; }
 		}
 
 		// mrt-180: and is this the last surface before a lamp for one, so that the light samples here
@@ -3399,39 +3369,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				return true;
 			};
 			double pdf;
-			if( aimHere && bounces > 0 ){
-				// a later one ends by the surface's colour, not by the path's throughput: roulette on
-				//  that would bring a weak path back to full strength
-				const double on = std::min( 0.95, std::max( 0.05, aD + pS ) );
-				if( c2 >= on ) break;
-				scaleAll( 1.0 / on );
-			}
-			const int rays = aimHere && pMirror <= 0.0 && !fanned && !gRec ? AIM_RAYS : 1;
-			if( rays > 1 ){
-				// the others wait: from the same place, by random numbers of their own
-				const uint64_t own = pixSamp.branch;
-				for( int i = 1; i < rays; i++ ){
-					Fan::Ray& f = fan.ray[fan.left];
-					double ui, vi;
-					f.name = pixSamp.branch = mrt::split::name( own, depth + 1024 * i );
-					sample2D( depth, PSLOT_BSDF, ui, vi );
-					if( !aimedAt( ui, vi, ( i + c ) / rays, f.wi, f.pdf ) ) continue;
-					for( int k = 0; k < nA; k++ ) f.bet[k] = mul( bet[k], evalF( f.wi, 1.0, k ) ) / ( f.pdf * rays );
-					fan.left++;
-				}
-				pixSamp.branch = own;
-				fan.at = branchNow( depth );
-				fan.at.pPrev = p;
-				fan.at.tShell = 0.0;
-				fan.at.eyeLen = -1;
-				fan.at.ray.set_origin( p );
-				fan.at.ray.diff = outDiff;
-				fan.bounces = bounces + 1;
-				fan.mnee = mneeHere;
-				fanned = true;
-			}
-			if( !aimedAt( u, v, rays > 1 ? c / rays : ( c - pMirror ) / ( 1.0 - pMirror ), wi, pdf ) ) break;
-			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / ( pdf * rays );
+			if( !aimedAt( u, v, ( c - pMirror ) / ( 1.0 - pMirror ), wi, pdf ) ) break;
+			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / pdf;
 			pdfPrev = pdf;
 			specular = false;
 			causticCovered = false;
@@ -3724,7 +3663,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0;
 			else if( lamp.everywhere ){ lt.deep = !lampSeen;  lt.cosI = dot( ns, wi );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
 		}
-		if( aimHere && gBounce ) lt.q = 0.0;		// mrt-179: no lamp path shares it
 		lt.ball = -1;
 		waxBounce = walkKind;		// mrt-193 (the check): this bounce left such a walk's exit
 		if( !specular ){		// a new start for a manifold chain (or none)
@@ -3756,9 +3694,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
 		// Russian roulette after bounce 3; mrt-121: a guided vertex's non-mirror bounce
 		//  adjoint-driven once the training passes give a pixel estimate (adrrs)
-		if( !specular ) aimed = false;
-		if( aimHere && gBounce ) aimed = true;		// (its throughput is small where the light is strong)
-		else if( gBounce ){
+		if( gBounce ){
 			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2 ) )
 				break;
 		}
@@ -3781,33 +3717,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 		gv.clear();
 	}
-	if( fan.left ){		// mrt-179: the next ray of the fan
-		const Fan::Ray& f = fan.ray[--fan.left];
-		take( fan.at );
-		pixSamp.branch = f.name;
-		ray.set_dir( f.wi );
-		for( int k = 0; k < nA; k++ ) bet[k] = f.bet[k];
-		firstDepth = fan.at.depth + 1;
-		branchL = L;
-		bounces = fan.bounces;
-		specular = false;
-		pdfPrev = f.pdf;
-		prevFog = prevRough = false;		// (a fan's vertex has no mirror share)
-		prevX1 = fan.bounces == 1;
-		causticCovered = causticFb = false;
-		mneeTrack = fan.mnee;
-		mneeR = false;
-		mneeLen = 0;
-		lt.first = lt.glass = false;
-		lt.ball = -1;
-		lt.q = 0.0;
-		far.on = false;
-		waxBounce = false;
-		aimed = fanned = true;
-		pixSamp.primary = false;
-		hairSkip::clear();
-		continue;
-	}
 	if( !numWaiting )
 		break;
 	// the next branch, from the glass where it was left. It has made no matt bounce: what
@@ -3827,7 +3736,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	lt.q = 0.0;
 	far.on = false;
 	waxBounce = false;
-	aimed = fanned = false;
 	pixSamp.primary = false;
 	hairSkip::clear();
 	}

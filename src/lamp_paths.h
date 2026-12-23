@@ -40,16 +40,6 @@
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
 // (max_bounces reached), which neither the path tracer nor a lamp path has.
 //
-// With `lamp_aim` (mrt-179) lamp paths help where they cannot go: light by way of glass onto a surface
-// that no lamp path can join to the camera (mesh_join.h finds no way back) is the path tracer's alone,
-// and to its bounce there a small lamp behind glass is a direction in thousands: rare hits, bright dots.
-// So first some 32 million lamp paths, the same ones for every picture, teach a tree by place and
-// direction (guiding.h) where such light comes from. A bounce whose light no lamp path shares is then
-// drawn half from the tree, half as before, and weighed by the density of both: right whatever the tree
-// holds. The first such bounce goes on as 16 rays of a 16th each (path.cc, the fan). On up to the lamp
-// none of them meets a roulette, which would bring a weak one back to full strength. Not where the
-// surface has subsurface light, a dye or is hair.
-//
 // A camera with a lens (mrt-171, `lamp_lens on`): the point is joined to a random point of the
 // thin lens, or of a traced lens's entrance pupil and on through the glass to the film
 // (gpu/shared/lamp_lens.h), at four wavelengths, each to the pixel it lands on.

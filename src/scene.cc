@@ -621,11 +621,9 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.meshJoin = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": mesh_join: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "lamp_aim" ){
+	else if( cmd == "lamp_aim" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
 		ins >> v;
-		if( v == "on" )			rs.lampAim = true;
-		else if( v == "off" )	rs.lampAim = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_aim: on or off, not '" << v << "'" << endl;
+		cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone (mrt-193); ignored" << endl;
 	}
 	else if( cmd == "mesh_join_fill" ){
 		ins >> v;

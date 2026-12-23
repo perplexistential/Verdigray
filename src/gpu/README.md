@@ -231,9 +231,6 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   scene runs the IR without it. A picture with such glass and wax loads the one with both. The branches (176
   bytes each) are in a buffer, one list per pixel of a launch, and such a scene is traced in launches of at
   most 262144 pixels: 352 MiB. On the thread's stack they made every scene 2 to 3 times slower.
-- **Aimed bounces** (`lamp_aim`, mrt-179; aim.cuh, in the `MRT_LAMP_ALL` programs only): the host
-  teaches the tree and copies it over. The 16 rays of an aimed bounce wait in a buffer beside the
-  glass branches', one fan of 1240 bytes per pixel of the launch.
 - **Rays aimed at glowing gas** (`aim_at_glow`, mrt-167; shared/glow_grid.h): the CPU makes the grids and the
   host copies them over. The direct-light callable picks the direction; the ray waits in a buffer (8 of 64
   bytes per pixel of the launch, so launches have at most 262144 pixels, or up to 8 times that where they
