@@ -2925,11 +2925,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const lampimage::Table& T = B.lampImages;
 		const size_t w = (size_t)P.lamp.cam.w, h = T.open.size() / w;
 		std::vector<unsigned char> marks( T.open.size() * T.cells * T.cells, 1 );
-		if( lampimage::hashedMarks() ){		// (lamp_image.h: for a check)
-			lampimage::hashMarks( marks );
-			cerr << "lamp images: MRT_POINT_HASH: no marking points, the cells marked by their number" << endl;
-		}
-		else if( T.few < T.full ){		// (else every cell is full whatever its mark: no marking points)
+		if( T.few < T.full ){		// (else every cell is full whatever its mark: no marking points)
 			const double tMark = ms( tRender );
 			LaunchParams L = P;
 			L.lampSeen.marking = 1;
