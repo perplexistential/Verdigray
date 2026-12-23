@@ -30,6 +30,7 @@ begin_frame
       begin_material
         color 0.35 0.35 0.35
         ambient .1 .1 .1
+        phong 10
         specular 0
       end_material
     end_poly
@@ -40,6 +41,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -49,6 +51,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -58,6 +61,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -67,6 +71,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -76,6 +81,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -85,6 +91,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -94,6 +101,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -103,6 +111,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -112,6 +121,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -121,6 +131,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -130,6 +141,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -139,6 +151,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -148,6 +161,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -157,6 +171,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -166,6 +181,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -175,6 +191,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -184,6 +201,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -193,6 +211,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -202,6 +221,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -211,6 +231,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -220,6 +241,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -229,6 +251,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -238,6 +261,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -247,6 +271,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
@@ -256,6 +281,7 @@ begin_frame
       begin_material
         color 0.02 0.02 0.02
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
