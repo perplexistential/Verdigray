@@ -77,6 +77,13 @@ template<class R> MRT_GS R alongOne( R k, R share, R w, int depth ){
 	const R most = R( 1 ) - least<R>( depth );
 	return k * share * ( depth < 3 ? R( 1 ) : w < most ? w : most );
 }
+// mrt-193 (lamp_image.h): k past a sharp mirror share at vertex number depth: the camera takes the share with
+//  the chance p and then, with throughput w, goes on as the path tracer's end rule says. split: it has come to
+//  glass before with glass_split on, so the floor; else the roulette from vertex 3 on. One function for the
+//  camera and the points, CPU and card
+template<class R> MRT_GS R alongMirror( R k, R p, R w, int depth, bool split ){
+	return split ? k * p * chance( w, depth ) : alongOne( k, p, w, depth );
+}
 
 // the reflection's name at this depth of the branch called parent (the refraction keeps the
 //  parent's): the sampler hashes it in, so every branch has random numbers of its own.

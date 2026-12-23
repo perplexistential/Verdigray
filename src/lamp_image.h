@@ -82,7 +82,7 @@ inline double share( double T ){ return T < FAINT ? T / FAINT : 1.0; }
 //  takes the share with the chance p and then, with throughput w, goes on as path.cc's ends() says. split:
 //  it has come to glass before with glass_split on, so the floor; else the roulette from vertex 3 on
 inline double alongMirror( double k, double p, double w, int depth, bool split ){
-	return split ? k * p * mrt::split::chance( w, depth ) : mrt::split::alongOne( k, p, w, depth );
+	return mrt::split::alongMirror( k, p, w, depth, split );		// (glass_split.h: the card's too)
 }
 
 // a way through glass alone from a film point to a lamp (LampPaths::lights)
