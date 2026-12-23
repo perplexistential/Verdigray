@@ -4344,10 +4344,8 @@ static __forceinline__ __device__ void countBad( float3 c, int what, float limit
 	if( params.join.counts && ( ( __float_as_uint( x ) & 0x7f800000u ) == 0x7f800000u || x > limit ) ) joinCount( what );
 }
 #endif
-static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
-#ifdef MRT_LAMP_ALL
-	countBad( c, JOIN_BAD_CAMERA );
-#endif
+// a camera sample into its pixel's sums
+static __forceinline__ __device__ void addSample( unsigned long long pixel, float3 c, Aov aov ){
 	// adaptive pass 1 (mray.cc renderTile): the spread of the pixel's pilot samples, and the sum of their squares
 	if( params.pilot ){
 		float4& lo = params.sampleLo[pixel];
@@ -4392,6 +4390,17 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 		nn = make_float4( nn.x + aov.normal.x, nn.y + aov.normal.y, nn.z + aov.normal.z, 0.0f );
 		params.aovInk[pixel] += aov.ink;
 	}
+}
+static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
+#ifdef MRT_LAMP_ALL
+	countBad( c, JOIN_BAD_CAMERA );
+	if( BLOCKS_ON ){		// mrt-197: into the sample's own slot; the pass's sums add it in (blockSums)
+		GpuBlockSlot& s = params.blocks.slots[params.blocks.first + optixGetLaunchIndex().x];
+		s.c = c;  s.ink = aov.ink;  s.albedo = aov.albedo;  s.normal = aov.normal;  s.filmX = aov.filmX;  s.filmY = aov.filmY;
+		return;
+	}
+#endif
+	addSample( pixel, c, aov );
 }
 
 // camera sample number `sample` of `count` of pixel (px, py) (mray.cc samplePixel); STARS: with the stars (cameraSample);
@@ -4494,30 +4503,68 @@ static __device__ __forceinline__ void cameraSampleAt( const uint3 idx, const un
 	else
 		accumulate( pixel, c * r.weight, aov );
 }
-// the camera's samples of this launch's pixel in this pass
+#ifdef MRT_LAMP_ALL
+// mrt-197 (gpu_host.cc blockSamples): pass k's list of camera samples, one a thread, so that no thread loops over the path
+//  tracer (OptiX inlines everything that calls its device functions into the program, OptiX 9.1 Programming Guide 13: a
+//  loop around it kept the biggest compile task going past 790 s and 10.9 GB, against 278 s and 5.5 GB). Block by block, in each its pixels
+//  row by row and each pixel's share of the pass in sample order: the threads that run together are at one pixel or at
+//  its neighbours. at[b]: block b's first place in the list
+static __forceinline__ __device__ int shareOf( int b ){		// block b's samples a pixel in this pass
+	const int nb = params.blocks.n[b];
+	return mrt::blocks::firstOf( params.sampleIndex + 1, nb, params.blocks.passes ) - mrt::blocks::firstOf( params.sampleIndex, nb, params.blocks.passes );
+}
+// place e of the list: its pixel, the sample's number and the pixel's count; false past the list's end
+static __forceinline__ __device__ bool blockPlace( unsigned e, unsigned& px, unsigned& py, int& sample, int& count ){
+	const unsigned* at = params.blocks.at;
+	if( e >= at[params.blocks.numBlocks] ) return false;
+	int lo = 0, hi = params.blocks.numBlocks;		// at[lo] <= e < at[hi]; a block of no share has at[b] = at[b + 1]
+	while( hi - lo > 1 ){
+		const int m = ( lo + hi ) >> 1;
+		if( at[m] <= e ) lo = m;  else hi = m;
+	}
+	const unsigned x0 = (unsigned)( lo % params.blocks.cols ) * mrt::blocks::SIDE, y0 = (unsigned)( lo / params.blocks.cols ) * mrt::blocks::SIDE;
+	const unsigned bw = min( (unsigned)mrt::blocks::SIDE, params.cam.numX - x0 ), d = (unsigned)shareOf( lo ), l = e - at[lo], p = l / d;
+	px = x0 + p % bw;  py = y0 + p / bw;
+	count = params.blocks.n[lo];
+	sample = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes ) + (int)( l % d );
+	return true;
+}
+// the pass's sums: pixel (px, py) adds its slots, in sample order (the order of the sums one launch a sample made)
+static __forceinline__ __device__ void blockSums( unsigned px, unsigned py ){
+	if( px >= params.cam.numX || py >= params.cam.numY ) return;
+	const int b = mrt::blocks::blockOf( (int)px, (int)py, params.blocks.cols ), d = shareOf( b );
+	const unsigned x0 = (unsigned)( b % params.blocks.cols ) * mrt::blocks::SIDE, y0 = (unsigned)( b / params.blocks.cols ) * mrt::blocks::SIDE;
+	const unsigned bw = min( (unsigned)mrt::blocks::SIDE, params.cam.numX - x0 );
+	const GpuBlockSlot* s = params.blocks.slots + params.blocks.at[b] + ( ( py - y0 ) * bw + ( px - x0 ) ) * (unsigned)d;
+	const unsigned long long pixel = (unsigned long long)py * params.cam.numX + px;
+	for( int j = 0; j < d; j++ ){
+		Aov aov;
+		aov.albedo = s[j].albedo;  aov.normal = s[j].normal;  aov.ink = s[j].ink;  aov.filmX = s[j].filmX;  aov.filmY = s[j].filmY;
+		addSample( pixel, s[j].c, aov );
+	}
+}
+#endif
+// a camera sample of this launch's pixel in this pass (mrt-197, blocks on: of this thread's place in the pass's list)
 template<bool STARS, bool GLARE>
 static __device__ __forceinline__ void renderSample(){
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
-	const unsigned px = idx.x, py = params.rowStart + idx.y;
+	unsigned px = idx.x, py = params.rowStart + idx.y;
+	int sample = params.sampleIndex, count = params.sampleCount;
+#ifdef MRT_LAMP_ALL
+	if( BLOCKS_ON ){
+		if( params.blocks.sums ){ blockSums( px, py );  return; }
+		if( !blockPlace( params.blocks.first + idx.x, px, py, sample, count ) ) return;
+	}
+#endif
 	if( px >= cam.numX || py >= cam.numY ) return;
 	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
 	// adaptive pass 2: only the pixels pass 1 flagged
 	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
 	// noise-target sampling: only the pixels still sampling
 	if( params.noiseMode && !params.refine[pixel] ) return;
-	int first = params.sampleIndex, last = first + 1, count = params.sampleCount;
-#ifdef MRT_LAMP_ALL
-	if( BLOCKS_ON ){
-		// mrt-197 (mray.cc mergeTile): this pass's share of the pixel's own count, all in this one launch: samples
-		//  firstOf( k ) .. firstOf( k + 1 ) - 1, none, one or many (gpu_host.cc blockSamples)
-		count = blockCount( pixel );
-		first = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes );
-		last = mrt::blocks::firstOf( params.sampleIndex + 1, count, params.blocks.passes );
-	}
-#endif
 	// one call: cameraSampleAt holds the path tracer, and a second call site would inline a second copy of it
-	for( int sample = first; sample < last; sample++ ) cameraSampleAt<STARS, GLARE>( idx, px, py, pixel, sample, count );
+	cameraSampleAt<STARS, GLARE>( idx, px, py, pixel, sample, count );
 }
 // each of these four is the whole path tracer, and OptiX compiles every one that is in the IR, used or not. The biggest
 //  IRs (MRT_LAMP_ALL, MRT_LAMP_LENS) have the plain one alone, and the other three are in others (MRT_CAMERA_LENS, mrt-179)
