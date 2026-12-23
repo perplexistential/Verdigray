@@ -836,10 +836,13 @@ class Exporter:
             warn("view look '%s' ignored" % vs.look)
         lines = ["  integrator path",
                  "  max_bounces %d" % bounces,
-                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 10),
+                 # no clamp and no denoiser: the picture is what the paths bring (a clamp darkens,
+                 #  a denoiser paints; decisions/verdigray-no-hacks). The scene's `verdigray`
+                 #  property can still ask for either
+                 "  clamp_indirect 0",
                  "  tonemap agx",
                  "  exposure " + num(vs.exposure),
-                 "  denoise on"]
+                 "  denoise off"]
         # the scene's own `verdigray` property: frame settings that replace (or add to) these
         raw = scene.get("verdigray")
         if isinstance(raw, str) and raw.strip():
