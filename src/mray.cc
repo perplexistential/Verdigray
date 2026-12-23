@@ -2327,7 +2327,7 @@ int main( int argc, char* argv[] )
 		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
 		// (--merge has turned the joins through glass off: a picture without either would be neither's)
 		if( mergeStart > 0.0 && !merged ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
-		if( merged && gpuImage && !scene.lamp.everywhere ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
+		if( merged && gpuImage && !scene.lampPathsEverywhere() ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
 			scene.merges.c0 = mergeStart;
