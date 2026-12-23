@@ -47,7 +47,8 @@ and every sphere whose position or radius moves, every polygon whose transform m
 mesh whose file or placement moves gets those later states as motion lines: `motion_sphere x y z
 r`, `motion_transform <4x4>`, and for a mesh `motion_file PATH` (its file changes: a deforming
 mesh, mesh.h) or `motion_transform <4x4>` (its translate / rotate / scale change; with `recenter`
-only a translate). mray moves them in straight lines between the states (so a turning blade
+only a translate); a begin_hair block whose `curves` file moves gets `motion_curves PATH`
+(hair.h). mray moves them in straight lines between the states (so a turning blade
 follows its arc in K chords); every ray of a camera sample sees them at that sample's time. A
 mesh whose key files are missing (the export's shutter differs) is shown unblurred, with a
 warning. The moving blocks take their first state, everything else (the camera, lights) the
@@ -193,7 +194,7 @@ def numbers(code, keyword, count):
     return None
 
 
-BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly|mesh)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
+BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly|mesh|hair)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
 
 
 def motion_lines(kind, code):
@@ -244,6 +245,23 @@ def placement_inverse(st):
     return matmul(R, [[1, 0, 0, -t[0]], [0, 1, 0, -t[1]], [0, 0, 1, -t[2]], [0, 0, 0, 1]])
 
 
+def hair_motion(codes, cwd):
+    """A begin_hair block at the shutter's times -> (its `motion_curves` lines for keys 1..,
+    the words they cover, why not blurred): the block's `curves` file changes (hair.h)."""
+    files = []
+    for code in codes:
+        plain = re.sub(r"^[ \t]*#.*$|[ \t]#[ \t].*$", "", code, flags=re.M)
+        plain = re.sub(r"\bbegin_material\b.*?\bend_material\b", " ", plain, flags=re.S)
+        f = re.findall(r"^[ \t]*curves[ \t]+(\S+)", plain, flags=re.M)
+        files.append(f[-1].strip('"') if f else None)
+    if None in files or all(f == files[0] for f in files):
+        return [], set(), None
+    missing = [f for f in files if not os.path.exists(os.path.join(cwd, f))]
+    if missing:
+        return [], set(), f"its key file {missing[0]} is missing (exported with another shutter?)"
+    return [f"      motion_curves {f}\n" for f in files[1:]], {"curves"}, None
+
+
 def mesh_motion(states, cwd):
     """A mesh block's states -> (motion lines for keys 1.., the words they cover, why not blurred)."""
     if None in states:
@@ -288,6 +306,12 @@ def add_motion(states, base=None, cwd="."):
                 notes.append(f"mesh {mesh_state(m.group(0))['file'] if mesh_state(m.group(0)) else '?'}: {why}")
             if not add:
                 continue
+        elif kind == "hair":
+            add, words, why = hair_motion([b[n].group(0) for b in blocks], cwd)
+            if why:
+                notes.append(f"hair: {why}")
+            if not add:
+                continue
         else:
             keys = [motion_lines(kind, b[n].group(0)) for b in blocks]
             if None in keys or all(k == keys[0] for k in keys):
@@ -309,7 +333,7 @@ def add_motion(states, base=None, cwd="."):
         w = line.split()
         if w and w[0].startswith("begin_"):
             stack.append(w[0][6:])
-            if len(stack) == 1 or stack[-1] in ("sphere", "poly", "mesh"):
+            if len(stack) == 1 or stack[-1] in ("sphere", "poly", "mesh", "hair"):
                 words = cover.get(i, set())
         if w and not w[0].startswith("#"):
             if w[0][0].isalpha():
@@ -319,7 +343,7 @@ def add_motion(states, base=None, cwd="."):
                 if word not in words:
                     still.add(f"{top} {word}")
         if w and w[0].startswith("end_") and stack:
-            if stack.pop() in ("sphere", "poly", "mesh") or not stack:
+            if stack.pop() in ("sphere", "poly", "mesh", "hair") or not stack:
                 words = set()               # past the block: its motion lines cover nothing
     return "".join(out), sorted(still | set(notes))
 
