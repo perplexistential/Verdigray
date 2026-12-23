@@ -1763,6 +1763,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		//  curve groups would need a built-in intersection module of the same options)
 		const char* regs = getenv( "MRT_IMAGE_REGS" );
 		P.imageRegs = regs && !P.curves ? atoi( regs ) : 0;
+		if( regs && P.curves ) cerr << "gpu: lamp images: MRT_IMAGE_REGS not used with hair" << endl;
 		if( P.imageRegs > 0 ){
 			OptixModuleCompileOptions regOpt = modOpt;
 			regOpt.maxRegisterCount = P.imageRegs;
@@ -3143,7 +3144,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		sbt.raygenRecord = byCallable ? dRgLamps.dptr() : dRgImages.dptr();
 		// mrt-199: and in a pipeline of their own (MRT_IMAGE_PIPE=0: in the camera's, to time one against the other)
 		const char* own = getenv( "MRT_IMAGE_PIPE" );
-		const bool apart = !byCallable && !( own && !strcmp( own, "0" ) ) && ps->images;
+		//  (MRT_IMAGE_REGS: always apart, their raygen record being of the second module's group, which the camera's pipeline does not link)
+		const bool apart = !byCallable && ( !( own && !strcmp( own, "0" ) ) || ps->imageModule ) && ps->images;
 		OptixShaderBindingTable sbtFew = sbt;
 		if( apart ){
 			sbtFew.missRecordBase = dMsImages.dptr();  sbtFew.hitgroupRecordBase = dHgImages.dptr();
@@ -3156,7 +3158,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( !told ){ told = true;  cerr << "gpu: lamp images: their points by " << ( byCallable ? "the lamp paths' raygen and a callable (MRT_IMAGE_CC=1)" : "their own raygen" )
 			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << ( L.lampSeen.reorder ? ", their threads put in order at each hit (MRT_IMAGE_REORDER=1)" : "" )
 			<< ( L.lampSeen.inlineLights ? ", the lamps' test inlined (MRT_IMAGE_INLINE_LIGHTS=1)" : "" )
-			<< ( L.lampSeen.direct ? ", a lane's state in place (MRT_IMAGE_DIRECT=1)" : "" ) << endl; }
+			<< ( L.lampSeen.direct ? ", a lane's state in place (MRT_IMAGE_DIRECT=1)" : "" )
+			<< ( ps->imageModule ? ( byCallable ? ", MRT_IMAGE_REGS not used (by the callable)" : ", their programs from the second module (MRT_IMAGE_REGS)" ) : "" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		const unsigned dealt = L.lampSeen.order ? L.lampSeen.orderCount : L.lampSeen.jobs;		// (mrt-199: the jobs to hand out)
@@ -3260,6 +3263,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				CUDA_CHECK( cudaMemcpy( &probeRaysAll, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( probeRaysAll ), cudaMemcpyDeviceToHost ) );
 				CUDA_CHECK( cudaMemset( dImageCounts.p, 0, dImageCounts.bytes ) );
 				if( dImageClocks.p ) CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
+				if( dImageSm.p ) CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
 				std::vector<unsigned> jr( Q.lampSeen.jobs );
 				CUDA_CHECK( cudaMemcpy( jr.data(), dImageJobRays.p, jr.size() * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
 				CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
