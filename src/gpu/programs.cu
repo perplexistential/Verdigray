@@ -1919,6 +1919,96 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 }
 #endif
 
+#ifdef MRT_LAMP_ALL
+// mrt-193 (path.cc lampMerged, merge.h): the look of a camera path at a surface it sees through glass: the
+//  light of every kept hit of the lamp paths within a.rad of a.p, toward the camera, lane by lane (sum[0]: lane 0,
+//  then the a.nS secondaries), before 1 / (pi rad^2 x the lamp paths) and the camera's throughput. Each hit weighed
+//  as a joined lamp path with a.seen = 1 / (pi rad^2) in the place of the pixel's density. The hit must lie on
+//  this surface, lit from the side seen, and the whole path be one the camera's bounces could make (a.room).
+//  Returns the hits taken. Its own function, not a piece of tracePath: there it made the first compile much longer.
+//
+//  The hits of a bucket stand in the order the lamp paths' threads kept them in, which no two runs share. One or
+//  two are added as they come (a + b is b + a); three or more are gone through a second time and added in whole
+//  steps of their largest term x 2^-40, so the order changes nothing
+struct MergeAt {
+	float3 p, ns, lampG;		// the point, its shading normal, the true normal on the camera's side
+	float rad, seen, eyeD;		// eyeD: p's straight distance from the eye
+	float dShare;				// evalF's
+	int surf, room, nS;			// room: maxVertices - depth, more than a hit's number on its lamp path
+	bool matt, laneSurf;		// matt: lampOn > 0 (else the bounce's density, lampSeen)
+};
+static __device__ __noinline__ unsigned mergeLook( const GpuMaterial& m, Bsdf& bs, const MergeAt& a, const float3* kdX, const float3* f0X, float3* sum ){
+	const GpuMerge& MG = params.merge;
+	int lo, hi;
+	merge::levelsNear( a.eyeD, a.rad, MG.ref, lo, hi );
+	long long whole[4][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+	float top = 0.0f, steps = 0.0f;
+	unsigned taken = 0, cells = 0, tried = 0;
+	for( int j = 0; j < 4; j++ ) sum[j] = f3( 0 );
+	for( int round = 0; round < 2; round++ ){
+		for( int l = lo; l <= hi; l++ ){
+			const float inv = merge::levelInv( MG.inv0, l );
+			const long long ax = merge::cellAt( a.p.x - a.rad, inv ), bx = merge::cellAt( a.p.x + a.rad, inv ),
+				ay = merge::cellAt( a.p.y - a.rad, inv ), by = merge::cellAt( a.p.y + a.rad, inv ),
+				az = merge::cellAt( a.p.z - a.rad, inv ), bz = merge::cellAt( a.p.z + a.rad, inv );
+			for( long long z = az; z <= bz; z++ ) for( long long y = ay; y <= by; y++ ) for( long long x = ax; x <= bx; x++ ){
+				if( round == 0 ) cells++;
+				for( int i = MG.head[merge::bucketOf( x, y, z, l, MG.mask )]; i >= 0; ){
+					const GpuMergeHit& h = MG.hits[i];
+					i = h.next;
+					if( round == 0 ) tried++;
+					// (another cell may share the bucket: a hit is taken in its own cell only)
+					if( (int)( h.bits >> 16 ) != l || merge::cellAt( h.p.x, inv ) != x || merge::cellAt( h.p.y, inv ) != y || merge::cellAt( h.p.z, inv ) != z ) continue;
+					const float3 to = h.p - a.p;
+					if( dot( to, to ) > a.rad * a.rad ) continue;
+					if( h.surf != a.surf || (int)( h.bits & 65535u ) >= a.room ) continue;
+					const float ci = dot( a.ns, h.wi );
+					if( !( ci > 0.0f && dot( h.wi, a.lampG ) > 0.0f ) ) continue;
+					const float dens = a.matt ? 1.0f : lampSeen( m, bs, h.wi );
+					if( !( dens > 0.0f ) ) continue;
+					const float r = merge::ratio( lampPaths(), h.kF, a.seen, dens );
+					if( !( r > 0.0f ) ) continue;
+					const float w = lamp::share( r, 1.0f + h.sX );
+					// (mrt-102: a secondary's kd and f0 in bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f)
+					float3 e[4];
+					bool whole3 = true;
+					const float3 kd0 = bs.kd, f00 = bs.f0;
+					for( int j = 0; j <= a.nS; j++ ){
+						if( j > 0 && !a.laneSurf ){ e[j] = e[0];  continue; }
+						if( j > 0 ){ bs.kd = kdX[j - 1];  bs.f0 = f0X[j - 1]; }
+						e[j] = mul( bs.evalF( h.wi, a.dShare ), h.power ) * w;
+						// (a term that is no number is left out, as addRadiance leaves it: here it would also make the
+						//  largest term, and with it the sum, depend on the order)
+						if( !finite3( e[j] ) ) whole3 = false;
+					}
+					bs.kd = kd0;  bs.f0 = f00;
+					if( !whole3 ) continue;
+					if( round == 0 ){
+						taken++;
+						for( int j = 0; j <= a.nS; j++ ){ sum[j] += e[j];  top = fmaxf_( top, max3( e[j] ) ); }
+					}
+					else
+						for( int j = 0; j <= a.nS; j++ ) for( int k = 0; k < 3; k++ )
+							whole[j][k] += (long long)( comp( e[j], k ) * steps + 0.5f );
+				}
+			}
+		}
+		if( round == 1 || taken < 3 || !( top > 0.0f && top < 1e30f ) ) break;
+		steps = 1099511627776.0f / top;		// 2^40 steps to the largest term
+		if( steps > 1e30f ) steps = 1e30f;	// (light of no account: coarser steps, still whole)
+	}
+	if( steps > 0.0f )
+		for( int j = 0; j <= a.nS; j++ ) sum[j] = f3( (float)whole[j][0], (float)whole[j][1], (float)whole[j][2] ) / steps;
+	if( MG.counts ){
+		atomicAdd( MG.counts + MERGE_ASKED, 1ull );
+		atomicAdd( MG.counts + MERGE_TAKEN, (unsigned long long)taken );
+		atomicAdd( MG.counts + MERGE_CELLS, (unsigned long long)cells );
+		atomicAdd( MG.counts + MERGE_TRIED, (unsigned long long)tried );
+	}
+	return taken;
+}
+#endif
+
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
 static __device__ __noinline__ float lampWeight( float3 y, float3 ny, float3 d, float pA, float q ){
