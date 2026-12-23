@@ -1759,7 +1759,7 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
 #ifdef MRT_LAMP_ALL
 			float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : aimMix( bs, in->aim, wi ) ) );
-			if( in->lampHere > 0.0f )		// (nL is 1 past the first surface)
+			if( in->lampHere > 0.0f )		// (nL is 1 past x1)
 				w = lampSampled( in, wi, y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), dist, pl, params.lamp.lightPA[li], w, o, ws, ts );
 #else
 			const float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : bs.pdf( wi ) ) );
