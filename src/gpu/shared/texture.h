@@ -480,6 +480,12 @@ MRT_HD RayDiffG tfTransfer( const RayDiffG& in, const TexHit& h, float3 pw, floa
 //  tilted by the normal map and the bump
 // mrt-194 (hit.h's mapRough, mapSpec, bumpVar): what the highlight's maps say at the hit
 struct MapOut { float rough, spec, bumpVar; };
+// one image there, filtered over the footprint or not. Its own function, not inlined: the
+//  highlight's three maps would else put three more copies of the filter into every copy
+//  of tracePath (topics/verdigray-light-method, the trap of OptiX's first compile)
+MRT_HD_CALL float3 imageLook( const GpuImage& I, float u, float v, float dudx, float dvdx, float dudy, float dvdy, bool filt ){
+	return filt ? imageFilter( I, u, v, dudx, dvdx, dudy, dvdy ) : imageSample( I, u, v );
+}
 
 MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const GpuProcTex* procs,
 		const TexHit& h, float3& n, MapOut* mo = nullptr ){
@@ -517,11 +523,11 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 			c = filt ? imageFilter( images[T.colorMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.colorMap], u, v );
 		if( mo ){
 			if( T.roughMap >= 0 )
-				mo->rough = clampf( ( filt ? imageFilter( images[T.roughMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.roughMap], u, v ) ).x, 0.0f, 1.0f );
+				mo->rough = clampf( imageLook( images[T.roughMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
 			if( T.specMap >= 0 )
-				mo->spec = clampf( ( filt ? imageFilter( images[T.specMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.specMap], u, v ) ).x, 0.0f, 1.0f );
+				mo->spec = clampf( imageLook( images[T.specMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
 			if( T.slopeMap >= 0 && filt && t.hasTangent ){
-				const float3 s2 = imageFilter( images[T.slopeMap], u, v, dudx, dvdx, dudy, dvdy );
+				const float3 s2 = imageLook( images[T.slopeMap], u, v, dudx, dvdx, dudy, dvdy, true );
 				mo->bumpVar = 0.5f * T.normalStrength * T.normalStrength * fmaxf_( 0.0f, s2.z - s2.x * s2.x - s2.y * s2.y );
 			}
 		}

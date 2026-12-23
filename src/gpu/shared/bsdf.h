@@ -205,6 +205,64 @@ MRT_HD void mappedAlpha( float& ax, float& ay, float mapRough, float bumpVar ){
 	}
 }
 
+// skin::Lobes (skin.h): f cos of the two lobes' mix, the density a direction is drawn with,
+//  a direction. Each its own function, not inlined: Bsdf's evalF / pdf / sample are inlined at
+//  every use in tracePath, and what is new there is paid once per copy by OptiX's first
+//  compile (topics/verdigray-light-method, the trap)
+MRT_HD_CALL float3 lobesEval( float f0, float3 woL, float3 wiL, float a1, float a2, float w1 ){
+	float3 f = ggx::evalCos( f3( f0 ), woL, wiL, a1, a1 ) * w1;
+	if( w1 < 1.0f ) f = f + ggx::evalCos( f3( f0 ), woL, wiL, a2, a2 ) * ( 1.0f - w1 );
+	return f;
+}
+MRT_HD_CALL float lobesPdf( float3 woL, float3 wiL, float a1, float a2, float w1 ){
+	float p = w1 * ggx::pdfVNDF( woL, wiL, a1, a1 );
+	if( w1 < 1.0f ) p += ( 1.0f - w1 ) * ggx::pdfVNDF( woL, wiL, a2, a2 );
+	return p;
+}
+MRT_HD_CALL float3 lobesSample( float3 woL, float a1, float a2, float w1, float u, float v ){
+	float a = a1;
+	if( w1 < 1.0f ){
+		if( u < w1 ) u = u / w1;
+		else{ u = ( u - w1 ) / ( 1.0f - w1 );  a = a2; }
+	}
+	const float3 wm = ggx::sampleVNDF( woL, a, a, fminf_( u, 0.999999f ), v );
+	return wm * ( 2.0f * dot( woL, wm ) ) - woL;
+}
+// skin::Lobes::E: the mix's directional albedo from its table T (rows of LOBE_ROW by
+//  roughness), at the cosine's place (i, t) in a row
+MRT_HD_CALL float lobesE( const float* T, int j1, float t1, int j2, float t2, float w1, int i, float t ){
+	const float* r1 = T + j1 * LOBE_ROW;
+	const float e1 = ( r1[i] * ( 1.0f - t ) + r1[i + 1] * t ) * ( 1.0f - t1 )
+		+ ( r1[LOBE_ROW + i] * ( 1.0f - t ) + r1[LOBE_ROW + i + 1] * t ) * t1;
+	if( w1 >= 1.0f ) return e1;
+	const float* r2 = T + j2 * LOBE_ROW;
+	const float e2 = ( r2[i] * ( 1.0f - t ) + r2[i + 1] * t ) * ( 1.0f - t2 )
+		+ ( r2[LOBE_ROW + i] * ( 1.0f - t ) + r2[LOBE_ROW + i + 1] * t ) * t2;
+	return w1 * e1 + ( 1.0f - w1 ) * e2;
+}
+// skin.h, f cos toward wiL: fuzz + (1 - Es) (the lobes + what goes under). under: the
+//  diffuse's part, already with its share and coupling (0 for the bounce's own weight)
+MRT_HD_CALL float3 skinF( float3 under, float3 kS, float f0, float3 woL, float3 wiL, float a1, float a2, float w1,
+		float shW, float shK, float shA, float3 cSheen ){
+	float3 f = under + mul( kS, lobesEval( f0, woL, wiL, a1, a2, w1 ) );
+	if( shW > 0.0f ) f = f * shK + cSheen * ( shW * principled::sheenCos( woL, wiL, shA ) );
+	return f;
+}
+// the bounce's pick among the fuzz (cosine, with pSh) and the lobes: the direction and the
+//  pick's density; false: scattered below the surface, lost
+MRT_HD_CALL bool skinPick( float3 woL, float a1, float a2, float w1, float pSh, float u, float v, float3& wiL, float& pl ){
+	if( pSh > 0.0f && u < pSh ){
+		float x, y;
+		concentricDisc( u / pSh, v, x, y );
+		wiL = f3( x, y, sqrtf( fmaxf_( 0.0f, 1.0f - x * x - y * y ) ) );
+	}
+	else
+		wiL = lobesSample( woL, a1, a2, w1, pSh > 0.0f ? ( u - pSh ) / ( 1.0f - pSh ) : u, v );
+	if( wiL.z <= 0.0f ) return false;
+	pl = pSh * wiL.z * INV_PI + ( 1.0f - pSh ) * lobesPdf( woL, wiL, a1, a2, w1 );
+	return pl > 0.0f;
+}
+
 // traced layers (mrt-97, path.cc's tlay): the coat and the plastic's skin are dielectric
 //  interfaces the light refracts through (layered_walk.h); film: NULL or the film here
 //  ax, ay: the base's alphas here (Bsdf::init: the material's, or the maps')
@@ -289,16 +347,7 @@ struct Bsdf {
 		int i = (int)floorf( x );
 		i = i < 0 ? 0 : i > SPEC_E_N - 2 ? SPEC_E_N - 2 : i;
 		const float t = clampf( x - i, 0, 1 );
-		if( gen ){		// skin::Lobes::E
-			const float* r1 = lobeT + lj1 * LOBE_ROW;
-			const float e1 = ( r1[i] * ( 1.0f - t ) + r1[i + 1] * t ) * ( 1.0f - lt1 )
-				+ ( r1[LOBE_ROW + i] * ( 1.0f - t ) + r1[LOBE_ROW + i + 1] * t ) * lt1;
-			if( lw1 >= 1.0f ) return e1;
-			const float* r2 = lobeT + lj2 * LOBE_ROW;
-			const float e2 = ( r2[i] * ( 1.0f - t ) + r2[i + 1] * t ) * ( 1.0f - lt2 )
-				+ ( r2[LOBE_ROW + i] * ( 1.0f - t ) + r2[LOBE_ROW + i + 1] * t ) * lt2;
-			return lw1 * e1 + ( 1.0f - lw1 ) * e2;
-		}
+		if( gen ) return lobesE( lobeT, lj1, lt1, lj2, lt2, lw1, i, t );		// skin::Lobes::E
 		return specE[i] * ( 1.0f - t ) + specE[i + 1] * t;
 	}
 	// skin::Lobes (skin.h): the mean albedo, f cos, the density, a direction
@@ -315,25 +364,7 @@ struct Bsdf {
 		j = j < 0 ? 0 : j > LOBE_NR - 2 ? LOBE_NR - 2 : j;
 		t = clampf( x - j, 0.0f, 1.0f );
 	}
-	MRT_HD float3 lobeEval( float3 wiL ) const {
-		float3 f = ggx::evalCos( f3( lf0 ), woL, wiL, la1, la1 ) * lw1;
-		if( lw1 < 1.0f ) f = f + ggx::evalCos( f3( lf0 ), woL, wiL, la2, la2 ) * ( 1.0f - lw1 );
-		return f;
-	}
-	MRT_HD float lobePdf( float3 wiL ) const {
-		float p = lw1 * ggx::pdfVNDF( woL, wiL, la1, la1 );
-		if( lw1 < 1.0f ) p += ( 1.0f - lw1 ) * ggx::pdfVNDF( woL, wiL, la2, la2 );
-		return p;
-	}
-	MRT_HD float3 lobeSample( float u, float v ) const {
-		float a = la1;
-		if( lw1 < 1.0f ){
-			if( u < lw1 ) u = u / lw1;
-			else{ u = ( u - lw1 ) / ( 1.0f - lw1 );  a = la2; }
-		}
-		const float3 wm = ggx::sampleVNDF( woL, a, a, fminf_( u, 0.999999f ), v );
-		return wm * ( 2.0f * dot( woL, wm ) ) - woL;
-	}
+	MRT_HD float lobePdf( float3 wiL ) const { return lobesPdf( woL, wiL, la1, la2, lw1 ); }
 	// the diffuse's share toward wi: (1 - ks E(wo)) (1 - ks E(wi)) / (1 - ks Eavg)
 	MRT_HD float coupling( float3 wi ) const {
 		return ( 1.0f - Eo ) * ( 1.0f - ksG * specAlbedo( dot( ns, wi ) ) ) * cplN;
@@ -503,10 +534,8 @@ struct Bsdf {
 			if( gen ){
 				// skin.h: fuzz + (1 - Es) (the lobes + what goes under)
 				if( !( c > 0.0f ) ) return f3( 0 );
-				const float3 wiL = toLocal( wi );
-				float3 f = kd * ( diffuseShare * c * INV_PI * coupling( wi ) ) + mul( kS, lobeEval( wiL ) );
-				if( shW > 0.0f ) f = f * shK + cSheen * ( shW * principled::sheenCos( woL, wiL, shA ) );
-				return f;
+				return skinF( kd * ( diffuseShare * c * INV_PI * coupling( wi ) ), kS, lf0, woL, toLocal( wi ),
+				              la1, la2, lw1, shW, shK, shA, cSheen );
 			}
 			if( ggxSpec )
 				return c > 0.0f ? kd * ( diffuseShare * c * INV_PI * coupling( wi ) )
@@ -632,21 +661,14 @@ struct Bsdf {
 			// mrt-194 (skin.h, path.cc): the lobes and the fuzz, one picked, weighted by all
 			//  of them over the density of the pick
 			float3 wiL;
-			if( pSh > 0.0f && u < pSh ){
-				float x, y;
-				concentricDisc( u / pSh, v, x, y );
-				wiL = f3( x, y, sqrtf( fmaxf_( 0.0f, 1.0f - x * x - y * y ) ) );
-			}
-			else
-				wiL = lobeSample( pSh > 0.0f ? ( u - pSh ) / ( 1.0f - pSh ) : u, v );
-			if( wiL.z <= 0.0f ) return b;		// scattered below the surface: lost
-			const float pl = pSh * wiL.z * INV_PI + ( 1.0f - pSh ) * lobePdf( wiL );
-			if( !( pl > 0.0f ) ) return b;
-			float3 f = mul( kS, lobeEval( wiL ) ) * shK;
-			if( shW > 0.0f ) f = f + cSheen * ( shW * principled::sheenCos( woL, wiL, shA ) );
+			float pl;
+			if( !skinPick( woL, la1, la2, lw1, pSh, u, v, wiL, pl ) ) return b;		// below the surface: lost
+			const float3 f = skinF( f3( 0 ), kS, lf0, woL, wiL, la1, la2, lw1, shW, shK, shA, cSheen );
 			b.weight = f * ( 1.0f / ( pl * pS * ( 1.0f - pMirror ) ) );
 			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
-			b.pdf = pdf( b.wi );
+			// pdf( b.wi ) written out (its cosine is wiL.z, its lobes' density is in pl): a call
+			//  here would put one more copy of the whole pdf() into every copy of the bounce
+			b.pdf = ( 1.0f - pMirror ) * ( ( 1.0f - pS ) * wiL.z * INV_PI + pS * pl );
 			b.ok = true;
 			return b;
 		}
