@@ -2029,6 +2029,7 @@ struct MergeAt {
 	float dShare;				// evalF's
 	int surf, room, nS;			// room: maxVertices - depth, more than a hit's number on its lamp path
 	bool matt, laneSurf;		// matt: lampOn > 0 (else the bounce's density, lampSeen)
+	bool walked;				// where a walk through wax came out (path.cc walkLook): only the hits with MERGE_MORE
 };
 static __device__ __noinline__ unsigned mergeLook( const GpuMaterial& m, Bsdf& bs, const MergeAt& a, const float3* kdX, const float3* f0X, float3* sum ){
 	const GpuMerge& MG = params.merge;
@@ -2051,10 +2052,11 @@ static __device__ __noinline__ unsigned mergeLook( const GpuMaterial& m, Bsdf& b
 					i = h.next;
 					if( round == 0 ) tried++;
 					// (another cell may share the bucket: a hit is taken in its own cell only)
-					if( (int)( h.bits >> 16 ) != l || merge::cellAt( h.p.x, inv ) != x || merge::cellAt( h.p.y, inv ) != y || merge::cellAt( h.p.z, inv ) != z ) continue;
+					if( (int)( h.bits >> 16 & 32767u ) != l || merge::cellAt( h.p.x, inv ) != x || merge::cellAt( h.p.y, inv ) != y || merge::cellAt( h.p.z, inv ) != z ) continue;
 					const float3 to = h.p - a.p;
 					if( dot( to, to ) > a.rad * a.rad ) continue;
 					if( h.surf != a.surf || (int)( h.bits & 65535u ) >= a.room ) continue;
+					if( a.walked && !( h.bits & MERGE_MORE ) ) continue;
 					const float ci = dot( a.ns, h.wi );
 					if( !( ci > 0.0f && dot( h.wi, a.lampG ) > 0.0f ) ) continue;
 					const float dens = a.matt ? 1.0f : lampSeen( m, bs, h.wi );
@@ -2097,6 +2099,10 @@ static __device__ __noinline__ unsigned mergeLook( const GpuMaterial& m, Bsdf& b
 		atomicAdd( MG.counts + MERGE_TAKEN, (unsigned long long)taken );
 		atomicAdd( MG.counts + MERGE_CELLS, (unsigned long long)cells );
 		atomicAdd( MG.counts + MERGE_TRIED, (unsigned long long)tried );
+		if( a.walked ){
+			atomicAdd( MG.counts + MERGE_WAX_ASKED, 1ull );
+			atomicAdd( MG.counts + MERGE_WAX_TAKEN, (unsigned long long)taken );
+		}
 	}
 	return taken;
 }
@@ -2424,6 +2430,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_LAMP_WAX
 		float walkQ = 0.0f;			// mrt-173 (path.cc): there, lampQ past its matt bounce, and the true face
 		float3 walkG = f3( 0 );
+#endif
+#ifdef MRT_LAMP_ALL
+		// mrt-193 (path.cc lookRad, walkLook): the look made at this surface through glass alone: its radius and
+		//  1 / (pi rad^2) (0: none); walkLook: a walk went in there, and where it comes out is looked at too
+		float lookRad = 0.0f, lookSeen = 0.0f;
+		bool walkLook = false;
 #endif
 		const Hit h = traceClosestSorted( o, d, 0.0f, INF, skip, ps.time, depth );		// mrt-193: the threads in order here
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
@@ -3218,7 +3230,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// mrt-180 (path.cc): and is this the last surface before a lamp for one, so that the light samples
 		//  share with it? Not where the camera sees it first (lamp_paths.h)
 		float lampHere = 0.0f;
-		if( walkExit ) lampHere = walkQ;
+		if( walkExit ) lampHere = walkLook ? 0.0f : walkQ;		// (walkLook: as where the camera sees it first)
 		else if( !lampSeenHere ) lampHere = lampOn;
 		if( lampHere > 0.0f && farAsk ){
 			const float q = farSeen();
@@ -3418,6 +3430,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				walkG = gi;
 			}
 #endif
+#ifdef MRT_LAMP_ALL
+			// mrt-193 (path.cc waxLook): seen through glass alone, where the look was made (lookRad: there both
+			//  branches above did nothing, lampPc is 0 and lampOn was never set). The lamp paths' hits near where the
+			//  walk comes out are merged there (merge_here.cuh). walkQ: a matt surface's lampOn after its look, 1 x
+			//  1 / (pi rad^2); the walk itself is in the camera's path up to there, which the look and the bounce share
+			if( lookRad > 0.0f && ( params.lamp.surf[surf].bits & LAMP_EVEN ) ){
+				walkLook = true;
+				walkQ = lookSeen;
+				walkG = gi;
+			}
+#endif
 #else
 			if( !sssWalk( m, surf, h, p, ngs, albedo, ps, pi, ni, gi, T ) )
 				break;		// absorbed inside
@@ -3582,7 +3605,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			lampQ = dot( b.wi, walkG ) > 0.0f ? walkQ : 0.0f;
 			lampFirst = lampGl = false;
 #ifdef MRT_LAMP_ALL
-			lampDeep = true;  lampCos = dot( ns, b.wi );  lampDens = 1.0f;
+			lampDeep = !walkLook;  lampCos = dot( ns, b.wi );  lampDens = 1.0f;		// (walkLook: as where the camera sees it first)
 			lampQ *= lampTilt( lampCos, dot( b.wi, walkG ) );
 #endif
 		}
@@ -4822,7 +4845,7 @@ static __device__ void lampAdd( const LensJoin& J, float3 e ){
 #ifdef MRT_LAMP_ALL
 // mrt-193 (merge.h): a lamp path's hit, kept for this pass's camera paths: the next free place of the store, and
 //  first in the list of its grid cell's bucket (merge_grid.h). Any thread; the camera reads after all have written
-static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, float sX, int surf, int v ){
+static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, float sX, int surf, int v, bool more ){
 	const GpuMerge& M = params.merge;
 	const unsigned i = atomicAdd( M.count, 1u );
 	if( i >= M.cap ) return;		// lost: the host sees the count, and traces these paths again into a larger store
@@ -4830,7 +4853,7 @@ static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, f
 	const float inv = merge::levelInv( M.inv0, level );
 	GpuMergeHit& h = M.hits[i];
 	h.p = p;  h.wi = wi;  h.power = power;  h.kF = kF;  h.sX = sX;  h.surf = surf;
-	h.bits = (unsigned)( v < 65535 ? v : 65535 ) | (unsigned)level << 16;
+	h.bits = (unsigned)( v < 65535 ? v : 65535 ) | (unsigned)level << 16 | ( more ? MERGE_MORE : 0u );
 	h.next = atomicExch( M.head + merge::bucketOf( merge::cellAt( p.x, inv ), merge::cellAt( p.y, inv ), merge::cellAt( p.z, inv ), level, M.mask ), (int)i );
 }
 #endif
@@ -5335,7 +5358,7 @@ extern "C" __global__ void __raygen__lamps(){
 		// mrt-193 (Scene::lampPath): kept for the camera's paths that see this point through glass (merge.h): what
 		//  the joins above cannot reach. The same hits the camera is joined to, with what their weight needs
 		if( params.merge.hits && !straight && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && even && matt < most && Fx > 0.0f )
-			mergeKeep( p, -d, beta / gi, pA * pw * PI / ( cosL * Fx ), sX, surf, v );
+			mergeKeep( p, -d, beta / gi, pA * pw * PI / ( cosL * Fx ), sX, surf, v, matt + 1 < most );		// (more: as the walk below)
 #endif
 
 		// on (not from a metal or layers)
