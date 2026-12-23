@@ -2267,6 +2267,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  time, without holding the card's lock through a compile
 	//  (once a process: a second open file's flock would wait for the first, in a sequence of frames)
 	static int lockFd = -1;
+	// mrt-199: MRT_GPU_COMPILE_ONLY=1: stop here, the compile done and kept (MRT_GPU_COMPILE_DIR's files, OptiX's disk cache), so
+	//  a build's first compile is had without the card's lock and nothing is traced (before here only the scene's GAS builds)
+	if( getenv( "MRT_GPU_COMPILE_ONLY" ) && !strcmp( getenv( "MRT_GPU_COMPILE_ONLY" ), "1" ) ){
+		cerr << "gpu: MRT_GPU_COMPILE_ONLY=1: compiled in " << (int)tPipeline << " ms (OptiX cache hits " << gCacheHits.load() << ", misses " << gCacheMisses.load() << "), nothing traced" << endl;
+		std::exit( 0 );
+	}
 	if( const char* lockFile = getenv( "MRT_GPU_LOCK" ); lockFile && lockFd < 0 ){
 		const double tAsk = ms( t0 );
 		lockFd = open( lockFile, O_RDWR | O_CREAT | O_APPEND, 0666 );
