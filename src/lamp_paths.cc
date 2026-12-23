@@ -276,7 +276,10 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	for( auto& a : shiny ) a.first.p = ( 1.0 - toGlass ) / (double)shiny.size();
 	lamp.glassTargets = (int)all.size();
 	all.insert( all.end(), shiny.begin(), shiny.end() );
-	lamp.each = lamp.everywhere ? settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH : 1;
+	// lamp paths a camera sample: EACH, and with all three kinds as many more as keep each kind its EACH / 2 (12:
+	//  MEASURED on the wine at 1080 on the card, with 8 the glass and bottle had 7% and 11% more grain than before
+	//  the mirror shares were aimed at, with 12 none; time +7%)
+	lamp.each = lamp.everywhere ? settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH * std::max( 2, kinds ) / 2 : 1;
 	for( const auto& a : all ){ lamp.targets.push_back( a.first );  lamp.objects.push_back( a.second ); }
 	if( !shiny.empty() ) cerr << "lamp paths: aimed at " << lamp.glassTargets << " glass object(s) and " << shiny.size() << " with a sharp mirror share, "
 		<< 100.0 * lamp.aimShare << "% of them" << endl;
