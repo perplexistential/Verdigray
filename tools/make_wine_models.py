@@ -3,7 +3,7 @@
 --fine: the same outlines, 4x the points along the profile and 4x the sides (192), into models/wine_fine (the scenes use wine_fine).
   Along the profile the fine curve is a cubic B-spline whose control points are the coarse mesh's own points (4 a span): continuous
   curvature, and no inflection the coarse outline does not have (B-splines are variation diminishing: Farin, Curves and Surfaces for
-  CAGD, the convex hull and variation diminishing properties). It lies within 0.002 (0.2 mm) of the coarse outline. Not the Catmull-Rom
+  CAGD, the convex hull and variation diminishing properties). It lies within about 0.002 (0.2 mm) of the coarse outline. Not the Catmull-Rom
   at 16 a span: with spans of very different lengths that curve wobbles between its points (the bottle's shoulder turned back at
   y 2.18-2.22), which the coarse chords averaged away and which showed as a streak of green on the bottle (mrt-193)."""
 import math, os, sys
@@ -30,6 +30,7 @@ def bspline(ctrl, per):                    # uniform cubic B-spline on control p
             t = s/per
             b = ((1-t)**3/6, (3*t**3-6*t*t+4)/6, (-3*t**3+3*t*t+3*t+1)/6, t**3/6)
             out.append(tuple(b[0]*p0[j]+b[1]*p1[j]+b[2]*p2[j]+b[3]*p3[j] for j in range(2)))
+    out[0] = tuple(ctrl[0])                  # exactly, not by the sum's rounding: a doubled point (a hard edge, lathe.py) must match
     out.append(ctrl[-1])
     return out
 
