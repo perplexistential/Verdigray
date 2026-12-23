@@ -2703,7 +2703,16 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			hY = cross( hZ, hX );
 			gmVector3 nPerp = n - hX * dot( n, hX );
 			const double hval = nPerp.length() > 0.0 ? dot( nPerp, hY ) / nPerp.length() : 0.0;
-			hb.emplace( hval, *m->getHair() );
+			// a `curves` file's colour at this point of the strand replaces hair_color (hair.h)
+			gmVector3 strandColor;
+			if( static_cast<hairSurface*>( s )->colorAt( hit, strandColor ) ){
+				hair_params hp = *m->getHair();
+				hp.color = strandColor;
+				hp.hasColor = true;
+				hb.emplace( hval, hp );
+			}
+			else
+				hb.emplace( hval, *m->getHair() );
 			hwo = gmVector3( dot( wo, hX ), dot( wo, hY ), dot( wo, hZ ) );
 		}
 		auto toHair = [&]( const gmVector3& v ){

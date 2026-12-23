@@ -299,7 +299,8 @@ struct Bsdf {
 	MRT_HD float3 toHair( float3 v ) const { return f3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); }
 
 	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
-	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_ ){
+	//  sigmaA: the material's (m.hairSigmaA), or a `curves` file's colour there (hair.h)
+	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_, float3 sigmaA ){
 		kind = MAT_HAIR;  wo = wo_;  ns = n;
 		hasFilm = false;  ggxSpec = false;
 		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
@@ -312,7 +313,7 @@ struct Bsdf {
 		const float3 nPerp = n - hX * dot( n, hX );
 		const float lp = length( nPerp );
 		const float h = lp > 0.0f ? dot( nPerp, hY ) / lp : 0.0f;
-		hb.init( h, m.hairSigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
+		hb.init( h, sigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
 		hwo = toHair( wo );
 	}
 

@@ -202,6 +202,13 @@ class GpuSceneBuilder {
 		std::vector<GpuSphere>   spheres;
 		std::vector<GpuCurveSeg> curveSegs;		// begin_hair strands, all blocks
 		std::vector<float4>      curvePoints;	// x y z radius
+		std::vector<float3>      curveColors;	// mrt-194: `curves` colours, per control point (x < 0: none); empty: no block has any
+		// mrt-194: moving strands (hair.h, shutter keys). curveKeys > 1: curvePoints holds
+		//  that many copies of curvePointCount points, key after key (finishCurveKeys)
+		int                      curveKeys = 1;
+		size_t                   curvePointCount = 0;
+		std::vector<std::pair<hairSurface*, unsigned>> curveBlocks;		// each block and its first point
+		void finishCurveKeys( void );
 		std::vector<GpuLight>    lights;
 		std::vector<GpuEmitter>  emitters;
 		std::vector<float>       emitterCdf;
@@ -728,8 +735,17 @@ void GpuSceneBuilder::build( Scene& scene ){
 			const std::vector<int>* str = hs->curveSegmentStrands();
 			if( !cp || !seg || !str ) continue;		// no strands (built without Embree)
 			const unsigned base = (unsigned)curvePoints.size();
+			curveBlocks.push_back( std::make_pair( hs, base ) );
 			for( size_t k = 0; k + 3 < cp->size(); k += 4 )
 				curvePoints.push_back( make_float4( (*cp)[k], (*cp)[k + 1], (*cp)[k + 2], (*cp)[k + 3] ) );
+			// a `curves` file's colours (hair.h); blocks without get x = -1
+			const std::vector<float>* cc = hs->curveColors();
+			if( cc && !cc->empty() ){
+				curveColors.resize( base, make_float3( -1.0f, 0.0f, 0.0f ) );
+				for( size_t k = 0; k + 2 < cc->size(); k += 3 )
+					curveColors.push_back( make_float3( (*cc)[k], (*cc)[k + 1], (*cc)[k + 2] ) );
+			}
+			if( !curveColors.empty() ) curveColors.resize( curvePoints.size(), make_float3( -1.0f, 0.0f, 0.0f ) );
 			for( size_t k = 0; k < seg->size(); k++ ){
 				GpuCurveSeg c;
 				c.first = base + (*seg)[k];
@@ -742,6 +758,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		else
 			note( std::string( "surface type '" ) + kind + "'", "D" );
 	}
+	finishCurveKeys();
 
 	// edge lines (polygon::getEdgePoly): the shell, its faces pushed out by the edge width,
 	//  shaded with its own material (the edge colour). accel.h: shadow rays see it; a
@@ -1145,6 +1162,33 @@ static void optixLog( unsigned level, const char* tag, const char* msg, void* ){
 	if( getenv( "MRT_GPU_TRACE" ) ) cerr << "gpu: optix [" << tag << "] " << msg << endl;
 }
 
+// The strands' shutter keys (hair.h): all blocks go into one GAS, which has one number of
+//  keys, so every block is given at the most keys any block has: a block with fewer (or
+//  none) at those times, blended between its own keys (exact when its keys are among them,
+//  as when every block follows the same mesh)
+void GpuSceneBuilder::finishCurveKeys( void ){
+	curvePointCount = curvePoints.size();
+	curveKeys = 1;
+	for( const auto& b : curveBlocks ) curveKeys = std::max( curveKeys, b.first->numVertexKeys() );
+	if( curveKeys < 2 ) return;
+	const size_t n = curvePointCount;
+	curvePoints.resize( n * curveKeys );
+	for( const auto& b : curveBlocks ){
+		const int kb = std::max( 1, b.first->numVertexKeys() );
+		const size_t count = b.first->curvePoints()->size() / 4;
+		for( int k = 1; k < curveKeys; k++ ){
+			const double x = kb > 1 ? (double)k / ( curveKeys - 1 ) * ( kb - 1 ) : 0.0;
+			const int i = std::min( std::max( 0, kb - 2 ), (int)x );
+			const float f = kb > 1 ? (float)( x - i ) : 0.0f;
+			const std::vector<float>& A = *b.first->curvePoints( i );
+			const std::vector<float>& Bk = *b.first->curvePoints( kb > 1 ? i + 1 : 0 );
+			for( size_t j = 0; j < count; j++ )
+				curvePoints[ n * k + b.second + j ] = make_float4( A[4*j] + ( Bk[4*j] - A[4*j] ) * f,
+					A[4*j+1] + ( Bk[4*j+1] - A[4*j+1] ) * f, A[4*j+2] + ( Bk[4*j+2] - A[4*j+2] ) * f, A[4*j+3] );
+		}
+	}
+}
+
 // a GAS over one build input; out keeps its memory. keys > 1: a motion GAS (a keyed
 //  mesh's triangles, GpuDeform: the build input has a vertex buffer per key, spread
 //  evenly over the shutter, time 0..1)
@@ -1303,6 +1347,7 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
 struct PipeSet {
 	bool motion = false, curves = false;
+	bool curveMotion = false;	// mrt-194: the strands have shutter keys (the curve module's own motion blur)
 	bool wax = false;		// mrt-173: lamp paths through wax (MRT_LAMP_WAX)
 	bool gloss = false;		// mrt-176: and on from glossy and waxy surfaces (MRT_LAMP_GLOSS)
 	bool lens = false;		// mrt-171: lamp paths join a camera with a lens (MRT_LAMP_LENS), without `all`
@@ -1546,6 +1591,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		cOpt.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
 		cOpt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
 		cOpt.curveEndcapFlags = OPTIX_CURVE_ENDCAP_ON;	// as the curve GAS
+		cOpt.usesMotionBlur = P.curveMotion ? 1 : 0;
 		OPTIX_CHECK( optixBuiltinISModuleGet( ctx, &modOpt, &pipeOpt, &cOpt, &P.curveModule ) );
 	}
 
@@ -1845,7 +1891,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		i = j;
 	}
 	stage( "OptiX up" );
-	const bool hasMotion = !B.motions.empty() || !B.deforms.empty();
+	const bool hasMotion = !B.motions.empty() || !B.deforms.empty() || B.curveKeys > 1;
 	std::deque<DevBuf> runBufs;		// motion transforms
 	std::vector<WarmGas> gasNow;	// this frame's runs (warm: kept for the next)
 	gasNow.reserve( runs.size() );
@@ -1953,42 +1999,54 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		std::vector<float3> v;
 		std::vector<float> w;
 		std::vector<unsigned> idx;
-		v.reserve( B.curvePoints.size() );  w.reserve( B.curvePoints.size() );
-		for( const float4& c : B.curvePoints ){ v.push_back( make_float3( c.x, c.y, c.z ) );  w.push_back( c.w ); }
+		//  mrt-194: moving strands: a vertex buffer per shutter key (B.curvePoints holds the
+		//  keys one after the other), the radii the same at every key
+		const unsigned cKeys = (unsigned)B.curveKeys;
+		const size_t nPts = B.curvePointCount;
+		v.reserve( B.curvePoints.size() );  w.reserve( nPts );
+		for( const float4& c : B.curvePoints ) v.push_back( make_float3( c.x, c.y, c.z ) );
+		for( size_t i = 0; i < nPts; i++ ) w.push_back( B.curvePoints[i].w );
 		for( const GpuCurveSeg& c : B.curveSegs ) idx.push_back( c.first );
 		if( !dCurveVerts.upload( v ) || !dCurveWidths.upload( w ) || !dCurveIndex.upload( idx ) ){
 			cerr << "gpu: out of device memory (hair)" << endl;
 			return false;
 		}
-		CUdeviceptr vb = dCurveVerts.dptr(), wb = dCurveWidths.dptr();
+		std::vector<CUdeviceptr> vbs, wbs;
+		for( unsigned k = 0; k < cKeys; k++ ){
+			vbs.push_back( dCurveVerts.dptr() + k * nPts * sizeof( float3 ) );
+			wbs.push_back( dCurveWidths.dptr() );
+		}
 		OptixBuildInput in = {};
 		in.type = OPTIX_BUILD_INPUT_TYPE_CURVES;
 		in.curveArray.curveType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE;
 		in.curveArray.numPrimitives = (unsigned)idx.size();
-		in.curveArray.vertexBuffers = &vb;
-		in.curveArray.numVertices = (unsigned)v.size();
+		in.curveArray.vertexBuffers = vbs.data();
+		in.curveArray.numVertices = (unsigned)nPts;
 		in.curveArray.vertexStrideInBytes = sizeof( float3 );
-		in.curveArray.widthBuffers = &wb;		// radii
+		in.curveArray.widthBuffers = wbs.data();		// radii
 		in.curveArray.widthStrideInBytes = sizeof( float );
 		in.curveArray.indexBuffer = dCurveIndex.dptr();
 		in.curveArray.indexStrideInBytes = sizeof( unsigned );
 		in.curveArray.flag = OPTIX_GEOMETRY_FLAG_NONE;
 		in.curveArray.endcapFlags = curveEndcaps;
-		if( !buildGas( ctx, in, hair.gas, hair.h ) ) return false;
+		if( !buildGas( ctx, in, hair.gas, hair.h, cKeys ) ) return false;
 
 		// the inside query: OptiX's curves never report the strand a ray starts inside,
 		//  Embree's report its far wall (hair.cc). A box per segment (its 4 control points
 		//  grown by their widest radius: the B-spline stays in their hull), and
 		//  __intersection__curveInside finds that wall (programs.cu insideStrand)
+		//  (moving strands: the segment's box at every key; between keys its points move in
+		//  straight lines, so the blended boxes hold them)
 		std::vector<OptixAabb> boxes;
-		boxes.reserve( B.curveSegs.size() );
+		boxes.reserve( B.curveSegs.size() * cKeys );
+		for( unsigned key = 0; key < cKeys; key++ )
 		for( const GpuCurveSeg& c : B.curveSegs ){
 			OptixAabb b = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
 			float r = 0.0f;
 			for( int k = 0; k < 4; k++ ) r = std::max( r, B.curvePoints[c.first + k].w );
 			r *= 1.01f;
 			for( int k = 0; k < 4; k++ ){
-				const float4& q = B.curvePoints[c.first + k];
+				const float4& q = B.curvePoints[key * nPts + c.first + k];
 				b.minX = std::min( b.minX, q.x - r );  b.maxX = std::max( b.maxX, q.x + r );
 				b.minY = std::min( b.minY, q.y - r );  b.maxY = std::max( b.maxY, q.y + r );
 				b.minZ = std::min( b.minZ, q.z - r );  b.maxZ = std::max( b.maxZ, q.z + r );
@@ -1999,16 +2057,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "gpu: out of device memory (hair)" << endl;
 			return false;
 		}
-		CUdeviceptr bb = dCurveBoxes.dptr();
+		std::vector<CUdeviceptr> bbs;
+		for( unsigned k = 0; k < cKeys; k++ ) bbs.push_back( dCurveBoxes.dptr() + k * B.curveSegs.size() * sizeof( OptixAabb ) );
 		const unsigned boxFlag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
 		OptixBuildInput bin = {};
 		bin.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
-		bin.customPrimitiveArray.aabbBuffers = &bb;
-		bin.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
+		bin.customPrimitiveArray.aabbBuffers = bbs.data();
+		bin.customPrimitiveArray.numPrimitives = (unsigned)B.curveSegs.size();
 		bin.customPrimitiveArray.strideInBytes = sizeof( OptixAabb );
 		bin.customPrimitiveArray.flags = &boxFlag;
 		bin.customPrimitiveArray.numSbtRecords = 1;
-		if( !buildGas( ctx, bin, hair.gasIn, hair.hIn ) ) return false;
+		if( !buildGas( ctx, bin, hair.gasIn, hair.hIn, cKeys ) ) return false;
 	}
 	// the subsurface random walk's boundary (Scene::checkIntersectionsOn: its own surface
 	//  alone). A still polygon with walk SSS gets its triangles in a GAS of their own,
@@ -2142,10 +2201,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		else bothWays = true;
 	}
 	for( PipeSet& w : warm.pipes )
-		if( w.motion == hasMotion && w.curves == hasCurves && w.depth == traceDepth && w.stars == camIn.stars
+		if( w.motion == hasMotion && w.curves == hasCurves && w.curveMotion == ( B.curveKeys > 1 ) && w.depth == traceDepth && w.stars == camIn.stars
 				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.lens == lampLens && w.rough == roughLights && w.aim == aim && w.wax == wax && w.gloss == gloss ) ps = &w;
 	if( !ps ){
-		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
+		ownPipe.motion = hasMotion;  ownPipe.curves = hasCurves;  ownPipe.curveMotion = B.curveKeys > 1;  ownPipe.depth = traceDepth;  ownPipe.stars = camIn.stars;
 		ownPipe.glare = glare;  ownPipe.split = bothWays;  ownPipe.join = joinCode;  ownPipe.all = everywhere;  ownPipe.lens = lampLens;  ownPipe.rough = roughLights;  ownPipe.aim = aim;  ownPipe.wax = wax;  ownPipe.gloss = gloss;
 		if( !makePipeline( ctx, ownPipe, trace ) ) return false;
 		if( opt.warm ){ warm.pipes.push_back( ownPipe );  ps = &warm.pipes.back(); }
@@ -2232,9 +2291,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		out.d = d;
 		return true;
 	};
-	SceneBuf dCurveSegs, dCurvePts, dPerm;
+	SceneBuf dCurveSegs, dCurvePts, dCurveCols, dPerm;
 	const int* perm = perlinPermutation();
 	if( !put( dCurveSegs, "CurveSegs", B.curveSegs ) || !put( dCurvePts, "CurvePts", B.curvePoints )
+			|| !put( dCurveCols, "CurveCols", B.curveColors )
 			|| !put( dPerm, "Perm", std::vector<int>( perm, perm + 512 ) ) ){
 		cerr << "gpu: out of device memory (hair data)" << endl;
 		return false;
@@ -2413,6 +2473,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.spheres = dSph.as<GpuSphere>();
 	P.curveSegs = dCurveSegs.as<GpuCurveSeg>();
 	P.curvePoints = dCurvePts.as<float4>();
+	P.curveColors = B.curveColors.empty() ? nullptr : dCurveCols.as<float3>();
+	P.curveKeys = B.curveKeys;
+	P.curvePointCount = (int)B.curvePointCount;
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
 	P.curveInside = hair.hIn ? 1 : 0;

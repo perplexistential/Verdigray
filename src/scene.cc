@@ -814,8 +814,13 @@ void Scene::read( istream& ins ){
 		else if( cmd == "begin_hair" ){
 			// strands as Embree curves, grown on a sphere, a rectangle or the
 			//  surface listed before (hair.h)
+			//  "the surface listed before": hair blocks between are passed over, so several
+			//  blocks (a groom, a fuzz) can grow on or be tied to the same mesh (mrt-194)
 			hairSurface* h = new hairSurface();
-			h->read( ins, surfacesInScene.empty() ? NULL : surfacesInScene.back() );
+			surface_t* before = NULL;
+			for( auto it = surfacesInScene.rbegin(); it != surfacesInScene.rend() && !before; ++it )
+				if( !dynamic_cast<hairSurface*>( *it ) ) before = *it;
+			h->read( ins, before );
 			if( h->numStrands() > 0 ){
 				surfacesInScene.push_back( h );
 				seen_a_surface = true;
