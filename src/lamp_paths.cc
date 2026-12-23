@@ -79,10 +79,11 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 // mrt-194 (skin_lamp.h): the highlight is skin's two lobes and fuzz (tracePath's `gen`), not the one lobe
 static inline bool lampLobes( material* m, bool shadingPhong ){ return m->hasLobes() && !shadingPhong; }
 
-static double lampCoat( material* m, const gmVector3& R, double cosO, bool linear, bool shadingPhong, double& pS ){
+//  own: for the path's own picks, at the light's cosine: skin's fuzz left out (skin_lamp.h lampOver)
+static double lampCoat( material* m, const gmVector3& R, double cosO, bool linear, bool shadingPhong, double& pS, bool own = false ){
 	pS = 0.0;
 	if( lampLobes( m, shadingPhong ) )		// mrt-194 (skin_lamp.h): skin's lobes and fuzz
-		return skin::lampOver( m, R, linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor(), cosO, pS );
+		return skin::lampOver( m, R, linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor(), cosO, pS, !own );
 	const double ks = m->getSpecularStrength();
 	if( !( ks > 0.0 ) || shadingPhong ) return 0.0;
 	const double ksG = std::min( 1.0, ks );
@@ -762,7 +763,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			double pWalk = 1.0, pS = 0.0;
 			if( lamp.gloss && gloss ){
 				if( !( aD > 0.0 ) ) return;		// (path.cc: shared only with a diffuse)
-				const double Eo = lampCoat( m, R, std::max( 1e-4, si ), linear, settings.shadingPhong, pS );
+				const double Eo = lampCoat( m, R, std::max( 1e-4, si ), linear, settings.shadingPhong, pS, true );
 				const double wS = mean3( gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * Eo, wD = aD * ( 1.0 - Eo );
 				if( pS > 0.0 ) pS = mrt::lamp::specPick( mean3( gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * Eo, wD );	// (by the texture's colour, not the material's)
 				pWalk = wax > 0.0 ? std::min( 0.85, wax * wD / ( wS + wD ) ) : 0.0;

@@ -122,12 +122,16 @@ inline gmVector3 lampF( material* m, const gmVector3& kd, const gmVector3& R, co
 //  where the camera's path goes in at cosine mu, 1 - ( 1 - ks E ) ( 1 - Es ), as tracePath's
 //  ( 1 - Eo ) shK. pAll: the camera's pick there of all that is not the diffuse or the walk.
 //  (The fuzz over `base`: a walk shared with the lamp paths has no texture, lampWax)
-inline double lampOver( material* m, const gmVector3& R, const gmVector3& base, double mu, double& pAll ){
+//  fuzz false: the lobes alone, ks E. For a lamp path's own picks where the LIGHT comes in at mu:
+//  the fuzz's ( 1 - Es ) belongs to the camera's side alone and is no factor of what the path
+//  carries on from there; with it a full fuzz at a grazing light made the walk's pick 0, and the
+//  walk's light there was lost (the review of 516c239)
+inline double lampOver( material* m, const gmVector3& R, const gmVector3& base, double mu, double& pAll, bool fuzz = true ){
 	Lobes lobes;
 	lobesAt( m, -1.0, 0.0, lobes );
 	const double ksG = std::min( 1.0, m->getSpecularStrength() );
 	pAll = lampPicks( m, lobes, R, base, mu ).all;
-	return 1.0 - ( 1.0 - ksG * lobes.E( mu ) ) * ( 1.0 - fuzzAlbedo( m, base, mu ) );
+	return 1.0 - ( 1.0 - ksG * lobes.E( mu ) ) * ( 1.0 - ( fuzz ? fuzzAlbedo( m, base, mu ) : 0.0 ) );
 }
 
 } // namespace skin
