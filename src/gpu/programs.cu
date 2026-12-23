@@ -1552,6 +1552,7 @@ struct DirectIn {
 	float cosNgNs, dShare, lambda, lamS, flRatio;
 	float src, srcX[3];		// mrt-185: the weight of lamS's draw (path.cc srcK)
 	int depth, rdepth, skip, nS;
+	bool x1;		// mrt-193: the path's first surface that is no sharp glass or mirror share: the light's shadow_samples (path.cc prevX1)
 	bool relief, laneSurf;
 	bool glowWhole;		// mrt-167 (path.cc): the bounce carries the whole albedo
 	float lamX[3], lamSX[3], flRatioX[3];		// the secondaries' (nS of them)
@@ -1704,11 +1705,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				directX[j] += mul( mul( fX[j], CX[j] ) * PI + CX[j] * hl + mul( fflX[j], CsX[j] ) * PI, tr ) * mt;
 			continue;
 		}
-		// area light: nL points (its shadow_samples at the first hit), MIS with the bounce
+		// area light: nL points (its shadow_samples at x1, mrt-193: seen directly or not), MIS with the bounce
 #ifdef MRT_GLOSS_LIGHTS
-		const int nL = lampSamples( Lt, rdepth == 0, bs.mirrorA > 0.0f );
+		const int nL = lampSamples( Lt, in->x1, bs.mirrorA > 0.0f );
 #else
-		const int nL = rdepth == 0 ? Lt.grid * Lt.grid : 1;
+		const int nL = in->x1 ? Lt.grid * Lt.grid : 1;
 #endif
 		if( !lightEmitsToward( Lt, p ) ) continue;
 		const float3 Le = C * ( PI / lightSolidAngle( Lt, p ) );
@@ -1725,6 +1726,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
 #ifdef MRT_GLOSS_LIGHTS
 			else if( ps.stratify )           ps.stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, k, nL, u, v );
+#else
+			else if( ps.stratify && nL > 1 ) ps.stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, k, nL, u, v );		// (x1 behind glass: not nL times one point)
 #endif
 			else                            ps.sample2D( depth, PSLOT_LIGHT + li, u, v );
 			const float3 y = lightPointAt( Lt, p, u, v );
@@ -2298,6 +2301,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_GLOSS_LIGHTS
 	bool prevRough = false;		// ... a rough mirror that took light samples (Bsdf::mirrorA)
 #endif
+	bool prevX1 = false;		// mrt-193: ... the path's x1 (path.cc)
 
 #ifdef MRT_GLASS_SPLIT
 	// mrt-168, both ways at glass (glass_split.h, path.cc): the branches left to follow, each
@@ -2601,9 +2605,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( MRT_WEIGHED && !( Lt.traced && !params.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a medium vertex: 1)
 #ifdef MRT_GLOSS_LIGHTS
-				const int nL = lampSamples( Lt, rdepth == 1 && !prevFog, prevRough && !prevFog );
+				const int nL = lampSamples( Lt, prevX1 && !prevFog, prevRough && !prevFog );
 #else
-				const int nL = ( rdepth == 1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
+				const int nL = ( prevX1 && !prevFog ) ? Lt.grid * Lt.grid : 1;
 #endif
 				const float pl = lightPdfToward( Lt, pPrev, d, tShell + tl );
 				w = pdfPrev / ( nL * pl + pdfPrev );
@@ -3245,6 +3249,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		din.p = p;  din.gn = gn;  din.ns = ns;  din.ngs = ngs;  din.kfl = kfl;
 		din.cosNgNs = cosNgNs;  din.dShare = dShare;  din.lambda = lambda;  din.lamS = lamS;  din.flRatio = flRatio;  din.src = src;
 		din.depth = depth;  din.rdepth = rdepth;  din.skip = skip;  din.nS = nS;
+		din.x1 = bounces == 0;
 		din.last = bounces >= maxBounces || depth + 1 >= maxVertices;
 		din.relief = relief;  din.laneSurf = laneSurf;
 		din.glowWhole = sssShare > 0.0f && !m.sssWalk;
@@ -3597,6 +3602,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_GLOSS_LIGHTS
 		prevRough = bs.mirrorA > 0.0f;
 #endif
+		prevX1 = bounces == 0;		// (before its own bounce is counted, below)
 		pdfPrev = b.pdf;
 		specular = b.specular;
 		if( b.countsBounce ) bounces++;
@@ -3738,6 +3744,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			specular = false;
 			pdfPrev = r.pdf;
 			prevFog = false;
+			prevX1 = fan->bounces == 1;
 #ifdef MRT_GLOSS_LIGHTS
 			prevRough = false;
 #endif
