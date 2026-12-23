@@ -6,7 +6,8 @@
 //
 // Vertex merging (Georgiev, Krivanek, Davidovic and Slusallek, "Light Transport Simulation with
 // Vertex Connection and Merging", 2012). A lamp path's hit on a surface is kept. A camera path
-// whose first surface that is no glass, x1, was seen through glass takes every kept hit within
+// whose first surface that is no glass, x1, was seen through glass (or by a surface's sharp mirror
+// share, which the camera follows with its chance: path.cc eyeMirror) takes every kept hit within
 // `rad` of x1 as the end of a lamp path that came to x1 itself: light f cos x the hit's power
 // / (pi rad^2 x lamp paths).
 //
@@ -59,6 +60,8 @@ enum { TAG_BOUNCE = 0,		// camera: eye, glass, first surface, glass, lamp, by it
 	TAG_MERGED,				// the same, merged
 	TAG_MERGED_MORE,		// merged, other surfaces on the lamp's way too
 	TAG_MESH,				// joined through glass by the table (mesh_join.h)
+	TAG_MIRROR_BOUNCE,		// camera: eye, a sharp mirror share (glass too), first surface, glass, lamp, by its bounce
+	TAG_MIRROR_MERGED,		// the first surface seen by a sharp mirror share, merged (whatever the lamp's way)
 	TAGS };
 
 struct Store {
@@ -81,6 +84,10 @@ struct Store {
 	//  by each alone: two estimates of one number (apart from the blur)
 	//  byBounceW: the part of byBounce whose weight was under 1: what the bounce itself took as shared
 	std::atomic<double> byBounce{ 0.0 }, byBounceW{ 0.0 }, byMerge{ 0.0 };
+	// the same where the first surface was seen by a sharp mirror share (path.cc eyeMirror)
+	std::atomic<double> byBounceM{ 0.0 }, byBounceWM{ 0.0 }, byMergeM{ 0.0 };
+	// the look is made behind a sharp mirror share too. false (MRT_MERGE_MIRROR=0): as before, to see its check fail
+	bool mirror = true;
 	// --merge-tags
 	std::vector<std::atomic<double> > tags;
 	size_t tagPixels = 0;
