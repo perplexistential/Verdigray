@@ -233,5 +233,8 @@ bool lampWax( surface_t* s );
 // the true face normal at a hit, turned to the side of n, the (perhaps interpolated)
 //  normal; false: not handled (it moves)
 bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face );
+// mrt-193: the true face under glass's normal n (lamp::glassWay), outward; bare: the
+//  surface's own normal there before any bump (where the hit blends none). False: it is n itself
+bool glassFace( hit_t& hit, const gmVector3& n, const gmVector3& bare, gmVector3& face );
 
 #endif

@@ -273,12 +273,15 @@ bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time
 		else if( strcmp( s->name(), "polygon" ) ) return false;		// curved, and its curvature is not known here
 
 		material* m = s->getMaterial();
-		const bool entering = dot( d, n ) < 0.0;
+		// mrt-193: the side by the true face, the way by n turned to the ray (lamp::glassWay, as tracePath)
+		gmVector3 gface;
+		const bool blended = glassFace( hit, n, n, gface );
+		const bool entering = dot( d, gface ) < 0.0;
 		if( !entering ){
 			const gmVector3 e = m->getRefractExtinction();
 			o.T = mul( o.T, gmVector3( exp( -e[0] * t ), exp( -e[1] * t ), exp( -e[2] * t ) ) );
 		}
-		const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
+		const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior, sgn = dot( d, n ) < 0.0 ? 1.0 : -1.0;
 		const gmVector3 nn = n * sgn;
 		const double ci = std::min( 1.0, -dot( d, nn ) ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
 		double F = 1.0, ct = 0.0;
@@ -310,6 +313,7 @@ bool Scene::meshChain( double fx, double fy, uint32_t bits, int len, double time
 		wi = reflected ? d + nn * ( 2.0 * ci ) : d * eta + nn * ( eta * ci - ct );
 		const double k = wi.length();
 		if( !( k > gmEPSILON ) ) return false;
+		if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( wi, gface ) ) ) return false;
 		d = wi / k;
 		from = p;
 		for( int a = 0; a < 2; a++ ){

@@ -83,6 +83,16 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 	return true;
 }
 
+bool glassFace( hit_t& hit, const gmVector3& n, const gmVector3& bare, gmVector3& face ){
+	if( hit.hasTrueNormal() ) face = hit.getTrueNormal();
+	else{
+		face = bare;
+		if( bare[0] == n[0] && bare[1] == n[1] && bare[2] == n[2] ) return false;		// flat, no bump: as before
+	}
+	face.normalize();		// (outward as the face is, not turned to n: a strong bump may turn n past it)
+	return true;
+}
+
 // mrt-173: the GGX highlight's albedo toward the camera (cosO: against the shading normal), which
 //  the walk under it loses, as tracePath's Eo; pS: its pick there, from the material's own colour
 //  as path.cc's lampPS. 0: no such highlight. (glossyF has the same two inline: sharing this
@@ -591,14 +601,17 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 
 		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
 			if( !lampGlass( s ) || ( v == 1 && !lamp.startsAt( s ) ) ) return;
-			const bool entering = dot( d, n ) < 0.0;
+			// mrt-193: the side by the true face, the way by n turned to the light (lamp::glassWay, as tracePath)
+			gmVector3 gface;
+			const bool blended = glassFace( hit, n, n, gface );
+			const bool entering = dot( d, gface ) < 0.0;
 			if( !entering ){
 				const gmVector3 e = m->getRefractExtinction();
 				beta = mul( beta, gmVector3( exp( -e[0] * tHit ), exp( -e[1] * tHit ), exp( -e[2] * tHit ) ) );
 			}
 			const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior;
-			const gmVector3 nn = entering ? n : -n;
-			const double inN = dot( d, n ), inG = dot( d, face );
+			const gmVector3 nn = dot( d, n ) < 0.0 ? n : -n;
+			const double inG = dot( d, gface );
 			const double cosI = std::min( 1.0, si ), sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
 			double fresnel = 1.0, cosT = 0.0;
 			if( sin2T < 1.0 ){
@@ -607,7 +620,8 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				fresnel = 0.5 * ( rs * rs + rp * rp );
 			}
 			double through = 1.0;
-			if( randDouble() < fresnel ) d = d + nn * ( 2.0 * cosI );
+			const bool reflected = randDouble() < fresnel;
+			if( reflected ) d = d + nn * ( 2.0 * cosI );
 			else{
 				through = eta * eta;
 				d = d * eta + nn * ( eta * cosI - cosT );
@@ -616,7 +630,8 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				beta = beta * ( eta * eta );
 			}
 			d.normalize();
-			if( lamp.everywhere && !mrt::lamp::faceAllows( inN, inG, dot( d, n ), dot( d, face ) ) ) return;
+			// (in mrt-180's place: lamp::faceAllows with `lamp_paths_everywhere`)
+			if( blended && !mrt::lamp::glassWay( reflected, inG, dot( d, gface ) ) ) return;
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const double so = fabs( dot( d, n ) );
 			if( !( so > 1e-9 ) ) return;

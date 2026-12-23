@@ -12,6 +12,7 @@
 
 #include "hd.h"
 #include "ggx.h"
+#include "lamp.h"
 
 namespace mrt {
 
@@ -59,17 +60,25 @@ MRT_HD float3 beer( float3 ext, float t ){
 	return f3( expf( -ext.x * t ), expf( -ext.y * t ), expf( -ext.z * t ) );
 }
 
+// mrt-193: is the shading normal n blended (or bumped) over the true face g? (bit for bit:
+//  decodeHit gives a flat face's n as its g)
+MRT_HD bool blendedOver( float3 n, float3 g ){
+	return n.x != g.x || n.y != g.y || n.z != g.z;
+}
+
 // One glass interface (path.cc, photon.cc): d the incoming direction, n the surface
-//  normal (outward), ior already at the path's wavelength. c picks reflection by
+//  normal (outward), g the true face's (mrt-193: the side goes by g, the way by n turned
+//  to the ray, and a way to the wrong side of g is lost: lamp::glassWay), ior already
+//  at the path's wavelength. c picks reflection by
 //  Fresnel; u, v jitter the refracted ray by `blur` (the 2007 cone, `gloss_cone on`).
 //  Returns false if the new direction is degenerate. wi is not normalised (blur), as
 //  on the CPU. Kept literally as before mrt-95 so smooth glass and the cone compile
 //  to the same float code (byte-identical images); rough glass is glassScatterRough.
-MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, float v, float c,
+MRT_HD bool glassScatter( float3 d, float3 n, float3 g, float ior, float blur, float u, float v, float c,
 		float3& wi, bool& reflected ){
-	const bool entering = dot( d, n ) < 0.0f;
+	const bool entering = dot( d, g ) < 0.0f;
 	const float eta = entering ? 1.0f / ior : ior;
-	const float3 nn = entering ? n : -n;		// faces the incoming ray
+	const float3 nn = dot( d, n ) < 0.0f ? n : -n;		// faces the incoming ray
 	const float cosI = fminf_( 1.0f, -dot( d, nn ) );
 	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
 	float F = 1.0f, cosT = 0.0f;
@@ -89,6 +98,7 @@ MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, fl
 			wi = wi + a * ( blur * ( u - 0.5f ) ) + b * ( blur * ( v - 0.5f ) );
 		}
 	}
+	if( blendedOver( n, g ) && !lamp::glassWay( reflected, dot( d, g ), dot( wi, g ) ) ) return false;
 	return length( wi ) > 1e-10f;
 }
 
@@ -96,11 +106,11 @@ MRT_HD bool glassScatter( float3 d, float3 n, float ior, float blur, float u, fl
 //  `gloss_cone on`: u, v pick a visible normal, Fresnel at that normal picks R or T,
 //  and weight is G2/G1 (path.cc, photon.cc). Returns false if the microfacet faces
 //  away or the new direction is lost or degenerate.
-MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float u, float v, float c,
+MRT_HD bool glassScatterRough( float3 d, float3 n, float3 g, float ior, float blur, float u, float v, float c,
 		float3& wi, bool& reflected, float& weight ){
-	const bool entering = dot( d, n ) < 0.0f;
+	const bool entering = dot( d, g ) < 0.0f;
 	const float eta = entering ? 1.0f / ior : ior;
-	const float3 nn = entering ? n : -n;		// faces the incoming ray
+	const float3 nn = dot( d, n ) < 0.0f ? n : -n;		// faces the incoming ray
 	const float ra = ggx::blurAlpha( blur, ior );
 	const float3 nm = ggx::sampleRoughNormal( d, nn, ra, u, v );
 	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
@@ -119,6 +129,7 @@ MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float 
 		wi = d * eta + nm * ( eta * cosI - cosT );
 	weight = ggx::roughWeight( d, wi, nn, ra, !reflected );
 	if( weight <= 0.0f ) return false;		// scattered to the wrong side: lost
+	if( blendedOver( n, g ) && !lamp::glassWay( reflected, dot( d, g ), dot( wi, g ) ) ) return false;
 	return length( wi ) > 1e-10f;
 }
 
@@ -126,10 +137,10 @@ MRT_HD bool glassScatterRough( float3 d, float3 n, float ior, float blur, float 
 // the reflectance either of them picks by, for a path that follows both ways
 //  (glass_split.h): then c = -1 asks them for the reflection, 2 for the refraction. 1:
 //  total reflection, or a rough glass's microfacet that faces away. rough: glassScatterRough's
-MRT_HD float glassReflectance( float3 d, float3 n, float ior, bool rough, float blur, float u, float v ){
-	const bool entering = dot( d, n ) < 0.0f;
+MRT_HD float glassReflectance( float3 d, float3 n, float3 g, float ior, bool rough, float blur, float u, float v ){
+	const bool entering = dot( d, g ) < 0.0f;		// mrt-193: as glassScatter
 	const float eta = entering ? 1.0f / ior : ior;
-	const float3 nn = entering ? n : -n;
+	const float3 nn = dot( d, n ) < 0.0f ? n : -n;
 	const float3 nm = rough ? ggx::sampleRoughNormal( d, nn, ggx::blurAlpha( blur, ior ), u, v ) : nn;
 	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
 	if( cosI <= 0.0f ) return 1.0f;
