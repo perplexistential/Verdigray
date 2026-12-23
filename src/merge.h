@@ -74,8 +74,9 @@ struct Store {
 	std::vector<uint32_t> first;	// bucket b: hits[first[b]] .. hits[first[b + 1] - 1]
 	uint32_t mask = 0;
 	double inv[mrt::merge::LEVELS] = {};		// 1 / (a level's cell), this pass
-	// counted over the picture (cells, tried: the cells and the hits the looks went through)
-	std::atomic<uint64_t> kept{ 0 }, asked{ 0 }, taken{ 0 }, cells{ 0 }, tried{ 0 };
+	// counted over the picture (cells, tried: the cells and the hits the looks went through; limited: the looks
+	//  whose radius stopped at LONGEST times the straight distance, merge_grid.h radius())
+	std::atomic<uint64_t> kept{ 0 }, asked{ 0 }, taken{ 0 }, cells{ 0 }, tried{ 0 }, limited{ 0 };
 	// the light of eye, glass, first surface, glass, lamp where both sides can make it, unweighted,
 	//  by each alone: two estimates of one number (apart from the blur)
 	//  byBounceW: the part of byBounce whose weight was under 1: what the bounce itself took as shared
