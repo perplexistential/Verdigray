@@ -1636,30 +1636,17 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 }
 
 /*****************************************************************************/
-// mrt-198: a material drawn rather than lit, or nullptr (film_diffraction's default)
-static const char* drawnBy( void ){
-	for( surface_t* s : *scene.getSurfaceList() ){
-		material* m = s->getMaterial();
-		if( m->hasInkLines() ) return "ink lines";
-		if( m->hasNprEdges() ) return "edges";
-		if( m->hasHatches() ) return "hatching";
-		if( m->hasStipple() ) return "stipple";
-		if( m->hasToneShadingOn() || m->getToneBands() > 0 ) return "tone shading";
-	}
-	return nullptr;
-}
-
 // mrt-198 (film_psf.h, traced_camera.h `film_diffraction`): the lens's diffraction
-//  pattern over the finished linear picture. On for the path tracer unless the scene
-//  is drawn; never where the camera traces it already
+//  pattern over the finished linear picture. Off unless asked for (`film_diffraction on`,
+//  --film-diffraction on): the owner, 2026-12-23, a step over the finished picture may
+//  hide what the tracer gets wrong. Never where the camera traces it already
 static void filmDiffraction( RenderSettings& rs, int numThreads ){
 	const int asked = cliFilmDiffraction >= 0 ? cliFilmDiffraction : view.getTraced().filmDiffraction;
 	const char* off = nullptr;
 	if( asked == 0 ) off = cliFilmDiffraction == 0 ? "--film-diffraction off" : "`film_diffraction off`";
+	else if( asked < 0 ) off = "the default; `film_diffraction on` or --film-diffraction on for it";
 	else if( cam.diffract ) off = "the camera traces it (`diffraction on` or `glare`)";
 	else if( rs.post.glareImage && rs.post.glare > 0.0 ) off = "`glare_image` draws the aperture's stars";
-	else if( asked < 0 && rs.integrator != INTEGRATOR_PATH ) off = "Whitted, a drawing (`film_diffraction on` for it)";
-	else if( asked < 0 && drawnBy() ) off = drawnBy();
 	if( off || !( cam.filmPxPerNm > 0.0 ) ){
 		cerr << "film diffraction: off (" << ( off ? off : "no f-number" ) << ")" << endl;
 		return;
@@ -1796,7 +1783,7 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //                  same image byte for byte. Overrides the view's `lens_model`
 //   --film-diffraction on|off  the lens's diffraction pattern over the finished
 //                  picture (film_psf.h; the view's `film_diffraction`, traced_camera.h):
-//                  default on for the path tracer, off for Whitted and drawn scenes
+//                  default off (the owner, 2026-12-23)
 //   --develop F.pfm  no render: the --linear-out picture F (any size; a crop keeps
 //                  the view's pixel size for the lens) through the output step as the
 //                  scene would have it (lens, bloom, vignette, tone map, 8 bits).
