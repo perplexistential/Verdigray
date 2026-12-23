@@ -265,7 +265,8 @@ static __forceinline__ __device__ void imageCount( int what, float light = -1.0f
 static __forceinline__ __device__ float imageShare( float T ){ return T < IMAGE_FAINT ? T / IMAGE_FAINT : 1.0f; }
 
 // Scene::lampImageWeight
-static __device__ __noinline__ float imageWeight( float3 camD, float k, float T, float brings ){
+//  mirror: by a sharp mirror share on the way (mrt-193: counted apart)
+static __device__ __noinline__ float imageWeight( float3 camD, float k, float T, float brings, bool mirror ){
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	const mn::D3 d = mnD( camD );
 	const double t = C.wr / mn::dot( d, mnD( C.W ) );
@@ -276,20 +277,29 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 		if( brings > params.lampSeen.n * params.lampSeen.limit ) imageCount( IMAGE_STRONG );
 		return 1.0f;
 	}
-	imageCount( IMAGE_BY_CAMERA, brings );
-	imageCount( IMAGE_FINDS );
-	const float cam = imageN( (int)x + (int)y * C.w ) * k;		// (mrt-197: the pixel's own count)
-	return cam / ( cam + params.lampSeen.points * imageShare( T ) );
+	// (mrt-197: the pixel's own count; the report divides the camera's sums by the picture's n: per, as the CPU's)
+	const float own = imageN( (int)x + (int)y * C.w ), cam = own * k, per = params.lampSeen.n / own;
+	imageCount( mirror ? IMAGE_BY_CAMERA_M : IMAGE_BY_CAMERA, brings * per );
+	imageCount( mirror ? IMAGE_FINDS_M : IMAGE_FINDS );
+	// mrt-193: against the points of the cell the sample fell into
+	const GpuImages& G = params.lampSeen;
+	const bool mark = G.marks[(size_t)( x * G.cells ) + (size_t)( y * G.cells ) * ( (size_t)C.w * G.cells )] != 0;
+	const float w = cam / ( cam + (float)( ( mark ? G.full : G.few ) * G.cells * G.cells ) * imageShare( T ) );
+	imageCount( IMAGE_CAM_WEIGHED, brings * per * w * 1024.0f );		// (the report's: what is in the picture)
+	return w;
 }
 
 // a branch of a point's way through the glass, and all a lane keeps between launches
-struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len; };
+struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len;  bool glass, mirror; };		// glass, mirror: it has met one (mrt-193)
 struct ImageLane {
 	Rng    rng;
 	double u0, v0;
 	float3 sum;
 	float  time;
 	int    job, point, waiting;		// job: its number + 1, 0: none
+	int    end;						// mrt-193: the job's points are point .. end - 1 of its cell's (marking: of its pixel's)
+	float  own;						//  its cell's points as a pixel's (lamp_image.h: P)
+	unsigned markAt;				//  marking: the cell of the point on its way, in GpuImages::marks
 	bool   going;					// `at` has a ray to trace
 	ImageAt at, wait[IMAGE_WAITING];
 };
@@ -312,17 +322,42 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 	}
 	if( hl >= 0 ){
 		if( !front || !a.len ) return;
+		if( params.lampSeen.marking ){		// mrt-193: a marking point's find is its cell's mark, and no light (many lanes may write the same 1)
+			if( max3( a.T ) > 0.0f ) params.lampSeen.marks[L.markAt] = 1;
+			return;
+		}
 		const GpuLight& Lt = params.lights[hl];
 		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
-		const float own = params.lampSeen.points * imageShare( max3( a.T ) );
+		const float own = L.own * imageShare( max3( a.T ) );
 		L.sum = L.sum + E / ( imageN( params.lampSeen.pixels[( L.job - 1 ) / params.lampSeen.jobsEach] ) * a.k + own );
-		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
-		imageCount( IMAGE_HITS );
+		imageCount( a.mirror ? IMAGE_BY_POINTS_M : IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
+		imageCount( IMAGE_POINTS_WEIGHED, mean3( E ) / ( imageN( params.lampSeen.pixels[( L.job - 1 ) / params.lampSeen.jobsEach] ) * a.k + own ) * 1024.0f );
+		imageCount( a.mirror ? IMAGE_HITS_M : IMAGE_HITS );
 		return;
 	}
 	const int s = h.kind == HIT_TRIANGLE || h.kind == HIT_SPHERE ? hitSurface( h ) : -1;
 	mn::D3 p, nn, g;
 	mn::Shape sh;
+	// mrt-193 (Scene::glassWays): on by a sharp mirror share, one way: R and the chance of the share from the material's
+	//  own colour, as the camera's bounce has them (bsdf.h init: pMirror), the reflection off the normal turned to the ray
+	if( s >= 0 && params.lampSeen.mirror && ( params.lamp.surf[s].bits & LAMP_IMAGE_MIRROR ) ){
+		if( a.len >= IMAGE_FAR || params.maxBounces <= 0 || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
+		if( mn::dot( nn, a.d ) > 0.0 ) nn = nn * -1.0;
+		const GpuMaterial& m = params.materials[s];
+		const float3 R = clamp01( m.reflect );
+		const float aR = mean3( R ), aD = mean3( mul( toLinear( m.color ), f3( 1 ) - R ) );
+		const float pick = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
+		const float3 T = mul( a.T, R );
+		const float p2 = imageShare( max3( T ) );
+		// (the camera's throughput after the share, T R / ( k pick ), is what its end rule reads; split: it has met glass)
+		const float k = split::alongMirror( a.k, pick, max3( T ) / ( a.k * pick ), a.len, a.glass );
+		const mn::D3 wi = a.d - nn * ( 2.0 * mn::dot( a.d, nn ) );
+		const double l = mn::len( wi );
+		if( !( L.rng.uniform() < p2 / a.p ) || !( k > 0.0f ) || !( l > 1e-10 ) || !( mn::dot( wi, nn ) > 0.0 ) ) return;
+		a.from = p;  a.d = wi * ( 1.0 / l );  a.gn = mnF( g );  a.T = T;  a.k = k;  a.p = p2;  a.len++;  a.mirror = true;
+		L.going = true;
+		return;
+	}
 	if( s < 0 || !( params.lamp.surf[s].bits & LAMP_GLASS ) || a.len >= IMAGE_FAR || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
 	const GpuMaterial& m = params.materials[s];
 	const bool entering = mn::dot( a.d, nn ) < 0.0;
@@ -352,6 +387,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
 		ImageAt& to = q ? L.wait[L.waiting++] : a;
 		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.T = T;  to.k = k;  to.p = p2;  to.len = was.len + 1;
+		to.glass = true;  to.mirror = was.mirror;
 		if( !q ) L.going = true;
 	}
 }
@@ -367,29 +403,50 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 			const unsigned j = atomicAdd( G.state, 1u );
 			if( j >= G.jobs ) break;
 			L.job = (int)j + 1;
-			L.point = (int)( j % G.jobsEach ) * IMAGE_JOB;
 			L.sum = f3( 0 );
 			L.waiting = 0;  L.going = false;
-			// (one shift for all of a pixel's points)
-			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)G.pixels[j / G.jobsEach], 2 );
+			const int pixel = G.pixels[j / G.jobsEach], r = (int)( j % G.jobsEach );
+			// mrt-193: the marking points have random numbers of their own, as Scene::markLampImages'
+			const unsigned long long stream = params.seed ^ ( G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
+			int count = G.markEach, cell = 0;
+			L.point = r * IMAGE_JOB;
+			L.own = 0.0f;  L.markAt = 0;
+			if( !G.marking ){
+				cell = r / G.parts;
+				const size_t at = (size_t)( pixel % C.w * G.cells + cell % G.cells ) + (size_t)( pixel / C.w * G.cells + cell / G.cells ) * ( (size_t)C.w * G.cells );
+				count = G.marks[at] ? G.full : G.few;
+				L.point = r % G.parts * IMAGE_JOB;
+				L.own = (float)( count * G.cells * G.cells );
+			}
+			L.end = L.point + IMAGE_JOB < count ? L.point + IMAGE_JOB : count;
+			// (one shift for all the points of a cell; of a pixel: the marking ones, and with 1 cell, where it is the shift of before the cells)
+			L.rng.seed( stream, (unsigned long long)pixel + ( (unsigned long long)cell << 32 ), 2 );
 			L.u0 = L.rng.uniformD();  L.v0 = L.rng.uniformD();
-			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)j, 3 );
+			L.rng.seed( stream, (unsigned long long)j, 3 );
 		}
 		const int j = L.job - 1;
 		if( !L.going && L.waiting ){ L.at = L.wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
-			if( L.point >= G.points || L.point >= ( j % G.jobsEach + 1 ) * IMAGE_JOB ){ G.out[j] = L.sum;  L.job = 0;  continue; }
-			const int pixel = G.pixels[j / G.jobsEach];
+			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  L.job = 0;  continue; }
+			const int pixel = G.pixels[j / G.jobsEach], px = pixel % C.w, py = pixel / C.w;
 			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
-			u = pixel % C.w + u - floor( u );
-			v = pixel / C.w + v - floor( v );
+			if( G.marking ){		// mrt-193: over its pixel
+				u -= floor( u );  v -= floor( v );
+				L.markAt = (unsigned)( px * G.cells + (int)( u * G.cells ) ) + (unsigned)( py * G.cells + (int)( v * G.cells ) ) * (unsigned)( C.w * G.cells );
+				u += px;  v += py;
+			}
+			else{		// over its cell (with 1 cell: px + u - floor( u ), the film point of before the cells to the bit)
+				const int cell = j % G.jobsEach / G.parts;
+				u = ( px * G.cells + cell % G.cells + u - floor( u ) ) / G.cells;
+				v = ( py * G.cells + cell / G.cells + v - floor( v ) ) / G.cells;
+			}
 			L.point++;
 			L.time = L.rng.uniform();
 			ImageAt& a = L.at;
 			a.from = mnD( C.eye );
 			a.d = mnD( C.U ) * ( C.llu + u * C.ru ) + mnD( C.Vv ) * ( C.llv + v * C.rv ) + mnD( C.W ) * (double)C.wr;
 			a.d = a.d * ( 1.0 / mn::len( a.d ) );
-			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;
+			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;  a.glass = a.mirror = false;
 		}
 		imageRay( L );
 		rays++;
