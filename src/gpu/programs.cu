@@ -4394,33 +4394,17 @@ static __forceinline__ __device__ void accumulate( unsigned long long pixel, flo
 	}
 }
 
-// the camera's samples (mray.cc samplePixel); STARS: with the stars (cameraSample);
-//  GLARE (mrt-92): with the veiling glare
+// camera sample number `sample` of `count` of pixel (px, py) (mray.cc samplePixel); STARS: with the stars (cameraSample);
+//  GLARE (mrt-92): with the veiling glare. idx: the launch's index (the first pass of glare_aimed writes by it)
 template<bool STARS, bool GLARE>
-static __device__ __forceinline__ void renderSample(){
-	const uint3 idx = optixGetLaunchIndex();
+static __device__ __forceinline__ void cameraSampleAt( const uint3 idx, const unsigned px, const unsigned py, const unsigned long long pixel,
+		const int sample, const int count ){
 	const GpuCamera& cam = params.cam;
-	const unsigned px = idx.x, py = params.rowStart + idx.y;
-	if( px >= cam.numX || py >= cam.numY ) return;
-	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
-	// adaptive pass 2: only the pixels pass 1 flagged
-	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
-	// noise-target sampling: only the pixels still sampling
-	if( params.noiseMode && !params.refine[pixel] ) return;
-
 	// mray.cc samplePixel: this sample's own stream and Sobol points
 	PixelSampler ps;
 	ps.stratify = params.stratify != 0;
 	ps.even = params.stratify == 2;
 	ps.seed = params.seed;  ps.pixel = pixel;
-	int sample = params.sampleIndex, count = params.sampleCount;
-#ifdef MRT_LAMP_ALL
-	if( BLOCKS_ON ){		// mrt-197 (mray.cc mergeTile): this pass's share of the pixel's own count, one sample a launch
-		count = blockCount( pixel );
-		sample = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes ) + params.blocks.sub;
-		if( sample >= mrt::blocks::firstOf( params.sampleIndex + 1, count, params.blocks.passes ) ) return;
-	}
-#endif
 	ps.k = sample;  ps.count = count;
 	ps.rng.seed( params.seed, pixel, (uint64_t)sample + 1 );
 
@@ -4509,6 +4493,31 @@ static __device__ __forceinline__ void renderSample(){
 		accumulate( pixel, mul( r.wMis, pre ) - mul( r.wSkip, direct ) + mul( r.wHero, c - pre ) + r.stars, aov );
 	else
 		accumulate( pixel, c * r.weight, aov );
+}
+// the camera's samples of this launch's pixel in this pass
+template<bool STARS, bool GLARE>
+static __device__ __forceinline__ void renderSample(){
+	const uint3 idx = optixGetLaunchIndex();
+	const GpuCamera& cam = params.cam;
+	const unsigned px = idx.x, py = params.rowStart + idx.y;
+	if( px >= cam.numX || py >= cam.numY ) return;
+	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
+	// adaptive pass 2: only the pixels pass 1 flagged
+	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
+	// noise-target sampling: only the pixels still sampling
+	if( params.noiseMode && !params.refine[pixel] ) return;
+	int first = params.sampleIndex, last = first + 1, count = params.sampleCount;
+#ifdef MRT_LAMP_ALL
+	if( BLOCKS_ON ){
+		// mrt-197 (mray.cc mergeTile): this pass's share of the pixel's own count, all in this one launch: samples
+		//  firstOf( k ) .. firstOf( k + 1 ) - 1, none, one or many (gpu_host.cc blockSamples)
+		count = blockCount( pixel );
+		first = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes );
+		last = mrt::blocks::firstOf( params.sampleIndex + 1, count, params.blocks.passes );
+	}
+#endif
+	// one call: cameraSampleAt holds the path tracer, and a second call site would inline a second copy of it
+	for( int sample = first; sample < last; sample++ ) cameraSampleAt<STARS, GLARE>( idx, px, py, pixel, sample, count );
 }
 // each of these four is the whole path tracer, and OptiX compiles every one that is in the IR, used or not. The biggest
 //  IRs (MRT_LAMP_ALL, MRT_LAMP_LENS) have the plain one alone, and the other three are in others (MRT_CAMERA_LENS, mrt-179)

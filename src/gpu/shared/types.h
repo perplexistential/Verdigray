@@ -584,7 +584,6 @@ struct GpuBlocks {
 	const unsigned short* n;	// a block's samples a pixel; null: every pixel the picture's count, as before mrt-197
 	int   cols;					// of blocks
 	int   passes;				// of the picture being made (the pilot's pictures: their own)
-	int   sub;
 	float weighAs;				// over 0 (the pilot): n in the density of a lamp seen through glass alone (blocks::Table::count)
 };
 
