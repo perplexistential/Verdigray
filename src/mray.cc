@@ -50,6 +50,7 @@ using namespace std;
 #include "traced_camera.h"
 #include "glare_aim.h"
 #include "film_grains.h"
+#include "film_psf.h"
 #include "gpu/shared/pixel_plan.h"
 #include "acoustics.h"
 #include "displace.h"
@@ -117,6 +118,8 @@ static bool                printMean = false;	// --print-mean
 static std::string         linearOut;			// --linear-out F.pfm: the linear image before denoise (mrt-102)
 static std::vector<int>    meanRects;			// --mean-rect X0 Y0 X1 Y1 (repeatable)
 static int                 cliTexFilter = -1;	// --texture-filter: -1 as the scene says; 0 off; 1 on
+static int                 cliFilmDiffraction = -1;	// --film-diffraction: -1 as the scene says; 0 off; 1 on (mrt-198)
+static std::string         developIn;		// --develop F.pfm: a --linear-out picture through the output step, no render (mrt-198)
 static bool                sceneDenoise = false;	// `denoise on` in the frame
 static bool                wantAov = false;
 static std::vector<gmVector3> aovAlbedo, aovNormal;	// per-pixel means
@@ -150,6 +153,11 @@ struct Camera {
 	//  through the wings are also sampled (next-event estimation, balance heuristic)
 	double    glareF = 0;
 	bool      glareNee = false;
+	// mrt-198 (film_psf.h): the lens's diffraction on the finished picture, lambda N in
+	//  pixels per nm of lambda (the view's pixels: --develop keeps it for a crop), the
+	//  f-number it is at and where that came from
+	double    filmPxPerNm = 0, filmN = 0;
+	const char* filmFrom = "";
 };
 static const double STAR_CORE = optics::STAR_CORE;
 static Camera cam;
@@ -298,6 +306,35 @@ static void cameraInit( void ){
 				<< " on the film" << ( ts.diffraction ? "" : " (glare: traced stars)" ) << endl;
 		}
 	}
+	// mrt-198 (film_psf.h): the lens's diffraction pattern for the finished picture, its
+	//  size lambda N over the pixel's width. A lens: lambda / D on the film by the film's
+	//  mm per radian at the focus (as kPsf above), so a close focus counts; the thin
+	//  lens: D its pupil, the viewport at the focal length; a pinhole: f/8 (the lead's
+	//  choice, mrt-198) or lens_fstop, on a 36 mm (or lens_film) wide film
+	cam.filmPxPerNm = cam.filmN = 0.0;
+	if( cam.traced ){
+		const optics::LensSystem& L = tracedLens.L;
+		optics::V3<double> o, d;
+		double w, mmPerRad = 0.0;
+		if( optics::generateRay<double>( L, 0.5, 0.0, 0.5, 0.5, 550.0, o, d, w ) && d.z != 0.0 )
+			mmPerRad = 0.5 / fabs( atan2( d.x, -d.z ) );
+		if( !( mmPerRad > 0.0 ) || !std::isfinite( mmPerRad ) ) mmPerRad = tracedLens.focalLength;
+		cam.filmN = mmPerRad / tracedLens.pupilDiameter;
+		cam.filmPxPerNm = 1e-6 * cam.filmN / ( 2.0 * L.filmHalfX / cam.numX );
+		cam.filmFrom = "the lens";
+	}
+	else if( cam.aperture > 0.0 ){
+		const double D = 2.0 * cam.aperture * ts.mmPerUnit;		// mm
+		cam.filmPxPerNm = 1e-6 / D * -cam.wr / cam.ru;
+		cam.filmN = cam.filmPxPerNm * 1e6 * 36.0 / cam.numX;	// as on a 36 mm film
+		cam.filmFrom = "the thin lens's aperture (as on a 36 mm film)";
+	}
+	else{
+		cam.filmN = ts.fstop > 0.0 ? ts.fstop : 8.0;
+		cam.filmPxPerNm = 1e-6 * cam.filmN * cam.numX / ( ts.filmWidth > 0.0 ? ts.filmWidth : 36.0 );
+		cam.filmFrom = ts.fstop > 0.0 ? "lens_fstop (a pinhole view)" : "a pinhole view: f/8";
+	}
+
 	// mrt-92: veiling glare, the optics' scatter PSF on each camera ray (bloom.h)
 	cam.glareF = 0.0;
 	if( post.bloom > 0.0 && !post.image ){
@@ -1597,6 +1634,123 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 }
 
 /*****************************************************************************/
+// mrt-198: a material drawn rather than lit, or nullptr (film_diffraction's default)
+static const char* drawnBy( void ){
+	for( surface_t* s : *scene.getSurfaceList() ){
+		material* m = s->getMaterial();
+		if( m->hasInkLines() ) return "ink lines";
+		if( m->hasNprEdges() ) return "edges";
+		if( m->hasHatches() ) return "hatching";
+		if( m->hasStipple() ) return "stipple";
+		if( m->hasToneShadingOn() || m->getToneBands() > 0 ) return "tone shading";
+	}
+	return nullptr;
+}
+
+// mrt-198 (film_psf.h, traced_camera.h `film_diffraction`): the lens's diffraction
+//  pattern over the finished linear picture. On for the path tracer unless the scene
+//  is drawn; never where the camera traces it already
+static void filmDiffraction( RenderSettings& rs, int numThreads ){
+	const int asked = cliFilmDiffraction >= 0 ? cliFilmDiffraction : view.getTraced().filmDiffraction;
+	const char* off = nullptr;
+	if( asked == 0 ) off = cliFilmDiffraction == 0 ? "--film-diffraction off" : "`film_diffraction off`";
+	else if( cam.diffract ) off = "the camera traces it (`diffraction on` or `glare`)";
+	else if( asked < 0 && rs.integrator != INTEGRATOR_PATH ) off = "Whitted, a drawing (`film_diffraction on` for it)";
+	else if( asked < 0 && drawnBy() ) off = drawnBy();
+	if( off || !( cam.filmPxPerNm > 0.0 ) ){
+		cerr << "film diffraction: off (" << ( off ? off : "no f-number" ) << ")" << endl;
+		return;
+	}
+	// without a tone map the image holds display values (both integrators): to linear
+	//  and back, as the film's grains do
+	const bool enc = rs.tonemap == TONEMAP_NONE;
+	if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
+	filmpsf::Report rep;
+	if( !filmpsf::apply( finalImage, cam.numX, cam.numY, cam.filmPxPerNm, numThreads, rep ) )
+		cerr << "film diffraction: not enough memory for the FFT planes; written without it" << endl;
+	else{
+		cerr.precision( 4 );
+		cerr << "film diffraction: f/" << cam.filmN << " (" << cam.filmFrom << "); lambda N in pixels, red green blue "
+			<< rep.s[0] << " " << rep.s[1] << " " << rep.s[2] << "; a pixel keeps " << rep.centre[0] << " "
+			<< rep.centre[1] << " " << rep.centre[2] << " of its light; FFT " << rep.nx << " x " << rep.ny << ", "
+			<< rep.ms << " ms" << endl;
+		cerr.precision( 6 );
+	}
+	if( enc ) for( gmVector3& c : finalImage )
+		for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
+}
+
+// The output step (moved here by mrt-198 for --develop; it was main's): the linear
+//  picture in finalImage (after the denoiser) through the lens's image-space parts,
+//  bloom, the vignette, the film, the tone map and the 8 bits, written to frameOut
+static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, uint64_t grainFrame ){
+	//  Whitted's colours are display values: decoded to linear before a tone map
+	//  (and before bloom, which adds light)
+	if( rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE )
+		for( gmVector3& c : finalImage )
+			c = tonemap::srgbDecode( c );
+
+	// lateral chromatic aberration (lens.h): in the lens, so before bloom
+	if( cam.lens.chromatic != 0.0 ){
+		auto t0 = std::chrono::steady_clock::now();
+		applyChromaticAberration( finalImage, cam.numX, cam.numY, cam.lens.chromatic, numThreads );
+		cerr << "chromatic aberration: " << std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+	}
+
+	// mrt-198: the lens's diffraction on the film (film_psf.h), on linear light: in the
+	//  lens, so with the chromatic aberration, before bloom (the eye or a filter after it)
+	filmDiffraction( rs, numThreads );
+
+	// bloom and glare (bloom.h): after the denoiser, before the tone map
+	//  only when asked for (bloom_image, glare_image): mrt-92 traces them in the camera
+	if( rs.post.imageSpace().on() ){
+		auto t0 = std::chrono::steady_clock::now();
+		applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post.imageSpace(), rs.exposure, numThreads );
+		cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+	}
+
+	if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
+		applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
+
+	// the film's grains (mrt-76, mrt-85, mrt-96; film_grains.h): the film-plane exposure
+	//  (linear, before any tone map; the camera samples by where they hit the film,
+	//  scaled to the finished pixels) develops the grains; the film is the tone map
+	if( view.getFilmGrains().on() ){
+		auto t0 = std::chrono::steady_clock::now();
+		// without a tone map the image holds display values (both integrators): to linear and back
+		const bool enc = rs.tonemap == TONEMAP_NONE;
+		if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
+		developFilm( finalImage, cam.numX, cam.numY, view.getFilmGrains(), rs.exposure, seed, grainFrame, numThreads,
+			filmSamples.on() ? &filmSamples : nullptr );
+		if( enc ) for( gmVector3& c : finalImage )
+			for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
+		cerr << "film grains: " << std::chrono::duration<double, std::milli>(
+				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+	}
+
+	std::unique_ptr<FilmGrain> grain;
+	if( cam.lens.grain > 0.0 )
+		grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
+
+	// .ppm header, then the pixels in order
+	std::string out;
+	out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
+	out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
+	// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
+	//  to [0,1] that Whitted's colours (clamped per sample) never needed
+	for( size_t i = 0; i < finalImage.size(); i++ ){
+		gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
+		if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
+		for( int ch = 0; ch < 3; ch++ ){
+			out += std::to_string( (int)( 255 * c[ch] ) );
+			out += ' ';
+		}
+	}
+	fwrite( out.data(), 1, out.size(), frameOut );
+}
+
 // usage:  mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]
 //              [--accel brute|bvh|embree] < scene.ray > image.ppm
 //   --threads N    worker threads (default: one per hardware thread)
@@ -1628,6 +1782,13 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 //                  image-space lens words and no `lens` gets a traced lens
 //                  (autoTracedLens, traced_camera.h); thin: the old shortcuts, the
 //                  same image byte for byte. Overrides the view's `lens_model`
+//   --film-diffraction on|off  the lens's diffraction pattern over the finished
+//                  picture (film_psf.h; the view's `film_diffraction`, traced_camera.h):
+//                  default on for the path tracer, off for Whitted and drawn scenes
+//   --develop F.pfm  no render: the --linear-out picture F (any size; a crop keeps
+//                  the view's pixel size for the lens) through the output step as the
+//                  scene would have it (lens, bloom, vignette, tone map, 8 bits).
+//                  The scene still gives the settings; its surfaces are read, not used
 //   --gpu          render on an NVIDIA GPU with OptiX (built with make GPU=1;
 //                  src/gpu/README.md), either integrator, the same samples as the
 //                  CPU. Denoise and post-processing run on the CPU as before
@@ -1702,6 +1863,13 @@ int main( int argc, char* argv[] )
 #endif
 		}
 		else if( a == "--no-denoise" )	denoiseOpt = 0;
+		else if( a == "--film-diffraction" && i+1 < argc ){
+			string m = argv[++i];
+			if( m == "on" )			cliFilmDiffraction = 1;
+			else if( m == "off" )	cliFilmDiffraction = 0;
+			else { cerr << "--film-diffraction: on or off" << endl; return 1; }
+		}
+		else if( a == "--develop" && i+1 < argc )	developIn = argv[++i];
 		else if( a == "--print-mean" )						printMean = true;
 		else if( a == "--linear-out" && i+1 < argc )		linearOut = argv[++i];
 		else if( a == "--mean-rect" && i+4 < argc ){
@@ -1931,7 +2099,7 @@ int main( int argc, char* argv[] )
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--lens-model traced|thin]\n"
+				"            [--lens-model traced|thin] [--film-diffraction on|off] [--develop F.pfm]\n"
 				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1] [--linear-out F.pfm]\n"
 				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
 				"            [--relief bump|displace] [--relief-check]\n"
@@ -1952,6 +2120,7 @@ int main( int argc, char* argv[] )
 
 	// one frame from stdin to stdout, or with --sequence each frame its LIST names
 	std::ifstream seqList;
+	if( !developIn.empty() && !sequencePath.empty() ){ cerr << "--develop: one picture, not with --sequence" << endl;  return 1; }
 	if( !sequencePath.empty() ){
 		seqList.open( sequencePath );
 		if( !seqList ){ cerr << "--sequence: cannot read '" << sequencePath << "'" << endl;  return 1; }
@@ -2120,6 +2289,30 @@ int main( int argc, char* argv[] )
 		if( inkAny ){
 			int i = 0;
 			for( surface_t* s : *scene.getSurfaceList() ) inkOrder[s] = i++;
+		}
+
+		// --develop (mrt-198): a linear picture through the output step instead of a render;
+		//  the lens keeps the view's pixel size (cameraInit), so a crop is shown as in the frame
+		if( !developIn.empty() ){
+			FILE* f = fopen( developIn.c_str(), "rb" );
+			char tag[3] = { 0, 0, 0 };
+			unsigned w = 0, h = 0;
+			double sc = 0.0;
+			if( !f || fscanf( f, "%2s %u %u %lf", tag, &w, &h, &sc ) != 4 || std::string( tag ) != "PF" || !( sc < 0.0 ) || fgetc( f ) != '\n' ){
+				cerr << "--develop: " << developIn << " is not a little-endian colour PFM (as --linear-out writes)" << endl;
+				return 1;
+			}
+			finalImage.assign( (size_t)w * h, gmVector3( 0, 0, 0 ) );
+			for( gmVector3& c : finalImage ){
+				float v[3];
+				if( fread( v, sizeof v, 1, f ) != 1 ){ cerr << "--develop: " << developIn << " is short" << endl;  return 1; }
+				c = gmVector3( v[0], v[1], v[2] );
+			}
+			fclose( f );
+			cerr << "develop: " << developIn << ", " << w << " x " << h << " (the view's " << cam.numX << " x " << cam.numY << ")" << endl;
+			cam.numX = w;  cam.numY = h;
+			developPicture( rs, frameOut, numThreads, grainFrame );
+			return 0;
 		}
 
 		// --gpu renders the image on the GPU, which builds its own accelerator
@@ -2490,67 +2683,7 @@ int main( int argc, char* argv[] )
 						std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
 
-		//  Whitted's colours are display values: decoded to linear before a tone map
-		//  (and before bloom, which adds light)
-		if( rs.integrator == INTEGRATOR_WHITTED && rs.tonemap != TONEMAP_NONE )
-			for( gmVector3& c : finalImage )
-				c = tonemap::srgbDecode( c );
-
-		// lateral chromatic aberration (lens.h): in the lens, so before bloom
-		if( cam.lens.chromatic != 0.0 ){
-			auto t0 = std::chrono::steady_clock::now();
-			applyChromaticAberration( finalImage, cam.numX, cam.numY, cam.lens.chromatic, numThreads );
-			cerr << "chromatic aberration: " << std::chrono::duration<double, std::milli>(
-					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-		}
-
-		// bloom and glare (bloom.h): after the denoiser, before the tone map
-		//  only when asked for (bloom_image, glare_image): mrt-92 traces them in the camera
-		if( rs.post.imageSpace().on() ){
-			auto t0 = std::chrono::steady_clock::now();
-			applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post.imageSpace(), rs.exposure, numThreads );
-			cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
-					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-		}
-
-		if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
-			applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
-
-		// the film's grains (mrt-76, mrt-85, mrt-96; film_grains.h): the film-plane exposure
-		//  (linear, before any tone map; the camera samples by where they hit the film,
-		//  scaled to the finished pixels) develops the grains; the film is the tone map
-		if( view.getFilmGrains().on() ){
-			auto t0 = std::chrono::steady_clock::now();
-			// without a tone map the image holds display values (both integrators): to linear and back
-			const bool enc = rs.tonemap == TONEMAP_NONE;
-			if( enc ) for( gmVector3& c : finalImage ) c = tonemap::srgbDecode( c );
-			developFilm( finalImage, cam.numX, cam.numY, view.getFilmGrains(), rs.exposure, seed, grainFrame, numThreads,
-				filmSamples.on() ? &filmSamples : nullptr );
-			if( enc ) for( gmVector3& c : finalImage )
-				for( int ch = 0; ch < 3; ch++ ) c[ch] = tonemap::srgbOetf( std::max( 0.0, c[ch] ) );
-			cerr << "film grains: " << std::chrono::duration<double, std::milli>(
-					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-		}
-
-		std::unique_ptr<FilmGrain> grain;
-		if( cam.lens.grain > 0.0 )
-			grain.reset( new FilmGrain( cam.numX, cam.numY, cam.lens.grain, cam.lens.grainSize, seed, grainFrame ) );
-
-		// .ppm header, then the pixels in order
-		std::string out;
-		out.reserve( 32 + (size_t)cam.numX * cam.numY * 12 );
-		out += "P3\n" + std::to_string( cam.numX ) + " " + std::to_string( cam.numY ) + "\n255\n";
-		// tone map (tonemap.h): with the defaults (none, exposure 0) this is a clamp
-		//  to [0,1] that Whitted's colours (clamped per sample) never needed
-		for( size_t i = 0; i < finalImage.size(); i++ ){
-			gmVector3 c = tonemap::apply( finalImage[i], rs.tonemap, rs.exposure );
-			if( grain ) c = grain->apply( c, i % cam.numX, i / cam.numX );
-			for( int ch = 0; ch < 3; ch++ ){
-				out += std::to_string( (int)( 255 * c[ch] ) );
-				out += ' ';
-			}
-		}
-		fwrite( out.data(), 1, out.size(), frameOut );
+		developPicture( rs, frameOut, numThreads, grainFrame );
 
 		if( seqList.is_open() ) kept.accel = accel;		// freed with the surfaces it is over
 		else delete accel;
