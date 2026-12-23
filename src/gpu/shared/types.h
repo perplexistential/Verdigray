@@ -347,6 +347,11 @@ struct GpuLamps {
 	float unit;					// one step of the integer picture
 	long long* out;				// the picture: 3 sums a pixel
 	unsigned long long first;	// this launch: paths first .. first + launch size
+	// mrt-193, the card kept full (programs.cu traceSorted): 1: the threads are put in order by what
+	//  their path's next surface is (optixReorder); 0: not (MRT_REORDER=0, to time one against the
+	//  other: the picture is the same). The camera's paths read it too. Here, last in the last
+	//  member that every program's LaunchParams has, so that nothing before it moves
+	int   reorder;
 };
 
 // mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs (and the MRT_LAMP_LENS ones), which have the code of all the other

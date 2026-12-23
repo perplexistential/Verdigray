@@ -117,6 +117,27 @@ static double launchMost( void ){
 	const char* e = getenv( "MRT_GPU_LAUNCH_MS" );
 	return e && atof( e ) > 0.0 ? std::min( 1200.0, std::max( 50.0, atof( e ) ) ) : 1000.0 * BAND_SECONDS;
 }
+// mrt-193, the card kept full. MRT_REORDER (environment, for measuring only): 0: the paths' threads are not put in order by
+//  what they hit (programs.cu traceSorted: the same calls but optixReorder), to time one against the other. The picture is the same
+static bool reorderOn( void ){
+	const char* e = getenv( "MRT_REORDER" );
+	return !e || strcmp( e, "0" ) != 0;
+}
+// MRT_IMAGE_LANES (environment, for a sweep): the most lanes the lamp images' points are traced in (mrt-182, traceImages), 131072
+//  without it: 32 at least and 4194304 at most (each keeps IMAGE_LANE_BYTES on the device), up to a whole number of the 32
+//  threads the card runs together. The lanes take the jobs as they come, and a job brings the same whatever lane had it
+static size_t imageLaneMost( void ){
+	const size_t usual = (size_t)1 << 17, most = (size_t)1 << 22;
+	const char* e = getenv( "MRT_IMAGE_LANES" );
+	if( !e ) return usual;
+	char* end = nullptr;
+	const long n = strtol( e, &end, 10 );
+	if( end == e || *end || n < 1 ){
+		cerr << "gpu: MRT_IMAGE_LANES=" << e << " is no number of lanes: " << usual << ", as without it" << endl;
+		return usual;
+	}
+	return ( std::min( (size_t)n, most ) + 31 ) / 32 * 32;
+}
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
 	cerr << "gpu: " #call " failed: " << cudaGetErrorString( e_ ) << " (" << __FILE__ << ":" << __LINE__ << ")" << endl; \
@@ -2572,6 +2593,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets, dLampBalls;
 	DevBuf dLampOut;
 	P.lamp = B.lamps;
+	P.lamp.reorder = reorderOn() ? 1 : 0;		// mrt-193 (GpuLamps::reorder: the camera's paths read it too)
+	if( getenv( "MRT_REORDER" ) ){		// a measuring run: what ran, and whether this card reorders at all
+		unsigned sorts = 0;
+		const OptixResult r = optixDeviceContextGetProperty( ctx, OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING, &sorts, sizeof( sorts ) );
+		cerr << "gpu: thread reordering " << ( P.lamp.reorder ? "on" : "off" ) << " (MRT_REORDER); the card "
+			<< ( r != OPTIX_SUCCESS ? "does not say whether it reorders"
+				: ( sorts & OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD ) ? "reorders" : "does not reorder (optixReorder does nothing on it)" ) << endl;
+	}
 	if( P.lamp.on ){
 		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
 				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !put( dLampBalls, "LampBalls", B.lampBalls ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
@@ -2613,7 +2642,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const int each = ( T.points + IMAGE_JOB - 1 ) / IMAGE_JOB;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
-		imageLanes = std::min( jobs, (size_t)1 << 17 );
+		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
 		if( !put( dImageOpen, "ImageOpen", T.open ) || !put( dImagePixels, "ImagePixels", T.pixels ) || !dImageCounts.alloc( IMAGE_COUNTS * sizeof( unsigned long long ) )
 				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * IMAGE_LANE_BYTES ) || !dImageOut.alloc( jobs * sizeof( float3 ) ) ){
 			cerr << "gpu: out of device memory (lamp images)" << endl;
@@ -3046,7 +3075,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const double n = P.lampSeen.n * 1024.0;
 		cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA] / n << " (" << c[IMAGE_FINDS] << " finds), by the points "
 			<< c[IMAGE_BY_POINTS] / 1048576.0 << " (" << c[IMAGE_HITS] << "); in pixels without points " << c[IMAGE_MISSED] / n << " (" << c[IMAGE_MISSES] << " finds, " << c[IMAGE_STRONG] << " of them over the limit)" << endl;
-		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] << " rays in " << imageLaunches << " launches, " << (int)( ms( tRender ) - tLamps ) << " ms" << endl;
+		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] << " rays in " << imageLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps ) << " ms" << endl;
 	}
 	if( joining && !B.joinNodes.empty() ){		// (meshJoinReport)
 		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "

@@ -202,6 +202,99 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 	return h;
 }
 
+// mrt-193, the card kept full (OptiX's shader execution reordering). All the shading is in the
+//  ray generation programs, so a card's threads that run together are each at another kind of
+//  surface and most wait for the others' code. Between finding a path's next surface and
+//  running its closest-hit program the card can put the threads in order (optixReorder: the
+//  RTX 40 cards and later; older ones do nothing there), by the hit and by this hint: what
+//  tracePath will do at the surface found. REORDER_BITS bits, the most significant first:
+//    bit 6      a hit (0: a miss: the background, and the path ends)
+//    bits 5-3   a hit: the branch its material takes there (WAY_...)
+//    bit 2      a hit: the surface has a texture (surfaceAlbedo)
+//    bits 1-0   the path's depth, 3 for all deeper (a lamp path: its vertex)
+//  Read from the outgoing hit object, after optixTraverse and before optixInvoke: the
+//  primitive as primIndex() numbers it, its kind as __closesthit__whitted tells it. Only on
+//  mask 1 (the scene), where a custom primitive is a sphere; a strand is hair without a look.
+//  A hint and no more: traceClosestSorted may still find a strand or an edge shell in front,
+//  and nothing but the threads' order comes of it. Few bits: they are taken from those the
+//  hit itself is sorted by (optix_device.h, optixReorder).
+//  Not inlined: one copy a program, and none of it in tracePath
+static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m );		// (below)
+enum { WAY_WHITTED, WAY_SHEET, WAY_GLASS, WAY_HAIR, WAY_METAL, WAY_LAYERED, WAY_WALK, WAY_MATT, REORDER_BITS = 7 };
+static __device__ __noinline__ unsigned reorderHint( int depth ){
+	const unsigned deep = depth < 3 ? (unsigned)depth : 3u;
+	if( !optixHitObjectIsHit() ) return deep;
+	const OptixPrimitiveType pt = optixGetPrimitiveType( optixHitObjectGetHitKind() );
+	if( pt != OPTIX_PRIMITIVE_TYPE_TRIANGLE && pt != OPTIX_PRIMITIVE_TYPE_CUSTOM )
+		return 1u << 6 | (unsigned)WAY_HAIR << 3 | deep;
+	const unsigned prim = optixHitObjectGetPrimitiveIndex() + (unsigned)params.instBase[optixHitObjectGetInstanceId()];
+	const GpuMaterial& m = params.materials[pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ? params.triangles[prim].surface : params.spheres[prim].surface];
+	const unsigned way = m.w.pathWhitted ? WAY_WHITTED : m.kind == MAT_SHEET ? WAY_SHEET : m.glass.on ? WAY_GLASS
+		: m.kind == MAT_METAL ? WAY_METAL : m.kind == MAT_LAYERED ? WAY_LAYERED
+		: m.sss > 0.0f && m.sssWalk ? WAY_WALK : WAY_MATT;
+	return 1u << 6 | way << 3 | ( hasTexture( m ) ? 4u : 0u ) | deep;
+}
+
+// traceMask on mask 1, for the ray to a path's next surface alone (tracePath's and
+//  __raygen__lamps' loops): the same ray, the same payloads through any-hit and closest-hit or
+//  miss, the same Hit bit for bit; between the two the threads may be put in order.
+//  params.lamp.reorder 0 (MRT_REORDER=0): they are not, all else the same, to time it.
+//  optixReorder is for ray generation programs only (optix_device.h: "Available in RG"): never
+//  from a callable's code (mesh_join.cuh, mnee.cuh, __continuation_callable__direct), and
+//  not for shadow rays or one-off rays, which have no shading of their own to sort by
+static __forceinline__ __device__ Hit traceSorted( float3 o, float3 d, float tmin, float tmax, int skip, float time, int depth ){
+	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
+	optixTraverse( params.handle, o, d, tmin, tmax, time, OptixVisibilityMask( 1 ),
+		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
+	if( params.lamp.reorder ) optixReorder( reorderHint( depth ), REORDER_BITS );
+	optixInvoke( p0, p1, p2, p3, p4 );
+	Hit h;
+	h.time = time;
+	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
+	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	return h;
+}
+
+// traceClosest with its first ray by traceSorted, and the rest as it is there, line for line
+//  (what is changed there is to be changed here)
+static __forceinline__ __device__ Hit traceClosestSorted( float3 o, float3 d, float tmin, float tmax, int skip, float time, int depth ){
+	Hit h = traceSorted( o, d, tmin, tmax, skip, time, depth );
+	if( params.curveInside ){
+		unsigned prim;
+		float u;
+		const float te = insideStrand( o, d, skip, prim, u, time );
+		if( te > tmin && te < tmax && ( h.kind == HIT_MISS || te < h.t ) ){
+			h.t = te;  h.prim = prim;  h.kind = HIT_CURVE;  h.b1 = u;  h.b2 = 0.0f;
+		}
+	}
+	if( params.hasShells ){
+		const float tm = h.kind == HIT_MISS ? tmax : h.t;
+		int excl[8];
+		int nEx = 0;
+		if( h.kind != HIT_MISS ) excl[nEx++] = hitObject( h );
+		float from = tmin;
+		for( int it = 0; it < 64 && nEx < 8; it++ ){
+			const Hit s = traceMask( o, d, from, tm, -1, 4, time );
+			if( s.kind != HIT_TRIANGLE ) break;
+			const int A = params.materials[params.triangles[s.prim].surface].w.shellOwner;
+			bool excluded = false;
+			for( int i = 0; i < nEx; i++ ) excluded |= excl[i] == A;
+			if( !excluded ){
+				bool counts = true;
+				float at;
+				if( ownFacesHit( A, o, d, tmin, tmax, time, at ) ){
+					const float bA = hitBefore( A, o, d, tmin, fmaxf( at, s.t ) * ( 1.0f + 1e-6f ), time );
+					counts = !( at < bA ) && s.t < bA;
+				}
+				if( counts ){ h = s;  break; }
+				excl[nEx++] = A;
+			}
+			from = pastHit( s.t );
+		}
+	}
+	return h;
+}
+
 // a traced light in the way of o + t d, t in (0, tmax) (Scene::lightBlocks): tmax is
 //  shrunk, and the light whose surface holds the ray's end (its target) is skipped.
 //  Not inlined: visible() is inlined everywhere, and growing it changed the megakernel's
@@ -2332,7 +2425,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float walkQ = 0.0f;			// mrt-173 (path.cc): there, lampQ past its matt bounce, and the true face
 		float3 walkG = f3( 0 );
 #endif
-		const Hit h = traceClosest( o, d, 0.0f, INF, skip, ps.time );
+		const Hit h = traceClosestSorted( o, d, 0.0f, INF, skip, ps.time, depth );		// mrt-193: the threads in order here
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
@@ -5067,7 +5160,7 @@ extern "C" __global__ void __raygen__lamps(){
 	int most = maxBounces;	// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
-		const Hit h = traceClosest( o, d, 0.0f, INF, -1, time );
+		const Hit h = traceClosestSorted( o, d, 0.0f, INF, -1, time, v );		// mrt-193: the threads in order here
 		if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) return;
 		float tl;
 		bool front;
