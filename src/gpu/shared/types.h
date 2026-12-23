@@ -336,7 +336,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_MATT = 8,			// and nothing more (no highlight, no subsurface): its matt share may be shared
 	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
 	LAMP_MIRROR = 128,		// mrt-180: lampMirror(): with `lamp_paths_everywhere` they are reflected by it
-	LAMP_IMAGE_MIRROR = 256,	// (64 is LAMP_JOIN, below) mrt-193: lampImageMirror(): the lamp images' points go by its sharp mirror share (lamp_image.h)
+	LAMP_IMAGE_MIRROR = 256,	// (64 was LAMP_JOIN, mrt-174) mrt-193: lampImageMirror(): the lamp images' points go by its sharp mirror share (lamp_image.h)
 	LAMP_EVEN = 512,		// mrt-193: reliefFree(): no texture tilts its normal, so a lamp path keeps its hit wherever it lands on it:
 							//  a walk's exit there may be looked at (path.cc walkLook)
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
@@ -399,48 +399,13 @@ struct GpuMerge {
 	int    wax;					// merge::Store::wax: the look where a walk through wax comes out (0: MRT_MERGE_WAX=0)
 };
 
-// mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
-//  the CPU's table of starts, for the MRT_MESH_JOIN IRs
+// mrt-174's IRs (MRT_MESH_JOIN): the join through glass meshes is gone (mrt-193); they keep the lamp images
+//  (mrt-182) and the merge's tracking of the glass a camera path is seen through
 #ifdef MRT_PARAMS_JOIN
-enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
-	JOIN_BRANCH_BYTES = 200,	// programs.cu's Branch in these IRs
-	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
-enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP,
-	JOIN_BAD_LAMP, JOIN_BAD_CAMERA, JOIN_COUNTS };		// (MRT_LAMP_ALL) light that is no finite number, or over the lamp film's limit	// meshjoin::Counts
-struct GpuJoinStart {			// meshjoin::Start
-	unsigned long long key;
-	float3   p, dp0, dp1;
-	float    fx, fy, offx, offy, often;
-	unsigned bits;
-	int      len, surf;
-};
-struct GpuJoinNode { float3 lo, hi;  float often;  int left, count; };	// meshjoin::Node
+enum { JOIN_BRANCH_BYTES = 192 };	// programs.cu's Branch in these IRs
+enum { JOIN_BAD_LAMP, JOIN_BAD_CAMERA, JOIN_COUNTS };		// (MRT_LAMP_ALL) light that is no finite number, or over the lamp film's limit
 struct GpuJoin {
-	const GpuJoinStart* starts;
-	const int*          first;		// by grid cell
-	const int*          order;
-	const GpuJoinNode*  nodes;
-	unsigned long long* counts;
-	float               cell;
-	int                 nx, ny;
-};
-// mrt-179: a lamp path's trial of one start, put off to a launch of its own (programs.cu joinStep). A few
-//  paths have hundreds of them, and all the others of a launch would wait for those. D, d, N, G, beta: the path's
-//  vertex, its way in, normals on the lit side, light; f: the matt BSDF there, or a glossy surface's colour
-struct GpuJoinJob {
-	float3 D, d, N, G, f, beta;
-	float  pA, pw, cosL, gi, time, Fx, sX;
-	int    surf, start;
-	int    next;						// -1: the start is not tried yet; else the earlier start of its cell to ask now
-	float3 T, back;						// what the start found (JoinOut)
-	float  fx, fy, keep, area;
-};
-struct GpuJoinQueue {
-	const GpuJoinJob* jobs;			// run: each launch index tries one start of its job
-	GpuJoinJob*       more;			// where jobs go: a lamp path's new ones, or those with more to ask
-	unsigned*         count;			//  ... how many (over `cap`: the rest did not fit, and were done at once)
-	unsigned          cap;
-	int               run;
+	unsigned long long* counts;		// JOIN_COUNTS of them; null: not counted
 };
 // mrt-182: lamps seen through glass alone (lamp_image.h), in the same IRs. The points of all the open pixels are
 //  one list, cut into jobs of IMAGE_JOB points of one pixel. A launch index (a lane) takes the next job when it is
@@ -470,13 +435,6 @@ struct GpuImages {
 	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
 	int                 mirror;		// mrt-193: the points go by sharp mirror shares too (lampimage::Table::mirror)
 };
-// meshjoin::nextKey, with the surface's number
-MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){
-	unsigned long long z = key * 0x9e3779b97f4a7c15ULL + ( (unsigned long long)surf * 2 + ( reflected ? 1 : 0 ) ) + 1;
-	z = ( z ^ ( z >> 30 ) ) * 0xbf58476d1ce4e5b9ULL;
-	z = ( z ^ ( z >> 27 ) ) * 0x94d049bb133111ebULL;
-	return z ^ ( z >> 31 );
-}
 #endif
 
 // one emissive triangle or sphere (scene.h's Emitter), sampled by power
@@ -694,9 +652,8 @@ struct LaunchParams {
 	void*                splitPool;
 #endif
 #ifdef MRT_PARAMS_JOIN
-	GpuJoin              join;			// mrt-174, likewise
+	GpuJoin              join;			// mrt-174, likewise (mrt-193: what is left, the count of light that is no finite number)
 	GpuImages            lampSeen;		// mrt-182; on == 0: none
-	GpuJoinQueue         joinQueue;		// mrt-179
 #endif
 #ifdef MRT_PARAMS_ALL
 	GpuLampAll           lampAll;		// mrt-180, likewise

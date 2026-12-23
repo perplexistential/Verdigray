@@ -632,32 +632,8 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			}
 		}
 
-		// mrt-174: joined to the camera through glass (mesh_join.h)
-		if( !straight && meshJoin.on && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && meshJoinable( s ) )
-			meshFind( p, s, time, [&]( const meshjoin::Land& f, double often, double seenBy ){
-				const gmVector3 c = f.back;
-				if( v + f.chain.len >= maxVertices || !( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 )
-					|| !( f.fx >= 0.0 && f.fy >= 0.0 && f.fx < lamp.cam.w && f.fy < lamp.cam.h ) ) return;
-				// f cos toward the lamp, and the camera's bounce there over cos / pi
-				gmVector3 fc = kd * ( si / M_PI );
-				double dens = 1.0;
-				if( layer ){
-					double pdf;
-					if( !lampLayered( m, kd, p, N, c, -d, fc, pdf ) ) return;
-					dens = mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf );
-				}
-				else if( gloss ) fc = glossyF( m, kd, R, N, c, -d, linear, settings.shadingPhong, dens );
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenBy * dens * Fx );
-				const gmVector3 e = mul( mul( beta, fc ), f.T ) * ( part( r ) / ( gi * f.area * often ) );
-				if( r > 0.0 ) meshjoin::addTo( meshjoin::counts.byLamp, mean3( e ) * ( 1.0 + sX + r ) / r );
-				check( e, r );
-				const double rgb[3] = { e[0], e[1], e[2] };
-				merges.tag( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, merge::TAG_MESH, mean3( e ) );
-				out.add( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, rgb, lamp.unit );
-			} );
-
 		// mrt-193: kept for the camera's paths that see this point through glass (merge.h): what the
-		//  joins above cannot reach. The same hits the camera is joined to, with what their weight needs.
+		//  joins to the camera above cannot reach. The same hits the camera is joined to, with what their weight needs.
 		//  (Not their `aD > 0`: the camera takes the surface's colour at its own point, not at the hit)
 		if( merge::sink && !straight && ( matte || gloss || layer ) && even && matt < most && Fx > 0.0 ){
 			merge::Hit h;

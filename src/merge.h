@@ -61,7 +61,7 @@ extern thread_local std::vector<Hit>* sink;
 enum { TAG_BOUNCE = 0,		// camera: eye, glass, first surface, glass, lamp, by its bounce
 	TAG_MERGED,				// the same, merged
 	TAG_MERGED_MORE,		// merged, other surfaces on the lamp's way too
-	TAG_MESH,				// joined through glass by the table (mesh_join.h)
+	TAG_MESH,				// joined through glass by the table (mrt-174's mesh join, gone with mrt-193: always 0)
 	TAG_MIRROR_BOUNCE,		// camera: eye, a sharp mirror share (glass too), first surface, glass, lamp, by its bounce
 	TAG_MIRROR_MERGED,		// the same, merged
 	TAG_MIRROR_MERGED_MORE,	// merged behind a sharp mirror share, other surfaces on the lamp's way too

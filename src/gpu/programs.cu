@@ -1463,7 +1463,7 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #include "shared/mnee.h"
 #include "mnee.cuh"		// mrt-100: traced caustics (__continuation_callable__mnee)
 #ifdef MRT_MESH_JOIN
-#include "mesh_join.cuh"	// mrt-174: lamp paths joined through glass (__continuation_callable__join)
+#include "mesh_join.cuh"	// mrt-182: lamps seen through glass alone (__continuation_callable__image)
 #ifdef MRT_LAMP_ALL
 #include "shared/merge_grid.h"	// mrt-193: lamp paths merged with the camera's (merge_here.cuh, mergeKeep)
 #endif
@@ -2300,22 +2300,17 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #define LAMP_ALL_GLOSS
 #endif
 #ifdef MRT_MESH_JOIN
-	// mrt-174 (path.cc): eyeLen: glass surfaces from the camera on, nothing else yet (-1: something
-	//  else); eyeKey: which. eyeFar: the path's first matt vertex (farD) was seen by way of them;
-	//  farAsk: whether a lamp path finds it there is not asked yet, and lampQ, lampOn and lampPc
-	//  are still without that density (farSeen)
-	const float3 camD = d;
+	// (path.cc): eyeLen: glass surfaces from the camera on, nothing else yet (-1: something
+	//  else). eyeFar: the path's first matt vertex was seen by way of them, and merged at (merge_here.cuh);
+	//  farAsk: not merged yet, and lampQ, lampOn and lampPc are still without the merge's density
+	const float3 camD = d;		// (mrt-182 imageWeight)
 	int eyeLen = 0;
 	float eyeDist = 0.0f;		// mrt-193 (path.cc): the path's length through that glass, up to its last surface
 	// mrt-193 (path.cc eyeMirror): this bit in eyeLen: one of them was no glass but a sharp mirror share, which is
-	//  glass to the look (merge_here.cuh) and to nothing else: no points (mrt-182) and no table's join go that way
+	//  glass to the look (merge_here.cuh) and to nothing else: no points (mrt-182) go that way
 	enum { EYE_MIRROR = 1 << 16 };
-	unsigned long long eyeKey = 0;
 	float eyeK = 1.0f, eyeW = 1.0f;		// mrt-182 (path.cc): camera paths that keep to it, expected; the throughput it comes to a glass with
 	bool eyeFar = false, farAsk = false;
-	float3 farD = f3( 0 );
-	int farSurf = -1, farLen = 0;
-	auto farSeen = [&]() -> float { farAsk = false;  return joinSeen( farD, farSurf, camD, eyeKey, farLen, ps.time ); };
 #endif
 	// dispersion: the path's wavelength (nm), picked at its first dispersive glass; 0 = RGB.
 	//  A spectral scene (spectral.h) picks it at the camera, and the throughput starts
@@ -2374,7 +2369,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		int nS, depth, shellHops, splitDone, causticLooked;
 		unsigned long long name;
 #ifdef MRT_MESH_JOIN
-		unsigned long long eyeKey;
 		int eyeLen;
 		float eyeK, eyeDist;
 #endif
@@ -2401,7 +2395,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		b.shellHops = shellHops;  b.splitDone = splitDone;  b.name = ps.branch;
 		b.causticLooked = causticLooked;
 #ifdef MRT_MESH_JOIN
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;
+		b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;
 #endif
 	};
 	auto take = [&]( const Branch& b ){
@@ -2411,7 +2405,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		shellHops = b.shellHops;  splitDone = b.splitDone != 0;  ps.branch = b.name;
 		causticLooked = b.causticLooked != 0;
 #ifdef MRT_MESH_JOIN
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;
+		eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;
 #endif
 	};
 	// (mrt-185: plain0 after both: branches are left before any dye, so it is the camera's)
@@ -2425,7 +2419,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		int t = splitDone;  splitDone = b.splitDone != 0;  b.splitDone = t;
 		t = causticLooked;  causticLooked = b.causticLooked != 0;  b.causticLooked = t;
 #ifdef MRT_MESH_JOIN
-		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );  sw( eyeDist, b.eyeDist );
+		sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );  sw( eyeDist, b.eyeDist );
 #endif
 	};
 	// the lanes' mean throughput
@@ -2614,9 +2608,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( causticCovered && specular && ( !params.causticFallback || causticFb ) )
 				break;		// in the caustic map already
 			const bool chain = mneeTrack && specular && mneeLen > 0 && !( Lt.traced && !params.lightSampling );
-#ifdef MRT_MESH_JOIN
-			if( farAsk && LAMP_MET && params.lamp.lightPA[hl] > 0.0f ) lampQ *= farSeen();
-#endif
 			const float lampPA = LAMP_MET ? params.lamp.lightPA[hl] : 0.0f;
 			if( chain && !( lampPA > 0.0f ) ){
 				bool taken = mneeR;
@@ -2669,9 +2660,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				else
 #endif
 				w = lampWeight( y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), d, lampPA, lampQ );
-#ifdef MRT_MESH_JOIN
-				if( eyeFar ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), Le ) ) );
-#endif
 			}
 #ifdef MRT_MESH_JOIN
 			// mrt-182 (path.cc): seen by glass alone; mrt-193: or by sharp mirror shares that the points go by too (eyeK, below; 0: the camera's alone)
@@ -2755,9 +2743,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				const float pe = m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
 				w = pdfPrev / ( pdfPrev + pe );
 			}
-#ifdef MRT_MESH_JOIN
-			if( farAsk && LAMP_MET && params.lamp.surf[surf].pA > 0.0f ) lampQ *= farSeen();
-#endif
 #ifdef MRT_LAMP_ALL
 			if( !specular && LAMP_MET )
 				w = lampWeight3( p, gn, d, params.lamp.surf[surf].pA, lampQ, lamp::sampledRatio( m.emitPdfA * ( tShell + tHit ) * ( tShell + tHit )
@@ -2765,9 +2750,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			else
 #endif
 			if( LAMP_MET ) w = lampWeight( p, gn, d, params.lamp.surf[surf].pA, lampQ );
-#ifdef MRT_MESH_JOIN
-			if( eyeFar && !farAsk && LAMP_MET ) joinCount( JOIN_BY_CAMERA, mean3( mul( betaSum(), m.emission ) ) );
-#endif
 #ifdef MRT_LAMP_LENS
 			if( depth == 0 && params.lensLamps.on && dot( ng, wo ) > 0.0f && dot( gn, wo ) * dot( gn, ng ) > 0.0f )		// mrt-181, as above
 				w = lensLampShare( params.lensLamps.ofSurf[surf], o, d, p, gn );
@@ -3013,7 +2995,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( eyeLen >= 0 ){
 					const float F = glassReflectance( d, n, gn, ior, false, 0.0f, 0.0f, 0.0f );
 					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen & ( EYE_MIRROR - 1 ) );
-					eyeLen++;  eyeDist += tHit;  eyeKey = joinKey( eyeKey, surf, reflected );
+					eyeLen++;  eyeDist += tHit;
 				}
 #endif
 #ifdef MRT_LAMP_ALL
@@ -3268,10 +3250,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float lampHere = 0.0f;
 		if( walkExit ) lampHere = walkLook ? 0.0f : walkQ;		// (walkLook: as where the camera sees it first)
 		else if( !lampSeenHere ) lampHere = lampOn;
-		if( lampHere > 0.0f && farAsk ){
-			const float q = farSeen();
-			lampOn *= q;  lampPc *= q;  lampQ *= q;  walkQ *= q;  lampHere *= q;
-		}
 #endif
 
 		////////// direct light //////////
@@ -3379,14 +3357,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_LAMP_ALL
 				in.lampMirror = bounces + 1 < maxBounces;		// (a bounce ends at a mirror once they are used up)
 #endif
-#ifdef MRT_MESH_JOIN
-				in.lampAsk = farAsk;
-#endif
-				if( params.numMneeGlass > 0 && !( lampShares && in.lampK >= 2 && params.lamp.allGlass && dot( lampG, bs.ns ) > 0.999999f
-#ifdef MRT_MESH_JOIN
-						&& !farAsk
-#endif
-						) ){		// mrt-156: the callable's light point and glass pick
+				if( params.numMneeGlass > 0 && !( lampShares && in.lampK >= 2 && params.lamp.allGlass && dot( lampG, bs.ns ) > 0.999999f ) ){		// mrt-156: the callable's light point and glass pick
 					float3 y = Lt.position, ny;
 					float area;
 					if( lightIsArea( Lt ) ) y = lightSurfacePoint( Lt, in.u, in.v, ny, area );
@@ -3394,20 +3365,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 				if( !in.glass && params.numMneeMirrors <= 0 ) continue;
 				MneeOut out;
-#ifdef MRT_MESH_JOIN
-				const Rng rng0 = ps.rng;
-#endif
 				optixContinuationCall<void, const MneeIn*, Rng*, MneeOut*>( 0, &in, &ps.rng, &out );
-#ifdef MRT_MESH_JOIN
-				if( out.ask ){		// (again, from the same random numbers, now that it is known)
-					const float q = farSeen();
-					lampOn *= q;  lampPc *= q;  lampQ *= q;
-					if( !( q > 0.0f ) ) in.lampG = f3( 0 );
-					in.lampAsk = false;
-					ps.rng = rng0;
-					optixContinuationCall<void, const MneeIn*, Rng*, MneeOut*>( 0, &in, &ps.rng, &out );
-				}
-#endif
 				for( int i = 0; i < out.n; i++ ){
 					const float3 f = evalF( out.wi[i] );
 					if( !( sum3( f ) > 0.0f ) ) continue;
@@ -4215,7 +4173,7 @@ static __device__ float3 whittedSample( unsigned px, unsigned py, PixelSampler& 
 // light that is no finite number, for the report; by the bits: fast maths may take a comparison for granted
 static __forceinline__ __device__ void countBad( float3 c, int what, float limit = INF ){
 	const float x = fabsf( c.x ) + fabsf( c.y ) + fabsf( c.z );
-	if( params.join.counts && ( ( __float_as_uint( x ) & 0x7f800000u ) == 0x7f800000u || x > limit ) ) joinCount( what );
+	if( params.join.counts && ( ( __float_as_uint( x ) & 0x7f800000u ) == 0x7f800000u || x > limit ) ) atomicAdd( params.join.counts + what, 1ull );
 }
 #endif
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
@@ -4619,56 +4577,6 @@ static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3
 	}
 }
 
-#ifdef MRT_MESH_JOIN
-// Scene::lampPath's join through a mesh, one solve at a time: J's own start, then (Scene::meshOwns) the earlier starts of
-//  its cell and chain: the first start that finds a path has it. true: there is one more to ask
-static __noinline__ __device__ bool joinStep( GpuJoinJob& J ){
-	const GpuLamps& P = params.lamp;
-	const GpuJoinStart& own = params.join.starts[J.start];
-	JoinIn in;
-	in.D = J.D;  in.surf = J.surf;  in.time = J.time;
-	in.film = J.next >= 0;
-	in.start = in.film ? J.next++ : J.start;
-	if( in.film ){ in.fx = J.fx;  in.fy = J.fy; }
-	JoinOut f;
-	const bool found = joinSolve( in, f );
-	if( in.film ? found : !found ) return false;
-	if( !in.film ){
-		if( !( dot( f.back, J.G ) > 0.0f && dot( f.back, J.N ) > 0.0f )
-			|| !( f.fx >= 0.0f && f.fy >= 0.0f && f.fx < (float)P.cam.w && f.fy < (float)P.cam.h ) ) return false;
-		J.T = f.T;  J.back = f.back;  J.fx = f.fx;  J.fy = f.fy;  J.keep = f.keep;  J.area = f.area;
-		const int i = (int)floorf( ( own.fx + own.offx ) / params.join.cell ), j = (int)floorf( ( own.fy + own.offy ) / params.join.cell );
-		J.next = i < 0 || j < 0 || i >= params.join.nx || j >= params.join.ny ? J.start : params.join.first[(size_t)j * params.join.nx + i];
-	}
-	for( ; J.next < J.start; J.next++ ){
-		const GpuJoinStart& w = params.join.starts[J.next];
-		if( w.key == own.key && w.len == own.len && w.surf == own.surf && joinAbout( w, J.D ) ) return true;
-	}
-	const GpuMaterial& m = params.materials[J.surf];
-	float3 fc = J.f;
-	float dens = 1.0f;
-	if( !( P.surf[J.surf].bits & LAMP_MATT ) ) fc = lampGlossyF( m, J.f, J.D, J.N, J.back, -J.d, dens );
-#ifdef MRT_LAMP_ALL
-	const float r = lamp::ratio( lampPaths(), J.pA, J.pw, J.cosL, J.keep / ( J.area * own.often ) * dens * J.Fx );
-#else
-	const float r = lamp::ratio( (float)P.cam.w * P.cam.h, J.pA, J.pw, J.cosL, J.keep / ( J.area * own.often ) * dens );
-#endif
-	if( !( r > 0.0f ) ) return false;
-	const float3 e = mul( mul( J.beta, fc ), J.T ) * ( 1.0f / ( J.gi * J.area * own.often ) );
-	if( !isfinite( e.x + e.y + e.z ) ) return false;
-	joinCount( JOIN_ANSWERS );
-	joinCount( JOIN_BY_LAMP, mean3( e ) );
-	lampAdd( (unsigned long long)(unsigned)J.fy * P.cam.w + (unsigned)J.fx, e * lamp::share( r, 1.0f + J.sX ) );
-	return false;
-}
-// into the queue, or all of it now if that is full
-static __noinline__ __device__ void joinLater( GpuJoinJob& J ){
-	const GpuJoinQueue& Q = params.joinQueue;
-	const unsigned at = atomicAdd( Q.count, 1u );
-	if( at < Q.cap ) Q.more[at] = J;
-	else while( joinStep( J ) );
-}
-#endif
 
 #ifdef MRT_LAMP_LENS
 // a lit point joined to a camera with a lens, through a point of the lens picked evenly
@@ -4879,11 +4787,6 @@ static __device__ __noinline__ void lensLampJoin( unsigned long long index ){
 extern "C" __global__ void __raygen__lamps(){
 #ifdef MRT_MESH_JOIN
 	if( params.lampSeen.run ){ imageLane();  return; }		// mrt-182
-	if( params.joinQueue.run ){		// mrt-179
-		GpuJoinJob J = params.joinQueue.jobs[optixGetLaunchIndex().x];
-		if( joinStep( J ) ) joinLater( J );
-		return;
-	}
 #endif
 #ifdef MRT_LAMP_LENS
 	if( params.lensLamps.joining ){
@@ -5104,30 +5007,9 @@ extern "C" __global__ void __raygen__lamps(){
 			}
 		}
 
-#ifdef MRT_MESH_JOIN
-		// mrt-174 (Scene::lampPath): joined to the camera through glass
-		if( LAMP_JOINS ( bits & LAMP_JOIN ) && even && matt < most && ( m.kind != MAT_PHONG || aD > 0.0f ) ){
-			JoinWalk w;
-			w.enter( p, 0, 1.0f, rng );
-			for( int start; ( start = w.next( p, surf, rng ) ) >= 0; ){
-				if( v + params.join.starts[start].len >= maxVertices ) continue;
-				GpuJoinJob J;
-				J.D = p;  J.d = d;  J.N = N;  J.G = G;  J.beta = beta;
-				J.f = bits & LAMP_MATT ? kd * ( si / PI ) : toLinear( color );
-				J.pA = pA;  J.pw = pw;  J.cosL = cosL;  J.gi = gi;  J.time = time;
-#ifdef MRT_LAMP_ALL
-				J.Fx = Fx;  J.sX = sX;
-#else
-				J.Fx = 1.0f;  J.sX = 0.0f;
-#endif
-				J.surf = surf;  J.start = start;  J.next = -1;
-				joinLater( J );
-			}
-		}
-#endif
 #ifdef MRT_LAMP_ALL
 		// mrt-193 (Scene::lampPath): kept for the camera's paths that see this point through glass (merge.h): what
-		//  the joins above cannot reach. The same hits the camera is joined to, with what their weight needs
+		//  the joins to the camera above cannot reach. The same hits the camera is joined to, with what their weight needs
 		if( params.merge.hits && !straight && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && even && matt < most && Fx > 0.0f )
 			mergeKeep( p, -d, beta / gi, pA * pw * PI / ( cosL * Fx ), sX, surf, v, matt + 1 < most );		// (more: as the walk below)
 #endif

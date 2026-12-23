@@ -129,7 +129,7 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 #  without that code (gpu_host.cc makePipeline; topics/gpu-byte-identity-merged-branch-codegen).
 #  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _wax: lamp paths that walk through wax
 #  (MRT_LAMP_WAX, mrt-173). _gloss: and go on from glossy and waxy surfaces (MRT_LAMP_GLOSS, mrt-176; only
-#  with _wax). _join: lamp paths joined through glass (MRT_MESH_JOIN, mrt-174; only with _split).
+#  with _wax). _join: the lamp images (MRT_MESH_JOIN, mrt-182; named for mrt-174's join through glass, gone; only with _split).
 #  _all: lamp paths towards everything (MRT_LAMP_ALL, mrt-180; only with all the others), without the
 #  cameras with stars or glare; _lens: those (MRT_CAMERA_LENS, mrt-179; only with _all or _eye).
 #  _rough: light samples for rough mirrors (MRT_GLOSS_LIGHTS, mrt-184; only with _split).
