@@ -58,7 +58,7 @@ begin_frame
 
     # wine glass (lathe, tools/make_wine_models.py)
     begin_mesh
-      file "../models/wine/glass.obj"
+      file "../models/wine_fine/glass.obj"
       smooth 1
       begin_material
         color .01 .01 .01
@@ -73,7 +73,7 @@ begin_frame
 
     # the wine: a separate lathe inside the glass; refract_extinct is what is left per unit (10 cm) of wine
     begin_mesh
-      file "../models/wine/wine_two_thirds.obj"
+      file "../models/wine_fine/wine_two_thirds.obj"
       smooth 1
       begin_material
         color .02 0 0
