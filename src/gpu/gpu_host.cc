@@ -2932,8 +2932,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	// mrt-199 (MRT_IMAGE_CLOCKS=1, measuring only): the lanes' clock counts of a phase, summed, then set to 0. Resident: the lanes
 	//  at work on an SM at a time, on average, from the cycles counted over the phase's time at the clock the card reports
-	auto imageClocks = [&]( const char* phase, double phaseMs ){
-		if( !dImageClocks.p ) return;
+	auto imageClocks = [&]( const char* phase, double phaseMs ) -> bool {
+		if( !dImageClocks.p ) return true;
 		std::vector<unsigned long long> all( dImageClocks.bytes / sizeof( unsigned long long ) );
 		CUDA_CHECK( cudaMemcpy( all.data(), dImageClocks.p, dImageClocks.bytes, cudaMemcpyDeviceToHost ) );
 		CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
@@ -2951,6 +2951,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		for( int b = 0; b < 16; b++ ) cerr << " " << (unsigned long long)c[IMAGE_CLK_HIST + b];
 		cerr << endl;
 		imageTailMs = 0.0;  imageTail = 0;
+		return true;
 	};
 	// mrt-193 (lamp_image.h, Scene::markLampImages): the marking points, now: the camera's weight reads the marks from its first sample on
 	unsigned long long imageMarkRays = 0, imageMarkPoints = 0, imageCellsMarked = 0;
@@ -2975,7 +2976,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampimage::spread( marks, w * T.cells, h * T.cells );
 			cerr << "lamp images: " << lampimage::markedCells( T, marks, w ) << " of " << T.pixels.size() * T.cells * T.cells << " cells marked (in " << found
 				<< " a marking point found a lamp, the others touch one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( imageMarkMs = ms( tRender ) - tMark ) << " ms" << endl;
-			imageClocks( "marking", imageMarkMs );
+			if( !imageClocks( "marking", imageMarkMs ) ) return false;
 		}
 		CUDA_CHECK( cudaMemcpy( dImageMarks.p, marks.data(), marks.size(), cudaMemcpyHostToDevice ) );
 		imageCellsMarked = lampimage::markedCells( T, marks, w );
@@ -3144,7 +3145,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const double tLamps = ms( tRender );
 	if( imaging ){		// (lampImageReport)
 		if( !traceImages() ) return false;
-		imageClocks( "counting", ms( tRender ) - tLamps );
+		if( !imageClocks( "counting", ms( tRender ) - tLamps ) ) return false;
 		unsigned long long c[IMAGE_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dImageCounts.p, dImageCounts.bytes, cudaMemcpyDeviceToHost ) );
 		const double n = P.lampSeen.n * 1024.0;
