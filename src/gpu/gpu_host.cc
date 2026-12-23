@@ -3175,6 +3175,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			P.seed = seed;  P.wantAov = aov;
 			CUDA_CHECK( cudaMemset( dAccum.p, 0, dAccum.bytes ) );
 			CUDA_CHECK( cudaMemset( dMergeCounts.p, 0, dMergeCounts.bytes ) );
+			if( P.filmCells ) CUDA_CHECK( cudaMemset( dFilm.p, 0, dFilm.bytes ) );		// (film_grains: the pilot's samples went in)
 			if( imaging ) CUDA_CHECK( cudaMemset( dImageCounts.p, 0, dImageCounts.bytes ) );
 			if( dJoinCounts.p ) CUDA_CHECK( cudaMemset( dJoinCounts.p, 0, dJoinCounts.bytes ) );
 			mergeKept = 0;  mergeMs = 0.0;  camLaunches = 0;  camMs = camLongest = 0.0;  blockLaunches = 0;  blockSumMs = 0.0;
