@@ -3082,7 +3082,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( probe > 0 ){
 				const double tProbe = ms( tRender );
 				LaunchParams Q = L;
-				Q.lampSeen.probe = std::min( probe, IMAGE_JOB );  Q.lampSeen.jobsEach = 1;  Q.lampSeen.jobs = (unsigned)T.pixels.size();
+				Q.lampSeen.probe = std::min( probe, (int)IMAGE_JOB );  Q.lampSeen.jobsEach = 1;  Q.lampSeen.jobs = (unsigned)T.pixels.size();
 				const std::vector<unsigned> zq = imageZ( T, w );
 				CUDA_CHECK( cudaMemcpy( dImageOrder.p, zq.data(), zq.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
 				Q.lampSeen.order = dImageOrder.as<unsigned>();  Q.lampSeen.orderCount = Q.lampSeen.jobs;  Q.lampSeen.rounds = 0;
@@ -3110,7 +3110,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 					for( size_t i = 0; i < order.size(); i++ ){
 						const unsigned q = order[i] / L.lampSeen.jobsEach;
 						const int r = (int)( order[i] % L.lampSeen.jobsEach );
-						const double cost = (double)std::min( IMAGE_JOB, T.markEach - r * IMAGE_JOB ) * probeRays[q];
+						const double cost = (double)std::min( (int)IMAGE_JOB, T.markEach - r * IMAGE_JOB ) * probeRays[q];
 						key[i] = { cost < 1.0 ? 0 : -1 - (int)std::log2( cost ), order[i] };
 					}
 					std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
@@ -3173,7 +3173,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 					const int c = (int)( jb % each ) / parts, r = (int)( jb % each ) % parts;
 					const size_t pixel = (size_t)T.pixels[q];
 					const int count = imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )] ? T.full : T.few;
-					const double cost = (double)std::min( IMAGE_JOB, count - r * IMAGE_JOB ) * imageRaysAPoint[q];
+					const double cost = (double)std::min( (int)IMAGE_JOB, count - r * IMAGE_JOB ) * imageRaysAPoint[q];
 					const int b = cost < 1.0 ? 0 : 1 + (int)std::log2( cost );
 					key[i] = { -b, jb };
 					most = std::max( most, b );
