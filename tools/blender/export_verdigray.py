@@ -55,6 +55,13 @@ meshes/NAME_{frame:.4f}.vcrv`, which movie.py turns into the block's `motion_cur
 the strands follow whatever Blender makes them follow. The curves must keep their count and
 their points' counts through the shot.
 
+A thin sheet of cloth that lets light through (mrt-194; src/cloth.h): a Mix Shader of a Diffuse
+BSDF and a Translucent BSDF (either order) becomes `cloth F`, F the Translucent's share (Fac, or
+1 - Fac); a Translucent BSDF alone is `cloth 1`. Cycles draws that setup as the same two
+Lambertian lobes. Give both shaders the same colour (or the same image): that colour is all the
+light the sheet scatters, both sides together. Colours that differ are folded into one, with a
+warning. A doubled hem is two faces in the mesh, a few millimetres apart.
+
 Skin and the highlight's maps (mrt-194; src/skin.h, src/material.h), from a Principled BSDF:
   - Subsurface Weight > 0 (not metallic, not glass) makes the material `skin`: the base colour
     (or its image) under two highlight lobes, with
@@ -360,9 +367,58 @@ class Exporter:
         if node.type == "BSDF_DIFFUSE":
             return self.block(["color " + num(*srgb(self.value(node, "Color", GREY, where))),
                                "ambient 0 0 0", "phong 1", "specular 0"])
+        if node.type in ("MIX_SHADER", "BSDF_TRANSLUCENT"):
+            lines = self.cloth_lines(node, where)
+            if lines:
+                return self.block(lines)
         if node.type != "BSDF_PRINCIPLED":
             return self.fallback("%s: unsupported shader node %s" % (where, node.bl_idname))
         return self.principled(node, where, thickness)
+
+    def cloth_lines(self, node, where):
+        """A thin sheet that lets light through (mrt-194, src/cloth.h): Mix Shader of a Diffuse BSDF
+        and a Translucent BSDF (Cycles: a Lambertian lobe toward each side, (1 - Fac) and Fac of
+        the light), or a Translucent BSDF alone. None: not that setup."""
+        if node.type == "BSDF_TRANSLUCENT":
+            diff, tran, f = None, node, 1.0
+        else:
+            a, b = self.source(node.inputs[1])[0], self.source(node.inputs[2])[0]
+            kinds = (a.type if a else None, b.type if b else None)
+            if kinds == ("BSDF_DIFFUSE", "BSDF_TRANSLUCENT"):
+                diff, tran, f = a, b, self.value(node, "Fac", 0.5, where)
+            elif kinds == ("BSDF_TRANSLUCENT", "BSDF_DIFFUSE"):
+                diff, tran, f = b, a, 1.0 - self.value(node, "Fac", 0.5, where)
+            else:
+                return None
+            f = min(max(f, 0.0), 1.0)
+
+        def colour(n):
+            """(colour, image node or None) of a shader's Color input"""
+            src, _ = self.source(n.inputs["Color"])
+            if src is not None and src.type == "TEX_IMAGE" and src.image:
+                return tuple(self.mean_colour(src.image))[:3], src
+            return tuple(self.value(n, "Color", GREY, where))[:3], None
+
+        ct, tex_t = colour(tran)
+        cd, tex_d = colour(diff) if diff else (ct, tex_t)
+        tex = tex_d or tex_t
+        same = (tex_d.image == tex_t.image) if (tex_d and tex_t) else (
+            not tex and max(abs(x - y) for x, y in zip(cd, ct)) < 1e-4)
+        if diff is not None and not same and 0.0 < f < 1.0:
+            # one colour for both sides: all the light the sheet scatters; F its share that goes through
+            warn(where + ": the Diffuse and the Translucent colours differ; the sheet gets one colour "
+                 "(their sum by Fac) and the mean share that goes through")
+            r, t = [(1.0 - f) * x for x in cd], [f * x for x in ct]
+            s = [x + y for x, y in zip(r, t)]
+            f = sum(t) / max(sum(s), 1e-9)
+            cd, tex = s, None
+        lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "specular 0", "cloth " + num(f)]
+        if tex is not None:
+            lines.append("texture_map " + self.save_image(tex.image))
+            uvs = self.uv_scale(tex, where)
+            if uvs:
+                lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
+        return lines
 
     def principled(self, node, where, thickness):
         v = lambda name, default: self.value(node, name, default, where)
@@ -442,7 +498,9 @@ class Exporter:
                 warn(where + ": 'Subsurface Anisotropy' is not exported (the walk scatters evenly)")
             lines = ["color " + num(*srgb(base)), "ambient 0 0 0", "skin", "skin_ior " + num(sior),
                      "skin_lobes %s %s 0.85" % (num(rough), num(rough * math.sqrt(0.5))),
-                     "subsurface %s 1 %s" % (num(*d), num(min(sss, 1.0)))]
+                     # (the widest channel as the radius, the others as its shares: the scene word
+                     #  takes no R G B under 0.001, so widths written in metres would all become 1 mm)
+                     "subsurface %s %s %s" % (num(*[x / max(d) for x in d]), num(max(d)), num(min(sss, 1.0)))]
             if sheen > 0:
                 tint = v("Sheen Tint", (1.0, 1.0, 1.0))
                 sat = 1.0 - min(tint) / max(max(tint), 1e-6)

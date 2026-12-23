@@ -2970,7 +2970,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		const float3 ngs = ngFront ? ng : -ng;
 		// relief (bump, normal map): light from below the true surface is dropped and the
 		//  shadow terminator softened (path.cc); no relief: 1
-		const bool relief = n.x != ng.x || n.y != ng.y || n.z != ng.z;
+		//  (cloth.h: light from the far side is the sheet's too: no terminator)
+		const bool relief = ( n.x != ng.x || n.y != ng.y || n.z != ng.z ) && ( walkExit || m.kind != MAT_CLOTH );
 		const float cosNgNs = fmaxf_( 1e-6f, dot( ngs, ns ) );
 		// a spectral scene: the colour's and F0's reflectance at the path's wavelength (spectral.h)
 		const bool spec = S.on && lambda > 0.0f;
@@ -2994,6 +2995,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		Bsdf bs;
 		if( walkExit )                bs.initWalkExit( ns, wo );
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo, strandSigma( m, h ) );
+		else if( m.kind == MAT_CLOTH ) bs.initCloth( albedo, ns, wo, m.clothF );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
 		                                       params.layersWeighted != 0, params.shadingPhong != 0,
 		                                       params.lobeTables, maps.rough, maps.spec, maps.bumpVar );
@@ -3004,7 +3006,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// mrt-102: each secondary's kd and F0 at its wavelength (lane 0's: bs.kd, bs.f0). The
 		//  Phong base's colour and a bare metal's Fresnel depend on it; the rest (hair, the
 		//  walk's exit, the film, built from the RGB f0) is lambda-free and reuses lane 0's f
-		const bool laneSurf = spec && !walkExit && ( m.kind == MAT_PHONG || ( m.kind == MAT_METAL && !hasFilm ) );
+		const bool laneSurf = spec && !walkExit && ( m.kind == MAT_PHONG || m.kind == MAT_CLOTH || ( m.kind == MAT_METAL && !hasFilm ) );
 		float3 kdX[3], f0X[3], kflX[3];
 		float lamSX[3], flRatioX[3];
 		for( int j = 0; j < nS; j++ ){

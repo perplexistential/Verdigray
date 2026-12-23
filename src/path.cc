@@ -201,8 +201,8 @@ static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max
 // vertex is scaled down to at most X in its brightest channel. It removes real
 // light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
 static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
-	if( !( c[0] == c[0] && c[1] == c[1] && c[2] == c[2] ) )
-		return;		// NaN
+	if( !std::isfinite( c[0] + c[1] + c[2] ) )
+		return;		// NaN, or an infinity a tiny divisor made (as programs.cu's finite3)
 	if( depth > 0 && clampMax > 0.0 ){
 		double m = max3( c );
 		if( m > clampMax )
@@ -2562,6 +2562,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	shadeVertex:
 		const bool isMetal = !walkExit && !onHair && m->isMetal();
 		const bool layered = !walkExit && !onHair && m->isLayered();	// principled layers (principled.h)
+		// mrt-194 (cloth.h): a thin sheet of cloth: matt toward both sides, f on the whole sphere
+		const cloth_params* const cb = !walkExit && !onHair && m->isCloth() ? m->getCloth() : nullptr;
 		// mrt-102: a layered material's pdf depends on the wavelength (its albedo and f0;
 		//  the traced walk's is stochastic): the hero alone from here, before its light samples
 		if( layered ) terminateSecondary();
@@ -2580,7 +2582,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			? m->getFluorescence() : nullptr;
 		gmVector3 kdK[PathLanes::N];
 		for( int k = 0; k < nA; k++ )
-			kdK[k] = onHair ? gmVector3()
+			kdK[k] = onHair || cb ? gmVector3()
 				: walkExit ? gmVector3( 1.0, 1.0, 1.0 )
 				: fl ? mul( albedoK[k], gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) * ( 1.0 - fl->absorb( lam[k] ) )
 				: mul( albedoK[k], gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
@@ -2642,7 +2644,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  microfacet.h); `shading phong` keeps the 2007 direct-light highlight (ks)
 		//  mrt-194 (skin.h): `gen`: the highlight by the lobes' table: skin's two lobes and
 		//  its fuzz, or one lobe whose roughness the maps give here (hit.h)
-		const bool phongKind = !( isMetal || layered || onHair || walkExit );
+		const bool phongKind = !( isMetal || layered || onHair || cb || walkExit );
 		const double ksAll = phongKind ? m->getSpecularStrength() * hit.mapSpec : 0.0;
 		const bool gen = phongKind && m->hasLobes() && !settings.shadingPhong;
 		const bool ggxSpec = ( ksAll > 0.0 || gen ) && !settings.shadingPhong;
@@ -2763,6 +2765,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		auto evalF0 = [&]( const gmVector3& wi, double diffuseShare, int k ) -> gmVector3 {
 			if( hb )
 				return hb->evalCos( hwo, toHair( wi ) );
+			if( cb )
+				return albedoK[k] * cb->lobeCos( dot( ns, wi ) );
 			if( tlay )
 				return fromLw( tlay->evalCos( toLw( toLocal( wi ) ) ) );
 			if( lay )
@@ -2790,11 +2794,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		};
 		auto evalF = [&]( const gmVector3& wi, double diffuseShare, int k ) -> gmVector3 {
 			const gmVector3 f = evalF0( wi, diffuseShare, k );
-			return relief ? f * terminator( wi ) : f;
+			return relief && !cb ? f * terminator( wi ) : f;		// (cloth.h: light from the far side is the sheet's too)
 		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
 			if( hb )
 				return hb->pdf( hwo, toHair( wi ) );
+			if( cb )
+				return cb->lobeCos( dot( ns, wi ) );		// the side's pick x cos / pi
 			if( tlay )
 				return tlay->pdf( toLw( toLocal( wi ) ) );
 			if( lay )
@@ -2833,7 +2839,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		int gLeaf = -1;
 		const guiding::SDTree* gTree = gSamp;
 		bool aimHere = false;		// mrt-179: gTree is the lamp paths' (below)
-		auto gFit = [&](){ return !hb && !tlay && !fl && !gen && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
+		auto gFit = [&](){ return !hb && !cb && !tlay && !fl && !gen && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
 		if( gSamp && gFit() ){
 			gLeaf = gSamp->leafAt( p );
 			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
@@ -3349,6 +3355,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			causticCovered = false;
 			bounces++;
 		}
+		else if( cb ){
+			// cloth.h: the side by F, then cosine-weighted about that side's normal:
+			//  f cos / pdf = the colour (pbrt-v4 DiffuseTransmissionBxDF::Sample_f)
+			double x, y;
+			concentricDisc( u, v, x, y );
+			const double z = sqrt( std::max( 0.0, 1.0 - x * x - y * y ) );
+			gmVector3 a, b;
+			frameAround( ns, a, b );
+			wi = a * x + b * y + ns * ( c < cb->through ? -z : z );
+			const double pdf = cb->lobeCos( dot( ns, wi ) );
+			if( !( pdf > 0.0 ) ) break;
+			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], albedoK[k] );
+			pdfPrev = pdf;
+			specular = false;
+			causticCovered = false;
+			bounces++;
+		}
 		else if( tlay ){
 			// a part (sheen, coated, uncoated) picked by c, then its direction, for
 			//  the stacks by the walk (pbrt-v4 LayeredBxDF::Sample_f): the weight is
@@ -3583,7 +3606,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			mneeLen = 0;
 			mneeR = false;
 		}
-		if( relief && !gBounce ){		// (a guided bounce's evalF has the terminator)
+		if( relief && !gBounce && !cb ){		// (a guided bounce's evalF has the terminator; cloth.h: none)
 			const double g = terminator( wi );
 			if( g <= 0.0 ) break;		// into the surface: lost
 			scaleAll( g );

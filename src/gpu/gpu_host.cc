@@ -497,6 +497,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	if( onHair )								g.kind = MAT_HAIR;
 	else if( m->isMetal() && !m->isLayered() )	g.kind = MAT_METAL;
 	else if( m->isLayered() )					g.kind = MAT_LAYERED;
+	else if( m->isCloth() && !g.w.pathWhitted )	g.kind = MAT_CLOTH;		// (cloth.h; NPR words: Whitted draws it)
 	else if( m->hasShadingOn() )				g.kind = MAT_PHONG;
 	else										g.kind = MAT_FLAT;
 	// a thin-walled sheet (path.cc's glass branch with `sheet`): reflect or straight through
@@ -559,6 +560,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.filmD = (float)tf->thickness;  g.filmIor = (float)tf->ior;
 	g.filmNoiseScale = (float)tf->noiseScale;  g.filmNoiseAmount = (float)tf->noiseAmount;
 	g.refractIndex = (float)m->getRefractIndex();
+	g.clothF = (float)m->getCloth()->through;
 	// surface_t::objectPoint (t = 0) is affine: its origin and the images of the axes
 	const gmVector3 o = s->objectPoint( gmVector3( 0, 0, 0 ), 0.0 );
 	g.objO = F3( o );

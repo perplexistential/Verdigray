@@ -1,0 +1,127 @@
+# scenes/film_cloth.ray: light through a thin sheet of cloth (src/cloth.h), the sun behind the line and
+#  the camera on the shaded side. From the left: (1) a plain matt sheet of the cloth's reflectance (0.56):
+#  no light comes through; (2) `cloth 0.43`, color 0.99: the white closed plain-weave cloth of Kotey,
+#  Wright, Collins 2009 (reflectance 0.56, transmittance 0.43): it glows, and the ball hung behind it
+#  shows as a shadow; (3) the same cloth with its lower third doubled (a second sheet 3 mm behind): the
+#  hem is darker; (4) a dyed cloth (the colour is all the light it scatters, both sides).
+# Written by hand.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.35
+
+  begin_scene
+    background .30 .38 .55
+    background2 .45 .52 .65
+
+    begin_light
+      direction 0.25 0.55 -0.80
+      color 4 3.9 3.6
+    end_light
+
+    begin_poly
+      vertex -6 0 6
+      vertex 6 0 6
+      vertex 6 0 -6
+      vertex -6 0 -6
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.30 0.33 0.22
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_poly
+    begin_poly
+      vertex -1.02 0.25 0
+      vertex -0.56 0.25 0
+      vertex -0.56 1.05 0
+      vertex -1.02 1.05 0
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.56 0.56 0.56
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_poly
+    begin_poly
+      vertex -0.5 0.25 0
+      vertex -0.04 0.25 0
+      vertex -0.04 1.05 0
+      vertex -0.5 1.05 0
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.99 0.99 0.99
+        ambient 0 0 0
+        specular 0
+        cloth 0.43
+      end_material
+    end_poly
+    begin_poly
+      vertex 0.02 0.25 0
+      vertex 0.48 0.25 0
+      vertex 0.48 1.05 0
+      vertex 0.02 1.05 0
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.99 0.99 0.99
+        ambient 0 0 0
+        specular 0
+        cloth 0.43
+      end_material
+    end_poly
+    begin_poly
+      vertex 0.02 0.25 -0.003
+      vertex 0.48 0.25 -0.003
+      vertex 0.48 0.52 -0.003
+      vertex 0.02 0.52 -0.003
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.99 0.99 0.99
+        ambient 0 0 0
+        specular 0
+        cloth 0.43
+      end_material
+    end_poly
+    begin_poly
+      vertex 0.54 0.25 0
+      vertex 1 0.25 0
+      vertex 1 1.05 0
+      vertex 0.54 1.05 0
+      poly 0 1 2 3
+      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
+      begin_material
+        color 0.80 0.25 0.20
+        ambient 0 0 0
+        specular 0
+        cloth 0.43
+      end_material
+    end_poly
+    begin_sphere
+      position -0.30 0.62 -0.07
+      radius 0.06
+      begin_material
+        color 0.2 0.2 0.2
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+  end_scene
+
+  begin_view
+    eye 0 0.72 2.6
+    coi 0 0.62 0
+    up 0 1 0
+    vwidth 0.95
+    focal 1
+    aspect 2
+    xres 1200
+    n 8
+  end_view
+end_frame

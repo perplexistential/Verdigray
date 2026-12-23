@@ -49,6 +49,7 @@ enum MatKind : int {
 	MAT_HAIR = 8,		// a hair fibre (hair_bsdf.h; gpu/shared/hair.h): begin_hair strands only
 	MAT_SHEET = 9,		// a thin-walled sheet (`thin_walled on` glass; thin_film.h): reflects or
 						//  lets light straight through, no inside (soap bubbles, panes)
+	MAT_CLOTH = 10,		// a thin sheet of cloth (`cloth F`; cloth.h): matt toward both sides
 };
 
 enum { SHEEN_E_N = 32, SPEC_E_N = 32 };
@@ -225,6 +226,7 @@ struct GpuMaterial {
 	int    film;
 	float  filmD, filmIor, filmNoiseScale, filmNoiseAmount;
 	float  refractIndex;	// a sheet without a film: a pane of this index
+	float  clothF;			// MAT_CLOTH (cloth.h): the share of the scattered light that goes through
 	// the surface's object frame (surface_t::objectPoint at t = 0, an affine map):
 	//  object point = objO + objX p.x + objY p.y + objZ p.z
 	float3 objO, objX, objY, objZ;

@@ -17,6 +17,7 @@
 #include "microfacet.h"
 #include "principled.h"
 #include "skin.h"
+#include "cloth.h"
 #include "hair_bsdf.h"
 #include "thin_film.h"
 #include "procedural_texture.h"
@@ -208,8 +209,16 @@ class material{
 		// a highlight that changes over the surface (skin's lobes; a roughness the maps give,
 		//  also a metal's or a plastic's): the camera's paths carry all of its light, no lamp
 		//  path ends on it (a lamp path's join does not know the pixel's footprint there)
-		bool cameraOnly( void ){ return lobeTable != nullptr || roughMap || slopeMap; }
+		//  (a sheet of cloth too, cloth.h: a lamp path's join knows one side of a surface)
+		//  (a specular_map alone too: the lamp path's side would take the unscaled `specular`. Not
+		//  glass: its branch of the path tracer reads none of these maps, and lamp paths refract there)
+		bool cameraOnly( void ){
+			return cloth.on || ( ( lobeTable != nullptr || roughMap || slopeMap || specMap ) && !( bIsDielectric && refrIndex > 0.0 ) ); }
 		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
+
+		// a thin sheet of cloth that lets light through (`cloth F`; cloth.h)
+		bool isCloth( void ){ return cloth.on; }
+		const cloth_params* getCloth( void ){ return &cloth; }
 
 		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
 		bool isLayered( void ){ return layers.on() && !skin.on; }	// (skin takes the sheen itself)
@@ -287,6 +296,7 @@ class material{
 		std::shared_ptr<image_texture> roughMap, specMap, slopeMap;	// mrt-194 (slopeMap: bump_roughness, from normalMap)
 		bool bumpRough = false;
 		skin_params skin;
+		cloth_params cloth;
 		const skin::Table* lobeTable = nullptr;	// finish(); kept for the run
 		double normalStrength;
 		double uvScaleU, uvScaleV;
