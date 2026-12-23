@@ -236,7 +236,10 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 			return;
 
 		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
-			const bool entering = dot( d, n ) < 0.0;
+			// mrt-193: the side by the true face, the way by n turned to the ray (lamp::glassWay, as path.cc)
+			gmVector3 gface;
+			const bool blended = glassFace( hit, n, n, gface );
+			const bool entering = dot( d, gface ) < 0.0;
 			if( !entering ){		// Beer, as path.cc
 				gmVector3 ext = m->getRefractExtinction();
 				phi = mulv( phi, gmVector3( exp( -ext[0] * t ), exp( -ext[1] * t ), exp( -ext[2] * t ) ) );
@@ -251,7 +254,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				ior = m->getRefractIndexAt( lambda );
 			}
 			const double eta = entering ? 1.0 / ior : ior;
-			const gmVector3 nn = entering ? n : -n;
+			const gmVector3 nn = dot( d, n ) < 0.0 ? n : -n;
 			// blur: a rough GGX dielectric, as path.cc (mrt-95), unless `gloss_cone on`
 			const double blurK = m->getBlur();
 			const bool rough = blurK > 0.0 && !settings.glossCone;
@@ -274,16 +277,20 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				F = 0.5 * ( rs * rs + rp * rp );
 			}
 			gmVector3 wi;
+			bool reflected = false;
 			if( rough ){
 				const bool refl = randDouble() < F;
+				reflected = refl;
 				wi = refl ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
 				const double w = ggx::roughWeight( d, wi, nn, roughA, !refl );
 				if( w <= 0.0 )
 					return;
 				phi = phi * w;
 			}
-			else if( randDouble() < F )
+			else if( randDouble() < F ){
+				reflected = true;
 				wi = d + nn * ( 2.0 * cosI );
+			}
 			else{
 				wi = d * eta + nn * ( eta * cosI - cosT );
 				double blur = m->getBlur();
@@ -295,6 +302,8 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				}
 			}
 			if( wi.length() <= gmEPSILON )
+				return;
+			if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( wi, gface ) ) )
 				return;
 			wi.normalize();
 			specularCount++;

@@ -116,9 +116,10 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 
 			const mn::D3 dn0 = mn::normalMove( sh, p, dp0 ), dn1 = mn::normalMove( sh, p, dp1 );
 			const GpuMaterial& m = params.materials[s];
-			const bool entering = mn::dot( d, n ) < 0.0, reflected = w.bits >> i & 1;
+			// mrt-193: the side by the true face, the way by n turned to the ray (lamp::glassWay; mesh_join.cc)
+			const bool entering = mn::dot( d, g ) < 0.0, reflected = w.bits >> i & 1;
 			if( !entering ) T = mul( T, beer( m.glass.ext, (float)t ) );
-			const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior, sgn = entering ? 1.0 : -1.0;
+			const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior, sgn = mn::dot( d, n ) < 0.0 ? 1.0 : -1.0;
 			const mn::D3 nn = n * sgn;
 			const double ci = fmin( 1.0, -mn::dot( d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
 			double F = 1.0, ct = 0.0;
@@ -151,6 +152,7 @@ extern "C" __device__ int __continuation_callable__join( const JoinIn* in, JoinO
 			}
 			const double wl = mn::len( wi );
 			if( !( wl > 1e-10 ) ) break;
+			if( mn::blendedOver( n, g ) && !lamp::glassWay( reflected, mn::dot( d, g ), mn::dot( wi, g ) ) ) break;
 			d = wi * ( 1.0 / wl );
 			dd0 = ( dw0 - d * mn::dot( d, dw0 ) ) * ( 1.0 / wl );
 			dd1 = ( dw1 - d * mn::dot( d, dw1 ) ) * ( 1.0 / wl );
@@ -447,11 +449,11 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 	}
 	if( s < 0 || !( params.lamp.surf[s].bits & LAMP_GLASS ) || a.len >= IMAGE_FAR || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
 	const GpuMaterial& m = params.materials[s];
-	const bool entering = mn::dot( a.d, nn ) < 0.0;
-	if( !entering ){
-		nn = nn * -1.0;
+	// mrt-193: the side by the true face, the way by the normal turned to the ray (lamp::glassWay; lamp_image.cc)
+	const bool entering = mn::dot( a.d, g ) < 0.0, blended = mn::blendedOver( nn, g );
+	if( mn::dot( a.d, nn ) >= 0.0 ) nn = nn * -1.0;
+	if( !entering )
 		a.T = mul( a.T, beer( m.glass.ext, (float)mn::len( p - a.from ) ) );
-	}
 	const double ior = m.glass.ior, eta = entering ? 1.0 / ior : ior;
 	const double ci = fmin( 1.0, -mn::dot( a.d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
 	double F = 1.0, ct = 0.0;
@@ -472,6 +474,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 		const double l = mn::len( wi );
 		const float k = split::along( was.k, share, w, was.len );
 		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
+		if( blended && !lamp::glassWay( reflected, mn::dot( was.d, g ), mn::dot( wi, g ) ) ) continue;
 		ImageAt to;
 		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.T = T;  to.k = k;  to.p = p2;  to.len = was.len + 1;
 		to.glass = true;  to.mirror = was.mirror;

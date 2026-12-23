@@ -257,6 +257,19 @@ template<class R>
 MRT_LP bool faceAllows( R inN, R inG, R outN, R outG ){
 	return inN * inG > R( 0 ) && outN * outG > R( 0 );
 }
+// mrt-193: a way off or through glass whose normal is blended (or bumped) over its true face, by
+//  the face (Veach 1997, 5.3.4.1, fig. 5.8): inG, outG the light's direction before and after against
+//  the face. A reflection stays on the side it came from, a refraction crosses; any other is worth
+//  nothing (with the delta lobes, f is the other lobe's there, which is 0), and its path ends. Else
+//  a reflection inside, about a blended normal, comes out through the face (the wine glass's lip,
+//  topics: verdigray-light-method). Which side the ray is on (eta, Beer) goes by the face as well;
+//  Snell and Fresnel by the blended normal turned to face the ray. The same read either way, so
+//  every way of finding light has the same paths. Past faceAllows at glass: it also dropped light
+//  coming in between the two normals, where this keeps it (Veach's black patches)
+template<class R>
+MRT_LP bool glassWay( bool reflected, R inG, R outG ){
+	return reflected ? inG * outG < R( 0 ) : inG * outG > R( 0 );
+}
 
 // lamp paths expected over camera paths expected (see the top). pA: y's density per unit
 //  area of lamp; pw: aimPdf; cosL: at the lamp; seen: pixelDensity at x1. (Where x1 is partly a
