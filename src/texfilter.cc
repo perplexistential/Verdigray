@@ -46,8 +46,12 @@ static bool baryGradients( const plane* f, gmVector3& g1, gmVector3& g2 ){
 	const double d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 ),
 				 den = d11 * d22 - d12 * d12;
 	if( !( fabs( den ) > 1e-300 ) ) return false;
-	g1 = ( e1 * d22 - e2 * d12 ) / den;
-	g2 = ( e2 * d11 - e1 * d12 ) / den;
+	// den = (2 x the triangle's area)^2, in m^4: under 1e-10 for any triangle smaller than
+	//  5 mm^2, and gmVector3's operator/ asserts on a divisor that small (gmEPSILON, an
+	//  absolute size). Nothing is wrong with such a triangle: multiply by the reciprocal
+	const double inv = 1.0 / den;
+	g1 = ( e1 * d22 - e2 * d12 ) * inv;
+	g2 = ( e2 * d11 - e1 * d12 ) * inv;
 	return true;
 }
 
