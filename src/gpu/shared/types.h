@@ -578,13 +578,25 @@ struct GpuLensLamps {
 	unsigned long long shift[lenslamps::DIMS];
 };
 
-// mrt-197 (src/blocks.h): camera samples by block. A pass's camera samples go in launches of one sample a pixel:
-//  launch `sub` takes the pixels whose share of this pass (blocks.h firstOf) has a sample numbered sub
+// mrt-197 (src/blocks.h): camera samples by block. Pass k's camera samples are a list, one sample a thread: block by
+//  block, in each its pixels row by row, and each pixel's share of the pass (blocks.h firstOf) in sample order. Each sample
+//  goes to its own slot; then one launch over the pixels adds a pixel's slots into it in sample order (programs.cu
+//  renderSample, gpu_host.cc blockSamples)
+struct GpuBlockSlot {
+	float3 c;  float ink;		// the sample's light, and its AOVs as accumulate takes them
+	float3 albedo, normal;
+	double filmX, filmY;
+};
 struct GpuBlocks {
 	const unsigned short* n;	// a block's samples a pixel; null: every pixel the picture's count, as before mrt-197
 	int   cols;					// of blocks
 	int   passes;				// of the picture being made (the pilot's pictures: their own)
 	float weighAs;				// over 0 (the pilot): n in the density of a lamp seen through glass alone (blocks::Table::count)
+	const unsigned* at;			// by block: its first place in the pass's list; at[numBlocks]: the list's length
+	int   numBlocks;
+	unsigned first;				// the launch's first place in the list (a thread: first + its launch index x)
+	GpuBlockSlot* slots;		// by place in the list
+	int   sums;					// 1: the launch is over the pixels and adds the pass's slots into them
 };
 
 // everything a launch reads
