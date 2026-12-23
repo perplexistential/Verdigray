@@ -200,26 +200,24 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   one path a camera sample, sized so that a launch stays under the watchdog. Their picture is summed in
   64-bit integers (24 bytes a pixel), so the order the threads finish in does not change it, and the host
   adds it at readback. The host decides on or off for both renderers (Scene::buildLampPaths); off, the
-  raygen never runs. Through wax (`wax_lamp_paths`, LAMP_WAX) the raygen runs the same `sssWalk` as the
-  camera's path. That code is a compile of programs.cu of its own (`MRT_LAMP_WAX`, `PipeSet::wax`, with
-  and without `MRT_MESH_KEYS`), loaded only for a picture whose lamp paths meet such wax: every other one,
-  and any with the switch off, runs the IR it ran before, byte for byte. On from glossy and waxy surfaces
-  (`gloss_lamp_paths`) is one more such compile (`MRT_LAMP_GLOSS`, with the wax's code in it),
-  loaded for a scene that has such a surface. Past the first vertex the camera's path
-  passes its weight on there as at a matt surface, with nothing more to evaluate.
+  raygen never runs. Through wax (LAMP_WAX) the raygen runs the same `sssWalk` as the camera's path, and
+  past the first vertex a glossy or waxy surface passes its weight on as a matt one, with nothing more to evaluate.
+  That code is in the programs of `everywhere` alone (below).
 - **The first compile of a program** can take many minutes. `MRT_GPU_COMPILE_THREADS=N` (environment) makes it as OptiX tasks on N threads
   (`MRT_GPU_COMPILE_MB=M`: no further one beside others while the process holds over M megabytes),
   and with `MRT_GPU_COMPILE_DIR=DIR` each finished task is kept as a file there, so a compile that is stopped goes on from them (mrt-179).
   Without them it is one `optixModuleCreate`, as before. The files are of no use once the program or the driver changes; delete them then.
-- **Lamp paths towards everything** (`lamp_paths_everywhere`, mrt-180): one compile more (`MRT_LAMP_ALL`,
-  `PipeSet::all`, with and without `MRT_MESH_KEYS`; and the same again for cameras with stars or glare, `MRT_CAMERA_LENS`), with the code of all the switches above and below in it;
-  `LaunchParams::lampAll` says which of them the picture has on, and how many lamp paths go with a camera sample
-  (`--lamp-paths-each`, no compile of its own). There the light samples ask for the lamp paths'
-  share too, so tracePath works it out before them (lamp_here.cuh, included in one of two places). Every other
-  picture runs the programs it did.
-- **The join to a camera with a lens** (`lamp_lens`, `lens_lamps`; `MRT_LAMP_LENS`): the programs of `lamp_paths_everywhere` have it;
-  without that switch it is four more (`_eye`, `PipeSet::lens`), with the code of both ways at glass, wax, glossy surfaces, rough mirrors
-  and (those for stars or glare) the aimed glare, each switched by `LaunchParams` as there.
+- **Lamp paths towards everything** (mrt-180; always since mrt-193): the programs of every picture with lamp paths
+  (`MRT_LAMP_ALL`, `PipeSet::all`, with and without `MRT_MESH_KEYS`; and the same again for cameras with stars or glare,
+  `MRT_CAMERA_LENS`), with the code of the lamp paths' wax, glossy surfaces, lamp images, the join to a lens and rough
+  mirrors in it; `LaunchParams::lampAll` says which of them the picture has on, and how many lamp paths go with a camera
+  sample (`--lamp-paths-each`). There the light samples ask for the lamp paths' share too, so tracePath works it out before
+  them (lamp_here.cuh, included in one of two places). A picture without lamp paths runs the programs without their code.
+  (mrt-193: the programs with some of it alone, `_wax`, `_gloss` and `_join` without `_all`, 20 of 38, are gone.)
+- **The join to a camera with a lens** (`lamp_lens`, `lens_lamps`; `MRT_LAMP_LENS`): the programs of `everywhere` have it.
+  A picture with a lens and `lens_lamps` but no lamp paths (`lamp_paths off`, `lamp_lens off`, `caustics photons`) runs four
+  more (`_eye`, `PipeSet::lens`), with the code of both ways at glass, wax, glossy surfaces, rough mirrors and (those for
+  stars or glare) the aimed glare, each switched by `LaunchParams` as there.
 - **Both ways at glass** (`glass_split`, shared/glass_split.h): tracePath keeps up to 8 branches a sample and
   takes the next one up in the same loop when one ends, so there is still one trace call. With all 8 places
   taken, or from the 16th vertex on, glass goes back to picking one way. The code is a compile of programs.cu
@@ -234,8 +232,8 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
 - **Light samples for rough mirrors** (`gloss_light_samples`): programs of their own (`MRT_GLOSS_LIGHTS`,
   the `_rough` ones), so the others don't carry its code. A mirror with gloss takes 32 samples of each area
   light (`ROUGH_LIGHT_SAMPLES`, the same number as path.cc; more with a finer `shadow_samples`), at any depth, and shares the light with its
-  own bounce by the balance heuristic (`Bsdf::mirrorF`). A scene with glass needs `glass_split`, and one with wax
-  on a lamp path `gloss_lamp_paths`; without them it is off and the log says so.
+  own bounce by the balance heuristic (`Bsdf::mirrorF`). Without lamp paths a scene with glass needs `glass_split`;
+  without it it is off and the log says so.
 - **Glare aimed at bright places, wavelengths over the pixel** (`glare_aimed`, `glare_wavelengths`; glare_aim.h,
   camera_optics.h `psfPixelDensity`): programs of their own (`MRT_CAMERA_AIM`, the `_aim` ones) with both. The first
   pass runs through the same raygen (`GpuCameraAim::hits`: one ray a pixel into a buffer), the host makes the map
@@ -243,7 +241,7 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
 - **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host picks the pixels; the
   card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 3. A
   launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
-  hundreds of surfaces hold nothing up. In programs of their own (`MRT_MESH_JOIN`, named for mrt-174's join through glass meshes, gone with mrt-193), only with `glass_split`.
+  hundreds of surfaces hold nothing up. Its code is `MRT_MESH_JOIN` (named for mrt-174's join through glass meshes, gone with mrt-193), in the programs of `everywhere`; it needs `glass_split`.
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames

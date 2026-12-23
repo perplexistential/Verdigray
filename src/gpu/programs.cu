@@ -763,8 +763,8 @@ static __forceinline__ __device__ float sssStep( const Hit& hh, float3 at, float
 //  or lost. The walk's randoms come from the pixel's stream (ps.rng), as the CPU's
 //  from randDouble
 #ifdef MRT_LAMP_WAX
-// mrt-173: programs.cu is compiled twice more with MRT_LAMP_WAX (Makefile), for a picture whose
-//  lamp paths walk through wax: all other pictures run the code without it (gpu README).
+// mrt-173: the lamp paths' walk through wax (MRT_LAMP_WAX, in the programs of `everywhere` and the lens's `_eye`,
+//  Makefile): all other pictures run the code without it (gpu README).
 //  sssWalk's ends, as the CPU's SssEnds: its first and last directions
 struct SssEnds { float3 in, out; };
 #endif
