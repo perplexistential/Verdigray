@@ -10,14 +10,14 @@ begin_frame
   integrator path
   max_bounces 12
   tonemap agx
-  exposure 0.35
+  exposure -0.8
 
   begin_scene
     background .30 .38 .55
     background2 .45 .52 .65
 
     begin_light
-      direction 0.25 0.55 -0.80
+      direction 0.25 0.90 -0.60
       color 4 3.9 3.6
     end_light
 
@@ -31,6 +31,7 @@ begin_frame
       begin_material
         color 0.30 0.33 0.22
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_poly
@@ -44,6 +45,7 @@ begin_frame
       begin_material
         color 0.56 0.56 0.56
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_poly
@@ -109,16 +111,17 @@ begin_frame
       begin_material
         color 0.2 0.2 0.2
         ambient 0 0 0
+        phong 10
         specular 0
       end_material
     end_sphere
   end_scene
 
   begin_view
-    eye 0 0.72 2.6
-    coi 0 0.62 0
+    eye 0 1.25 3.0
+    coi 0 0.5 0
     up 0 1 0
-    vwidth 0.95
+    vwidth 1.0
     focal 1
     aspect 2
     xres 1200
