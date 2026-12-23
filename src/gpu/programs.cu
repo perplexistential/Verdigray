@@ -2144,6 +2144,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	const float3 camD = d;
 	int eyeLen = 0;
 	float eyeDist = 0.0f;		// mrt-193 (path.cc): the path's length through that glass, up to its last surface
+	// mrt-193 (path.cc eyeMirror): this bit in eyeLen: one of them was no glass but a sharp mirror share, which is
+	//  glass to the look (merge_here.cuh) and to nothing else: no points (mrt-182) and no table's join go that way
+	enum { EYE_MIRROR = 1 << 16 };
 	unsigned long long eyeKey = 0;
 	float eyeK = 1.0f, eyeW = 1.0f;		// mrt-182 (path.cc): camera paths that keep to it, expected; the throughput it comes to a glass with
 	bool eyeFar = false, farAsk = false;
@@ -2520,7 +2523,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #endif
 			}
 #ifdef MRT_MESH_JOIN
-			if( params.lampSeen.on && eyeLen > 0 && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
+			if( params.lampSeen.on && eyeLen > 0 && eyeLen < EYE_MIRROR && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
 				w = imageWeight( camD, eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), Le ) ) );
 #endif
 			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
@@ -2772,7 +2775,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const int ballHere = lampFirst && entering ? params.lamp.surf[surf].ball : -1;
 			lampFirst = false;
 #ifdef MRT_MESH_JOIN
-			if( eyeLen >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;
+			if( ( eyeLen & ( EYE_MIRROR - 1 ) ) >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;		// (-1: stays)
 #endif
 			if( lampQ > 0.0f ){		// mrt-160
 				const int bits = params.lamp.surf[surf].bits;
@@ -2863,7 +2866,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_MESH_JOIN
 				if( eyeLen >= 0 ){
 					const float F = glassReflectance( d, n, ior, false, 0.0f, 0.0f, 0.0f );
-					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen );
+					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen & ( EYE_MIRROR - 1 ) );
 					eyeLen++;  eyeDist += tHit;  eyeKey = joinKey( eyeKey, surf, reflected );
 				}
 #endif
@@ -3514,6 +3517,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( !b.specular ) aimed = false;
 #endif
 		lampBall = -1;		// always: what was met may stand in the ball
+#if defined( MRT_MESH_JOIN ) && defined( MRT_LAMP_ALL )
+		// mrt-193 (path.cc eyeMirror): a sharp mirror share is glass to the look: the next surface that is neither
+		//  merges the lamp paths' hits. The path's length goes on through it
+		if( b.specular && !b.countsBounce && m.kind == MAT_PHONG && params.merge.hits && eyeWas >= 0 && ( eyeWas & ( EYE_MIRROR - 1 ) ) < IMAGE_FAR ){
+			eyeLen = ( eyeWas + 1 ) | EYE_MIRROR;  eyeDist += tHit;
+		}
+#endif
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
 			if( mneeTrack ){
 				if( mneeLen == 0 && !b.countsBounce && m.kind == MAT_PHONG && m.mneeMirror && !relief && !walkExit ){ mneeLen = 1;  mneeR = true; }

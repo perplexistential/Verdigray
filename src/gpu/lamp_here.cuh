@@ -21,6 +21,9 @@
 			eyeLen > 0 && eyeLen <= JOIN_MAX_LEN && !( lampBall >= 0 && !lampOpen ) && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
 				&& ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
 		if( farHere ){ lampFirst = true;  farD = p;  farSurf = surf;  farLen = eyeLen; }
+#ifdef MRT_LAMP_ALL
+		const int eyeWas = walkExit ? -1 : eyeLen;		// mrt-193: a sharp mirror share goes on from it (programs.cu, after the bounce)
+#endif
 		eyeLen = -1;
 #endif
 		const bool lampSeenHere = lampFirst || ( lampBall >= 0 && !lampOpen );		// directly or in a glass ball

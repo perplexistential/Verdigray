@@ -1497,6 +1497,7 @@ static void renderMerged( int numThreads, int numTiles ){
 		<< ( m.asked ? (double)m.limited / (double)m.asked : 0.0 ) << " of the looks with the radius at its limit" << endl;
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
 	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
+	cerr << "merge: the same with a sharp mirror share before the first surface" << ( m.mirror ? "" : " (MRT_MERGE_MIRROR=0: not looked for)" ) << ": by the camera's bounce " << m.byBounceM / n << " (" << m.byBounceWM / n << " of it with a weight under 1), merged " << m.byMergeM / n << endl;
 	scene.merges.on = false;
 }
 static gmVector3 lampPixel( size_t i ){
@@ -2337,6 +2338,7 @@ int main( int argc, char* argv[] )
 			if( !( scene.merges.ref > 0.0 ) ) scene.merges.ref = 1.0;
 			for( int k = 0; k < 3; k++ ) scene.merges.eye[k] = cam.eye[k];
 			scene.merges.on = true;
+			{ const char* e = getenv( "MRT_MERGE_MIRROR" );  scene.merges.mirror = !( e && e[0] == '0' ); }		// (a check's switch: merge.h)
 		}
 
 	#ifdef MRAY_HAVE_GPU
