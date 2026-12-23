@@ -300,17 +300,21 @@ struct ImageLane {
 	float  own;						//  its cell's points as a pixel's (lamp_image.h: P)
 	unsigned markAt;				//  marking: the cell of the point on its way, in GpuImages::marks
 	bool   going;					// `at` has a ray to trace
+	int    pointRays;				// mrt-199 (GpuImages::clocks): the rays of the point on its way
 	ImageAt at, wait[IMAGE_WAITING];
 };
 static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
 
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
-static __forceinline__ __device__ void imageRay( ImageLane& L ){
+//  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
+static __forceinline__ __device__ void imageRay( ImageLane& L, long long& tTrace, long long& tLights, unsigned& active ){
 	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	L.going = false;
 	const float3 dir = mnF( a.d ), o = a.len ? leave( mnF( a.from ), a.gn, dir ) : C.eye;
 	const Hit h = traceClosest( o, dir, 0.0f, INF, -1, L.time );
+	tTrace = tLights = clock64();
+	active = __popc( __activemask() );
 	float t = h.kind == HIT_MISS ? INF : h.t, tl;
 	bool front = false;
 	const int hl = params.numTraced > 0 ? nearestTracedLight( params, o, dir, 0.0f, t, tl, front ) : -1;
@@ -319,6 +323,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		const GpuLight& Lt = params.lights[k];
 		if( !Lt.traced && lightHitBy( Lt, o, dir, tl ) && tl < t && lightEmitsToward( Lt, o ) ) return;
 	}
+	tLights = clock64();
 	if( hl >= 0 ){
 		if( !front || !a.len ) return;
 		if( params.lampSeen.marking ){		// mrt-193: a marking point's find is its cell's mark, and no light (many lanes may write the same 1)
@@ -397,7 +402,20 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	ImageLane L = *lane;
 	int rays = 0;
+	// mrt-199 (GpuImages::clocks, measuring only): this lane's counts
+	unsigned long long* clk = G.clocks ? G.clocks + (size_t)( ( (char*)lane - G.lanes ) / IMAGE_LANE_BYTES ) * IMAGE_CLOCKS : nullptr;
+	const long long cAll = clock64();
+	unsigned long long cTrace = 0, cLights = 0, cShade = 0, nActive = 0, nActiveT = 0, nPoints = 0;
+	auto pointEnds = [&](){
+		if( !clk ) return;
+		int b = 0;
+		while( b < 15 && ( L.pointRays >> ( b + 1 ) ) ) b++;
+		clk[IMAGE_CLK_HIST + b]++;
+		nPoints++;
+		L.pointRays = 0;
+	};
 	while( rays < G.rays ){
+		if( clk ) nActive += __popc( __activemask() );
 		if( !L.job ){
 			const unsigned j = atomicAdd( G.state, 1u );
 			if( j >= G.jobs ) break;
@@ -426,6 +444,7 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 		const int j = L.job - 1;
 		if( !L.going && L.waiting ){ L.at = L.wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
+			if( L.pointRays ) pointEnds();
 			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  L.job = 0;  continue; }
 			const int pixel = G.pixels[j / G.jobsEach], px = pixel % C.w, py = pixel / C.w;
 			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
@@ -447,8 +466,23 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 			a.d = a.d * ( 1.0 / mn::len( a.d ) );
 			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;  a.glass = a.mirror = false;
 		}
-		imageRay( L );
+		long long tTrace = 0, tLights = 0;
+		unsigned active = 0;
+		const long long c0 = clk ? clock64() : 0;
+		imageRay( L, tTrace, tLights, active );
+		if( clk ){
+			const long long c1 = clock64();
+			cTrace += tTrace - c0;  cLights += tLights - tTrace;  cShade += c1 - tLights;
+			nActiveT += active;
+			L.pointRays++;
+		}
 		rays++;
+	}
+	if( clk ){
+		clk[IMAGE_CLK_ALL] += clock64() - cAll;
+		clk[IMAGE_CLK_TRACE] += cTrace;  clk[IMAGE_CLK_LIGHTS] += cLights;  clk[IMAGE_CLK_SHADE] += cShade;
+		clk[IMAGE_CLK_RAYS] += rays;  clk[IMAGE_CLK_ACTIVE] += nActive;  clk[IMAGE_CLK_ACTIVE_TRACE] += nActiveT;
+		clk[IMAGE_CLK_CALLS]++;  clk[IMAGE_CLK_POINTS] += nPoints;
 	}
 	if( L.job ) atomicAdd( G.state + 1, 1u );
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );

@@ -476,7 +476,14 @@ struct GpuImages {
 	int                 parts, markEach, marking;
 	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
 	int                 mirror;		// mrt-193: the points go by sharp mirror shares too (lampimage::Table::mirror)
+	unsigned long long* clocks;		// mrt-199 (MRT_IMAGE_CLOCKS=1, measuring only): IMAGE_CLOCKS counts a lane, in its own row; null: none
 };
+// mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
+//  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
+//  its warp that run with it (__activemask) at the top of the loop and after the trace, summed over its rays; CALLS the callable's
+//  runs; POINTS the points it ended; HIST + b: points that took 2^b to 2^(b+1) - 1 rays
+enum { IMAGE_CLK_ALL, IMAGE_CLK_TRACE, IMAGE_CLK_LIGHTS, IMAGE_CLK_SHADE, IMAGE_CLK_RAYS, IMAGE_CLK_ACTIVE, IMAGE_CLK_ACTIVE_TRACE,
+	IMAGE_CLK_CALLS, IMAGE_CLK_POINTS, IMAGE_CLK_HIST, IMAGE_CLOCKS = IMAGE_CLK_HIST + 16 };
 // meshjoin::nextKey, with the surface's number
 MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){
 	unsigned long long z = key * 0x9e3779b97f4a7c15ULL + ( (unsigned long long)surf * 2 + ( reflected ? 1 : 0 ) ) + 1;

@@ -2637,7 +2637,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks;
+	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks;
 	P.lampSeen = {};
 	size_t imageLanes = 0;
 	if( imaging ){
@@ -2659,6 +2659,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImageOut.as<float3>(),
 			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), T.mirror ? 1 : 0 };
 		cerr << "gpu: lamp images: " << ( dImageOut.bytes + dImageLanes.bytes + dImageMarks.bytes ) / 1048576.0 << " MiB on the device" << endl;
+		// mrt-199 (measuring only): each lane's clock counts (types.h IMAGE_CLOCKS), reported by phase (imageClocks below)
+		if( getenv( "MRT_IMAGE_CLOCKS" ) && !strcmp( getenv( "MRT_IMAGE_CLOCKS" ), "1" ) ){
+			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
+			CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
+			P.lampSeen.clocks = dImageClocks.as<unsigned long long>();
+		}
 	}
 	// mrt-181: the lamps seen through the lens
 	SceneBuf dLensLamp, dLensPick, dLensOfSurf, dLensOfLight;
@@ -2898,6 +2904,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// lamps seen through glass alone (mrt-182): what the pixels' own points bring, into imagePic
 	std::vector<gmVector3> imagePic;
 	int imageLaunches = 0;
+	double imageTailMs = 0.0;		// mrt-199: of the launches' time, that of the launches begun with every job given out
+	int imageTail = 0;
 	// launches over the points until all of L's jobs are done (mrt-193: the marking points' jobs too)
 	auto launchImages = [&]( LaunchParams& L ) -> bool {
 		CUDA_CHECK( cudaMemset( dImageState.p, 0, dImageState.bytes ) );
@@ -2914,12 +2922,35 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaEventRecord( e1 ) );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+			if( state[0] >= L.lampSeen.jobs ){ imageTailMs += launchMs;  imageTail++; }
 			CUDA_CHECK( cudaMemcpy( state, dImageState.p, sizeof( state ), cudaMemcpyDeviceToHost ) );
 			if( launchMs > mostMs && L.lampSeen.rays > 8 ) L.lampSeen.rays /= 2;
 			else if( launchMs < fewMs && L.lampSeen.rays < 1 << 14 ) L.lampSeen.rays *= 2;
 		}
 		sbt.raygenRecord = dRg.dptr();
 		return true;
+	};
+	// mrt-199 (MRT_IMAGE_CLOCKS=1, measuring only): the lanes' clock counts of a phase, summed, then set to 0. Resident: the lanes
+	//  at work on an SM at a time, on average, from the cycles counted over the phase's time at the clock the card reports
+	auto imageClocks = [&]( const char* phase, double phaseMs ){
+		if( !dImageClocks.p ) return;
+		std::vector<unsigned long long> all( dImageClocks.bytes / sizeof( unsigned long long ) );
+		CUDA_CHECK( cudaMemcpy( all.data(), dImageClocks.p, dImageClocks.bytes, cudaMemcpyDeviceToHost ) );
+		CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
+		double c[IMAGE_CLOCKS] = {};
+		for( size_t i = 0; i < all.size(); i++ ) c[i % IMAGE_CLOCKS] += (double)all[i];
+		int khz = 0, sms = 0;
+		cudaDeviceGetAttribute( &khz, cudaDevAttrClockRate, 0 );  cudaDeviceGetAttribute( &sms, cudaDevAttrMultiProcessorCount, 0 );
+		const double rays = std::max( 1.0, c[IMAGE_CLK_RAYS] ), cyc = std::max( 1.0, c[IMAGE_CLK_ALL] );
+		cerr << "image clocks, " << phase << ": " << c[IMAGE_CLK_RAYS] << " rays, " << c[IMAGE_CLK_POINTS] << " points, " << c[IMAGE_CLK_CALLS] << " lane runs; lane cycles a ray "
+			<< cyc / rays << ": trace " << c[IMAGE_CLK_TRACE] / cyc << ", lamps' tests " << c[IMAGE_CLK_LIGHTS] / cyc << ", the rest of the ray " << c[IMAGE_CLK_SHADE] / cyc
+			<< ", outside imageRay " << 1.0 - ( c[IMAGE_CLK_TRACE] + c[IMAGE_CLK_LIGHTS] + c[IMAGE_CLK_SHADE] ) / cyc << "; lanes of 32 together, at the loop's top "
+			<< c[IMAGE_CLK_ACTIVE] / rays << ", after the trace " << c[IMAGE_CLK_ACTIVE_TRACE] / rays << "; resident lanes an SM (at " << khz / 1000 << " MHz, " << sms << " SMs) "
+			<< cyc / ( phaseMs * 1e-3 * khz * 1e3 * sms ) << "; tail launches " << imageTail << ", " << (int)imageTailMs << " ms" << endl;
+		cerr << "image clocks, " << phase << ", points by rays (2^b to 2^(b+1)-1), b = 0..15:";
+		for( int b = 0; b < 16; b++ ) cerr << " " << (unsigned long long)c[IMAGE_CLK_HIST + b];
+		cerr << endl;
+		imageTailMs = 0.0;  imageTail = 0;
 	};
 	// mrt-193 (lamp_image.h, Scene::markLampImages): the marking points, now: the camera's weight reads the marks from its first sample on
 	unsigned long long imageMarkRays = 0, imageMarkPoints = 0, imageCellsMarked = 0;
@@ -2944,6 +2975,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampimage::spread( marks, w * T.cells, h * T.cells );
 			cerr << "lamp images: " << lampimage::markedCells( T, marks, w ) << " of " << T.pixels.size() * T.cells * T.cells << " cells marked (in " << found
 				<< " a marking point found a lamp, the others touch one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( imageMarkMs = ms( tRender ) - tMark ) << " ms" << endl;
+			imageClocks( "marking", imageMarkMs );
 		}
 		CUDA_CHECK( cudaMemcpy( dImageMarks.p, marks.data(), marks.size(), cudaMemcpyHostToDevice ) );
 		imageCellsMarked = lampimage::markedCells( T, marks, w );
@@ -3112,6 +3144,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const double tLamps = ms( tRender );
 	if( imaging ){		// (lampImageReport)
 		if( !traceImages() ) return false;
+		imageClocks( "counting", ms( tRender ) - tLamps );
 		unsigned long long c[IMAGE_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dImageCounts.p, dImageCounts.bytes, cudaMemcpyDeviceToHost ) );
 		const double n = P.lampSeen.n * 1024.0;
