@@ -206,14 +206,19 @@ class material{
 		const skin_params* getSkin( void ){ return &skin; }
 		const skin::Table* getLobeTable( void ){ return lobeTable; }
 		bool hasLobes( void ){ return lobeTable != nullptr; }
-		// a highlight that changes over the surface (skin's lobes; a roughness the maps give,
-		//  also a metal's or a plastic's): the camera's paths carry all of its light, no lamp
-		//  path ends on it (a lamp path's join does not know the pixel's footprint there)
+		// a highlight that the maps change over the surface (a roughness or a strength they give,
+		//  the bump turned into roughness; also a metal's or a plastic's): the camera's paths carry
+		//  all of its light, no lamp path ends on it (a lamp path does not know the pixel's
+		//  footprint there, and the lobes and the weights depend on it)
 		//  (a sheet of cloth too, cloth.h: a lamp path's join knows one side of a surface)
 		//  (a specular_map alone too: the lamp path's side would take the unscaled `specular`. Not
 		//  glass: its branch of the path tracer reads none of these maps, and lamp paths refract there)
+		//  Skin without such maps is NOT of these since part 6 (skin_lamp.h): lamp paths join at it
 		bool cameraOnly( void ){
-			return cloth.on || ( ( lobeTable != nullptr || roughMap || slopeMap || specMap ) && !( bIsDielectric && refrIndex > 0.0 ) ); }
+			return cloth.on || ( ( roughMap || slopeMap || specMap ) && !( bIsDielectric && refrIndex > 0.0 ) ); }
+		// the card's lamp paths do not know skin's lobes yet (gpu_host.cc): there it stays the camera's
+		bool cameraOnlyCard( void ){
+			return cameraOnly() || ( lobeTable != nullptr && !( bIsDielectric && refrIndex > 0.0 ) ); }
 		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
 
 		// a thin sheet of cloth that lets light through (`cloth F`; cloth.h)

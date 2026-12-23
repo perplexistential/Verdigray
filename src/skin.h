@@ -40,8 +40,9 @@
 // Limits (docs/traced-audit.md): the boundary is not refractive (the walk enters
 // and leaves through a diffuse interface, as Chiang 2016 has it); the fuzz takes
 // its share by its albedo at wo alone (not reciprocal, as the sheen of
-// principled.h); lamp paths do not join at skin (the camera's paths carry all of
-// its light); Whitted draws it with the first lobe alone.
+// principled.h); lamp paths join at skin on the CPU (skin_lamp.h), not yet on the card,
+// and not where maps change its highlight (material.h cameraOnly); Whitted draws it
+// with the first lobe alone.
 //
 // roughness_map / specular_map / bump_roughness: material.h.
 

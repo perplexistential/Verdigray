@@ -131,6 +131,7 @@
 #include "sampler.h"
 #include "microfacet.h"
 #include "principled.h"
+#include "skin_lamp.h"
 #include "gpu/shared/layered_walk.h"
 #include "tonemap.h"
 #include "accel.h"
@@ -2684,11 +2685,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			woL = gmVector3( dot( wo, tX ), dot( wo, tY ), dot( wo, ns ) );
 			if( woL[2] < 1e-4 ){ woL[2] = 1e-4; woL.normalize(); }
 			if( gen ){
-				const skin_params* sk = m->isSkin() ? m->getSkin() : nullptr;
-				double a1 = hit.mapRough >= 0.0 ? metal_params::toAlpha( hit.mapRough ) : m->getSpecAlpha();
-				double a2 = sk ? a1 * sk->a2 / sk->a1 : a1;
-				if( hit.bumpVar > 0.0 ){ a1 = skin::widened( a1, hit.bumpVar );  a2 = skin::widened( a2, hit.bumpVar ); }
-				lobes.init( m->getLobeTable(), m->lobeF0(), a1, a2, sk ? sk->w1 : 1.0 );
+				skin::lobesAt( m, hit.mapRough, hit.bumpVar, lobes );		// (skin_lamp.h: the lamp paths' too)
 			}
 			Eo = ksG * specE( woL[2] );
 			cplN = 1.0 / ( 1.0 - ksG * ( gen ? lobes.Eavg() : m->getSpecEavg() ) );
@@ -2920,7 +2917,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lampOk = dot( lampG, wo ) > 0.0;
 		}
 		double lampQ = 0.0;
-		if( lampOk && !isMetal && !layered && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){
+		if( lampOk && !isMetal && !layered && !gen && aD > 0.0 && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ){		// (mrt-194: skin is never matt, lamp_paths.cc `lobed`)
 			lampQ = lampFar ? 1.0 : lampSeen ? lampSeenAt( p, lampG ) : lt.q;
 		}
 		// mrt-169: or seen directly and glossy or waxy (the highlight's lobe; a random walk's share
@@ -2930,8 +2927,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  whose bounce carries the whole albedo while its light samples carry 1 - sss. A metal or
 		//  layered surface (no thin film): its own f and the bounce's whole pdf (Scene::lampLayered),
 		//  lampPS 1 with lampBsdf
+		//  mrt-194 (skin_lamp.h): skin's lobes and fuzz: the same with the two lobes' density (lampLobe) and
+		//  the picks of skin::lampPicks; lampPW: the pick of all that is not the diffuse or the walk
+		//  (the plain highlight: lampPS itself)
 		bool lampGloss = false, lampBsdf = false;
-		double lampPc = 0.0, lampPS = 0.0;
+		double lampPc = 0.0, lampPS = 0.0, lampPW = 0.0;
+		auto lampLobe = [&]( const gmVector3& wi ) -> double {
+			return gen ? lobes.pdf( woL, toLocal( wi ) ) : ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ); };
+		auto lampPick = [&]( double& all ) -> double {
+			if( gen ){
+				const skin::Picks pk = skin::lampPicks( m, lobes, R, toLinear( m->getColor() ), woL[2] );
+				all = pk.all;
+				return pk.lobe;
+			}
+			return all = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
+				mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+		};
 		if( lampOk && lampSeen && ( isMetal || layered ) && !m->hasThinFilm() ){
 			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
 			lampGloss = lampBsdf = lampPc > 0.0;
@@ -2940,9 +2951,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
 			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
 			lampGloss = lampPc > 0.0;
-			if( lampGloss && ggxSpec )
-				lampPS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
-					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+			if( lampGloss && ggxSpec ) lampPS = lampPick( lampPW );
 		}
 
 		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && aD > 0.0 && !fl && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
@@ -2973,7 +2982,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					const double ci = dot( ns, wi );
 					if( !( ci > 0.0 && dot( wi, lampG ) > 0.0 ) ) return;
 					const double dens = lampQ > 0.0 ? 1.0
-						: mrt::lamp::glossySeen( 1.0, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+						: mrt::lamp::glossySeen( 1.0, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? lampLobe( wi ) : 0.0 );
 					if( !( dens > 0.0 ) ) return;
 					const double r = lamp.paths() * h.kF / ( far.seen * dens );
 					if( !( r > 0.0 ) ) return;
@@ -3010,13 +3019,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		else if( lamp.everywhere && !lampSeen && ( lampQ > 0.0 || lampGloss ) ){
 			lampHere = lampQ > 0.0 ? lampQ : lampPc;
 			lampHereG = lampG;
-			if( lampGloss && ggxSpec )		// as lampPS, and lamp_paths.cc's glossyF
-				lampHerePS = mrt::lamp::specPick( mean3( kS ) * m->specAlbedo( woL[2] ),
-					mean3( mul( toLinear( m->getColor() ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) * ( 1.0 - Eo ) );
+			double unused;
+			if( lampGloss && ggxSpec ) lampHerePS = lampPick( unused );		// as lampPS, and lamp_paths.cc's glossyF
 		}
 		// the bounce's density toward wi over cos / pi there, one function of the path for all makers
 		auto lampDens = [&]( const gmVector3& wi ) -> double {
-			return lampHerePS > 0.0 ? mrt::lamp::glossySeen( 1.0, lampHerePS, dot( ns, wi ), ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 1.0; };
+			return lampHerePS > 0.0 ? mrt::lamp::glossySeen( 1.0, lampHerePS, dot( ns, wi ), lampLobe( wi ) ) : 1.0; };
 		// the weight of a light sample toward y (normal ny, density pl, dist away along wi) on a lamp of
 		//  density pA, nothing but thin sheets between; w: its weight where no lamp path brings it
 		bool lampShare = false;		// (it does)
@@ -3547,7 +3555,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					break;		// absorbed inside
 				if( lampWalk && ends.ok && dot( ends.out, ends.face ) > 0.0 ){
 					const double cosS = -dot( ends.in, ngs ), cosG = -dot( ends.in, lampG );
-					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPS ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc * lamp.tilt( cosS, cosG ) : 0.0;
+					walkQ = lt.first ? mrt::lamp::walkSeen( lampPc, sss * ( 1.0 - lampPW ), cosS, cosG ) : cosS > 0.0 && cosG > 0.0 ? lampPc * lamp.tilt( cosS, cosG ) : 0.0;
 					walkG = ends.face;
 				}
 				// T stands in for albedo in the diffuse lobe's kd: the walk gets the
@@ -3623,7 +3631,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( specular ? lampSeen || !lampOk || m->getGloss() > 0.0 || photonFallbackCaster( m, settings.glossCone ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
 			else if( !specular && lampGloss ){		// (a random walk went to shadeVertex: walkQ)
 				const double ci = dot( ns, wi );
-				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) : 0.0 );
+				lt.q = mrt::lamp::glossySeen( lampPc, lampPS, ci, lampBsdf ? pdfB( wi ) : lampPS > 0.0 ? lampLobe( wi ) : 0.0 );
 			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && dot( wi, lampG ) <= 0.0 ) lt.q = 0.0;
