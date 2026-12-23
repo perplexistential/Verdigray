@@ -117,8 +117,13 @@ void Scene::markLampImages( uint64_t seed, int threads ){
 	const auto t0 = std::chrono::steady_clock::now();
 	const LampCam& c = lamp.cam;
 	const size_t cw = (size_t)c.w * T.cells, ch = (size_t)c.h * T.cells;
+	counts.points = counts.rays = counts.markPoints = counts.markRays = 0;		// (this picture's)
+	if( T.few == T.full ){		// every cell is full whatever its mark (MRT_POINT_SHARE=1): the points as before the cells, and no marking points
+		T.marked.assign( cw * ch, 1 );
+		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
+		return;
+	}
 	T.marked.assign( cw * ch, 0 );
-	counts.points = counts.rays = 0;		// (this picture's)
 	std::atomic<int> next( 0 );
 	std::atomic<uint64_t> rays( 0 );
 	// (a row of pixels at a time: a point marks a cell of its own pixel, so no two threads write one cell)
@@ -277,7 +282,8 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 		for( int i = 0; i < count; i++ ){
 			// evenly spread over the cell (the R2 sequence, Roberts 2018), all shifted by one random step
 			const double u = u0 + i * 0.7548776662466927, v = v0 + i * 0.5698402909980532;
-			rays += glassWays( px + ( cx + u - floor( u ) ) / cells, py + ( cy + v - floor( v ) ) / cells, randDouble(), [&]( const lampimage::Way& w ){
+			//  (with 1 cell: px + u - floor( u ), the film point of before the cells to the bit)
+			rays += glassWays( ( px * cells + cx + u - floor( u ) ) / cells, ( py * cells + cy + v - floor( v ) ) / cells, randDouble(), [&]( const lampimage::Way& w ){
 				const double own = P * lampimage::share( max3( w.T ) );
 				const gmVector3 E = mul( Le[w.lamp], w.T );
 				sum += E / ( lampImages.n * w.k + own );
@@ -305,6 +311,6 @@ void Scene::lampImageReport( void ){
 	const double marked = counts.cellsMarked / cellsAll;
 	cerr << "lamp images: " << counts.cellsMarked << " of " << (uint64_t)cellsAll << " cells marked (" << marked << "); marking points " << counts.markPoints << " (" << counts.markRays
 		<< " rays), counting points " << counts.points << " (" << counts.rays << " rays): " << ( counts.markPoints + counts.points ) / all << " of the " << (uint64_t)all
-		<< " points of full cells; forecast, and of their rays (MRT_POINT_SHARE=1: its counting points'): " << (double)T.markEach / T.points + part + marked * ( 1.0 - part )
-		<< " (1 / mark + share + marked x (1 - share))" << endl;
+		<< " points of full cells; forecast, and of their rays (MRT_POINT_SHARE=1: its counting points'): " << counts.markPoints / all + part + marked * ( 1.0 - part )
+		<< " (marking + share + marked x (1 - share))" << endl;
 }

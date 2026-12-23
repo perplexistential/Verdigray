@@ -445,7 +445,10 @@ struct GpuJoinQueue {
 // mrt-182: lamps seen through glass alone (lamp_image.h), in the same IRs. The points of all the open pixels are
 //  one list, cut into jobs of IMAGE_JOB points of one pixel. A launch index (a lane) takes the next job when it is
 //  done with one, and stops after `rays` rays, wherever it is: its walk is kept in `lanes`
-//  for the next launch. So no launch waits for a point that goes through hundreds of surfaces
+//  for the next launch. So no launch waits for a point that goes through hundreds of surfaces.
+//  mrt-193 (lamp_image.h, the cells): a job is up to IMAGE_JOB points of one cell of one pixel, `parts` jobs a cell, as many
+//  points as the cell's mark gives it. In the marking points' launch (marking) a job is IMAGE_JOB of a pixel's
+//  markEach, and a find writes its cell's mark and adds no light
 enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_COUNTS };	// lampimage::Counts
 enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
 #define IMAGE_FAINT 0.1f		// lampimage::FAINT
@@ -461,6 +464,9 @@ struct GpuImages {
 	unsigned*           state;		// the next job; the lanes still at work after this launch
 	char*               lanes;		// IMAGE_LANE_BYTES each; all 0: no job
 	float3*             out;		// what each job brings its pixel
+	int                 cells, full, few;	// lampimage::Table's: cells a pixel's side, the points of a marked cell and of any other
+	int                 parts, markEach, marking;
+	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
 };
 // meshjoin::nextKey, with the surface's number
 MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){
