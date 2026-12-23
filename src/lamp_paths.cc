@@ -11,6 +11,7 @@
 #include "texfilter.h"
 #include "tonemap.h"
 #include "microfacet.h"
+#include "skin_lamp.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -75,8 +76,13 @@ bool lampFace( surface_t* s, hit_t& hit, const gmVector3& n, gmVector3& face ){
 //  the walk under it loses, as tracePath's Eo; pS: its pick there, from the material's own colour
 //  as path.cc's lampPS. 0: no such highlight. (glossyF has the same two inline: sharing this
 //  function changes how the compiler rounds there, and so the last bit of its light)
+// mrt-194 (skin_lamp.h): the highlight is skin's two lobes and fuzz (tracePath's `gen`), not the one lobe
+static inline bool lampLobes( material* m, bool shadingPhong ){ return m->hasLobes() && !shadingPhong; }
+
 static double lampCoat( material* m, const gmVector3& R, double cosO, bool linear, bool shadingPhong, double& pS ){
 	pS = 0.0;
+	if( lampLobes( m, shadingPhong ) )		// mrt-194 (skin_lamp.h): skin's lobes and fuzz
+		return skin::lampOver( m, R, linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor(), cosO, pS );
 	const double ks = m->getSpecularStrength();
 	if( !( ks > 0.0 ) || shadingPhong ) return 0.0;
 	const double ksG = std::min( 1.0, ks );
@@ -98,6 +104,8 @@ static gmVector3 glossyF( material* m, const gmVector3& kd, const gmVector3& R, 
 	dens = 0.0;
 	const double ci = dot( ns, wi );
 	if( !( ci > 0.0 ) ) return gmVector3();
+	if( lampLobes( m, shadingPhong ) )		// mrt-194 (skin_lamp.h)
+		return skin::lampF( m, kd, R, linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor(), ns, wo, wi, dens );
 	const double dShare = 1.0 - ( m->hasSubsurface() ? m->getSubsurfaceStrength() : 0.0 );
 	const double ks = m->getSpecularStrength();
 	if( !( ks > 0.0 ) || shadingPhong ){
@@ -584,7 +592,8 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		const gmVector3 kd = mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aD = mean3( kd ), aR = mean3( R );
 		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
-		const bool matte = !layer && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
+		const bool lobed = !layer && lampLobes( m, settings.shadingPhong );		// mrt-194 (skin_lamp.h): never matt, its fuzz is no cosine
+		const bool matte = !layer && !lobed && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
 		// mrt-169: glossy or waxy, joined to the camera with its whole f (the path tracer's
 		//  evalF: the GGX highlight over the coupled diffuse, a random walk's share left out of
 		//  the diffuse; the walk's light comes below); a path does not go on from it as
@@ -836,10 +845,16 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				gmVector3 wiL( -dot( d, tX ), -dot( d, tY ), si );		// toward the light
 				if( wiL[2] < 1e-4 ){ wiL[2] = 1e-4;  wiL.normalize(); }
 				gmVector3 o;
+				skin::Lobes lb;		// mrt-194: one of skin's two lobes, by its share
+				if( lobed ) skin::lobesAt( m, -1.0, 0.0, lb );
 				if( pS > 0.0 && randDouble() < pS ){
 					const double u1 = randDouble(), u2 = randDouble();
-					const gmVector3 wm = ggx::sampleVNDF( wiL, sA, sA, u1, u2 );
-					const gmVector3 oL = wm * ( 2.0 * dot( wiL, wm ) ) - wiL;
+					gmVector3 oL;
+					if( lobed ) oL = lb.sample( wiL, u1, u2 );
+					else{
+						const gmVector3 wm = ggx::sampleVNDF( wiL, sA, sA, u1, u2 );
+						oL = wm * ( 2.0 * dot( wiL, wm ) ) - wiL;
+					}
 					o = tX * oL[0] + tY * oL[1] + N * oL[2];
 					o.normalize();
 				}
@@ -848,7 +863,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				if( !( oN > 0.0 && oG > 0.0 ) ) return;
 				const gmVector3 oL( dot( o, tX ), dot( o, tY ), oN );
 				const double pdf = ( 1.0 - pMirror ) * ( 1.0 - pWalk )
-					* ( ( 1.0 - pS ) * oG / M_PI + ( pS > 0.0 ? pS * ggx::pdfVNDF( wiL, oL, sA, sA ) : 0.0 ) );
+					* ( ( 1.0 - pS ) * oG / M_PI + ( pS > 0.0 ? pS * ( lobed ? lb.pdf( wiL, oL ) : ggx::pdfVNDF( wiL, oL, sA, sA ) ) : 0.0 ) );
 				if( !( pdf > 0.0 ) ) return;
 				double dens;		// of the camera's bounce at x toward the lamp
 				const gmVector3 w = glossyF( m, kd, R, N, o, -d, linear, settings.shadingPhong, dens ) * ( oG / ( gi * pdf ) );
