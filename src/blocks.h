@@ -39,6 +39,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <vector>
 #include <gm.h>
 #include "gpu/shared/blocks.h"
@@ -192,6 +195,56 @@ inline Report allot( Table& t, const std::vector<double>& own, double least ){
 	r.samples = t.samples();
 	return r;
 }
+
+// From the pilot's two pictures to the picture's counts in t, with the report; the CPU (mray.cc blockPilot) and the
+//  card (gpu_host.cc) alike. pic: the whole pictures, byCam and byLamp: the camera's samples and the lamp paths alone.
+//  Environment, for the checks: MRT_BLOCK_LEAST=X: the least count as a share of the picture's (LEAST);
+//  MRT_BLOCK_OUT=F: the counts as a 16-bit PGM, a pixel a block, rows as the picture's; MRT_BLOCK_SPREADS=F: one
+//  sample's spread in each block, in the screen's steps, 3 floats a block: the whole, the camera's, the lamp paths'
+template<class Shown>
+inline void fromPilot( Table& t, int W, int H, int passes, int half, const std::vector<gmVector3>* pic, const std::vector<gmVector3>* byCam,
+		const std::vector<gmVector3>* byLamp, Shown shown, const char* who, double seconds ){
+	double least = LEAST;
+	{ const char* e = getenv( "MRT_BLOCK_LEAST" );  if( e && atof( e ) > 0.0 ) least = std::min( 1.0, atof( e ) ); }
+	t.size( W, H, passes );
+	const std::vector<double> whole = spreads( t, pic[0], pic[1], pic[0], pic[1], half, shown );
+	if( const char* e = getenv( "MRT_BLOCK_SPREADS" ) ){
+		const std::vector<double> c = spreads( t, pic[0], pic[1], byCam[0], byCam[1], half, shown ), l = spreads( t, pic[0], pic[1], byLamp[0], byLamp[1], half, shown );
+		FILE* f = fopen( e, "wb" );
+		if( f ){
+			for( size_t b = 0; b < whole.size(); b++ ){ const float v[3] = { (float)whole[b], (float)c[b], (float)l[b] };  fwrite( v, sizeof( float ), 3, f ); }
+			fclose( f );
+		}
+		else std::cerr << "MRT_BLOCK_SPREADS: cannot write " << e << std::endl;
+	}
+	const Report r = allot( t, whole, least );
+	std::cerr << who << ": a pilot of 2 x " << half << " samples a pixel, " << seconds << " s; " << t.cols << " x " << t.rows << " blocks of " << (int)SIDE
+		<< " pixels take " << r.least << " to " << r.most << " samples a pixel, " << (double)r.samples / ( (double)W * H ) << " in the mean (" << passes
+		<< " without); " << r.atLeast << " of the pixels at the least" << std::endl;
+	std::cerr << who << ": forecast grain in the screen's steps, mean of the blocks: " << r.before << " with " << passes << " everywhere (worst block "
+		<< r.worst << "), " << r.after << " with these counts, none over " << r.tau << " but for what the lamp paths bring" << std::endl;
+	if( const char* e = getenv( "MRT_BLOCK_OUT" ) ){
+		FILE* f = fopen( e, "wb" );
+		if( f ){
+			fprintf( f, "P5\n%d %d\n65535\n", t.cols, t.rows );
+			for( uint16_t v : t.n ){ const unsigned char b[2] = { (unsigned char)( v >> 8 ), (unsigned char)( v & 255 ) };  fwrite( b, 1, 2, f ); }
+			fclose( f );
+		}
+		else std::cerr << "MRT_BLOCK_OUT: cannot write " << e << std::endl;
+	}
+}
+// MRT_BLOCK_EVEN=X, for the checks: no pilot, every pixel X times the picture's count in the picture's passes (how an
+//  area's grain answers to the camera's count alone). True: t is set
+inline bool evenByEnv( Table& t, int W, int H, int passes, const char* who ){
+	const char* e = getenv( "MRT_BLOCK_EVEN" );
+	if( !e || !( atof( e ) > 0.0 ) ) return false;
+	const int c = std::max( 1, std::min( 65535, (int)floor( atof( e ) * passes + 0.5 ) ) );
+	t.even( W, H, passes, c );
+	std::cerr << who << ": no pilot (MRT_BLOCK_EVEN): every pixel takes " << c << " samples in " << passes << " passes" << std::endl;
+	return true;
+}
+// MRT_BLOCKS=0, for the checks: the part off, every pixel the picture's count as before mrt-197
+inline bool offByEnv( void ){ const char* e = getenv( "MRT_BLOCKS" );  return e && e[0] == '0'; }
 
 }	// namespace blocks
 

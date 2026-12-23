@@ -36,6 +36,32 @@
 using namespace mrt;
 
 extern "C" { __constant__ LaunchParams params; }
+
+// mrt-197 (src/blocks.h): the camera's samples of a pixel where they differ by block. blockShare: over the picture's
+//  passes, the factor on the pixel's density in every weight against lamp paths (blocks::Table::share), on both sides.
+//  imageN: n in the density of a lamp seen through glass alone (blocks::Table::count; mesh_join.cuh)
+#ifdef MRT_LAMP_ALL
+#define BLOCKS_ON ( params.blocks.n != nullptr )
+static __forceinline__ __device__ int blockCount( unsigned long long pixel ){
+	return params.blocks.n[mrt::blocks::blockOf( (int)( pixel % params.cam.numX ), (int)( pixel / params.cam.numX ), params.blocks.cols )];
+}
+static __forceinline__ __device__ float blockShare( unsigned long long pixel ){
+	return BLOCKS_ON ? (float)blockCount( pixel ) / (float)params.blocks.passes : 1.0f;
+}
+static __forceinline__ __device__ float imageN( int pixel ){
+	return !BLOCKS_ON ? params.lampSeen.n : params.blocks.weighAs > 0.0f ? params.blocks.weighAs : (float)blockCount( (unsigned long long)pixel );
+}
+#else
+#define BLOCKS_ON false
+#define imageN( pixel ) params.lampSeen.n
+#endif
+// the lamp path's side, joined at film point (fx, fy). With a lens a join lands on several pixels (LensJoin), and
+//  the host gives every block the picture's count (gpu_host.cc)
+#if defined( MRT_LAMP_ALL ) && !defined( MRT_LAMP_LENS )
+#define LAMP_BLOCK * blockShare( (unsigned long long)(unsigned)fy * params.cam.numX + (unsigned)fx )
+#else
+#define LAMP_BLOCK
+#endif
 // the programs that hold the code of several switches: LaunchParams::lampAll says which are on
 #if defined( MRT_LAMP_ALL ) || defined( MRT_LAMP_LENS )
 #define MRT_RUN_SWITCHES 1
@@ -3910,12 +3936,13 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	// (the first pass may take more samples than the grid has cells)
 	if( !params.noiseMode ) samplePlan( ps.pixel, params.camAim.hits ? params.sampleIndex % ( params.nGrid * params.nGrid ) : params.sampleIndex, cell, slice );
 #else
-	if( !params.noiseMode ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
+	if( !params.noiseMode && !BLOCKS_ON ) samplePlan( ps.pixel, params.sampleIndex, cell, slice );
 #endif
+	// mrt-197 (mray.cc samplePixel): a pixel of its own count has no n x n cells: the noise target's points
 	const int n = params.nGrid, nSqrd = n * n;
 	const double ss = 1.0 / n;
 	double x, y;
-	if( params.noiseMode ){		// mray.cc noise-target sampling: the sub-pixel point from DIM_PIXEL
+	if( params.noiseMode || BLOCKS_ON ){		// mray.cc noise-target sampling: the sub-pixel point from DIM_PIXEL
 		float u, v;
 		if( ps.stratify ) ps.stratified2D( DIM_PIXEL, 0, 1, u, v );
 		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
@@ -3939,7 +3966,7 @@ static __device__ typename CamOf<GLARE>::T cameraSample( unsigned px, unsigned p
 	const double jitter = ps.rng.uniformD();
 	double time = ( jitter + slice ) / nSqrd;
 	if( ps.stratify && !params.whitted && nSqrd > 1 ) time = ps.shutterTimeStratified( jitter );
-	if( params.noiseMode ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
+	if( params.noiseMode || BLOCKS_ON ) time = ps.stratify ? ps.shutterTimeStratified( jitter ) : jitter;
 	ps.time = (float)time;
 	// mrt-76: the camera's wavelength (traced lens, diffraction), then the traced lens.
 	//  mrt-85: four of them, the hero's u rotated by quarters (camera_optics.h)
@@ -4342,8 +4369,16 @@ static __device__ __forceinline__ void renderSample(){
 	ps.stratify = params.stratify != 0;
 	ps.even = params.stratify == 2;
 	ps.seed = params.seed;  ps.pixel = pixel;
-	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
-	ps.rng.seed( params.seed, pixel, (uint64_t)params.sampleIndex + 1 );
+	int sample = params.sampleIndex, count = params.sampleCount;
+#ifdef MRT_LAMP_ALL
+	if( BLOCKS_ON ){		// mrt-197 (mray.cc mergeTile): this pass's share of the pixel's own count, one sample a launch
+		count = blockCount( pixel );
+		sample = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes ) + params.blocks.sub;
+		if( sample >= mrt::blocks::firstOf( params.sampleIndex + 1, count, params.blocks.passes ) ) return;
+	}
+#endif
+	ps.k = sample;  ps.count = count;
+	ps.rng.seed( params.seed, pixel, (uint64_t)sample + 1 );
 
 	if( params.whitted ){
 		Aov aov;
@@ -5035,13 +5070,13 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 			if( !flat || !( ( bits & LAMP_MATT ) || m.kind != MAT_PHONG || mean3( kdSeen ) > 0.0f ) ) continue;
 			float3 e;
 			if( bits & LAMP_MATT ){
-				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc LAMP_JFX );
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc LAMP_BLOCK LAMP_JFX );
 				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * lamp::share( r, LAMP_ONE ) );
 			}
 			else{
 				float dens;
 				const float3 fc = lampGlossyF( m, seen, J.p, J.N, c, -J.d, dens );
-				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens LAMP_JFX );
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens LAMP_BLOCK LAMP_JFX );
 				e = mul( J.beta, fc ) * ( Pc / J.gi * lamp::share( r, LAMP_ONE ) );
 			}
 			lampAdd( (unsigned long long)(unsigned)fy * L.cam.w + (unsigned)fx,
@@ -5280,13 +5315,13 @@ extern "C" __global__ void __raygen__lamps(){
 						const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
 #endif
 						if( bits & LAMP_MATT ){
-							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc LAMP_FX );
+							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc LAMP_BLOCK LAMP_FX );
 							lampAdd( at, mul( beta, kdSeen ) * ( si / ( gi * PI ) * Pc * lamp::share( r, LAMP_ONE ) ) );
 						}
 						else{		// mrt-169
 							float dens;
 							const float3 fc = lampGlossyF( m, seen, p, N, c, -d, dens );
-							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * dens LAMP_FX );
+							const float r = lamp::ratio( pixels, pA, pw, cosL, Pc * dens LAMP_BLOCK LAMP_FX );
 							lampAdd( at, mul( beta, fc ) * ( Pc / gi * lamp::share( r, LAMP_ONE ) ) );
 						}
 					}
@@ -5411,7 +5446,7 @@ extern "C" __global__ void __raygen__lamps(){
 							const float far = shadowToward( from, P.cam.eye, ws );
 #endif
 							if( seen > 0.0f && far > 0.0f && mneeVisible( from, ws, far, time ) ){
-								const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_FX );
+								const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_BLOCK LAMP_FX );
 #ifndef MRT_LAMP_LENS
 								const unsigned long long at = (unsigned long long)(unsigned)fy * P.cam.w + (unsigned)fx;
 #endif
@@ -5481,7 +5516,7 @@ extern "C" __global__ void __raygen__lamps(){
 				const float far = shadowToward( from, P.cam.eye, ws );
 #endif
 				if( !( far > 0.0f && mneeVisible( from, ws, far, time ) ) ) return;
-				const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_FX );
+				const float r = lamp::ratio( pixels, pA, pw, cosL, seen LAMP_BLOCK LAMP_FX );
 #ifdef MRT_LAMP_LENS
 				lampAdd( at, mul( mul( beta, T ), f3( 1 ) - R )
 #else
