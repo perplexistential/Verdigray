@@ -1678,6 +1678,9 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		unsigned dcTrav, dcState, cont;
 		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, 1, 0, 0, &dcTrav, &dcState, &cont ) );
 		OPTIX_CHECK( optixPipelineSetStackSize( P.images, dcTrav, dcState, cont, 2 ) );
+		// mrt-199 (measuring): the raygen's continuation stack is what a lane keeps across a trace (saved before, read back after)
+		cerr << "gpu: lamp images' pipeline: continuation stack " << cont << " B a thread (raygen " << ss.cssRG << ", closest hit " << ss.cssCH << ", miss " << ss.cssMS
+			<< ", any hit " << ss.cssAH << ", intersection " << ss.cssIS << ")" << ( logSize > 1 ? "; optix: " : "" ) << ( logSize > 1 ? log : "" ) << endl;
 		stage( "film points' pipeline created" );
 	}
 	return true;
