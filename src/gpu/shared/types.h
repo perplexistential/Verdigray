@@ -497,6 +497,8 @@ struct GpuImages {
 	int                 inlineLights;	// mrt-199 (MRT_IMAGE_INLINE_LIGHTS=1, to time it): the traced lamps' test inlined (mesh_join.cuh imageNearestLight)
 	int                 probe;		// mrt-199 (with marking): a probe of the marking jobs' cost, this many points a pixel, one job a pixel, random numbers
 									//  of their own, marking nothing: their rays (jobRays) order the marking jobs (gpu_host.cc, MRT_IMAGE_PROBE)
+	unsigned*           smLanes;	// mrt-199 (with clocks, measuring only): by SM (%smid & 127), 2 counts: the lanes at work on it now, and the
+									//  most at once (the occupancy the card gives the points' raygen); null: not counted
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of

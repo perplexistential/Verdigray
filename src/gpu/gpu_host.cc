@@ -1428,10 +1428,18 @@ struct PipeSet {
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	OptixPipeline images = nullptr;		// mrt-199: the film points' launches alone (only join), linked from the same module
+	// mrt-199 (MRT_IMAGE_REGS=N, to time it): the points' groups (18 raygen, 1-2 misses, 3-4 hits) from a second module of the same
+	//  IR compiled with maxRegisterCount N (OptiX 9.1 guide 6.3: compile options may differ between modules); 0: none
+	int imageRegs = 0;
+	OptixModule imageModule = nullptr;
+	OptixProgramGroup imageGroups[19] = {};
 	void destroy( void ){
 		if( pipeline ) optixPipelineDestroy( pipeline );
 		if( images ) optixPipelineDestroy( images );
 		images = nullptr;
+		for( OptixProgramGroup& g : imageGroups ) if( g ){ optixProgramGroupDestroy( g );  g = nullptr; }
+		if( imageModule ) optixModuleDestroy( imageModule );
+		imageModule = nullptr;
 		for( unsigned g : used ) if( groups[g] ) optixProgramGroupDestroy( groups[g] );
 		if( module ) optixModuleDestroy( module );
 		pipeline = nullptr;  module = nullptr;  used.clear();
@@ -1750,6 +1758,30 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  (__raygen__images), the misses and the hits they trace into, no callable. Tracing from the raygen alone, depth 1
 	if( P.join ){
 		std::vector<OptixProgramGroup> few{ P.groups[18], P.groups[1], P.groups[2], P.groups[3], P.groups[4] };
+		// mrt-199 (MRT_IMAGE_REGS=N, to time it): those five groups from a second module, the same IR with at most N registers a thread
+		//  (the raygen's registers bound how many lanes an SM holds; the same arithmetic, other register use). Not with hair (its
+		//  curve groups would need a built-in intersection module of the same options)
+		const char* regs = getenv( "MRT_IMAGE_REGS" );
+		P.imageRegs = regs && !P.curves ? atoi( regs ) : 0;
+		if( P.imageRegs > 0 ){
+			OptixModuleCompileOptions regOpt = modOpt;
+			regOpt.maxRegisterCount = P.imageRegs;
+			logSize = sizeof( log );
+			OPTIX_CHECK( compileModule( ctx, &regOpt, &pipeOpt, (const char*)ir, irLen, log, &logSize, &P.imageModule ) );
+			for( unsigned g : { 18u, 1u, 2u, 3u, 4u } ){
+				OptixProgramGroupDesc d = desc[g];
+				if( d.kind == OPTIX_PROGRAM_GROUP_KIND_RAYGEN ) d.raygen.module = P.imageModule;
+				else if( d.kind == OPTIX_PROGRAM_GROUP_KIND_MISS ) d.miss.module = P.imageModule;
+				else{
+					d.hitgroup.moduleCH = P.imageModule;  d.hitgroup.moduleAH = P.imageModule;
+					if( d.hitgroup.moduleIS == P.module ) d.hitgroup.moduleIS = P.imageModule;
+				}
+				logSize = sizeof( log );
+				OPTIX_CHECK( optixProgramGroupCreate( ctx, &d, 1, &pgOpt, log, &logSize, &P.imageGroups[g] ) );
+			}
+			few = { P.imageGroups[18], P.imageGroups[1], P.imageGroups[2], P.imageGroups[3], P.imageGroups[4] };
+			cerr << "gpu: lamp images: their programs from a second module, at most " << P.imageRegs << " registers a thread (MRT_IMAGE_REGS)" << endl;
+		}
 		if( P.curves ){ few.push_back( P.groups[6] );  few.push_back( P.groups[7] ); }
 		OptixPipelineLinkOptions fewOpt = {};
 		fewOpt.maxTraceDepth = 1;
@@ -2327,7 +2359,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( joinCode ){
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[3] ) );
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[16], &cc[4] ) );
-		OPTIX_CHECK( optixSbtRecordPackHeader( groups[18], &rgImages ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageModule ? ps->imageGroups[18] : groups[18], &rgImages ) );
 	}
 	DevBuf dRg, dRgPhotons, dRgLamps, dRgImages, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
@@ -2340,10 +2372,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  (Whitted's, ray type 1, which the points never trace) the same kind of hit or miss of ray type 0
 	DevBuf dMsImages, dHgImages;
 	if( joinCode ){
-		std::vector<SbtRecord<Empty>> hitFew{ hg[3], hg[3], hg[4], hg[4] };
+		SbtRecord<Empty> msFew[2] = { ms3[0], ms3[1] }, hgFew[5] = {};
+		hgFew[3] = hg[3];  hgFew[4] = hg[4];
+		if( ps->imageModule ){		// (MRT_IMAGE_REGS: the second module's groups; never with hair)
+			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[1], &msFew[0] ) );
+			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[2], &msFew[1] ) );
+			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[3], &hgFew[3] ) );
+			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[4], &hgFew[4] ) );
+		}
+		std::vector<SbtRecord<Empty>> hitFew{ hgFew[3], hgFew[3], hgFew[4], hgFew[4] };
 		if( hasCurves ){ hitFew.push_back( hg[6] );  hitFew.push_back( hg[6] );  hitFew.push_back( hg[7] );  hitFew.push_back( hg[7] ); }
-		else for( int k = 0; k < 2; k++ ){ hitFew.push_back( hg[3] );  hitFew.push_back( hg[3] ); }
-		if( !dMsImages.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[0] } ) || !dHgImages.upload( hitFew ) ) return false;
+		else for( int k = 0; k < 2; k++ ){ hitFew.push_back( hgFew[3] );  hitFew.push_back( hgFew[3] ); }
+		if( !dMsImages.upload( std::vector<SbtRecord<Empty>>{ msFew[0], msFew[1], msFew[0] } ) || !dHgImages.upload( hitFew ) ) return false;
 	}
 	OptixShaderBindingTable sbt = {};
 	sbt.raygenRecord = dRg.dptr();
@@ -2792,7 +2832,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder, dImageJobRays;
+	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder, dImageJobRays, dImageSm;
 	// mrt-199: the jobs dealt to the lanes from a list (GpuImages::order): pixels in Z order, so that the jobs at work at a time
 	//  lie in a compact patch of the picture and not along two rows; the counting points' with the marked cells' jobs first (the
 	//  longest first: the last ones dealt are short). Each lane takes the next as it comes. MRT_IMAGE_ORDER (to time them): 0 by
@@ -2840,6 +2880,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
 			CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
 			P.lampSeen.clocks = dImageClocks.as<unsigned long long>();
+			// and the lanes at work on each SM at once (mesh_join.cuh imageRun; 128 SMs at most, %smid & 127)
+			if( !dImageSm.alloc( 256 * sizeof( unsigned ) ) ){ cerr << "gpu: out of device memory (lamp images' SM counts)" << endl;  return false; }
+			CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
+			P.lampSeen.smLanes = dImageSm.as<unsigned>();
 		}
 		// mrt-199: each job's rays (ORDER 3 reads the marking jobs'; with the clocks, both phases' are reported)
 		if( imageOrderMode == 3 || P.lampSeen.clocks ){
@@ -3150,6 +3194,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< ", outside imageRay " << 1.0 - ( c[IMAGE_CLK_TRACE] + c[IMAGE_CLK_LIGHTS] + c[IMAGE_CLK_SHADE] ) / cyc << "; lanes of 32 together, at the loop's top "
 			<< c[IMAGE_CLK_ACTIVE] / rays << ", after the trace " << c[IMAGE_CLK_ACTIVE_TRACE] / rays << "; resident lanes an SM (at " << khz / 1000 << " MHz, " << sms << " SMs) "
 			<< cyc / ( phaseMs * 1e-3 * khz * 1e3 * sms ) << "; tail launches " << imageTail << ", " << (int)imageTailMs << " ms" << endl;
+		if( dImageSm.p ){		// the most lanes at work on an SM at once: the occupancy the points' raygen gets (its registers' limit)
+			std::vector<unsigned> sm( 256 );
+			CUDA_CHECK( cudaMemcpy( sm.data(), dImageSm.p, dImageSm.bytes, cudaMemcpyDeviceToHost ) );
+			CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
+			unsigned most = 0, least = ~0u, seen = 0;  double all = 0.0;
+			for( int k = 0; k < 128; k++ ) if( sm[2 * k + 1] ){ most = std::max( most, sm[2 * k + 1] );  least = std::min( least, sm[2 * k + 1] );  all += sm[2 * k + 1];  seen++; }
+			cerr << "image clocks, " << phase << ": the most lanes at work on an SM at once: " << most << " (least of the SMs " << ( seen ? least : 0 ) << ", mean "
+				<< ( seen ? all / seen : 0.0 ) << ", over " << seen << " SMs)" << endl;
+		}
 		cerr << "image clocks, " << phase << ", points by rays (2^b to 2^(b+1)-1), b = 0..15:";
 		for( int b = 0; b < 16; b++ ) cerr << " " << (unsigned long long)c[IMAGE_CLK_HIST + b];
 		cerr << endl;
