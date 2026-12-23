@@ -2881,7 +2881,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 				if( reflected ){
 					const float3 wi = d + nn * ( 2.0f * cosI );
-					lost = length( wi ) <= 1e-10f;
+					lost = length( wi ) <= 1e-10f || ( blendedOver( n, gn ) && !lamp::glassWay( true, dot( d, gn ), dot( wi, gn ) ) );		// mrt-193 (path.cc)
 					if( !lost ){
 						rd = tfTransfer( rd, th, p, nn, entering ? 1.0f : -1.0f,
 							[]( float3 dd, float3 nv, float3& out ){
@@ -2926,7 +2926,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				betX[j] = reflected ? mul( betX[j], Fc ) / F : mul( betX[j], f3( 1 ) - Fc ) / ( 1.0f - F );
 			if( reflected ){
 				const float3 wi = d + nn * ( 2.0f * cosI );
-				if( length( wi ) <= 1e-10f ) break;
+				if( length( wi ) <= 1e-10f || ( blendedOver( n, gn ) && !lamp::glassWay( true, dot( d, gn ), dot( wi, gn ) ) ) ) break;		// mrt-193 (path.cc)
 				rd = tfTransfer( rd, th, p, nn, entering ? 1.0f : -1.0f,
 					[]( float3 dd, float3 nv, float3& out ){
 						out = dd + nv * ( 2.0f * fminf_( 1.0f, -dot( dd, nv ) ) );
@@ -2970,7 +2970,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 		////////// glass: Fresnel picks reflection or refraction (path.cc) //////////
 		if( m.glass.on && m.kind != MAT_HAIR ){		// path.cc: !onHair (photon.cc refracts at hair too: tracePhoton keeps glass.on)
-			const bool entering = dot( d, n ) < 0.0f;
+			const bool entering = dot( d, gn ) < 0.0f;		// mrt-193: by the true face (glassScatter)
 			const int ballHere = lampFirst && entering ? params.lamp.surf[surf].ball : -1;
 			lampFirst = false;
 #ifdef MRT_MESH_JOIN
@@ -3024,12 +3024,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				bool reflected;
 				if( roughGlass ){
 					float gw;
-					if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, pick, wi, reflected, gw ) )
+					if( !glassScatterRough( d, n, gn, ior, m.glass.blur, u, v, pick, wi, reflected, gw ) )
 						return false;
 					beta = beta * gw;
 					scaleX( gw );
 				}
-				else if( !glassScatter( d, n, ior, m.glass.blur, u, v, pick, wi, reflected ) )
+				else if( !glassScatter( d, n, gn, ior, m.glass.blur, u, v, pick, wi, reflected ) )
 					return false;
 				// mrt-170 (path.cc): by way of one glass ball, off it or through it
 				if( ballHere >= 0 ){ lampBall = ballHere;  lampIn = reflected ? 0 : 1;  lampOpen = !reflected;  lampD0 = d; }
@@ -3039,9 +3039,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 				{
 					// texture filtering: a clear bounce carries the differentials (path.cc)
-					const bool entering = dot( d, n ) < 0.0f;
-					const float3 nn = entering ? n : -n;
-					const float sg = entering ? 1.0f : -1.0f;
+					const bool facing = dot( d, n ) < 0.0f;		// (the side: entering, by the true face)
+					const float3 nn = facing ? n : -n;
+					const float sg = facing ? 1.0f : -1.0f;
 					if( roughGlass )
 						rd = noDiff();		// none through a rough surface (path.cc)
 					else if( reflected )
@@ -3064,14 +3064,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 #ifdef MRT_MESH_JOIN
 				if( eyeLen >= 0 ){
-					const float F = glassReflectance( d, n, ior, false, 0.0f, 0.0f, 0.0f );
+					const float F = glassReflectance( d, n, gn, ior, false, 0.0f, 0.0f, 0.0f );
 					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen & ( EYE_MIRROR - 1 ) );
 					eyeLen++;  eyeDist += tHit;  eyeKey = joinKey( eyeKey, surf, reflected );
 				}
 #endif
 #ifdef MRT_LAMP_ALL
-				if( bounces > 0 && ( params.lamp.surf[surf].bits & LAMP_GLASS )		// mrt-180 (path.cc)
-					&& !lamp::faceAllows( dot( d, n ), dot( d, gn ), dot( wi, n ), dot( wi, gn ) ) ) return false;
+				// (mrt-193: glassScatter's lamp::glassWay in mrt-180's lamp::faceAllows' place)
 				if( lampQ > 0.0f ){
 					lampQ = lampTimes( lampQ, lampTilt( dot( wi, n ), dot( wi, gn ) ) * lampTilt( dot( d, gn ), dot( d, n ) ) );
 					if( !reflected ) lampQ *= entering ? ior * ior : 1.0f / ( ior * ior );
@@ -3106,7 +3105,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #endif
 			Both w;
 			if( splitting && bounces == 0 && numWaiting < split::MAX_WAITING && depth < split::LONG ){
-				const float F = glassReflectance( d, n, ior, roughGlass, m.glass.blur, u, v );
+				const float F = glassReflectance( d, n, gn, ior, roughGlass, m.glass.blur, u, v );
 				two = F < 1.0f;
 				if( two && !bothWays( f3( F ), c, c2, depth, w ) ) break;
 			}
@@ -3134,12 +3133,12 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const bool roughGlass = m.glass.blur > 0.0f && !params.glossCone;
 			if( roughGlass ){
 				float gw;
-				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) )
+				if( !glassScatterRough( d, n, gn, ior, m.glass.blur, u, v, c, wi, reflected, gw ) )
 					break;
 				beta = beta * gw;
 				scaleX( gw );
 			}
-			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) )
+			else if( !glassScatter( d, n, gn, ior, m.glass.blur, u, v, c, wi, reflected ) )
 				break;
 			// mrt-170 (path.cc): by way of one glass ball, off it or through it
 			if( ballHere >= 0 ){ lampBall = ballHere;  lampIn = reflected ? 0 : 1;  lampOpen = !reflected;  lampD0 = d; }
@@ -3149,9 +3148,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			{
 				// texture filtering: a clear bounce carries the differentials (path.cc)
-				const bool entering = dot( d, n ) < 0.0f;
-				const float3 nn = entering ? n : -n;
-				const float sg = entering ? 1.0f : -1.0f;
+				const bool facing = dot( d, n ) < 0.0f;		// (the side: entering, by the true face)
+				const float3 nn = facing ? n : -n;
+				const float sg = facing ? 1.0f : -1.0f;
 				if( roughGlass )
 					rd = noDiff();		// none through a rough surface (path.cc)
 				else if( reflected )
@@ -4610,7 +4609,7 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 		// photon.cc has no thin-walled case: a photon refracts through a sheet as through
 		//  solid glass (the sheet's glass parameters are exported, `on` is off for tracePath)
 		if( m.glass.on || m.kind == MAT_SHEET ){
-			const bool entering = dot( d, n ) < 0.0f;
+			const bool entering = dot( d, sh.gn ) < 0.0f;		// mrt-193: by the true face (glassScatter)
 			if( !entering ) phi = mul( phi, beer( m.glass.ext, h.t ) );
 			float ior = m.glass.ior;
 			if( m.glass.abbe > 0.0f ){		// one wavelength from here on
@@ -4626,10 +4625,10 @@ static __device__ void tracePhoton( float3 o, float3 d, float3 phi, bool unfold,
 			bool reflected;
 			if( m.glass.blur > 0.0f && !params.glossCone ){		// rough GGX dielectric (mrt-95)
 				float gw;
-				if( !glassScatterRough( d, n, ior, m.glass.blur, u, v, c, wi, reflected, gw ) ) return;
+				if( !glassScatterRough( d, n, sh.gn, ior, m.glass.blur, u, v, c, wi, reflected, gw ) ) return;
 				phi = phi * gw;
 			}
-			else if( !glassScatter( d, n, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
+			else if( !glassScatter( d, n, sh.gn, ior, m.glass.blur, u, v, c, wi, reflected ) ) return;
 			specularCount++;
 			if( m.photonFallback ) fallback = true;
 			d = normalize( wi );
@@ -5315,20 +5314,19 @@ extern "C" __global__ void __raygen__lamps(){
 #endif
 
 		if( bits & LAMP_GLASS ){
-			if( dot( d, n ) >= 0.0f ) beta = mul( beta, beer( m.glass.ext, h.t ) );
+			// mrt-193: the side by the true face (glassScatter, lamp::glassWay)
+			if( dot( d, face ) >= 0.0f ) beta = mul( beta, beer( m.glass.ext, h.t ) );
 			float3 wi;
 			bool reflected;
-			if( !glassScatter( d, n, m.glass.ior, 0.0f, 0.0f, 0.0f, rng.uniform(), wi, reflected ) ) return;
+			if( !glassScatter( d, n, face, m.glass.ior, 0.0f, 0.0f, 0.0f, rng.uniform(), wi, reflected ) ) return;
 			if( !reflected ){		// no eta^2, as the path tracer (Scene::lampPath)
-				const float eta = dot( d, n ) < 0.0f ? 1.0f / m.glass.ior : m.glass.ior;
+				const float eta = dot( d, face ) < 0.0f ? 1.0f / m.glass.ior : m.glass.ior;
 				beta = beta * ( eta * eta );
 #ifdef MRT_LAMP_ALL
 				F *= eta * eta;
 #endif
 			}
-#ifdef MRT_LAMP_ALL
-			if( !lamp::faceAllows( dot( d, n ), dot( d, face ), dot( wi, n ), dot( wi, face ) ) ) return;
-#endif
+			// (mrt-193: glassScatter's lamp::glassWay in mrt-180's lamp::faceAllows' place)
 			d = normalize( wi );
 			// light's own direction of travel at an interpolated normal (Veach 1997, 5.3.2)
 			const float so = fabsf( dot( d, n ) );

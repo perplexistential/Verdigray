@@ -93,12 +93,31 @@ struct Vtx {
 	D3 p, n;			// position, unit shading normal as the hit gives it
 	Shape sh;
 	double ior = 0.0;	// > 0: refracts (glass, liquid); 0: a mirror
-	bool entering = true;	// refraction: the chain, followed from x0, goes into the medium here
+	bool entering = true;	// refraction: the chain, followed from x0, goes into the medium here (by the true face, mrt-193)
+	bool facing = true;		// mrt-193: and it comes in on n's side (they differ between a blended n and the true face)
 	D3 s, t;			// tangent frame (the solver's)
 	// mrt-108, rough glass: GGX alpha (> 0: rough) and the microfacet normal's
-	//  components along s, t (it faces the incoming side: entering ? n : -n)
+	//  components along s, t (it faces the incoming side: facing ? n : -n)
 	double alpha = 0.0, ms = 0.0, mt = 0.0;
 };
+
+// mrt-193: the true face under the unit shading normal n at a vertex of shape sh, turned to n's
+//  side (lamp::glassWay); false: n is it (flat, a sphere)
+MRT_MN bool trueFace( const Shape& sh, const D3& n, D3& g ){
+	if( sh.kind != 2 ) return false;
+	g = cross( sh.e1, sh.e2 );
+	const double l = len( g );
+	if( !( l > 0.0 ) ) return false;
+	g = g * ( dot( g, n ) < 0.0 ? -1.0 / l : 1.0 / l );
+	return true;
+}
+// is n blended over the true face g? (bit for bit: a flat face's n is its g, mneeHitD)
+MRT_MN bool blendedOver( const D3& n, const D3& g ){ return n.x != g.x || n.y != g.y || n.z != g.z; }
+// which side of the vertex a direction w is on (< 0: going in): by the true face (or n)
+MRT_MN double faceSide( const Shape& sh, const D3& n, const D3& w ){
+	D3 g;
+	return trueFace( sh, n, g ) ? dot( w, g ) : dot( w, n );
+}
 
 // dn for a move dp in the tangent plane at p
 MRT_MN D3 normalMove( const Shape& sh, const D3& p, const D3& dp ){
@@ -161,7 +180,7 @@ MRT_MN void sampleRoughM( double alpha, double u, double v, double& ms, double& 
 
 // a rough vertex's microfacet normal (world): on the incoming side
 MRT_MN D3 roughM( const Vtx& v ){
-	const D3 nn = v.entering ? v.n : v.n * -1.0;
+	const D3 nn = v.facing ? v.n : v.n * -1.0;
 	const double mz2 = 1.0 - v.ms * v.ms - v.mt * v.mt;
 	return v.s * v.ms + v.t * v.mt + nn * sqrt( mz2 > 0.0 ? mz2 : 0.0 );
 }
@@ -177,7 +196,7 @@ MRT_MN double roughLambda( double z, double alpha ){
 //  wo / wi the unit directions to the previous / next vertex; 0 unless wo is above
 //  m and the macro surface and wi below both (a refraction through m)
 MRT_MN double roughG( const Vtx& v, const D3& wo, const D3& wi ){
-	const D3 nn = v.entering ? v.n : v.n * -1.0, m = roughM( v );
+	const D3 nn = v.facing ? v.n : v.n * -1.0, m = roughM( v );
 	const double om = dot( wo, m ), on = dot( wo, nn ), mnn = dot( m, nn );
 	if( !( om > 0.0 && on > 0.0 && mnn > 0.0 && dot( wi, m ) < 0.0 && dot( wi, nn ) < 0.0 ) ) return 0.0;
 	const double G2 = 1.0 / ( 1.0 + roughLambda( on, v.alpha ) + roughLambda( dot( wi, nn ), v.alpha ) );
@@ -199,7 +218,7 @@ MRT_MN bool halfC( const Vtx& v, const D3& p, const D3& n, const D3& s, const D3
 	if( !( l > 1e-12 ) ) return false;
 	h = h * ( 1.0 / l );
 	if( v.alpha > 0.0 ){		// rough: h = m, m on the incoming side
-		if( dot( h, n ) * ( v.entering ? 1.0 : -1.0 ) < 0.0 ) h = h * -1.0;
+		if( dot( h, n ) * ( v.facing ? 1.0 : -1.0 ) < 0.0 ) h = h * -1.0;
 		c[0] = dot( h, s ) - v.ms;
 		c[1] = dot( h, t ) - v.mt;
 		return true;

@@ -394,6 +394,7 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 					if( dot( sn, normal ) < 0 )		// keep the face's side
 						sn = -sn;
 					hit.setNormal( sn );
+					hit.setTrueNormal( normal );		// mrt-193: glass's side
 					return true;
 				}
 			}
@@ -468,6 +469,7 @@ bool plane::intersectAt( ray_t& ray, double t0, double t1, hit_t& hit, const gmV
 		if( len > 1e-12 ){
 			sn = sn * ( 1.0 / len );
 			hit.setNormal( dot( sn, n ) < 0 ? -sn : sn );		// keep the face's side
+			hit.setTrueNormal( n );		// mrt-193: glass's side
 			return true;
 		}
 	}

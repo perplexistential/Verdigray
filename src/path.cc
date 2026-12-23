@@ -1340,10 +1340,13 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			if( !hitOn( i, og + d * ( 1e-9 * l ), d, hit, q, s ) ) return false;
 			gmVector3 n = hit.getNormal();
 			n.normalize();
-			if( !prim[i] && ( dot( d, n ) < 0.0 ) != vx.entering ) return false;
+			mn::Shape sh;
+			mneeShape( hit, sh );
+			// mrt-193: the side by the true face (lamp::glassWay)
+			if( !prim[i] && ( mn::faceSide( sh, toD( n ), toD( d ) ) < 0.0 ) != vx.entering ) return false;
 			vx.p = toD( q );
 			vx.n = toD( n );
-			mneeShape( hit, vx.sh );
+			vx.sh = sh;
 			surf[i] = s;
 			return true;
 		}
@@ -1373,21 +1376,22 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			gmVector3 n = hit.getNormal();
 			n.normalize();
 			const gmVector3 q = o + d * ( off + hit.getT() );
-			const bool ent = dot( d, n ) < 0.0;
+			mneeShape( hit, vx[k].sh );
+			const bool ent = mn::faceSide( vx[k].sh, toD( n ), toD( d ) ) < 0.0;		// mrt-193: by the true face
 			vx[k].p = toD( q );
 			vx[k].n = toD( n );
 			vx[k].ior = m->getRefractIndexAt( lamS );		// getRefractIndex() unless dispersive
 			vx[k].entering = ent;
+			vx[k].facing = dot( d, n ) < 0.0;
 			// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
 			vx[k].alpha = m->getBlur() > 0.0 ? ggx::blurAlpha( m->getBlur(), vx[k].ior ) : 0.0;
 			vx[k].ms = vx[k].mt = 0.0;
 			if( vx[k].alpha > 0.0 ) mn::sampleRoughM( vx[k].alpha, ur[k][0], ur[k][1], vx[k].ms, vx[k].mt );
-			mneeShape( hit, vx[k].sh );
 			t.mat[k] = m;
 			t.prim[k] = NULL;
 			t.surf[k] = s;
 			k++;
-			const gmVector3 nn = ent ? n : -n;
+			const gmVector3 nn = dot( d, n ) < 0.0 ? n : -n;		// faces the ray
 			const double eta = ent ? 1.0 / vx[k - 1].ior : vx[k - 1].ior;
 			o = q;
 			// rough: on about the vertex's m, so the seed starts in the tilted chain's
@@ -1484,6 +1488,8 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 				if( vx[i].ior <= 0.0 ){
 					if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
 					material* mm = tr.prim[i]->owner->getMaterial();
+					// mrt-193: a sheet's, by its true face too (lamp::glassWay, as tracePath's sheets)
+					if( mm->isThinWalled() && !( mn::faceSide( vx[i].sh, vx[i].n, toD( din ) ) * mn::faceSide( vx[i].sh, vx[i].n, toD( dout ) ) < 0.0 ) ) return zero;
 					gmVector3 R;
 					if( mm->isThinWalled() )		// a sheet (mrt-108): its reflectance at this angle
 						R = shellReflectance( tr.surf[i], mm, q, std::min( 1.0, fabs( ci ) ), time );
@@ -1494,7 +1500,10 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 					T = mul( T, R );
 					continue;
 				}
-				if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+				// mrt-193: through the true face too, going in as the chain says (lamp::glassWay)
+				const double gi = mn::faceSide( vx[i].sh, vx[i].n, toD( din ) ), go = mn::faceSide( vx[i].sh, vx[i].n, toD( dout ) );
+				if( !( ci * co > 0.0 ) || !( gi * go > 0.0 ) || ( gi < 0.0 ) != vx[i].entering ) return zero;
+				if( vx[i].alpha > 0.0 && ( ci < 0.0 ) != vx[i].facing ) return zero;		// rough: m on the side it was solved on
 				if( tr.mat[i]->isDispersive() ) disp = true;
 				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 				double cosI = std::min( 1.0, fabs( ci ) ), gw = 1.0;
@@ -2395,7 +2404,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		////////// glass: Fresnel picks reflection or refraction //////////
 		if( !onHair && m->isDielectric() && m->getRefractIndex() > 0.0 ){
-			const bool entering = dot( d, n ) < 0.0;
+			// mrt-193: which side the ray is on by the true face, the way by n turned to the ray, and
+			//  a way to the wrong side of the face is lost (lamp::glassWay)
+			gmVector3 gface;
+			const bool blended = glassFace( hit, n, ng, gface );
+			const bool entering = dot( d, gface ) < 0.0, facing = dot( d, n ) < 0.0;
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
 			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
@@ -2431,7 +2444,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				ior = m->getRefractIndexAt( lambda );
 			}
 			const double eta = entering ? 1.0 / ior : ior;
-			const gmVector3 nn = entering ? n : -n;		// faces the incoming ray
+			const gmVector3 nn = facing ? n : -n;		// faces the incoming ray
 			// blur: a rough GGX dielectric (mrt-95, microfacet.h; Walter et al. 2007),
 			//  unless `gloss_cone on`. The ray meets a sampled visible microfacet normal
 			//  nm in place of nn: Fresnel picks reflection or refraction at nm, and the
@@ -2512,7 +2525,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				else if( reflected ){
 					wi = d + nn * ( 2.0 * cosI );
-					out = specDiff( nn, entering ? 1.0 : -1.0,
+					out = specDiff( nn, facing ? 1.0 : -1.0,
 						[]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
 							out = dd + nv * ( 2.0 * std::min( 1.0, -dot( dd, nv ) ) );
 							return true;
@@ -2531,7 +2544,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					wi = d * eta + nn * ( eta * cosI - cosT );
 					double blur = m->getBlur();
 					if( blur <= 0.0 )
-						out = specDiff( nn, entering ? 1.0 : -1.0,
+						out = specDiff( nn, facing ? 1.0 : -1.0,
 							[eta]( const gmVector3& dd, const gmVector3& nv, gmVector3& out ){
 								const double ci = std::min( 1.0, -dot( dd, nv ) );
 								const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
@@ -2548,10 +2561,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				}
 				if( wi.length() <= gmEPSILON )
 					return false;
-				if( lamp.everywhere && bounces > 0 && lampGlass( s ) ){		// mrt-180
-					gmVector3 face;
-					if( lampFace( s, hit, n, face ) && !mrt::lamp::faceAllows( dot( d, n ), dot( d, face ), dot( wi, n ), dot( wi, face ) ) ) return false;
-				}
+				// mrt-193 (in mrt-180's place: lamp::faceAllows past the first matt bounce)
+				if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( wi, gface ) ) ) return false;
 				if( lamp.everywhere && lt.q > 0.0 ){		// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
 					gmVector3 face;
 					lt.q = lampFace( s, hit, n, face ) ? lt.q * lamp.tilt( dot( wi, n ), dot( wi, face ) ) * lamp.tilt( dot( d, face ), dot( d, n ) )

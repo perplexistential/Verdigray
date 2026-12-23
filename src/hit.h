@@ -31,7 +31,14 @@ class hit_t
 		double getU( void ){ return uv_u; }
 		double getV( void ){ return uv_v; }
 		void setUV( double u, double v ){ uv_u = u; uv_v = v; uvValid = true; }
-		void clearUV( void ){ uvValid = false; tangentValid = false; face = NULL; sphereR = 0; fpNormalSet = false; }
+		void clearUV( void ){ uvValid = false; tangentValid = false; face = NULL; sphereR = 0; fpNormalSet = false; trueNSet = false; }
+
+		// mrt-193: the triangle's own normal where the normal above is blended from its corners
+		//  (plane::intersect, intersectAt; the side the blend kept). Unset: the normal is the
+		//  surface's own (before any bump: Scene::surfaceAlbedo changes the normal, not this)
+		bool hasTrueNormal( void ) const { return trueNSet; }
+		gmVector3 getTrueNormal( void ) const { return trueN; }
+		void setTrueNormal( const gmVector3& g ){ trueN = g; trueNSet = true; }
 
 		// mrt-194 (material.h): what the material's maps say here; Scene::surfaceAlbedo
 		//  sets all three on every call. mapRough: roughness_map's roughness (< 0: no
@@ -75,6 +82,8 @@ class hit_t
 		double sphereR = 0;
 		gmVector3 fpNormal;
 		bool fpNormalSet = false;
+		gmVector3 trueN;
+		bool trueNSet = false;
 };
 
 #endif
