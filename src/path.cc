@@ -2620,6 +2620,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		// metal frame
 		metal_params* mp = m->getMetal();
+		// mrt-194 (material.h): a metal's or the layers' base roughness here, as the maps give it
+		//  (hit.h): roughness_map in place of `roughness`, widened by the bump the pixel averaged
+		//  away (skin.h)
+		double mAx = mp->ax, mAy = mp->ay;
+		if( ( isMetal || layered ) && ( hit.mapRough >= 0.0 || hit.bumpVar > 0.0 ) )
+			skin::mapped( mAx, mAy, hit.mapRough, hit.bumpVar );
 		gmVector3 f0K[PathLanes::N];
 		for( int k = 0; k < nA; k++ )
 			f0K[k] = spec ? spectral::reflectance( toLinear( mp->f0 ), lam[k] ) : toLinear( mp->f0 );
@@ -2715,14 +2721,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 		std::optional<principled::Layered> lay;
 		if( layered && settings.layersWeighted )
-			lay.emplace( *m->getLayers(), isMetal, f0, mp->ax, mp->ay, albedo, woL, film ? &*film : nullptr );
+			lay.emplace( *m->getLayers(), isMetal, f0, mAx, mAy, albedo, woL, film ? &*film : nullptr );
 		// traced layers (default, mrt-97): the coat and the plastic's skin are
 		//  dielectric interfaces the light refracts through (layered_walk.h)
 		std::optional<mrt::lw::Coated<double, LwFilm>> tlay;
 		LwFilm lwFilm{ film ? &*film : nullptr };
 		if( layered && !settings.layersWeighted ){
 			tlay.emplace();
-			makeCoated( *tlay, *m->getLayers(), isMetal, albedo, f0, mp->ax, mp->ay, woL, film ? &lwFilm : nullptr );
+			makeCoated( *tlay, *m->getLayers(), isMetal, albedo, f0, mAx, mAy, woL, film ? &lwFilm : nullptr );
 		}
 
 		// hair (hair_bsdf.h): x along the strand, z = wo across it, h = where
@@ -2763,11 +2769,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				return lay->evalCos( toLocal( wi ) );
 			if( isMetal && filmK[k] ){
 				double cosH;
-				const double g = ggx::evalCosNoF( woL, toLocal( wi ), mp->ax, mp->ay, cosH );
+				const double g = ggx::evalCosNoF( woL, toLocal( wi ), mAx, mAy, cosH );
 				return g > 0.0 ? filmK[k]->R( cosH ) * g : gmVector3();
 			}
 			if( isMetal )
-				return ggx::evalCos( f0K[k], woL, toLocal( wi ), mp->ax, mp->ay );
+				return ggx::evalCos( f0K[k], woL, toLocal( wi ), mAx, mAy );
 			double c = dot( ns, wi );
 			if( gen ){
 				// skin.h: fuzz + (1 - Es) (the lobes + what goes under)
@@ -2794,7 +2800,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lay )
 				return lay->pdf( toLocal( wi ) );
 			if( isMetal )
-				return ggx::pdfVNDF( woL, toLocal( wi ), mp->ax, mp->ay );
+				return ggx::pdfVNDF( woL, toLocal( wi ), mAx, mAy );
 			double c = dot( ns, wi );
 			if( gen ){
 				if( !( c > 0.0 ) ) return 0.0;
@@ -2877,7 +2883,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( eyeLen >= 0 ) behind = eyeLen > 0;
 		eyeLen = -1;
 		const bool lampSeen = lt.seen() || lampFar;
-		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief && !m->hasLobes();		// (mrt-194: skin.h, the camera's paths alone)
+		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && ( lampSeen || !( isMetal || layered ) ) && !lay && !onHair && !walkExit && !relief && !m->cameraOnly();		// (mrt-194: material.h, the camera's paths alone)
 		gmVector3 lampG;
 		bool lampOk = lampSmooth && lampFace( s, hit, n, lampG );
 		if( lampOk ){
@@ -3270,7 +3276,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
 					}
 					else if( isMetal || ( ggxSpec && cc < pS ) ){
-						const double ax = isMetal ? mp->ax : sA, ay = isMetal ? mp->ay : sA;
+						const double ax = isMetal ? mAx : sA, ay = isMetal ? mAy : sA;
 						const gmVector3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
 						const gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
 						wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
@@ -3372,14 +3378,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			bounces++;
 		}
 		else if( isMetal ){
-			gmVector3 wm = ggx::sampleVNDF( woL, mp->ax, mp->ay, u, v );
+			gmVector3 wm = ggx::sampleVNDF( woL, mAx, mAy, u, v );
 			gmVector3 wiL = wm * ( 2.0 * dot( woL, wm ) ) - woL;
 			if( wiL[2] <= 0.0 ) break;		// scattered below the surface: lost
-			const double gm = ggx::G2( woL, wiL, mp->ax, mp->ay ) / ggx::G1( woL, mp->ax, mp->ay );
+			const double gm = ggx::G2( woL, wiL, mAx, mAy ) / ggx::G1( woL, mAx, mAy );
 			for( int k = 0; k < nA; k++ )
 				bet[k] = mul( bet[k], filmK[k] ? filmK[k]->R( dot( woL, wm ) ) : ggx::schlick( f0K[k], dot( woL, wm ) ) ) * gm;
 			wi = tX * wiL[0] + tY * wiL[1] + ns * wiL[2];
-			pdfPrev = ggx::pdfVNDF( woL, wiL, mp->ax, mp->ay );
+			pdfPrev = ggx::pdfVNDF( woL, wiL, mAx, mAy );
 			specular = false;
 			causticCovered = false;
 			bounces++;

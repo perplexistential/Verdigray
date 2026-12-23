@@ -164,6 +164,20 @@ inline double widened( double alpha, double slopeVar ){
 	return std::min( 1.0, std::sqrt( alpha * alpha + 2.0 * std::max( 0.0, slopeVar ) ) );
 }
 
+// A metal's or a plastic's two alphas where the maps speak (material.h): roughness_map's
+//  value (mapRough >= 0) becomes their geometric mean, their ratio kept (a `roughness_uv`
+//  pair stays as anisotropic as it was); then the bump's lost slopes widen each
+inline void mapped( double& ax, double& ay, double mapRough, double slopeVar ){
+	if( mapRough >= 0.0 ){
+		const double a = std::max( 1e-3, mapRough * mapRough ), g = std::sqrt( ax * ay );
+		if( g > 0.0 ){ ax = ax / g * a;  ay = ay / g * a; }
+		else ax = ay = a;
+		ax = std::min( 1.0, std::max( 1e-3, ax ) );
+		ay = std::min( 1.0, std::max( 1e-3, ay ) );
+	}
+	if( slopeVar > 0.0 ){ ax = widened( ax, slopeVar );  ay = widened( ay, slopeVar ); }
+}
+
 } // namespace skin
 
 #endif // SKIN_H

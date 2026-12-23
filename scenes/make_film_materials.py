@@ -18,6 +18,14 @@ says where it is from.
   film_strands_still.ray  the same at the shutter's opening only (no keys)
   film_skin.ray         three heads: the plain material over the subsurface walk, `skin`,
                         `skin` with the fuzz
+  film_maps.ray         five heads: `roughness_map` (bands) on skin, `specular_map`
+                        (squares) on skin, both on the plain material, the bands on a
+                        plastic and on a metal
+  film_pores.ray        bump turned into roughness, the wide shot: two heads with a pore
+                        normal map too fine for the pixel, left `bump_roughness off`, right
+                        `on`. The truth to compare with is the same scene with
+                        --texture-filter off (every sample reads the map unfiltered)
+  film_pores_close.ray  the right head from 40 mm: the pores themselves
 
 The head's motion, t in frames: a turn about Y of TURN degrees a frame plus a nod about X
 that grows up the head (so the mesh bends: it is not one rigid motion). A frame's shutter is
@@ -30,6 +38,7 @@ import os
 import random
 import struct
 import sys
+import zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
 out = os.path.join(here, "film")
@@ -263,10 +272,14 @@ def enc(c):
     return " ".join("%.4f" % (12.92 * x if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055) for x in c)
 
 
-# Jensen et al. 2001 Fig. 5(b), "Skin2": diffuse reflectance 0.63 0.44 0.34; its mean free path
-#  1 / (sigma_s' + sigma_a) = 1 / (1.09 + 0.013), 1 / (1.59 + 0.070), 1 / (1.79 + 0.145) mm (derived)
+# Jensen et al. 2001 Fig. 5(b), "Skin2": diffuse reflectance A = 0.63 0.44 0.34; its mean free path
+#  l = 1 / (sigma_s' + sigma_a) = 1 / (1.09 + 0.013), 1 / (1.59 + 0.070), 1 / (1.79 + 0.145) mm (derived).
+#  `subsurface` takes the profile width d, and the walk's mean free path is d s with
+#  s = 1.9 - A + 3.5 (A - 0.8)^2 (src/gpu/shared/sss_walk.h), so d = l / s (derived)
 SKIN_COLOUR = (0.63, 0.44, 0.34)
-SKIN_UNDER = "        subsurface 0.907 0.602 0.517 0.001 1\n"
+SKIN_MFP = (1 / (1.09 + 0.013), 1 / (1.59 + 0.070), 1 / (1.79 + 0.145))
+SKIN_UNDER = "        subsurface %s 0.001 1\n" % " ".join(
+    "%.3f" % (l / (1.9 - a + 3.5 * (a - 0.8) ** 2)) for l, a in zip(SKIN_MFP, SKIN_COLOUR))
 
 
 def skin_scene():
@@ -284,10 +297,154 @@ def skin_scene():
     view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0 0.05 0.7").replace("vwidth 0.62", "vwidth 0.95").replace("aspect 1.33333333", "aspect 2").replace("xres 800", "xres 1200")
     return ("# scenes/film_skin.ray: skin (src/skin.h). Left: the plain material, one highlight lobe (phong 31: alpha 0.126,\n"
             "#  F0 0.04) over the subsurface walk. Middle: `skin`, its two lobes (alpha 0.25 and 0.125, 85 : 15, index 1.4).\n"
-            "#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2.\n"
+            "#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2 (the profile\n"
+            "#  width written is that mean free path over s(colour), as the walk reads it).\n"
             "# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
             "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s\n%s  end_scene\n\n%send_frame\n"
             % (STUDIO, FLOOR, body, view))
+
+
+def write_png(path, w, h, rows):
+    """8-bit RGB PNG; rows: h byte strings of 3 w bytes, the top row first"""
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    raw = b"".join(b"\x00" + r for r in rows)
+    with open(path, "wb") as o:
+        o.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def grey_png(path, w, h, value):
+    """value(i, j) in 0..1 (i across, j down from the top) as a grey 8-bit PNG"""
+    rows = []
+    for j in range(h):
+        rows.append(b"".join(bytes([max(0, min(255, int(round(255 * value(i, j)))))]) * 3 for i in range(w)))
+    write_png(path, w, h, rows)
+
+
+# the pore tile (TEST VALUES, not a measurement of skin): PORE_N texels of PORE_TEXEL metres, a
+#  pit every PORE_PITCH texels (jittered), each a Gaussian dip PORE_DEPTH texels deep and
+#  PORE_SIGMA texels wide. Pits a fifth of a millimetre apart and 28 um deep
+PORE_N, PORE_TEXEL, PORE_PITCH, PORE_SIGMA, PORE_DEPTH = 1024, 0.000025, 8, 1.6, 1.1
+
+
+def pore_tile(path):
+    """a periodic tangent-space normal map (OpenGL: red = +u, green = +v, v up) of the pits.
+    Returns the slope variance per axis of the map as the renderer decodes it (8 bits)"""
+    n = PORE_N
+    h = [0.0] * (n * n)
+    rng = random.Random(5)
+    reach = int(math.ceil(3.5 * PORE_SIGMA))
+    for gy in range(n // PORE_PITCH):
+        for gx in range(n // PORE_PITCH):
+            cx = (gx + 0.15 + 0.7 * rng.random()) * PORE_PITCH
+            cy = (gy + 0.15 + 0.7 * rng.random()) * PORE_PITCH
+            depth = PORE_DEPTH * (0.6 + 0.8 * rng.random())
+            x0, y0 = int(cx), int(cy)
+            for y in range(y0 - reach, y0 + reach + 1):
+                row = (y % n) * n
+                dy2 = (y - cy) ** 2
+                for x in range(x0 - reach, x0 + reach + 1):
+                    h[row + x % n] -= depth * math.exp(-((x - cx) ** 2 + dy2) / (2 * PORE_SIGMA ** 2))
+    rows = []
+    sx = sy = sxx = 0.0
+    for j in range(n):          # image row j (from the top): v falls as j grows
+        up, dn = ((j - 1) % n) * n, ((j + 1) % n) * n
+        row = j * n
+        b = bytearray(3 * n)
+        for i in range(n):
+            # heights are in texels, so central differences are the slopes
+            du = 0.5 * (h[row + (i + 1) % n] - h[row + (i - 1) % n])
+            dv = 0.5 * (h[up + i] - h[dn + i])
+            L = math.sqrt(du * du + dv * dv + 1)
+            c = [int(round(255 * (0.5 - 0.5 * du / L))), int(round(255 * (0.5 - 0.5 * dv / L))), int(round(255 * (0.5 + 0.5 / L)))]
+            b[3 * i:3 * i + 3] = bytes(c)
+            # as image_texture::slopeMoments reads it back
+            z = max(0.1, 2 * c[2] / 255 - 1)
+            a, e = -(2 * c[0] / 255 - 1) / z, -(2 * c[1] / 255 - 1) / z
+            sx += a
+            sy += e
+            sxx += a * a + e * e
+        rows.append(bytes(b))
+    write_png(path, n, n, rows)
+    m = n * n
+    return 0.5 * (sxx / m - (sx / m) ** 2 - (sy / m) ** 2)
+
+
+# the head's size in UV: around it (u) and from crown to chin (v), metres (Ramanujan's ellipse)
+def _ellipse(a, b):
+    return math.pi * (3 * (a + b) - math.sqrt((3 * a + b) * (a + 3 * b)))
+
+
+HEAD_U, HEAD_V = _ellipse(AX, AZ), 0.5 * _ellipse(AY, 0.5 * (AX + AZ))
+
+SUN = """    begin_light
+      direction %s
+      color %s
+    end_light
+"""
+
+
+def head(x, material, extra=""):
+    return ("    begin_mesh\n      file film/head_rest.obj\n      translate %.3f 0 0\n%s      smooth 1\n"
+            "      begin_material\n%s      end_material\n    end_mesh\n" % (x, extra, material))
+
+
+def maps_scene():
+    """roughness_map and specular_map: on skin, on the plain material, on a plastic and a metal"""
+    # roughness in 8 bands around the head: 0.3 and 0.7 (alpha 0.09 and 0.49)
+    grey_png(os.path.join(out, "rough_bands.png"), 64, 8, lambda i, j: 0.3 if (i // 8) % 2 else 0.7)
+    # the highlight's strength in squares: 1 and 0.15
+    grey_png(os.path.join(out, "spec_squares.png"), 64, 64, lambda i, j: 1.0 if ((i // 4) + (j // 8)) % 2 else 0.15)
+    skin = "        color %s\n        ambient 0 0 0\n        skin\n%s" % (enc(SKIN_COLOUR), SKIN_UNDER)
+    mats = [
+        skin + "        roughness_map film/rough_bands.png\n",
+        skin + "        specular_map film/spec_squares.png\n",
+        "        color 0.05 0.05 0.06\n        ambient 0 0 0\n        specular 1\n        phong 31\n"
+        "        roughness_map film/rough_bands.png\n        specular_map film/spec_squares.png\n",
+        "        color 0.45 0.07 0.05\n        ambient 0 0 0\n        plastic\n        roughness 0.5\n"
+        "        roughness_map film/rough_bands.png\n",
+        "        color 1 1 1\n        ambient 0 0 0\n        metal gold\n        roughness 0.5\n"
+        "        roughness_map film/rough_bands.png\n",
+    ]
+    body = SUN % ("-0.35 0.45 0.82", "1.5 1.5 1.5") + "".join(head(0.175 * (i - 2), m) for i, m in enumerate(mats))
+    view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0 0.05 0.7").replace("vwidth 0.62", "vwidth 1.32").replace("aspect 1.33333333", "aspect 2.5").replace("xres 800", "xres 1500")
+    return ("# scenes/film_maps.ray: the highlight's maps (src/material.h). From the left: skin with `roughness_map` (bands around\n"
+            "#  the head: roughness 0.7 and 0.3); skin with `specular_map` (squares: the highlight at 1 and at 0.15); both on the\n"
+            "#  plain material (dark, so the highlight is what shows); the bands on a plastic; the bands on a metal\n"
+            "# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+            "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s\n%s  end_scene\n\n%send_frame\n"
+            % (STUDIO.replace("environment_intensity 1", "environment_intensity 0.3").replace("exposure 0.6", "exposure 0"), FLOOR, body, view))
+
+
+def pores_scenes(var):
+    """bump_roughness: (wide, close). A small sun, so the highlight's width is the lobe's"""
+    su, sv = HEAD_U / (PORE_N * PORE_TEXEL), HEAD_V / (PORE_N * PORE_TEXEL)
+    # a dark base colour (test value), so that the highlight is what shows
+    mat = ("        color 0.05 0.04 0.035\n        ambient 0 0 0\n        skin\n        normal_map film/pores.png\n"
+           "        uv_scale %.3f %.3f\n" % (su, sv))
+    studio = STUDIO.replace("environment_intensity 1", "environment_intensity 0.15").replace("exposure 0.6", "exposure 0")
+    sun = SUN % ("-0.35 0.45 0.82", "8 8 8")
+    note = ("#  The pores: film/pores.png, pits %.2f mm apart and %.0f um deep (test values); slope variance per axis %.4f\n"
+            "#  (computed from the file), so `bump_roughness on` takes the lobes from alpha 0.25 and 0.125 to %.3f and %.3f\n"
+            "#  where the pixel resolves none of it (Hery, Kass, Ling 2014 Eq. 3)\n"
+            % (PORE_PITCH * PORE_TEXEL * 1000, PORE_DEPTH * PORE_TEXEL * 1e6, var,
+               math.sqrt(0.25 ** 2 + 2 * var), math.sqrt(0.125 ** 2 + 2 * var)))
+    wide_view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0 0.05 0.7").replace("vwidth 0.62", "vwidth 0.95").replace("aspect 1.33333333", "aspect 2").replace("xres 800", "xres 400")
+    wide = ("# scenes/film_pores.ray: bump turned into roughness (src/skin.h), the wide shot: a pixel is 1.7 mm of skin.\n"
+            "#  Left head `bump_roughness off`: the pores average away and the highlight is too tight and too bright.\n"
+            "#  Right head `on`. The truth: this scene with --texture-filter off (each sample reads the map as it is).\n"
+            "%s# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+            "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s%s\n%s%s  end_scene\n\n%send_frame\n"
+            % (note, studio, sun, FLOOR, head(-0.095, mat + "        bump_roughness off\n"),
+               head(0.095, mat + "        bump_roughness on\n"), wide_view))
+    # the close shot: 40 mm of the right head around its highlight
+    close_view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0.045 0.075 0.5").replace("coi 0 0.0 0", "coi 0.075 0.035 0.08").replace("vwidth 0.62", "vwidth 0.095").replace("xres 800", "xres 800")
+    close = ("# scenes/film_pores_close.ray: the right head of film_pores.ray from close: 40 mm of skin, the pores themselves.\n"
+             "%s# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+             "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s%s\n%s  end_scene\n\n%send_frame\n"
+             % (note, studio, sun, FLOOR, head(0.095, mat + "        bump_roughness on\n"), close_view))
+    return wide, close
 
 
 def key_times(frame):
@@ -349,6 +506,15 @@ def main():
         o.write(curves_scene())
     with open(os.path.join(here, "film_skin.ray"), "w") as o:
         o.write(skin_scene())
+    with open(os.path.join(here, "film_maps.ray"), "w") as o:
+        o.write(maps_scene())
+    var = pore_tile(os.path.join(out, "pores.png"))
+    wide, close = pores_scenes(var)
+    with open(os.path.join(here, "film_pores.ray"), "w") as o:
+        o.write(wide)
+    with open(os.path.join(here, "film_pores_close.ray"), "w") as o:
+        o.write(close)
+    print("pores: slope variance per axis %.4f" % var)
     print("wrote scenes/film_strands*.ray and scenes/film/ (%d strands, %d triangles)" % (len(strands), len(f)))
 
 

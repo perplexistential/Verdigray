@@ -1,0 +1,82 @@
+# scenes/film_pores.ray: bump turned into roughness (src/skin.h), the wide shot: a pixel is 1.7 mm of skin.
+#  Left head `bump_roughness off`: the pores average away and the highlight is too tight and too bright.
+#  Right head `on`. The truth: this scene with --texture-filter off (each sample reads the map as it is).
+#  The pores: film/pores.png, pits 0.20 mm apart and 28 um deep (test values); slope variance per axis 0.0223
+#  (computed from the file), so `bump_roughness on` takes the lobes from alpha 0.25 and 0.125 to 0.327 and 0.246
+#  where the pixel resolves none of it (Hery, Kass, Ling 2014 Eq. 3)
+# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 0.15
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    begin_light
+      direction -0.35 0.45 0.82
+      color 8 8 8
+    end_light
+    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file film/head_rest.obj
+      translate -0.095 0 0
+      smooth 1
+      begin_material
+        color 0.05 0.04 0.035
+        ambient 0 0 0
+        skin
+        normal_map film/pores.png
+        uv_scale 21.282 12.100
+        bump_roughness off
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.095 0 0
+      smooth 1
+      begin_material
+        color 0.05 0.04 0.035
+        ambient 0 0 0
+        skin
+        normal_map film/pores.png
+        uv_scale 21.282 12.100
+        bump_roughness on
+      end_material
+    end_mesh
+  end_scene
+
+  begin_view
+    eye 0 0.05 0.7
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.95
+    focal 1
+    aspect 2
+    xres 400
+    n 8
+  end_view
+end_frame

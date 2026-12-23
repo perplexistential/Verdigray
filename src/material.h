@@ -182,10 +182,14 @@ class material{
 		double getVScale( void ){ return uvScaleV; }
 		bool usesUVs( void ){ return colorMap || normalMap || roughMap || specMap; }
 		// mrt-194: the highlight's maps (single channel: the image's first; linear, as
-		//  Blender's Non-Color data), for the plain, skin, plastic and metal highlights:
+		//  Blender's Non-Color data), for the plain, skin, plastic and metal highlights
+		//  of the path tracer (Whitted keeps the material's own values):
 		//  roughness_map FILE     the roughness (alpha = R^2) at each point, in place
 		//                         of `roughness` / the Phong exponent's / skin_lobes'
-		//                         first lobe (skin's second keeps its ratio to the first)
+		//                         first lobe (skin's second keeps its ratio to the first;
+		//                         so does a `roughness_uv` pair: the map gives the
+		//                         two alphas' geometric mean. A clearcoat keeps its own
+		//                         `clearcoat_roughness`: the map is the base's)
 		//  specular_map FILE      a 0..1 factor on the highlight's strength (`specular`;
 		//                         a plastic's or a metal's is not scaled: ignored there)
 		//  bump_roughness on|off  (default off) the normal map's detail that a pixel
@@ -201,6 +205,10 @@ class material{
 		const skin_params* getSkin( void ){ return &skin; }
 		const skin::Table* getLobeTable( void ){ return lobeTable; }
 		bool hasLobes( void ){ return lobeTable != nullptr; }
+		// a highlight that changes over the surface (skin's lobes; a roughness the maps give,
+		//  also a metal's or a plastic's): the camera's paths carry all of its light, no lamp
+		//  path ends on it (a lamp path's join does not know the pixel's footprint there)
+		bool cameraOnly( void ){ return lobeTable != nullptr || roughMap || slopeMap; }
 		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
 
 		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
