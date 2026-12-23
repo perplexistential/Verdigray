@@ -498,7 +498,12 @@ struct GpuImages {
 	int                 probe;		// mrt-199 (with marking): a probe of the marking jobs' cost, this many points a pixel, one job a pixel, random numbers
 									//  of their own, marking nothing: their rays (jobRays) order the marking jobs (gpu_host.cc, MRT_IMAGE_PROBE)
 	unsigned*           smLanes;	// mrt-199 (with clocks, measuring only): by SM (%smid & 127), 2 counts: the lanes at work on it now, and the
-									//  most at once (the occupancy the card gives the points' raygen); null: not counted
+									//  most at once (the occupancy the card gives the points' raygen); null: not counted	// mrt-199: each point its own random numbers (mesh_join.cuh imagePointSeed), so a job may hold any number of them: jobPoints
+	//  points a job (at most IMAGE_JOB), and the light summed by pixel in fixed point (pixelSum, 3 a pixel of `pixels`, units of
+	//  2^-32), whole numbers whose sum is the same in any order: the picture is the same for every job size and every order
+	int                 jobPoints;
+	int                 pointSeed;		// 0: the jobs' random numbers and float sums by job (out), as before (to time one against the other)
+	unsigned long long* pixelSum;
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
