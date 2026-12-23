@@ -1469,6 +1469,7 @@ static void renderMerged( int numThreads, int numTiles ){
 	scene.merges.kept = scene.merges.asked = scene.merges.taken = scene.merges.cells = scene.merges.tried = scene.merges.limited = 0;
 	scene.merges.byBounce = scene.merges.byBounceW = scene.merges.byMerge = 0.0;
 	scene.merges.byBounceM = scene.merges.byBounceWM = scene.merges.byMergeM = 0.0;
+	scene.merges.byBounceX = scene.merges.byBounceWX = scene.merges.byMergeX = 0.0;
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
 	double tLamp = 0.0, tGrid = 0.0;
@@ -1499,6 +1500,7 @@ static void renderMerged( int numThreads, int numTiles ){
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
 	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
 	cerr << "merge: the same with a sharp mirror share before the first surface" << ( m.mirror ? "" : " (MRT_MERGE_MIRROR=0: not looked for)" ) << ": by the camera's bounce " << m.byBounceM / n << " (" << m.byBounceWM / n << " of it with a weight under 1), merged " << m.byMergeM / n << endl;
+	cerr << "merge: eye, glass, wax, its walk's exit, glass, lamp" << ( m.wax ? "" : " (MRT_MERGE_WAX=0: not looked for)" ) << ", unweighted, mean of a pixel: by the camera's bounce " << m.byBounceX / n << " (" << m.byBounceWX / n << " of it with a weight under 1), merged at the exit " << m.byMergeX / n << endl;
 	scene.merges.on = false;
 }
 static gmVector3 lampPixel( size_t i ){
@@ -2342,6 +2344,7 @@ int main( int argc, char* argv[] )
 			for( int k = 0; k < 3; k++ ) scene.merges.eye[k] = cam.eye[k];
 			scene.merges.on = true;
 			{ const char* e = getenv( "MRT_MERGE_MIRROR" );  scene.merges.mirror = !( e && e[0] == '0' ); }		// (a check's switch: merge.h)
+			{ const char* e = getenv( "MRT_MERGE_WAX" );  scene.merges.wax = !( e && e[0] == '0' ); }		// (likewise)
 		}
 
 	#ifdef MRAY_HAVE_GPU

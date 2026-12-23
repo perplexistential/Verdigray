@@ -741,6 +741,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			h.s = s;
 			h.v = (uint16_t)std::min( v, 65535 );
 			h.glass = onlyGlass;
+			h.more = matt + 1 < most;		// (as the walk below: two bounces of the camera's)
 			merge::sink->push_back( h );
 		}
 

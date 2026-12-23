@@ -50,6 +50,8 @@ struct Hit {
 	uint16_t v;				// its number on the lamp path (the first surface the lamp lights: 1)
 	uint8_t glass;			// only glass between the lamp and here (for the tags)
 	uint8_t level;			// merge_grid.h's, by its distance from the eye (build())
+	uint8_t more;			// the camera's path may make two bounces before it, not one: a walk through wax and the bounce
+							//  where it comes out (the look there, path.cc walkLook), as the lamp paths' own walks ask
 };
 
 // where this thread's lamp paths put their hits (null: nowhere)
@@ -89,6 +91,12 @@ struct Store {
 	//  whether a lamp path shares it or not (and so with lamps that send none): with the look off the line reads
 	//  the camera's light against 0, not 0 against 0
 	std::atomic<double> byBounceM{ 0.0 }, byBounceWM{ 0.0 }, byMergeM{ 0.0 };
+	// mrt-193, the look where a walk through wax comes out (path.cc walkLook): eye, glass, wax, the walk, its exit,
+	//  glass, lamp, unweighted. byBounceX: the camera's bounce at the exit, shared or not; byBounceWX: the part of it
+	//  whose weight was under 1; byMergeX: the hits merged at the exit that only glass lies before
+	std::atomic<double> byBounceX{ 0.0 }, byBounceWX{ 0.0 }, byMergeX{ 0.0 };
+	// that look is made. false (MRT_MERGE_WAX=0): as before it, to the bit, and its check reads the bounce against 0
+	bool wax = true;
 	// the look is made behind a sharp mirror share too. false (MRT_MERGE_MIRROR=0): as before, to see its check fail. The CPU alone: the card always looks
 	bool mirror = true;
 	// --merge-tags
