@@ -55,11 +55,18 @@ static __forceinline__ __device__ float imageN( int pixel ){
 #define BLOCKS_ON false
 #define imageN( pixel ) params.lampSeen.n
 #endif
-// the lamp path's side, joined at film point (fx, fy). With a lens a join lands on several pixels (LensJoin), and
-//  the host gives every block the picture's count (gpu_host.cc)
-#if defined( MRT_LAMP_ALL ) && !defined( MRT_LAMP_LENS )
-#define LAMP_BLOCK * blockShare( (unsigned long long)(unsigned)fy * params.cam.numX + (unsigned)fx )
+// the lamp path's side, joined at film point (fx, fy). Every MRT_LAMP_ALL program has MRT_LAMP_LENS too (Makefile), so
+//  there the joins land through a LensJoin `at`: with blocks on the host has no lens and no turn (gpu_host.cc), so
+//  `at` holds one film point, its fx[0], fy[0]. LAMP_BLOCK_XY: joinBall's own fx, fy
+#ifdef MRT_LAMP_ALL
+#define LAMP_BLOCK_XY * blockShare( (unsigned long long)(unsigned)fy * params.cam.numX + (unsigned)fx )
+#ifdef MRT_LAMP_LENS
+#define LAMP_BLOCK * blockShare( (unsigned long long)(unsigned)at.fy[0] * params.cam.numX + (unsigned)at.fx[0] )
 #else
+#define LAMP_BLOCK LAMP_BLOCK_XY
+#endif
+#else
+#define LAMP_BLOCK_XY
 #define LAMP_BLOCK
 #endif
 // the programs that hold the code of several switches: LaunchParams::lampAll says which are on
@@ -5070,13 +5077,13 @@ static __device__ __noinline__ void joinBall( int b, const LampJoin& J, const Te
 			if( !flat || !( ( bits & LAMP_MATT ) || m.kind != MAT_PHONG || mean3( kdSeen ) > 0.0f ) ) continue;
 			float3 e;
 			if( bits & LAMP_MATT ){
-				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc LAMP_BLOCK LAMP_JFX );
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc LAMP_BLOCK_XY LAMP_JFX );
 				e = mul( J.beta, kdSeen ) * ( J.si / ( J.gi * PI ) * Pc * lamp::share( r, LAMP_ONE ) );
 			}
 			else{
 				float dens;
 				const float3 fc = lampGlossyF( m, seen, J.p, J.N, c, -J.d, dens );
-				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens LAMP_BLOCK LAMP_JFX );
+				const float r = lamp::ratio( pixels, J.pA, J.pw, J.cosL, Pc * dens LAMP_BLOCK_XY LAMP_JFX );
 				e = mul( J.beta, fc ) * ( Pc / J.gi * lamp::share( r, LAMP_ONE ) );
 			}
 			lampAdd( (unsigned long long)(unsigned)fy * L.cam.w + (unsigned)fx,
