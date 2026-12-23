@@ -1594,6 +1594,7 @@ static void blockPilot( int numThreads, int numTiles ){
 	}
 	seed = own;  scene.merges.tagPixels = tagPixels;  wantAov = aov;  lampCheck.on = check;
 	finalImage.assign( finalImage.size(), gmVector3() );
+	if( filmSamples.on() ) std::fill( filmSamples.cells.begin(), filmSamples.cells.end(), 0.0f );		// (film_grains: the pilot's samples went in)
 	lampimage::counts.byCamera = 0.0;  lampimage::counts.missed = 0.0;
 	lampimage::counts.finds = 0;  lampimage::counts.misses = 0;  lampimage::counts.strong = 0;
 	const ToneMap tm = scene.settings.tonemap;
