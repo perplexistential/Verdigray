@@ -2919,11 +2919,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	// mrt-193 (lamp_image.h, Scene::markLampImages): the marking points, now: the camera's weight reads the marks from its first sample on
 	unsigned long long imageMarkRays = 0, imageMarkPoints = 0, imageCellsMarked = 0;
+	int imageMarkLaunches = 0;
+	double imageMarkMs = 0.0;		// (in tCamera below; taken out where the camera's time is reported)
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
 		const size_t w = (size_t)P.lamp.cam.w, h = T.open.size() / w;
 		std::vector<unsigned char> marks( T.open.size() * T.cells * T.cells, 1 );
-		if( T.few < T.full ){		// (else every cell is full whatever its mark: no marking points)
+		if( lampimage::hashedMarks() ){		// (lamp_image.h: for a check)
+			lampimage::hashMarks( marks );
+			cerr << "lamp images: MRT_POINT_HASH: no marking points, the cells marked by their number" << endl;
+		}
+		else if( T.few < T.full ){		// (else every cell is full whatever its mark: no marking points)
 			const double tMark = ms( tRender );
 			LaunchParams L = P;
 			L.lampSeen.marking = 1;
@@ -2933,10 +2939,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaMemcpy( marks.data(), dImageMarks.p, marks.size(), cudaMemcpyDeviceToHost ) );
 			CUDA_CHECK( cudaMemcpy( &imageMarkRays, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( imageMarkRays ), cudaMemcpyDeviceToHost ) );
 			imageMarkPoints = (unsigned long long)T.pixels.size() * T.markEach;
+			imageMarkLaunches = imageLaunches;
 			const uint64_t found = lampimage::markedCells( T, marks, w );
 			lampimage::spread( marks, w * T.cells, h * T.cells );
 			cerr << "lamp images: " << lampimage::markedCells( T, marks, w ) << " of " << T.pixels.size() * T.cells * T.cells << " cells marked (in " << found
-				<< " a marking point found a lamp, the others touch one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( ms( tRender ) - tMark ) << " ms" << endl;
+				<< " a marking point found a lamp, the others touch one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( imageMarkMs = ms( tRender ) - tMark ) << " ms" << endl;
 		}
 		CUDA_CHECK( cudaMemcpy( dImageMarks.p, marks.data(), marks.size(), cudaMemcpyHostToDevice ) );
 		imageCellsMarked = lampimage::markedCells( T, marks, w );
@@ -3108,7 +3115,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const double n = P.lampSeen.n * 1024.0;
 		cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA] / n << " (" << c[IMAGE_FINDS] << " finds), by the points "
 			<< c[IMAGE_BY_POINTS] / 1048576.0 << " (" << c[IMAGE_HITS] << "); in pixels without points " << c[IMAGE_MISSED] / n << " (" << c[IMAGE_MISSES] << " finds, " << c[IMAGE_STRONG] << " of them over the limit)" << endl;
-		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] << " rays in " << imageLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps ) << " ms (the marking points' before the camera's samples not in it)" << endl;
+		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] - imageMarkRays << " rays in " << imageLaunches - imageMarkLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps )
+			<< " ms; the marking points before the camera's samples: " << imageMarkRays << " rays in " << imageMarkLaunches << " launches, " << (int)imageMarkMs << " ms" << endl;
+		cerr << "lamp images: the same with their weights: the camera's " << c[IMAGE_CAM_WEIGHED] / ( n * 1024.0 ) << " + the points' " << c[IMAGE_POINTS_WEIGHED] / 1048576.0 << " = "
+			<< c[IMAGE_CAM_WEIGHED] / ( n * 1024.0 ) + c[IMAGE_POINTS_WEIGHED] / 1048576.0 << endl;
 		// mrt-193: the cells, as Scene::lampImageReport
 		const lampimage::Table& T = B.lampImages;
 		const double cellsAll = (double)T.pixels.size() * T.cells * T.cells, all = (double)T.pixels.size() * T.points, part = (double)T.few / T.full;
@@ -3120,7 +3130,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< " (marking + share + marked x (1 - share))" << endl;
 	}
 	if( joining && !B.joinNodes.empty() ){		// (meshJoinReport)
-		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "
+		cerr << "gpu: camera paths " << (int)( tCamera - imageMarkMs ) << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "
 			<< maxBand << " rows, " << (long long)camMs << " ms, the longest " << (int)camLongest << " ms" << endl;
 		unsigned long long c[JOIN_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dJoinCounts.p, dJoinCounts.bytes, cudaMemcpyDeviceToHost ) );
