@@ -71,8 +71,9 @@ struct Layered {
 	bool filmCoat, filmBase;
 	float3 aboveV;			// filmCoat: `above` per channel
 
+	//  ax_, ay_: the base's alphas here (Bsdf::init: the material's, or the maps')
 	MRT_HD void init( const GpuMaterial& L, bool isMetal, float3 metalF0, float3 albedo, float3 woL,
-			const thinfilm::Film* film = nullptr ){
+			const thinfilm::Film* film, float ax_, float ay_ ){
 		metal = isMetal;  plastic = !isMetal && L.plastic;
 		filmCoat = filmBase = false;
 		aboveV = f3( 0 );
@@ -81,7 +82,7 @@ struct Layered {
 			filmCoat = L.coat > 0.0f;
 			filmBase = !filmCoat && ( metal || plastic );
 		}
-		ax = L.ax;  ay = L.ay;
+		ax = ax_;  ay = ay_;
 		coat = L.coat;  coatA = L.coatAlpha;  sheen = L.sheen;  sheenA = L.sheenAlpha;
 		wo = woL;
 		float r = ( L.ior - 1.0f ) / ( L.ior + 1.0f ), F0p = r * r;
@@ -187,22 +188,40 @@ struct LwFilm {
 MRT_HD lw::V3<float> toLw( float3 v ){ return lw::v3( v.x, v.y, v.z ); }
 MRT_HD float3 fromLw( lw::V3<float> v ){ return f3( v.x, v.y, v.z ); }
 
+// skin.h's mapped(): a metal's or a plastic's two alphas where the maps speak: roughness_map's
+//  value (mapRough >= 0) becomes their geometric mean, their ratio kept; then the bump's lost
+//  slopes (bumpVar, per axis) widen each (Hery, Kass, Ling 2014 Eq. 3)
+MRT_HD void mappedAlpha( float& ax, float& ay, float mapRough, float bumpVar ){
+	if( mapRough >= 0.0f ){
+		const float a = fmaxf_( 1e-3f, mapRough * mapRough ), g = sqrtf( ax * ay );
+		if( g > 0.0f ){ ax = ax / g * a;  ay = ay / g * a; }
+		else ax = ay = a;
+		ax = clampf( ax, 1e-3f, 1.0f );
+		ay = clampf( ay, 1e-3f, 1.0f );
+	}
+	if( bumpVar > 0.0f ){
+		ax = fminf_( 1.0f, sqrtf( ax * ax + 2.0f * bumpVar ) );
+		ay = fminf_( 1.0f, sqrtf( ay * ay + 2.0f * bumpVar ) );
+	}
+}
+
 // traced layers (mrt-97, path.cc's tlay): the coat and the plastic's skin are dielectric
 //  interfaces the light refracts through (layered_walk.h); film: NULL or the film here
+//  ax, ay: the base's alphas here (Bsdf::init: the material's, or the maps')
 MRT_HD void initTracedLayers( lw::Coated<float, LwFilm>& t, const GpuMaterial& L, bool isMetal,
-		float3 f0, float3 albedo, float3 woL, const LwFilm* film ){
+		float3 f0, float3 albedo, float3 woL, const LwFilm* film, float ax, float ay ){
 	const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0f;
 	t.wo = toLw( woL );
 	t.W = L.coat;
 	t.coat.top.eta = 1.5f;  t.coat.top.ax = t.coat.top.ay = L.coatAlpha;  t.coat.top.film = coat ? film : nullptr;
 	t.coat.bottom.conductor = isMetal;  t.coat.bottom.kd = toLw( albedo );  t.coat.bottom.f0 = toLw( f0 );
-	t.coat.bottom.ax = L.ax;  t.coat.bottom.ay = L.ay;
+	t.coat.bottom.ax = ax;  t.coat.bottom.ay = ay;
 	t.base = isMetal ? lw::BASE_METAL : plastic ? lw::BASE_PLASTIC : lw::BASE_LAMBERT;
-	t.plastic.top.eta = L.ior;  t.plastic.top.ax = L.ax;  t.plastic.top.ay = L.ay;  t.plastic.top.film = coat ? nullptr : film;
+	t.plastic.top.eta = L.ior;  t.plastic.top.ax = ax;  t.plastic.top.ay = ay;  t.plastic.top.film = coat ? nullptr : film;
 	t.plastic.bottom.conductor = false;  t.plastic.bottom.kd = toLw( albedo );  t.plastic.bottom.f0 = toLw( f0 );
-	t.plastic.bottom.ax = L.ax;  t.plastic.bottom.ay = L.ay;
+	t.plastic.bottom.ax = ax;  t.plastic.bottom.ay = ay;
 	t.kd = toLw( albedo );  t.f0 = toLw( f0 );
-	t.ax = L.ax;  t.ay = L.ay;
+	t.ax = ax;  t.ay = ay;
 	t.metalFilm = coat ? nullptr : film;
 	// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
 	const float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
@@ -402,6 +421,8 @@ struct Bsdf {
 		hasFilm = film_ != nullptr && kind == MAT_METAL;
 		if( hasFilm ) film = *film_;
 		f0 = f0Lin;  ax = m.ax;  ay = m.ay;
+		// path.cc (skin::mapped): a metal's or the layers' base roughness here, by the maps
+		if( kind != MAT_PHONG ) mappedAlpha( ax, ay, mapRough, bumpVar );
 		R = kind == MAT_PHONG ? clamp01( m.reflect ) : f3( 0 );
 		kd = mul( albedo, f3( 1.0f - R.x, 1.0f - R.y, 1.0f - R.z ) );
 		const float aR = mean3( R );
@@ -456,11 +477,11 @@ struct Bsdf {
 			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
 		}
 		if( kind == MAT_LAYERED && weighted )
-			lay.init( m, m.metal != 0, f0, albedo, woL, film_ );
+			lay.init( m, m.metal != 0, f0, albedo, woL, film_, ax, ay );
 		else if( kind == MAT_LAYERED ){
 			traced = true;
 			lwFilm.f = film_;
-			initTracedLayers( tl, m, m.metal != 0, f0, albedo, woL, film_ ? &lwFilm : nullptr );
+			initTracedLayers( tl, m, m.metal != 0, f0, albedo, woL, film_ ? &lwFilm : nullptr, ax, ay );
 		}
 	}
 

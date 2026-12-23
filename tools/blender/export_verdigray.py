@@ -55,6 +55,33 @@ meshes/NAME_{frame:.4f}.vcrv`, which movie.py turns into the block's `motion_cur
 the strands follow whatever Blender makes them follow. The curves must keep their count and
 their points' counts through the shot.
 
+Skin and the highlight's maps (mrt-194; src/skin.h, src/material.h), from a Principled BSDF:
+  - Subsurface Weight > 0 (not metallic, not glass) makes the material `skin`: the base colour
+    (or its image) under two highlight lobes, with
+      skin_ior       from IOR and a constant Specular IOR Level (F0 = F0(IOR) x 2 x level, as
+                     Blender has it);
+      skin_lobes     Roughness for the wide lobe, the tight one at half its alpha, 85 : 15 (the
+                     renderer's default pair, Graham et al. 2013's forehead: Blender has one lobe);
+      subsurface     Subsurface Radius x Scale is Cycles' mean free path per channel (Random Walk: sigma_t =
+                     1 / radius: intern/cycles/kernel/integrator/subsurface_random_walk.h); the
+                     renderer's word takes the profile width d with mean free path = d x s,
+                     s = 1.9 - A + 3.5 (A - 0.8)^2 of the colour A (src/gpu/shared/sss_walk.h), so
+                     d = radius x scale / s(A), with A the base colour (an image's mean colour);
+                     Subsurface Weight is its strength. Both walks take the scattering albedo from
+                     the colour by the same inversion. Subsurface Anisotropy and Subsurface IOR
+                     are not exported (a warning when set);
+      sheen          Sheen Weight, Tint and Roughness: the fuzz on the same material.
+  - Roughness from an Image Texture (Non-Color, its first channel) is `roughness_map`, on skin,
+    plastic and metal; the constant written beside it is the image's mean.
+  - Specular IOR Level from an Image Texture is `specular_map` on skin: the highlight is the
+    image's value x that of level 1 (twice the index's F0), as in Blender at the normal; toward
+    grazing angles the renderer scales the whole lobe where Blender scales F0 alone. On a plastic
+    the image's mean is used (a warning).
+  - A normal map on skin gets `bump_roughness on`: the bumps a pixel no longer resolves widen the
+    highlight (Hery, Kass, Ling 2014). --bump-roughness does the same for every other material
+    with a normal map. Such surfaces, and those with a roughness map, are lit by the camera's
+    paths alone (no lamp path ends on them).
+
 A material with a custom property `verdigray` (a string) is written as those lines
 instead of being converted: one material word per line (or separated by `;`), e.g. the
 cel words `tone_bands 3; edge_pixels 2`, which no Blender shader expresses. The scene's
@@ -159,6 +186,8 @@ def unit(v):
 class Exporter:
     means = {}                      # image name -> its mean linear colour
 
+    bump_roughness = False          # --bump-roughness: on every normal-mapped material, not skin alone
+
     def __init__(self, out_dir):
         self.topology = {}          # mesh name -> (key, [per slot: (slot, point order, corner order, uv + face text)])
         self.out = out_dir
@@ -244,6 +273,36 @@ class Exporter:
         warn("%s: texture coordinates from %s ignored; using the UVs" % (where, src.bl_idname))
         return None
 
+    def scalar_map(self, node, name, where):
+        """An Image Texture driving a scalar input: (the exported copy's path, the mean of its first
+        channel, its uv scale or None), or None when the input is not an image."""
+        sock = node.inputs.get(name)
+        if sock is None:
+            return None
+        src, out = self.source(sock)
+        if src is None or src.type != "TEX_IMAGE" or not src.image:
+            return None
+        img = src.image
+        if out is not None and out.name != "Color":
+            warn("%s: '%s' reads the image's %s output; its first colour channel is exported" % (where, name, out.name))
+        if not img.is_float and img.colorspace_settings.name == "sRGB":
+            warn("%s: the image '%s' on '%s' is sRGB; the renderer reads the file's values as they are "
+                 "(set it to Non-Color)" % (where, img.name, name))
+            mean = self._mean_raw(img)
+        else:
+            mean = self.mean_colour(img)[0]
+        return self.save_image(img), min(max(mean, 0.0), 1.0), self.uv_scale(src, where)
+
+    @staticmethod
+    def _mean_raw(img):
+        """the mean of an image's first channel as the file stores it (no sRGB decoding)"""
+        w, h = img.size
+        if not w or not h:
+            return 0.5
+        px = np.empty(w * h * img.channels, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return float(px.reshape(-1, img.channels)[::7, 0].mean())
+
     # ------------------------------------------------------------ materials
     @staticmethod
     def block(lines):
@@ -320,7 +379,12 @@ class Exporter:
         else:
             base = v("Base Color", GREY)
 
-        rough = v("Roughness", 0.5)
+        # roughness and the specular level: a constant, or an image (mrt-194)
+        rough_map = self.scalar_map(node, "Roughness", where)
+        rough = rough_map[1] if rough_map else v("Roughness", 0.5)
+        level_map = self.scalar_map(node, "Specular IOR Level", where)
+        level = level_map[1] if level_map else v("Specular IOR Level", 0.5)
+        sss = v("Subsurface Weight", 0.0)
         metallic = v("Metallic", 0.0)
         trans = v("Transmission Weight", 0.0)
         ior = v("IOR", 1.5)
@@ -332,8 +396,7 @@ class Exporter:
             ec = v("Emission Color", (1.0, 1.0, 1.0))
             if max(ec) > 0:
                 emission = [x * es for x in ec]
-        for name, neutral in (("Alpha", 1.0), ("Subsurface Weight", 0.0), ("Anisotropic", 0.0),
-                              ("Thin Film Thickness", 0.0)):
+        for name, neutral in (("Alpha", 1.0), ("Anisotropic", 0.0), ("Thin Film Thickness", 0.0)):
             if abs(v(name, neutral) - neutral) > 1e-3:
                 warn("%s: '%s' is not exported" % (where, name))
 
@@ -350,12 +413,49 @@ class Exporter:
                 warn("%s: Normal input (%s) is not a tangent-space image normal map; ignored" %
                      (where, nsrc.bl_idname))
 
+        skin = sss > 1e-3 and trans < 0.5 and metallic < 0.5
+        if sss > 1e-3 and not skin:
+            warn(where + ": 'Subsurface Weight' is not exported on glass or metal")
+        maps = []                   # the highlight's maps and what goes with them
         if trans >= 0.5:
             if texture:
                 warn(where + ": texture on glass ignored (average colour used)")
             lines = self.glass_lines(base, ior, rough, thickness)
-            if coat > 0 or sheen > 0 or normal:
-                warn(where + ": coat / sheen / normal map ignored on glass")
+            if coat > 0 or sheen > 0 or normal or rough_map or level_map:
+                warn(where + ": coat / sheen / normal, roughness and specular maps ignored on glass")
+        elif skin:
+            if trans > 0.01:
+                warn("%s: partial transmission %.2f ignored (>= 0.5 becomes glass)" % (where, trans))
+            if coat > 0:
+                warn(where + ": coat ignored on skin (subsurface)")
+            # the highlight: Blender's F0 = F0(IOR) x 2 x level. A constant level goes into the index;
+            #  an image scales the highlight of level 1 (module docstring)
+            f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * (1.0 if level_map else level)
+            f0 = min(max(f0, 1e-6), 0.9)
+            sior = min(max((1 + math.sqrt(f0)) / (1 - math.sqrt(f0)), 1.001), 3.0)
+            # subsurface: Cycles' mean free path (radius x scale) as the renderer's profile width
+            radius = v("Subsurface Radius", (1.0, 0.2, 0.1))
+            scale = v("Subsurface Scale", 0.05)
+            d = [max(radius[c] * scale, 1e-7) / (1.9 - min(max(base[c], 0.0), 1.0) + 3.5 * (min(max(base[c], 0.0), 1.0) - 0.8) ** 2)
+                 for c in range(3)]
+            if abs(v("Subsurface Anisotropy", 0.0)) > 1e-3:
+                warn(where + ": 'Subsurface Anisotropy' is not exported (the walk scatters evenly)")
+            lines = ["color " + num(*srgb(base)), "ambient 0 0 0", "skin", "skin_ior " + num(sior),
+                     "skin_lobes %s %s 0.85" % (num(rough), num(rough * math.sqrt(0.5))),
+                     "subsurface %s 1 %s" % (num(*d), num(min(sss, 1.0)))]
+            if sheen > 0:
+                tint = v("Sheen Tint", (1.0, 1.0, 1.0))
+                sat = 1.0 - min(tint) / max(max(tint), 1e-6)
+                lines += ["sheen " + num(min(sheen, 1.0)), "sheen_tint " + num(sat),
+                          "sheen_roughness " + num(v("Sheen Roughness", 0.5))]
+            if texture:
+                lines.append("texture_map " + texture)
+            if normal:
+                lines += [normal, "bump_roughness on"]
+            if rough_map:
+                maps.append((rough_map, "roughness_map"))
+            if level_map:
+                maps.append((level_map, "specular_map"))
         else:
             if trans > 0.01:
                 warn("%s: partial transmission %.2f ignored (>= 0.5 becomes glass)" % (where, trans))
@@ -366,7 +466,9 @@ class Exporter:
                 lines = ["metal " + num(*srgb(base)), "roughness " + num(rough)]
             else:
                 # Blender: F0 from IOR, scaled by 2 x Specular IOR Level
-                f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * v("Specular IOR Level", 0.5)
+                if level_map:
+                    warn(where + ": 'Specular IOR Level' image on a plastic: its mean %.3f is used" % level)
+                f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * level
                 f0 = min(max(f0, 0.0), 0.9)
                 pior = max((1 + math.sqrt(f0)) / (1 - math.sqrt(f0)), 1.001)
                 lines = ["color " + num(*srgb(base)), "plastic", "plastic_ior " + num(pior),
@@ -384,8 +486,22 @@ class Exporter:
                 lines.append("texture_map " + texture)
             if normal:
                 lines.append(normal)
-            if uvs and (texture or normal):
-                lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
+                if self.bump_roughness:
+                    lines.append("bump_roughness on")
+            if rough_map:
+                maps.append((rough_map, "roughness_map"))
+        # the highlight's maps; one uv_scale for all of a material's images
+        used = bool(texture or normal)
+        for (path, _, muv), word in maps:
+            lines.append("%s %s" % (word, path))
+            if not used:
+                uvs = muv
+            elif tuple(muv or (1.0, 1.0)) != tuple(uvs or (1.0, 1.0)):
+                warn("%s: the %s image has another Mapping scale than the material's other images; "
+                     "one uv_scale is used for all" % (where, word))
+            used = True
+        if uvs and trans < 0.5 and (texture or normal or maps):
+            lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
         if emission:
             lines.append("emission " + num(*emission))
         return self.block(lines)
@@ -1168,8 +1284,12 @@ def main():
                         "(0.5 = 180 degrees); deforming meshes get sub-frame keys (module docstring)")
     p.add_argument("--shutter-keys", type=int, default=3,
                    help="with --shutter: the sub-frame times per frame (default 3, 2..129)")
+    p.add_argument("--bump-roughness", action="store_true",
+                   help="write `bump_roughness on` with every normal map (skin always has it): the bumps a pixel "
+                        "no longer resolves widen the highlight; such surfaces are lit by the camera's paths alone")
     a = p.parse_args(argv)
     ex = Exporter(os.path.abspath(a.out_dir))
+    ex.bump_roughness = a.bump_roughness
     if a.animation:
         scene = bpy.context.scene
         first, last = scene.frame_start, scene.frame_end

@@ -1,0 +1,114 @@
+# scenes/film_maps.ray: the highlight's maps (src/material.h). From the left: skin with `roughness_map` (bands around
+#  the head: roughness 0.7 and 0.3); skin with `specular_map` (squares: the highlight at 1 and at 0.15); both on the
+#  plain material (dark, so the highlight is what shows); the bands on a plastic; the bands on a metal
+# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 0.3
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    begin_light
+      direction -0.35 0.45 0.82
+      color 1.5 1.5 1.5
+    end_light
+    begin_mesh
+      file film/head_rest.obj
+      translate -0.350 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        subsurface 0.661 0.315 0.225 0.001 1
+        roughness_map film/rough_bands.png
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate -0.175 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        subsurface 0.661 0.315 0.225 0.001 1
+        specular_map film/spec_squares.png
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.000 0 0
+      smooth 1
+      begin_material
+        color 0.05 0.05 0.06
+        ambient 0 0 0
+        specular 1
+        phong 31
+        roughness_map film/rough_bands.png
+        specular_map film/spec_squares.png
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.175 0 0
+      smooth 1
+      begin_material
+        color 0.45 0.07 0.05
+        ambient 0 0 0
+        plastic
+        roughness 0.5
+        roughness_map film/rough_bands.png
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.350 0 0
+      smooth 1
+      begin_material
+        color 1 1 1
+        ambient 0 0 0
+        metal gold
+        roughness 0.5
+        roughness_map film/rough_bands.png
+      end_material
+    end_mesh
+  end_scene
+
+  begin_view
+    eye 0 0.05 0.7
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 1.32
+    focal 1
+    aspect 2.5
+    xres 1500
+    n 8
+  end_view
+end_frame

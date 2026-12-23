@@ -1,6 +1,7 @@
 # scenes/film_skin.ray: skin (src/skin.h). Left: the plain material, one highlight lobe (phong 31: alpha 0.126,
 #  F0 0.04) over the subsurface walk. Middle: `skin`, its two lobes (alpha 0.25 and 0.125, 85 : 15, index 1.4).
-#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2.
+#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2 (the profile
+#  width written is that mean free path over s(colour), as the walk reads it).
 # Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
 begin_frame
 
@@ -43,7 +44,7 @@ begin_frame
         ambient 0 0 0
         specular 1
         phong 31
-        subsurface 0.907 0.602 0.517 0.001 1
+        subsurface 0.661 0.315 0.225 0.001 1
       end_material
     end_mesh
     begin_mesh
@@ -54,7 +55,7 @@ begin_frame
         color 0.8153 0.6944 0.6180
         ambient 0 0 0
         skin
-        subsurface 0.907 0.602 0.517 0.001 1
+        subsurface 0.661 0.315 0.225 0.001 1
       end_material
     end_mesh
     begin_mesh
@@ -67,7 +68,7 @@ begin_frame
         skin
         sheen 1
         sheen_roughness 0.5
-        subsurface 0.907 0.602 0.517 0.001 1
+        subsurface 0.661 0.315 0.225 0.001 1
       end_material
     end_mesh
   end_scene
