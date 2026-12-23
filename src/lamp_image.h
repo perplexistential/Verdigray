@@ -20,6 +20,25 @@
 // at most Le x max( T, FAINT ) / points, by any way, however small the image: `points` is the
 // count that makes this LIMIT of white, and the camera's samples are not needed for it.
 //
+// mrt-193: the points go where the images are. On the wine two of three such pixels hold no image
+// at all, and a third of the rays went into them. So a pixel is cut into CELLS x CELLS cells and
+// the points come in two passes. The marking points first, 1 / MARK of a pixel's, spread evenly
+// over it: the cell in which one of them finds a lamp, by any way, is marked, and then every cell
+// that touches a marked one, in the next pixel too. They add nothing to the picture. Then the
+// points that count: a marked cell gets its part of the pixel's, points / CELLS^2, any other cell
+// SHARE of that and at least 1, spread evenly over the cell. With P the cell's points as a pixel's
+// (its count x CELLS^2), the finds at a film point in it have the density
+//   S = n k + P x share( T )
+// and each adds T Le / S as before, a point's or a camera sample's that falls into the cell: the
+// camera's weight looks its cell up. The marks are whole before the first camera sample, and made
+// by random numbers of their own. With the marks given, P is a fixed function of the film point
+// and the two makers' weights add to 1 at every one of them, so the picture is exact for any
+// marks, and so is its mean over them. It would not be had the points that count, or the camera's
+// samples, said where more of them go: sampling by what the same samples found bends the mean
+// (Kirk and Arvo 1991, "Unbiased sampling techniques for image synthesis"). One find in a cell
+// without a mark is at most LIMIT / SHARE: an image that no marking point met is not lost, and
+// not dropped, only coarser.
+//
 // Left to the camera alone: glass so small that no ray of the first pass meets it in the pixel
 // or beside it, and ways of over FAR surfaces.
 // *****************************************************************************
@@ -39,6 +58,11 @@ const double FAINT = 0.1;		// (sets the cost and the noise, not the limit; at 1,
 const int MOST = 1 << 20;		// points a pixel; a lamp too bright for them has a higher limit, which the report gives
 const int FAR = 1000;			// surfaces (RenderSettings::PATH_SAFETY ends paths at 1024)
 const int GRID = 4;				// rays a pixel's side that look for glass
+// mrt-193: none of the three has a source: each is set from the wine's two-seed dot count.
+//  For that only, the environment gives others (buildLampImages): MRT_POINT_CELLS, MRT_POINT_MARK, MRT_POINT_SHARE
+const int CELLS = 4;			// cells a pixel's side (1, 2, 4 or 8)
+const int MARK = 16;			// of so many of a pixel's points, one is a marking point
+const double SHARE = 1.0 / 16.0;	// of a marked cell's points, what a cell without a mark gets (1: every cell is full)
 
 inline double share( double T ){ return T < FAINT ? T / FAINT : 1.0; }
 
@@ -48,16 +72,42 @@ struct Way { int lamp;  gmVector3 T;  double k; };	// k: camera branches that ke
 struct Table {
 	bool on = false;
 	double n = 0.0;				// camera samples a pixel
-	int points = 0;				// an open pixel's own
-	double limit = 0.0;			// the most one find brings, linear
+	int points = 0;				// an open pixel's own, if all its cells are marked: full x cells^2
+	double limit = 0.0;			// the most one find brings, linear (in a cell without a mark: x full / few)
 	std::vector<char> open;		// by pixel
 	std::vector<int> pixels;	// the open ones
+	// mrt-193: the cells. marked: by cell, cells x the picture's width in a row; whole, the cells beside a
+	//  marked one too, before the first camera sample (the CPU's: Scene::markLampImages; the card keeps its own)
+	int cells = CELLS;			// a pixel's side
+	int full = 0, few = 0;		// the points of a marked cell, and of any other
+	int markEach = 0;			// marking points a pixel
+	std::vector<unsigned char> marked;
+	// a cell's points as a pixel's: the P of the header
+	double perPixel( bool mark ) const { return (double)( mark ? full : few ) * cells * cells; }
 };
+
+// the marks, spread to every cell that touches a marked one (the 8 around it); w x h cells
+inline void spread( std::vector<unsigned char>& m, size_t w, size_t h ){
+	std::vector<unsigned char> row( m.size() );
+	for( size_t y = 0; y < h; y++ ) for( size_t x = 0; x < w; x++ )
+		row[y * w + x] = m[y * w + x] | ( x ? m[y * w + x - 1] : 0 ) | ( x + 1 < w ? m[y * w + x + 1] : 0 );
+	for( size_t y = 0; y < h; y++ ) for( size_t x = 0; x < w; x++ )
+		m[y * w + x] = row[y * w + x] | ( y ? row[( y - 1 ) * w + x] : 0 ) | ( y + 1 < h ? row[( y + 1 ) * w + x] : 0 );
+}
+// of the open pixels' cells, how many are marked (m: Table::marked's layout, w: the picture's width in pixels)
+inline uint64_t markedCells( const Table& t, const std::vector<unsigned char>& m, size_t w ){
+	uint64_t n = 0;
+	for( int pixel : t.pixels ) for( int c = 0; c < t.cells * t.cells; c++ )
+		n += m[( pixel % w * t.cells + c % t.cells ) + ( pixel / w * t.cells + c / t.cells ) * ( w * t.cells )] != 0;
+	return n;
+}
 
 // for the report: the light found, unweighted
 struct Counts {
 	std::atomic<double> byCamera{ 0.0 }, byPoints{ 0.0 }, missed{ 0.0 };	// missed: by the camera, in other pixels
 	std::atomic<uint64_t> finds{ 0 }, misses{ 0 }, strong{ 0 }, hits{ 0 };	// strong: misses that brought their pixel over the limit
+	// mrt-193: the points traced and their rays, marking and counting; the open pixels' cells with a mark
+	std::atomic<uint64_t> markPoints{ 0 }, markRays{ 0 }, points{ 0 }, rays{ 0 }, cellsMarked{ 0 };
 };
 extern Counts counts;
 

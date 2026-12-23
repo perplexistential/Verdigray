@@ -584,6 +584,7 @@ class Scene{
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// after buildLampPaths; samples: the camera's a pixel
 		void buildLampImages( double samples, int threads );
+		void markLampImages( uint64_t seed, int threads );		// mrt-193: the CPU's, after it and before any camera sample
 		bool lampImagesOn( void ) const { return lampImages.on; }
 		gmVector3 lampImagePixel( uint64_t seed, size_t pixel );
 		void lampImageReport( void );
@@ -770,7 +771,7 @@ class Scene{
 		// a lamp seen through glass alone (lamp_image.cc)
 		lampimage::Table lampImages;
 		double lampImageWeight( const gmVector3& camDir, double k, double T, double light );
-		void glassWays( double fx, double fy, double time, const std::function<void( const lampimage::Way& )>& found );
+		int glassWays( double fx, double fy, double time, const std::function<void( const lampimage::Way& )>& found );
 		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );
 		void meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const meshjoin::Land&, double, double )>& add );
 		double meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time );

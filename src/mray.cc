@@ -2278,6 +2278,8 @@ int main( int argc, char* argv[] )
 		else scene.buildMeshJoin( numThreads );
 		if( scene.settings.lampImages && gpuImage && !scene.settings.glassSplit ) cerr << "lamp images: off (with --gpu they need glass_split on)" << endl;
 		else scene.buildLampImages( nSqrd, numThreads );
+		// mrt-193: the marking points, now: the camera's weight reads their marks from its first sample on (the card makes its own)
+		if( !gpuImage ) scene.markLampImages( seed, numThreads );
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle
