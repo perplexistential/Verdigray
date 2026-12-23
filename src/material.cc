@@ -197,6 +197,7 @@ void material::read( std::istream& ins ){
 	layers = layer_params();
 	// hair (off; begin_hair turns it on)
 	hair = hair_params();
+	cloth = cloth_params();
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -568,6 +569,9 @@ void material::read( std::istream& ins ){
 		// Skin: two highlight lobes and fuzz over the subsurface walk (skin.h) ////
 		else if( skin.read( cmd, ins ) ){}
 
+		// A thin sheet of cloth that lets light through (cloth.h) ////
+		else if( cloth.read( cmd, ins ) ){}
+
 		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
 		else if( hair.read( cmd, ins ) ){}
 
@@ -771,6 +775,17 @@ void material::read( std::istream& ins ){
 		bIsDielectric = false;  bIsReflective = false;  hair.on = false;
 		bShadingOn = true;
 		specAlpha = skin.a1;
+	}
+	// mrt-194 (cloth.h): a sheet of cloth is matt on both sides and nothing else
+	if( cloth.on ){
+		if( skin.on || metal.on || layers.on() || bIsDielectric || bIsReflective || hair.on || bHasSubsurface
+			|| fluor || roughMap || specMap || bumpRough )
+			std::cerr << "material: `cloth` with skin / metal / plastic / clearcoat / sheen / refraction / reflect / hair / subsurface / fluorescence / roughness_map / specular_map / bump_roughness words: those are ignored" << std::endl;
+		skin.on = false;  metal.on = false;  layers = layer_params();  layers.finish();
+		bIsDielectric = false;  bIsReflective = false;  hair.on = false;  bHasSubsurface = false;
+		fluor = nullptr;  roughMap = specMap = nullptr;  bumpRough = false;
+		specStrength = 0.0;  sssStrength = 0.0;
+		bShadingOn = true;
 	}
 	if( bumpRough && !normalMap ){
 		std::cerr << "material: bump_roughness needs a normal_map; ignored" << std::endl;

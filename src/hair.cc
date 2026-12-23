@@ -169,6 +169,19 @@ struct CurveFile {
 	vector<float> rgb;			// r g b per point (empty: the file has none)
 };
 
+// a curve file's numbers: every one finite; a radius below 0 is taken as 0 (said once)
+static bool curveValuesOk( const string& path, CurveFile& cf, string& why ){
+	size_t neg = 0;
+	for( size_t i = 0; i < cf.pts.size(); i++ ){
+		if( !std::isfinite( cf.pts[i] ) ){ why = "point " + to_string( i / 4 ) + " has a number that is not finite";  return false; }
+		if( i % 4 == 3 && cf.pts[i] < 0.0f ){ cf.pts[i] = 0.0f;  neg++; }
+	}
+	for( size_t i = 0; i < cf.rgb.size(); i++ )
+		if( !std::isfinite( cf.rgb[i] ) ){ why = "point " + to_string( i / 3 ) + " has a colour that is not finite";  return false; }
+	if( neg ) cerr << "hair: curves '" << path << "': " << neg << " points have a radius below 0; 0 is used" << endl;
+	return true;
+}
+
 bool readCurveFile( const string& path, CurveFile& cf, string& why ){
 	filestamp::of( path );		// mray --sequence: the surfaces are read again when it changes
 	ifstream in( path, ios::binary );
@@ -179,6 +192,11 @@ bool readCurveFile( const string& path, CurveFile& cf, string& why ){
 		uint32_t h[4];
 		in.read( (char*)h, sizeof h );
 		if( !in || h[0] != 1 || ( h[3] != 4 && h[3] != 7 ) ){ why = "not a version 1 VCRV file with 4 or 7 floats a point";  return false; }
+		// the header's counts against the file's length, before any memory is asked for
+		in.seekg( 0, ios::end );
+		const uint64_t have = (uint64_t)in.tellg(), need = 20 + 4 * (uint64_t)h[1] + 4 * (uint64_t)h[2] * h[3];
+		in.seekg( 20 );
+		if( !in || have < need ){ why = "it ends early (its header asks for " + to_string( need ) + " bytes, it has " + to_string( have ) + ")";  return false; }
 		cf.count.resize( h[1] );
 		in.read( (char*)cf.count.data(), sizeof(uint32_t) * (size_t)h[1] );
 		size_t sum = 0;
@@ -554,7 +572,7 @@ void hairSurface::read( istream& ins, surface_t* previous ){
 	CurveFile cf;
 	if( explicitCurves ){
 		string why;
-		if( !readCurveFile( curvesPath, cf, why ) ){
+		if( !readCurveFile( curvesPath, cf, why ) || !curveValuesOk( curvesPath, cf, why ) ){
 			cerr << "begin_hair: curves '" << curvesPath << "': " << why << "; no strands" << endl;
 			return;
 		}
@@ -711,6 +729,7 @@ void hairSurface::read( istream& ins, surface_t* previous ){
 			colAt( n - 1 );
 			if( bindMesh ){
 				Tie t;
+				t.b[0] = t.b[1] = t.b[2] = 1.0 / 3.0;		// (no triangle found: the first one's middle)
 				const int k = grid.nearest( gmVector3( Q[0], Q[1], Q[2] ), t.b );
 				t.face = gridFace[ k < 0 ? 0 : k ];
 				t.c[0] = 0;  t.c[1] = 1;  t.c[2] = 2;
@@ -797,7 +816,7 @@ void hairSurface::read( istream& ins, surface_t* previous ){
 		for( const string& kp : keyPaths ){
 			CurveFile kf;
 			string why;
-			if( !readCurveFile( kp, kf, why ) || kf.count != cf.count ){
+			if( !readCurveFile( kp, kf, why ) || !curveValuesOk( kp, kf, why ) || kf.count != cf.count ){
 				cerr << "begin_hair: motion_curves '" << kp << "': " << ( why.empty() ? "its strands differ from the curves file's" : why )
 					<< "; the strands do not move" << endl;
 				impl->cpKey.clear();

@@ -340,6 +340,7 @@ struct Bsdf {
 		thinfilm::Film film;		// MAT_METAL with hasFilm
 	};
 	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
+	float clF;				// MAT_CLOTH (cloth.h): the share that goes through
 
 	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
 	MRT_HD float specAlbedo( float mu ) const {
@@ -423,6 +424,22 @@ struct Bsdf {
 		const float h = lp > 0.0f ? dot( nPerp, hY ) / lp : 0.0f;
 		hb.init( h, sigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
 		hwo = toHair( wo );
+	}
+
+	// a thin sheet of cloth (cloth.h; path.cc's cb): two Lambertian lobes, one toward each side,
+	//  (1 - F) and F of the colour kd; f cos / kd toward wi:
+	MRT_HD float clothCos( float3 wi ) const {
+		const float c = dot( ns, wi );
+		return ( c > 0.0f ? ( 1.0f - clF ) * c : -clF * c ) * INV_PI;
+	}
+	MRT_HD void initCloth( float3 albedo, float3 ns_, float3 wo_, float through ){
+		kind = MAT_CLOTH;  ns = ns_;  wo = wo_;  clF = through;
+		glossCone = false;  hasFilm = false;  ggxSpec = false;  traced = false;
+		gen = false;  shW = 0.0f;  shK = 1.0f;  pSh = 0.0f;
+		f0 = f3( 0 );  ax = ay = 0.0f;
+		R = f3( 0 );  kd = albedo;
+		aD = 0.0f;  pMirror = 0.0f;		// (as hair: no caustic map, no chains, no guide here)
+		ks = 0.0f;  phongExp = 0.0f;  gloss = 0.0f;
 	}
 
 	// where a subsurface random walk leaves (path.cc's walkExit): a white Lambertian
@@ -520,6 +537,7 @@ struct Bsdf {
 	MRT_HD float3 evalF( float3 wi, float diffuseShare = 1.0f ) const {
 		switch( kind ){
 		case MAT_HAIR:    return hb.evalCos( hwo, toHair( wi ) );
+		case MAT_CLOTH:   return kd * clothCos( wi );
 		case MAT_LAYERED: return traced ? fromLw( tl.evalCos( toLw( toLocal( wi ) ) ) ) : lay.evalCos( toLocal( wi ) );
 		case MAT_METAL:{
 			if( hasFilm ){
@@ -547,6 +565,7 @@ struct Bsdf {
 	MRT_HD float pdf( float3 wi ) const {
 		switch( kind ){
 		case MAT_HAIR:    return hb.pdf( hwo, toHair( wi ) );
+		case MAT_CLOTH:   return clothCos( wi );		// the side's pick x cos / pi
 		case MAT_LAYERED: return traced ? tl.pdf( toLw( toLocal( wi ) ) ) : lay.pdf( toLocal( wi ) );
 		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
 		default:{
@@ -588,6 +607,21 @@ struct Bsdf {
 			b.weight = hb.evalCos( hwo, wiL ) / pdf;
 			b.wi = hX * wiL.x + hY * wiL.y + hZ * wiL.z;
 			b.pdf = pdf;  b.ok = true;
+			return b;
+		}
+		if( kind == MAT_CLOTH ){
+			// the side by F, then cosine-weighted about that side's normal: f cos / pdf = the
+			//  colour (pbrt-v4 DiffuseTransmissionBxDF::Sample_f); `diffuse`: each lane's own kd
+			float x, y;
+			concentricDisc( u, v, x, y );
+			const float z = sqrtf( fmaxf_( 0.0f, 1.0f - x * x - y * y ) );
+			float3 a, bb;
+			frameAround( ns, a, bb );
+			b.wi = a * x + bb * y + ns * ( c < clF ? -z : z );
+			b.pdf = clothCos( b.wi );
+			if( !( b.pdf > 0.0f ) ) return b;
+			b.weight = kd;
+			b.diffuse = true;  b.ok = true;
 			return b;
 		}
 		if( kind == MAT_LAYERED && traced ){

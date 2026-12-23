@@ -51,9 +51,8 @@ static bool baryGradients( const plane* f, gmVector3& g1, gmVector3& g2 ){
 	//  a division that gmVector3 refused for den < 1e-10: every triangle under 5 mm^2 in a
 	//  scene in metres stopped the render. libgm/gmVec3.h)
 	if( !( den > 1e-24 * d11 * d22 ) ) return false;
-	const double inv = 1.0 / den;
-	g1 = ( e1 * d22 - e2 * d12 ) * inv;
-	g2 = ( e2 * d11 - e1 * d12 ) * inv;
+	g1 = ( e1 * d22 - e2 * d12 ) / den;		// (a division, as before mrt-194: old scenes keep their last bit)
+	g2 = ( e2 * d11 - e1 * d12 ) / den;
 	return true;
 }
 
