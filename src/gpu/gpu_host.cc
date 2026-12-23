@@ -2960,11 +2960,22 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	unsigned long long camLaunches = 0;
 	double camMs = 0.0, camLongest = 0.0;
-	// one camera sample of every pixel (mrt-197: with blocks, each pixel's share of the pass), band by band; after( L ) after each
+	// one camera sample of every pixel, band by band; after( L ) after each. mrt-197: with blocks, each pixel's share of the
+	//  pass, and rowCost (when given) the most samples a pixel of each row takes in it, at least 1: a band is then rows whose
+	//  costs add up to `band`, so that its time goes by its work and not by its rows (the bands of a pass of one sample a
+	//  pixel would otherwise meet rows of 20 at the same height and last 20 times as long)
+	const std::vector<unsigned>* rowCost = nullptr;
 	auto launchRows = [&]( LaunchParams& L, auto&& after ) -> bool {
 		for( unsigned row = 0; row < camIn.numY; ){
 			L.rowStart = row;
-			L.rowCount = std::min( band, camIn.numY - row );
+			L.rowCount = std::min( std::min( band, maxBand ), camIn.numY - row );		// (band may hold a cost from rowCost's launches)
+			unsigned cost = L.rowCount;
+			if( rowCost ){
+				cost = 0;
+				unsigned r = row;
+				while( r < camIn.numY && r - row < maxBand && ( r == row || cost + (*rowCost)[r] <= band ) ) cost += (*rowCost)[r++];
+				L.rowCount = r - row;
+			}
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaEventRecord( e0 ) );
 			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
@@ -2977,8 +2988,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			camLaunches++;  camMs += launchMs;  camLongest = std::max( camLongest, (double)launchMs );
 			if( launchMs > mostMs && band > 8 )
 				band = std::max( 8u, band / 2 );
-			else if( launchMs < fewMs && L.rowCount == band && band < maxBand )
+			else if( !rowCost && launchMs < fewMs && L.rowCount == band && band < maxBand )
 				band = std::min( maxBand, band * 2 );
+			else if( rowCost && launchMs < fewMs && cost >= band && L.rowCount < maxBand && band < maxBand * 64u )		// (a cost: up to maxBand rows of 64)
+				band = std::min( maxBand * 64u, band * 2 );
 		}
 		return true;
 	};
@@ -3069,12 +3082,25 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// the camera's samples of pass k of a picture of byBlock.passes passes: one launch (band by band, as launchRows), in which
 	//  each pixel takes its own share of the pass, none, one or many (programs.cu renderSample). The bands grow and shrink by
 	//  their time as without blocks, so a band of many samples is made smaller, not longer than mostMs
+	std::vector<unsigned> blockCost;
+	const bool breakTaken = getenv( "MRT_BLOCK_BREAK" ) && getenv( "MRT_BLOCK_BREAK" )[0] == '2';
 	auto blockSamples = [&]( int k ) -> bool {
+		blockCost.assign( camIn.numY, 1u );
+		for( unsigned y = 0; y < camIn.numY; y++ ){
+			const int by = (int)y / mrt::blocks::SIDE;
+			for( int bx = 0; bx < byBlock.cols; bx++ ){
+				const int nb = byBlock.n[(size_t)by * byBlock.cols + bx];
+				blockCost[y] = std::max( blockCost[y], (unsigned)( mrt::blocks::firstOf( k + 1, nb, byBlock.passes ) - mrt::blocks::firstOf( k, nb, byBlock.passes ) ) );
+			}
+		}
+		if( breakTaken && ( k & 1 ) ){ blockLaunches++;  return true; }		// (MRT_BLOCK_BREAK=2: to see the check of the samples taken fail)
 		LaunchParams L = P;
 		L.sampleIndex = k;
-		if( !launchRows( L, []( const LaunchParams& ){ return true; } ) ) return false;
+		rowCost = &blockCost;
+		const bool ok = launchRows( L, []( const LaunchParams& ){ return true; } );
+		rowCost = nullptr;
 		blockLaunches++;
-		return true;
+		return ok;
 	};
 	P.blocks = { nullptr, 0, 0, 0.0f };
 	if( merging && B.lampCam.lens == 0 && B.lampCam.turn == 0 && !B.lensLamps.on && !::blocks::offByEnv() ){		// (a turn: a join on several film points)
@@ -3250,6 +3276,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemcpy( nor.data(), dNor.p, dNor.bytes, cudaMemcpyDeviceToHost ) );
 		ink.resize( numPix );
 		CUDA_CHECK( cudaMemcpy( ink.data(), dInk.p, dInk.bytes, cudaMemcpyDeviceToHost ) );
+	}
+	if( byBlock.on ){		// mrt-197: every pixel took the count its weights hold (each camera sample adds 1 to w)
+		double took = 0.0;
+		size_t off = 0;
+		for( size_t i = 0; i < numPix; i++ ){ took += acc[i].w;  if( acc[i].w != (float)byBlock.at( i ) ) off++; }
+		cerr << "gpu blocks: " << (unsigned long long)took << " camera samples taken, the counts ask " << byBlock.samples() << "; " << off << " pixels off their count" << endl;
 	}
 	image.assign( numPix, gmVector3() );
 	for( size_t i = 0; i < numPix; i++ ){
