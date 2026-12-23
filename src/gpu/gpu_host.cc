@@ -3113,15 +3113,27 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			return false;
 		}
 		P.blocks = { dBlocks.as<unsigned short>(), byBlock.cols, byBlock.passes, weighAs, dBlockAt.as<unsigned>(), (int)byBlock.n.size(), 0u,
-			dBlockSlots.as<GpuBlockSlot>(), 0 };
+			dBlockSlots.as<GpuBlockSlot>(), 0, -1 };
 		return true;
 	};
 	// the camera's samples of pass k of a picture of byBlock.passes passes: the list's samples, one a thread, in bands as
 	//  without blocks (launchList), then one launch over the pixels that adds each pixel's slots in sample order. So no
 	//  thread takes more than one sample, and a pixel's sums come in the order of one launch a sample
 	const bool breakTaken = getenv( "MRT_BLOCK_BREAK" ) && getenv( "MRT_BLOCK_BREAK" )[0] == '2';
+	const bool noSlots = getenv( "MRT_BLOCK_SLOTS" ) && getenv( "MRT_BLOCK_SLOTS" )[0] == '0';		// (to check the slots: a launch a sample number)
 	auto blockSamples = [&]( int k ) -> bool {
 		if( breakTaken && ( k & 1 ) ){ blockLaunches++;  return true; }		// (MRT_BLOCK_BREAK=2: to see the check of the samples taken fail)
+		if( noSlots ){		// as before b3ff94a: launch j over the pixels takes each one's sample firstOf( k ) + j, straight into its sums
+			int most = 0;
+			for( const int n : byBlock.n ) most = std::max( most, mrt::blocks::firstOf( k + 1, n, byBlock.passes ) - mrt::blocks::firstOf( k, n, byBlock.passes ) );
+			for( int j = 0; j < most; j++ ){
+				LaunchParams L = P;
+				L.sampleIndex = k;  L.blocks.sub = j;
+				if( !launchRows( L, []( const LaunchParams& ){ return true; } ) ) return false;
+				blockLaunches++;
+			}
+			return true;
+		}
 		const unsigned total = (unsigned)blockList( k );
 		CUDA_CHECK( cudaMemcpy( dBlockAt.p, blockAt.data(), dBlockAt.bytes, cudaMemcpyHostToDevice ) );
 		LaunchParams L = P;
@@ -3139,7 +3151,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		blockLaunches++;
 		return true;
 	};
-	P.blocks = { nullptr, 0, 0, 0.0f, nullptr, 0, 0u, nullptr, 0 };
+	P.blocks = { nullptr, 0, 0, 0.0f, nullptr, 0, 0u, nullptr, 0, -1 };
 	if( merging && B.lampCam.lens == 0 && B.lampCam.turn == 0 && !B.lensLamps.on && !::blocks::offByEnv() ){		// (a turn: a join on several film points)
 		const int half = ::blocks::halfOf( P.sampleCount ), W = (int)camIn.numX, H = (int)camIn.numY;
 		if( ::blocks::evenByEnv( byBlock, W, H, P.sampleCount, "gpu blocks" ) ){}

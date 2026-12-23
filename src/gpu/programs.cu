@@ -4394,7 +4394,7 @@ static __forceinline__ __device__ void addSample( unsigned long long pixel, floa
 static __forceinline__ __device__ void accumulate( unsigned long long pixel, float3 c, Aov aov ){
 #ifdef MRT_LAMP_ALL
 	countBad( c, JOIN_BAD_CAMERA );
-	if( BLOCKS_ON ){		// mrt-197: into the sample's own slot; the pass's sums add it in (blockSums)
+	if( BLOCKS_ON && params.blocks.sub < 0 ){		// mrt-197: into the sample's own slot; the pass's sums add it in (blockSums)
 		GpuBlockSlot& s = params.blocks.slots[params.blocks.first + optixGetLaunchIndex().x];
 		s.c = c;  s.ink = aov.ink;  s.albedo = aov.albedo;  s.normal = aov.normal;  s.filmX = aov.filmX;  s.filmY = aov.filmY;
 		return;
@@ -4554,7 +4554,12 @@ static __device__ __forceinline__ void renderSample(){
 #ifdef MRT_LAMP_ALL
 	if( BLOCKS_ON ){
 		if( params.blocks.sums ){ blockSums( px, py );  return; }
-		if( !blockPlace( params.blocks.first + idx.x, px, py, sample, count ) ) return;
+		if( params.blocks.sub < 0 ){ if( !blockPlace( params.blocks.first + idx.x, px, py, sample, count ) ) return; }
+		else if( px < cam.numX && py < cam.numY ){		// (MRT_BLOCK_SLOTS=0: a launch a sample number, as before b3ff94a)
+			count = blockCount( (unsigned long long)py * cam.numX + px );
+			sample = mrt::blocks::firstOf( params.sampleIndex, count, params.blocks.passes ) + params.blocks.sub;
+			if( sample >= mrt::blocks::firstOf( params.sampleIndex + 1, count, params.blocks.passes ) ) return;
+		}
 	}
 #endif
 	if( px >= cam.numX || py >= cam.numY ) return;
