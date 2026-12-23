@@ -138,9 +138,15 @@ inline gmVector3& gmVector3::operator *=(double c)
   return *this;
 }
 
+// The divisions and normalize() assert that the divisor is not zero. They used to
+// assert !gmIsZero(c), which is |c| >= gmEPSILON = 1e-10: an absolute size, so a
+// perfectly good small number stopped the program, and which numbers are small
+// depends on the scene's units (a squared area in m^4 is under 1e-10 for every
+// triangle below 5 mm^2: texfilter.cc; the same scene in centimetres passed).
+// Only a true zero has no quotient.
 inline gmVector3& gmVector3::operator /=(double c)
 {
-  assert(!gmIsZero(c));
+  assert(c != 0.0);
   v_[0] /= c; v_[1] /= c; v_[2] /= c;
   return *this;
 }
@@ -167,7 +173,7 @@ inline gmVector3 gmVector3::operator *(double c) const
 
 inline gmVector3 gmVector3::operator /(double c) const
 {
-  assert(!gmIsZero(c));
+  assert(c != 0.0);		// (see gmVec3.h: not gmIsZero)
   return gmVector3(v_[0] / c, v_[1] / c, v_[2] / c);
 }
 
@@ -208,7 +214,7 @@ inline double gmVector3::lengthSquared() const
 inline gmVector3& gmVector3::normalize()
 {
   double len = length();
-  assert(!gmIsZero(len));
+  assert(len != 0.0);		// (see gmVec3.h: not gmIsZero)
   *this /= len;
   return *this;
 }

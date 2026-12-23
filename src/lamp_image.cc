@@ -205,8 +205,11 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 		else if( s && lampGlass( s ) && a.len < lampimage::FAR ){
 			gmVector3 nn = hit.getNormal();
 			nn.normalize();
-			const bool entering = dot( d, nn ) < 0.0;
-			if( !entering ) nn = -nn;
+			// mrt-193: the side by the true face, the way by the normal turned to the ray (lamp::glassWay)
+			gmVector3 gface;
+			const bool blended = glassFace( hit, nn, nn, gface );
+			const bool entering = dot( d, gface ) < 0.0;
+			if( dot( d, nn ) >= 0.0 ) nn = -nn;
 			material* m = s->getMaterial();
 			if( !entering ){
 				const gmVector3 e = m->getRefractExtinction();
@@ -235,6 +238,7 @@ int Scene::glassWays( double fx, double fy, double time, const std::function<voi
 				const double l = b.d.length();
 				if( !( l > gmEPSILON ) || !( b.k > 0.0 ) ) continue;
 				b.d = b.d / l;
+				if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( b.d, gface ) ) ) continue;
 				b.from = ray.get_p();
 				b.len = was.len + 1;
 				b.glass = true;

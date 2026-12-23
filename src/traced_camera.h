@@ -47,10 +47,9 @@
 //                      lens) its own; `lens_model thin` with an `aperture` f / D; a
 //                      pinhole `lens_fstop`, else f/8 on a `lens_film` (else 36 mm)
 //                      wide film (a pinhole with image-space lens words gets the
-//                      traced stand-in lens, autoTracedLens: f/16 unless lens_fstop). Default: on for the path tracer; off for Whitted
-//                      and for a scene any of whose materials is drawn (ink lines,
-//                      edges, hatching, stipple, tone bands): drawings, not
-//                      photographs. Never with `diffraction on` or traced `glare`,
+//                      traced stand-in lens, autoTracedLens: f/16 unless lens_fstop). Default: off, for
+//                      every scene (the owner, 2026-12-23: a step over the finished
+//                      picture may hide what the tracer gets wrong). Never with `diffraction on` or traced `glare`,
 //                      which trace the same pattern, nor with `glare_image`. CLI: --film-diffraction on|off.
 //                      Off: the picture is the same, byte for byte, as without it.
 // *****************************************************************************
@@ -69,7 +68,7 @@ struct TracedCameraSettings {
 	double filmWidth = 0.0;		// mm; 0 = from the view
 	double mmPerUnit = 1000.0;
 	bool   diffraction = false;
-	int    filmDiffraction = -1;	// film_diffraction: 1 on, 0 off, -1 as the scene's kind says (mray.cc)
+	int    filmDiffraction = -1;	// film_diffraction: 1 on, 0 off, -1 not said (off, mray.cc)
 	int    model = 0;			// lens_model: 0 traced (default), 1 thin; the CLI's wins
 	// set by mray.cc, not by words:
 	double fitTanX = 0.0;		// tan of the view's horizontal half-angle: the film's fit (filmWidth 0)

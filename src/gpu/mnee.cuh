@@ -186,7 +186,7 @@ struct MneeTracer {
 		mn::D3 p, n, g;
 		mn::Shape sh;
 		if( !mneeHitD( h, o, d, p, n, g, sh ) ) return false;
-		if( id[i] >= 0 && ( mn::dot( d, n ) < 0.0 ) != vx.entering ) return false;
+		if( id[i] >= 0 && ( mn::faceSide( sh, n, d ) < 0.0 ) != vx.entering ) return false;		// mrt-193: by the true face
 		vx.p = p;  vx.n = n;  vx.sh = sh;
 		surf[i] = s;  gn[i] = g;
 		return true;
@@ -257,11 +257,16 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 		const GpuMaterial& m = params.materials[t.surf[i]];
 		if( vx[i].ior <= 0.0 ){
 			if( !( ci * co < 0.0 ) ) return zero;		// a reflection stays on its side
+			// mrt-193: a sheet's, by its true face too (lamp::glassWay; path.cc)
+			if( m.kind == MAT_SHEET && !( mn::faceSide( vx[i].sh, vx[i].n, din ) * mn::faceSide( vx[i].sh, vx[i].n, dout ) < 0.0 ) ) return zero;
 			// a sheet (mrt-108): its reflectance at this angle (Scene::shellReflectance)
 			T = mul( T, m.kind == MAT_SHEET ? shellReflectance( m, mnF( q ), (float)fmin( 1.0, fabs( ci ) ) ) : m.reflect );
 			continue;
 		}
-		if( !( ci * co > 0.0 ) || ( ci < 0.0 ) != vx[i].entering ) return zero;
+		// mrt-193: through the true face too, going in as the chain says (lamp::glassWay; path.cc)
+		const double gi = mn::faceSide( vx[i].sh, vx[i].n, din ), go = mn::faceSide( vx[i].sh, vx[i].n, dout );
+		if( !( ci * co > 0.0 ) || !( gi * go > 0.0 ) || ( gi < 0.0 ) != vx[i].entering ) return zero;
+		if( vx[i].alpha > 0.0 && ( ci < 0.0 ) != vx[i].facing ) return zero;		// rough: m on the side it was solved on
 		if( m.glass.abbe > 0.0f ) disp = true;
 		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 		double cosI = fmin( 1.0, fabs( ci ) ), gw = 1.0;
@@ -432,17 +437,18 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 					mn::D3 q, n, g;
 					mn::Shape sh;
 					if( ( !kk && s != G->surf ) || !mneeHitD( h, o, d, q, n, g, sh ) ){ ok = false;  break; }
-					const bool ent = mn::dot( d, n ) < 0.0;
+					const bool ent = mn::faceSide( sh, n, d ) < 0.0;		// mrt-193: by the true face (path.cc seedGlass)
 					wx[kk].p = q;  wx[kk].n = n;  wx[kk].sh = sh;
 					wx[kk].ior = m.glass.abbe > 0.0f ? cauchyIOR( m.glass.ior, m.glass.abbe, in->lamS ) : m.glass.ior;
 					wx[kk].entering = ent;
+					wx[kk].facing = mn::dot( d, n ) < 0.0;
 					// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
 					wx[kk].alpha = m.glass.blur > 0.0f ? (double)ggx::blurAlpha( m.glass.blur, (float)wx[kk].ior ) : 0.0;
 					wx[kk].ms = wx[kk].mt = 0.0;
 					if( wx[kk].alpha > 0.0 ) mn::sampleRoughM( wx[kk].alpha, in->ur[kk][0], in->ur[kk][1], wx[kk].ms, wx[kk].mt );
 					t.id[kk] = m.mneeId;  t.surf[kk] = s;  t.gn[kk] = g;
 					kk++;
-					const mn::D3 nn = ent ? n : n * -1.0;
+					const mn::D3 nn = mn::dot( d, n ) < 0.0 ? n : n * -1.0;		// faces the ray
 					const double eta = ent ? 1.0 / wx[kk - 1].ior : wx[kk - 1].ior;
 					o = q;  og = g;
 					// rough: on about the vertex's m (path.cc seedGlass), else about nn
