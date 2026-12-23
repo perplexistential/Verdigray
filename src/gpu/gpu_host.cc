@@ -1339,7 +1339,7 @@ struct PipeSet {
 	bool aim = false;		// mrt-186: glare_aimed, glare_wavelengths (MRT_CAMERA_AIM)
 	unsigned depth = 1;
 	OptixModule module = nullptr, sphereModule = nullptr, curveModule = nullptr;
-	OptixProgramGroup groups[18] = {};
+	OptixProgramGroup groups[19] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	void destroy( void ){
@@ -1580,8 +1580,8 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  vertex's direct light (programs.cu __continuation_callable__direct; SBT callable 1),
 	//  14 the raygen of the paths from the lamps (mrt-160), 15 their join to the camera through
 	//  glass (mesh_join.cuh; SBT callable 3; only P.join), 16 film points' ways to the lamps (likewise; SBT callable 4),
-	//  17 a ray aimed at glowing gas (mrt-167; SBT callable 2)
-	OptixProgramGroupDesc desc[18] = {};
+	//  17 a ray aimed at glowing gas (mrt-167; SBT callable 2), 18 the film points' own raygen (mrt-199; only P.join)
+	OptixProgramGroupDesc desc[19] = {};
 	desc[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
 	desc[0].raygen.module = P.module;
 	desc[0].raygen.entryFunctionName = P.glare || ( ( P.all || P.lens ) && P.aim ) ? ( P.stars ? "__raygen__renderStarsGlare" : "__raygen__renderGlare" )
@@ -1627,9 +1627,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	desc[16].callables.moduleCC = P.module;  desc[16].callables.entryFunctionNameCC = "__continuation_callable__image";
 	desc[17].kind = OPTIX_PROGRAM_GROUP_KIND_CALLABLES;
 	desc[17].callables.moduleCC = P.module;  desc[17].callables.entryFunctionNameCC = "__continuation_callable__glow";
+	desc[18].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+	desc[18].raygen.module = P.module;  desc[18].raygen.entryFunctionName = "__raygen__images";
 	// without hair, the curve groups are left out (6, 7, 11 unused)
 	P.used = { 0, 1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14, 17 };
-	if( P.join ){ P.used.push_back( 15 );  P.used.push_back( 16 ); }
+	if( P.join ){ P.used.push_back( 15 );  P.used.push_back( 16 );  P.used.push_back( 18 ); }
 	if( P.curves ){ P.used.push_back( 6 );  P.used.push_back( 7 );  P.used.push_back( 11 ); }
 	OptixProgramGroupOptions pgOpt = {};
 	for( unsigned g : P.used ){
@@ -2183,7 +2185,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// the shader binding table: no per-record data (everything is in LaunchParams).
 	//  Hit records in pairs per instance: ray type 0, ray type 1 (Whitted)
-	SbtRecord<Empty> rg, rgPhotons, rgLamps, ms3[3], hg[12];
+	SbtRecord<Empty> rg, rgPhotons, rgLamps, rgImages, ms3[3], hg[12];
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[0], &rg ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[5], &rgPhotons ) );
 	OPTIX_CHECK( optixSbtRecordPackHeader( groups[14], &rgLamps ) );
@@ -2204,10 +2206,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( joinCode ){
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[3] ) );
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[16], &cc[4] ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[18], &rgImages ) );
 	}
-	DevBuf dRg, dRgPhotons, dRgLamps, dMs, dHg, dCc;
+	DevBuf dRg, dRgPhotons, dRgLamps, dRgImages, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
-			|| !dRgLamps.upload( std::vector<SbtRecord<Empty>>{ rgLamps } )
+			|| !dRgLamps.upload( std::vector<SbtRecord<Empty>>{ rgLamps } ) || ( joinCode && !dRgImages.upload( std::vector<SbtRecord<Empty>>{ rgImages } ) )
 			|| !dMs.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[2] } ) || !dHg.upload( hitRecords )
 			|| !dCc.upload( cc ) )
 		return false;
@@ -2910,7 +2913,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	auto launchImages = [&]( LaunchParams& L ) -> bool {
 		CUDA_CHECK( cudaMemset( dImageState.p, 0, dImageState.bytes ) );
 		CUDA_CHECK( cudaMemset( dImageLanes.p, 0, dImageLanes.bytes ) );
-		sbt.raygenRecord = dRgLamps.dptr();
+		// mrt-199: their own raygen (mesh_join.cuh __raygen__images); MRT_IMAGE_CC=1 (to time one against the other): by the
+		//  lamp paths' raygen and the continuation callable, as before
+		const char* cc = getenv( "MRT_IMAGE_CC" );
+		sbt.raygenRecord = cc && !strcmp( cc, "1" ) ? dRgLamps.dptr() : dRgImages.dptr();
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		for( unsigned state[2] = { 0, 1 }; state[1] || state[0] < L.lampSeen.jobs; imageLaunches++ ){
