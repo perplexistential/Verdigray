@@ -1465,17 +1465,8 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #ifdef MRT_MESH_JOIN
 #include "mesh_join.cuh"	// mrt-174: lamp paths joined through glass (__continuation_callable__join)
 #ifdef MRT_LAMP_ALL
-#include "aim.cuh"		// mrt-179
 #include "shared/merge_grid.h"	// mrt-193: lamp paths merged with the camera's (merge_here.cuh, mergeKeep)
 #endif
-#endif
-#ifdef MRT_LAMP_ALL		// (tracePath's roulette)
-// (path.cc ends: a path aimed goes on)
-#define AIM_ENDS( q ) ( aimed ? split::least<float>( depth ) : ( q ) )
-#define AIM_SHARE * ( fanned ? (float)AIM_RAYS : 1.0f )
-#else
-#define AIM_ENDS( q ) ( q )
-#define AIM_SHARE
 #endif
 
 // mrt-116 (t-1689ac): a surface vertex's direct light, every lane's: the lights, one point
@@ -1605,7 +1596,6 @@ struct DirectIn {
 	float lampHere;		// mrt-180 (path.cc): the light samples share with lamp paths: lampQ here; 0: no
 	float3 lampG;
 	int lampSurf;		// whose lampSeen; -1: matt
-	int aim;			// mrt-179: the bounce is aimed by this tree; -1: no
 #endif
 };
 // glow*: mrt-167, a direction at the glowing gas, each lane's f cos and the bounce's density there (only with
@@ -1802,7 +1792,7 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			const float ts = shadowToward( o, y, ws );
 			if( !( ts > 0.0f ) || !shadowThrough( o, ws, ts, skip, tr, ps.time ) ) continue;
 #ifdef MRT_LAMP_ALL
-			float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : aimMix( bs, in->aim, wi ) ) );
+			float w = nL * pl / ( nL * pl + ( in->last ? 0.0f : bs.pdf( wi ) ) );
 			if( in->lampHere > 0.0f )		// (nL is 1 past x1)
 				w = lampSampled( in, wi, y, Lt.shape == LIGHT_RECT ? Lt.normal : normalize( y - Lt.position ), dist, pl, params.lamp.lightPA[li], w, o, ws, ts );
 #else
@@ -1879,7 +1869,7 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			if( ds > 0.0f && shadowThrough( o, ws, ds * ( 1.0f - 1e-4f ), skip, tr, ps.time ) ){
 				const float pe = pA * dist * dist / cosY;
 #ifdef MRT_LAMP_ALL
-				float w = pe / ( pe + ( in->last ? 0.0f : aimMix( bs, in->aim, wi ) ) );
+				float w = pe / ( pe + ( in->last ? 0.0f : bs.pdf( wi ) ) );
 				if( in->lampHere > 0.0f && params.emitters[which].star )
 					w = lampSampled( in, wi, y, ny, dist, pe, pA * params.lamp.emitShare, w, o, ws, ds * ( 1.0f - 1e-4f ) );
 #else
@@ -1922,11 +1912,7 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 #endif
 			float3 tr = f3( 1 );
 			if( ( sum3( f ) + hl > 0.0f || someX ) && shadowThrough( leave( p, gn, wi ), wi, INF, skip, tr, ps.time ) ){
-#ifdef MRT_LAMP_ALL
-				const float w = pe / ( pe + ( in->last ? 0.0f : aimMix( bs, in->aim, wi ) ) );
-#else
 				const float w = pe / ( pe + ( in->last ? 0.0f : bs.pdf( wi ) ) );
-#endif
 				const float mt = shadowMedia( p, wi, INF, ps );
 				direct += mul( mul( f, Le ) * ( w / pe ) + Le * ( hl / ( PI * pe ) ), tr ) * mt;
 				for( int j = 0; j < nS; j++ )
@@ -1961,11 +1947,7 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		if( !some ) return;
 		out->glowWi = wi;
 		out->glowF = f;
-#ifdef MRT_LAMP_ALL
-		out->glowPdfB = in->last ? 0.0f : aimMix( bs, in->aim, wi );
-#else
 		out->glowPdfB = in->last ? 0.0f : bs.pdf( wi );
-#endif
 	}
 }
 
@@ -2417,20 +2399,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	Branch* const waiting = (Branch*)params.splitPool + (size_t)split::MAX_WAITING * ( (size_t)at.y * params.cam.numX + at.x );
 	int numWaiting = 0;
 	bool splitting = false;		// this path has come to glass that way
-#ifdef MRT_LAMP_ALL
-	// mrt-179 (path.cc): the rays an aimed bounce goes on as; aimed: since such a bounce only glass and
-	//  mirrors, no roulette; fanned: this path is one of those rays (the roulette knows its share)
-	struct Fan {
-		Branch at;
-		float3 gn;
-		int left, bounces, mnee;
-		struct Ray { float3 wi;  float pdf;  float3 beta, betX[3];  int name; } ray[AIM_RAYS - 1];
-	};
-	static_assert( sizeof( Fan ) == AIM_FAN_BYTES, "gpu_host.cc sizes the pool by it" );
-	Fan* const fan = (Fan*)params.aim.fans + ( (size_t)at.y * params.cam.numX + at.x );
-	int fanLeft = 0;
-	bool aimed = false, fanned = false;
-#endif
 	// camSplit sums, over the branches, the radiance gathered before each one's first dispersive
 	//  refraction: L there, less L when that branch began (in memory, not in registers)
 	if( camSplit ) *camSplit = f3( 0 );
@@ -2949,11 +2917,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) AIM_SHARE ) );
+				float q = ( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) AIM_SHARE ) );
+					q = ( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -3190,11 +3158,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// Russian roulette after bounce 3
 			if( depth >= 3 ){
 #endif
-				float q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) AIM_SHARE ) );
+				float q = ( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainBeta() ) ) );
 				if( nS > 0 ){		// mrt-102 (path.cc roulette): on the lanes' mean throughput
 					float cs = cw0;
 					for( int j = 0; j < nS; j++ ) cs += cwX[j];
-					q = AIM_ENDS( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) AIM_SHARE ) );
+					q = ( fmaxf_( split::least<float>( depth ), 1.0f - max3( plainSum() / cs ) ) );
 				}
 				if( c2 < q ) break;
 				beta = beta / ( 1.0f - q );
@@ -3348,16 +3316,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		din.lampHere = din.last ? 0.0f : lampHere;		// (the last vertex: no bounce, no lamp path)
 		din.lampG = walkExit ? walkG : lampG;
 		din.lampSurf = walkExit ? -1 : surf;
-		// mrt-179 (path.cc): light that no lamp path shares is the bounce's alone: aimed by the lamp paths
-		int aim = -1;
-		if( params.aim.on && !din.last && m.kind == MAT_PHONG && !fl && !( sssShare > 0.0f && !walkExit ) && bs.aD > 0.0f && params.caustics.n <= 0 ){
-			if( farAsk ){
-				const float q = farSeen();
-				lampOn *= q;  lampPc *= q;  lampQ *= q;
-			}
-			if( !( walkExit ? walkQ > 0.0f : lampOn > 0.0f || lampPc > 0.0f ) ) aim = aimRoot( p );
-		}
-		din.aim = aim;
 #endif
 		for( int j = 0; j < 3; j++ ){
 			din.lamX[j] = lamX[j];
@@ -3563,74 +3521,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			walkExit = true;
 			goto shadeVertex;
 		}
-#ifdef MRT_LAMP_ALL
-		BounceSample b;
-		float3 aimX[3];
-		const bool aimGo = aim >= 0 && c >= bs.pMirror;
-		if( aimGo ){
-			// mrt-179 (path.cc aimedAt): half by the tree, half as the surface would, and the weight of both
-			if( bounces > 0 ){		// a later one ends by the surface's colour
-				const float on = clampf( bs.aD + ( bs.ggxSpec ? bs.pS : 0.0f ), 0.05f, 0.95f );
-				if( c2 >= on ) break;
-				beta = beta / on;
-				scaleX( 1.0f / on );
-			}
-			const int rays = bs.pMirror <= 0.0f && !fanned ? AIM_RAYS : 1;
-			const unsigned long long own = ps.branch;
-			b.ok = false;  b.specular = false;  b.countsBounce = true;  b.diffuse = true;  b.dScale = 1.0f;
-			b.cosH = b.gRatio = 0.0f;
-			for( int i = 0; i < rays; i++ ){
-				float ui = u, vi = v;
-				if( i ){
-					ps.branch = split::name( own, depth + 1024 * i );
-					ps.sample2D( depth, PSLOT_BSDF, ui, vi );
-				}
-				float cc = rays > 1 ? ( i + c ) / rays : ( c - bs.pMirror ) / ( 1.0f - bs.pMirror );
-				float3 wi;
-				if( cc < AIM_ALPHA ) wi = aimSample( aim, ui, vi );
-				else{
-					cc = ( cc - AIM_ALPHA ) / ( 1.0f - AIM_ALPHA );
-					const BounceSample s = bs.sample( d, ui, vi, fminf_( bs.pMirror + cc * ( 1.0f - bs.pMirror ), 0.9999999f ) );
-					if( !s.ok || s.specular ) continue;
-					wi = s.wi;
-				}
-				if( !( dot( wi, ns ) > 0.0f ) ) continue;
-				const float pdf = aimMix( bs, aim, wi );
-				if( !( pdf > 0.0f ) ) continue;
-				const float3 f = evalF( wi ) / ( pdf * rays );
-				float3 fX[3];
-				for( int j = 0; j < 3; j++ ){
-					fX[j] = f;
-					if( j >= nS || !laneSurf ) continue;
-					const float3 kd0 = bs.kd, f00 = bs.f0;
-					bs.kd = kdX[j];  bs.f0 = f0X[j];
-					fX[j] = evalF( wi ) / ( pdf * rays );
-					bs.kd = kd0;  bs.f0 = f00;
-				}
-				if( i ){
-					typename Fan::Ray& r = fan->ray[fanLeft++];
-					r.wi = wi;  r.pdf = pdf;  r.name = i;
-					r.beta = mul( beta, f );
-					for( int j = 0; j < 3; j++ ) r.betX[j] = mul( betX[j], fX[j] );
-					continue;
-				}
-				b.ok = true;  b.wi = wi;  b.pdf = pdf;  b.weight = f;
-				for( int j = 0; j < 3; j++ ) aimX[j] = fX[j];
-			}
-			ps.branch = own;
-			if( rays > 1 ){
-				branchNow( fan->at, depth );
-				fan->at.o = fan->at.pPrev = p;
-				fan->at.tShell = 0.0f;
-				fan->at.rd = noDiff();
-				fan->gn = gn;  fan->bounces = bounces + 1;  fan->mnee = mneeHere;
-				fanned = true;
-			}
-		}
-		else b = bs.sample( d, u, v, c );
-#else
 		const BounceSample b = bs.sample( d, u, v, c );
-#endif
 		if( !b.ok ) break;
 		if( fl && b.diffuse && nS > 0 ){
 			// mrt-102: picked by the lanes' summed albedos (path.cc); the dye's light goes on
@@ -3682,10 +3573,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// mrt-102: the secondaries' weight for the same bounce: a diffuse's kd and a bare
 			//  metal's Fresnel at their wavelengths; the other lobes' are lambda-free
 			for( int j = 0; j < nS; j++ )
-#ifdef MRT_LAMP_ALL
-				if( aimGo ) betX[j] = mul( betX[j], aimX[j] );
-				else
-#endif
 				betX[j] = mul( betX[j], !laneSurf ? b.weight : b.diffuse ? kdX[j] / ( 1.0f - bs.pMirror ) * b.dScale
 					: ( bs.kind == MAT_METAL && !bs.hasFilm ) ? ggx::schlick( f0X[j], b.cosH ) * b.gRatio : b.weight );
 		}
@@ -3726,10 +3613,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 #endif
 		}
-#ifdef MRT_LAMP_ALL
-		if( aimGo ){ lampQ = 0.0f;  lampFirst = lampGl = lampDeep = false;  aimed = true; }		// mrt-179: no lamp path shares it
-		else if( !b.specular ) aimed = false;
-#endif
 		lampBall = -1;		// always: what was met may stand in the ball
 #if defined( MRT_MESH_JOIN ) && defined( MRT_LAMP_ALL )
 		// mrt-193 (path.cc eyeMirror): a sharp mirror share is glass to the look: the next surface that is neither
@@ -3767,11 +3650,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticCovered = causticHere;
 			causticFb = false;
 		}
-#ifdef MRT_LAMP_ALL
-		if( relief && !aimGo ){		// (in evalF)
-#else
 		if( relief ){
-#endif
 			const float g = reliefTerminator( ngs, ns, cosNgNs, b.wi );
 			if( g <= 0.0f ) break;		// into the surface: lost
 			beta = beta * g;
@@ -3805,13 +3684,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			// mrt-102: on the lanes' mean throughput (path.cc roulette)
 			float w = cw0;
 			for( int j = 0; j < nS; j++ ) w += cwX[j];
-			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainSum() / w ) AIM_SHARE ) );
+			const float q = ( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainSum() / w ) ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 			for( int j = 0; j < nS; j++ ) betX[j] = betX[j] / ( 1.0f - q );
 		}
 		else if( depth >= 3 ){
-			const float q = AIM_ENDS( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainBeta() ) AIM_SHARE ) );
+			const float q = ( fmaxf_( b.specular ? split::least<float>( depth ) : 0.05f, 1.0f - max3( plainBeta() ) ) );
 			if( c2 < q ) break;
 			beta = beta / ( 1.0f - q );
 		}
@@ -3820,40 +3699,6 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		} while( false );
 		if( !over ) continue;
 		if( camSplit && !splitDone ) *camSplit += L;
-#ifdef MRT_LAMP_ALL
-		if( fanLeft > 0 ){		// mrt-179 (path.cc): the next ray of the fan
-			const typename Fan::Ray& r = fan->ray[--fanLeft];
-			take( fan->at );
-			ps.branch = split::name( fan->at.name, fan->at.depth + 1024 * r.name );
-			o = leave( fan->at.o, fan->gn, r.wi );
-			d = r.wi;
-			beta = r.beta;
-			for( int j = 0; j < 3; j++ ) betX[j] = r.betX[j];
-			depth = fan->at.depth;
-			if( camSplit && !splitDone ) *camSplit = *camSplit - L;
-			bounces = fan->bounces;
-			specular = false;
-			pdfPrev = r.pdf;
-			prevFog = false;
-			prevX1 = fan->bounces == 1;
-#ifdef MRT_GLOSS_LIGHTS
-			prevRough = false;
-#endif
-			skip = -1;
-			causticCovered = causticFb = false;
-			mneeTrack = fan->mnee != 0;
-			mneeR = false;
-			mneeLen = 0;
-			lampFirst = lampGl = lampDeep = false;
-			lampBall = -1;
-			lampQ = 0.0f;
-			eyeLen = -1;
-			eyeFar = farAsk = false;
-			aimed = fanned = true;
-			continue;
-		}
-		aimed = fanned = false;
-#endif
 		if( numWaiting == 0 ) break;
 		// the next branch, from the glass where it was left (path.cc)
 		const Branch& next = waiting[--numWaiting];

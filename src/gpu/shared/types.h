@@ -402,20 +402,6 @@ struct GpuMerge {
 	int    again;
 	int    wax;					// merge::Store::wax: the look where a walk through wax comes out (0: MRT_MERGE_WAX=0)
 };
-// mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
-enum { AIM_RAYS = 16,			// path.cc's
-	AIM_FAN_BYTES = 1248 };		// programs.cu's Fan
-#define AIM_ALPHA 0.5f			// guiding::ALPHA
-struct GpuAimPlace { int child[2], axis, leaf; };
-struct GpuAimNode { float sum[4];  int child[4]; };
-struct GpuAim {
-	int on;
-	const GpuAimPlace* places;
-	const GpuAimNode*  nodes;
-	const int*         roots;
-	float3             lo, ext;
-	void*              fans;		// one Fan per pixel of the launch
-};
 
 // mrt-174: lamp paths joined to the camera through glass meshes (mesh_join.h, mesh_join.cuh):
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
@@ -718,7 +704,6 @@ struct LaunchParams {
 #endif
 #ifdef MRT_PARAMS_ALL
 	GpuLampAll           lampAll;		// mrt-180, likewise
-	GpuAim               aim;			// mrt-179
 	GpuMerge             merge;			// mrt-193
 #endif
 #ifdef MRT_PARAMS_AIM

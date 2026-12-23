@@ -365,8 +365,6 @@ struct RenderSettings {
 	//  meshJoinOften: how often against the default (buildMeshJoin)
 	bool       meshJoin = true;
 	double     meshJoinOften = 1.0;
-	// path: aim the bounces whose light no lamp path shares by the lamp paths (mrt-179, lamp_paths.h)
-	bool       lampAim = false;
 	//  meshJoinFill: as many starts a grid cell as it needs (mrt-179)
 	bool       meshJoinFill = false;
 	// path: film points of their own for the lamps seen through glass alone (mrt-182, lamp_image.h)
@@ -546,9 +544,6 @@ class Scene{
 		//  tracePath's roulette at a guided vertex compares the path's expected
 		//  contribution (throughput x the guide's radiance) with it (ADRRS)
 		const float* guidePixel = nullptr;
-		// mrt-179: the tree of where lamp paths come from (null: off); lampAimLearns: they only teach it
-		guiding::SDTree* lampAim = nullptr;
-		bool lampAimLearns = false;
 		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
 		merge::Store merges;
 		// builds the accelerator if there is none yet (--gpu); true: it did, and dropAccel is due

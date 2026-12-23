@@ -112,7 +112,7 @@ extern "C" unsigned int mrt_programs_split_wax_gloss_eye_ir_len, mrt_programs_mo
 
 static const double BAND_SECONDS = 0.25;
 // MRT_GPU_LAUNCH_MS (environment, mrt-179): that limit in milliseconds, at most 1200. Every launch waits for its longest path, so where
-//  a few are very long (lamp_aim, mesh_join_fill) larger launches waste much less. Over 250 the camera's bands get room for more pixels too
+//  a few are very long (mesh_join_fill) larger launches waste much less. Over 250 the camera's bands get room for more pixels too
 static double launchMost( void ){
 	const char* e = getenv( "MRT_GPU_LAUNCH_MS" );
 	return e && atof( e ) > 0.0 ? std::min( 1200.0, std::max( 50.0, atof( e ) ) ) : 1000.0 * BAND_SECONDS;
@@ -305,11 +305,6 @@ class GpuSceneBuilder {
 		std::vector<GpuLampBall>         lampBalls;
 		// mrt-174: Scene::meshJoin's table (empty: off)
 		std::vector<GpuJoinStart>        joinStarts;
-		// mrt-179: Scene::lampAim (empty: off)
-		std::vector<guiding::SNode> aimPlaces;
-		std::vector<guiding::QNode> aimNodes;
-		std::vector<int32_t> aimRoots;
-		double aimLo[3], aimExt[3];
 		std::vector<GpuJoinNode>         joinNodes;
 		std::vector<int>                 joinFirst, joinOrder;
 		double                           joinCell = 1.0;
@@ -1017,7 +1012,6 @@ void GpuSceneBuilder::build( Scene& scene ){
 			if( scene.lampImages.on && scene.lampImages.mirror && g.kind == MAT_PHONG && lampImageMirror( s ) ) o.bits |= LAMP_IMAGE_MIRROR;
 		}
 		if( scene.meshJoin.on ) buildJoin( scene );
-		if( scene.lampAim ) scene.lampAim->flat( aimPlaces, aimNodes, aimRoots, aimLo, aimExt );
 		lampImages = scene.lampImages;
 	}
 
@@ -2448,7 +2442,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( mostMs > 1000.0 * BAND_SECONDS ){		// (only if two thirds of the free memory hold it)
 		size_t room = 0, all = 0;
 		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
-		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + AIM_FAN_BYTES + glowBytes ) < room / 3 * 2 ) poolPixels *= 2;
+		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + glowBytes ) < room / 3 * 2 ) poolPixels *= 2;
 	}
 	const unsigned maxBand = !bothWays && !glowBytes ? camIn.numY
 		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
@@ -2469,23 +2463,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.lampAll = B.lampAll;
 	P.lampAll.split = bothWays ? 1 : 0;
 	P.lampAll.rough = roughLights ? 1 : 0;
-	// mrt-179: the aimed bounce's rays and its tree (aim.cuh)
-	DevBuf dFans;
-	SceneBuf dAimPlaces, dAimNodes, dAimRoots;
-	if( !B.aimRoots.empty() && !everywhere ) cerr << "gpu: warning: lamp_aim is only on with lamp_paths_everywhere" << endl;
-	if( everywhere && !B.aimRoots.empty() ){
-		static_assert( sizeof( GpuAimPlace ) == sizeof( guiding::SNode ) && sizeof( GpuAimNode ) == sizeof( guiding::QNode ), "copied as they are" );
-		if( !dFans.alloc( (size_t)camIn.numX * maxBand * AIM_FAN_BYTES ) || !put( dAimPlaces, "AimPlaces", B.aimPlaces )
-				|| !put( dAimNodes, "AimNodes", B.aimNodes ) || !put( dAimRoots, "AimRoots", B.aimRoots ) ){
-			cerr << "gpu: out of device memory (lamp_aim)" << endl;
-			return false;
-		}
-		P.aim.on = 1;
-		P.aim.places = dAimPlaces.as<GpuAimPlace>();  P.aim.nodes = dAimNodes.as<GpuAimNode>();  P.aim.roots = dAimRoots.as<int>();
-		P.aim.lo = make_float3( (float)B.aimLo[0], (float)B.aimLo[1], (float)B.aimLo[2] );
-		P.aim.ext = make_float3( (float)B.aimExt[0], (float)B.aimExt[1], (float)B.aimExt[2] );
-		P.aim.fans = dFans.p;
-	}
 	P.sampleCount = std::max( 1, opt.samples );
 	P.seed = opt.seed;
 	P.stratify = !opt.stratify ? 0 : scene.settings.evenLightSamples ? 2 : 1;

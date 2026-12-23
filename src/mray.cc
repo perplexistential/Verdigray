@@ -1436,37 +1436,6 @@ static void traceLampPaths( int count, int numThreads ){
 	const int chunks = (int)( ( lampCount + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
 	runTiles( std::min( numThreads, chunks ), chunks, "lamp paths", lampChunk );
 }
-// mrt-179, lamp aim: passes of 1, 2, 4 .. million lamp paths teach the tree before the picture. Always the
-//  same paths, whatever the picture's seed: the same scene gets the same tree
-static const int AIM_PASSES = 5;
-static const double AIM_LEAF = 500.0;		// the tree's C: a place is halved while over C sqrt(2^k) paths land there in pass k
-static uint64_t aimFrom = 0;
-static void aimChunk( int chunk ){
-	static LampPicture none;
-	const uint64_t from = aimFrom + chunk * LAMP_CHUNK;
-	for( uint64_t i = from; i < from + LAMP_CHUNK; i++ ) scene.lampPath( 0x6D72742D313739ULL, i, none );
-}
-static void teachLampAim( guiding::SDTree& tree, int numThreads ){
-	const auto t0 = std::chrono::steady_clock::now();
-	double lo[3], hi[3];
-	scene.sceneBox( lo, hi );
-	tree.init( lo, hi );
-	tree.setSpatialC( AIM_LEAF );
-	scene.lampAim = &tree;
-	scene.lampAimLearns = true;
-	const bool own = scene.ownAccel();		// (--gpu)
-	aimFrom = 0;
-	for( int k = 0; k < AIM_PASSES; k++ ){
-		const int chunks = 256 << k;
-		runTiles( numThreads, chunks, "lamp aim", aimChunk );
-		aimFrom += chunks * LAMP_CHUNK;
-		tree.refine();
-	}
-	scene.lampAimLearns = false;
-	if( own ) scene.dropAccel();
-	cerr << "lamp aim: " << aimFrom << " lamp paths, " << tree.leaves() << " places, " << tree.sampleNodes() << " nodes of directions, "
-		<< std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
-}
 // mrt-193 (merge.h): the picture a pass at a time. A pass: its share of the lamp paths, whose hits
 //  are kept; then one camera sample of every pixel, which merges with them where it sees a surface
 //  through glass. The same lamp paths and camera samples as without, in another order
@@ -1827,7 +1796,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampAim = -1, cliLampImages = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliGlassJoin = -1, cliMeshJoin = -1, cliMeshJoinFill = -1, cliLampImages = -1;
 	double cliMeshJoinOften = 0.0;		// --mesh-join X: on, X times as many joined paths
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
@@ -1921,12 +1890,6 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliMeshJoin = 0;
 			else if( often > 0.0 ){ cliMeshJoin = 1;  cliMeshJoinOften = often; }
 			else { cerr << "--mesh-join: on, off, or how many times the default number of joined paths" << endl; return 1; }
-		}
-		else if( a == "--lamp-aim" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliLampAim = 1;
-			else if( m == "off" )	cliLampAim = 0;
-			else { cerr << "--lamp-aim: on or off" << endl; return 1; }
 		}
 		else if( a == "--mesh-join-fill" && i+1 < argc ){
 			string m = argv[++i];
@@ -2098,7 +2061,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-aim on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--glass-join on|off] [--mesh-join on|off|X] [--mesh-join-fill on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -2236,7 +2199,6 @@ int main( int argc, char* argv[] )
 		if( cliGlareWavelengths >= 0 )	rs.glareWavelengths = cliGlareWavelengths == 1;
 		if( cliGlassJoin >= 0 )		rs.glassJoin = cliGlassJoin == 1;
 		if( cliMeshJoin >= 0 )		rs.meshJoin = cliMeshJoin == 1;
-		if( cliLampAim >= 0 )		rs.lampAim = cliLampAim == 1;
 		if( mergeStart > 0.0 ) rs.meshJoin = rs.glassJoin = false;		// mrt-193: merging has their paths
 		if( cliMeshJoinFill >= 0 )	rs.meshJoinFill = cliMeshJoinFill == 1;
 		if( cliMeshJoinOften > 0.0 )	rs.meshJoinOften = cliMeshJoinOften;
@@ -2497,9 +2459,6 @@ int main( int argc, char* argv[] )
 			noiseMax = (int)nextPow2( (uint32_t)std::max( 16, std::min( m, 1 << 16 ) ) );
 			adaptive = false;
 		}
-		scene.lampAim = nullptr;
-		static guiding::SDTree aimTree;
-		if( rs.lampAim && scene.lampPathsOn() ) teachLampAim( aimTree, numThreads );
 
 		finalImage.assign( (size_t)cam.numX * cam.numY, gmVector3() );
 		const bool denoise = denoiseOpt >= 0 ? denoiseOpt == 1 : sceneDenoise;
