@@ -301,6 +301,7 @@ struct ImageLane {
 	unsigned markAt;				//  marking: the cell of the point on its way, in GpuImages::marks
 	bool   going;					// `at` has a ray to trace
 	int    pointRays;				// mrt-199 (GpuImages::clocks): the rays of the point on its way
+	unsigned round;					// mrt-199 (GpuImages::order): the jobs it has taken
 	ImageAt at, wait[IMAGE_WAITING];
 };
 static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
@@ -418,8 +419,18 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	while( rays < G.rays ){
 		if( clk ) nActive += __popc( __activemask() );
 		if( !L.job ){
-			const unsigned j = atomicAdd( G.state, 1u );
-			if( j >= G.jobs ) break;
+			unsigned j;
+			if( G.order ){		// mrt-199: dealt in rounds, so that a warp's lanes take neighbouring jobs of the list together
+				const unsigned k = L.round * optixGetLaunchDimensions().x + optixGetLaunchIndex().x;
+				if( k >= G.orderCount ) break;
+				L.round++;
+				j = G.order[k];
+				atomicAdd( G.state, 1u );		// (jobs dealt, for the host)
+			}
+			else{
+				j = atomicAdd( G.state, 1u );
+				if( j >= G.jobs ) break;
+			}
 			L.job = (int)j + 1;
 			L.sum = f3( 0 );
 			L.waiting = 0;  L.going = false;

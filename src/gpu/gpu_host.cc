@@ -2681,7 +2681,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks;
+	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder;
+	// mrt-199: the jobs dealt to the lanes in rounds from a list (GpuImages::order), the counting points' with the marked cells' first;
+	//  MRT_IMAGE_ORDER=0: each lane takes the next job as it comes, as before (to time one against the other). The picture is the
+	//  same: a job's points are traced by one lane, in their order, with its own random numbers, whatever lane and whenever
+	const bool imageOrder = !( getenv( "MRT_IMAGE_ORDER" ) && !strcmp( getenv( "MRT_IMAGE_ORDER" ), "0" ) );
 	P.lampSeen = {};
 	size_t imageLanes = 0;
 	if( imaging ){
@@ -2693,7 +2697,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
 		if( !put( dImageOpen, "ImageOpen", T.open ) || !put( dImagePixels, "ImagePixels", T.pixels ) || !dImageCounts.alloc( IMAGE_COUNTS * sizeof( unsigned long long ) )
 				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * IMAGE_LANE_BYTES ) || !dImageOut.alloc( jobs * sizeof( float3 ) )
-				|| !dImageMarks.alloc( T.open.size() * cc ) ){
+				|| !dImageMarks.alloc( T.open.size() * cc ) || ( imageOrder && !dImageOrder.alloc( jobs * sizeof( unsigned ) ) ) ){
 			cerr << "gpu: out of device memory (lamp images)" << endl;
 			return false;
 		}
@@ -2972,7 +2976,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
-		for( unsigned state[2] = { 0, 1 }; state[1] || state[0] < L.lampSeen.jobs; imageLaunches++ ){
+		const unsigned dealt = L.lampSeen.order ? L.lampSeen.orderCount : L.lampSeen.jobs;		// (mrt-199: the jobs to hand out)
+		for( unsigned state[2] = { 0, 1 }; state[1] || state[0] < dealt; imageLaunches++ ){
 			float launchMs = 0.0f;
 			CUDA_CHECK( cudaMemset( dImageState.as<unsigned>() + 1, 0, sizeof( unsigned ) ) );
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
@@ -2981,7 +2986,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaEventRecord( e1 ) );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
-			if( state[0] >= L.lampSeen.jobs ){ imageTailMs += launchMs;  imageTail++; }
+			if( state[0] >= dealt ){ imageTailMs += launchMs;  imageTail++; }
 			CUDA_CHECK( cudaMemcpy( state, dImageState.p, sizeof( state ), cudaMemcpyDeviceToHost ) );
 			if( launchMs > mostMs && L.lampSeen.rays > 8 ) L.lampSeen.rays /= 2;
 			else if( launchMs < fewMs && L.lampSeen.rays < 1 << 14 ) L.lampSeen.rays *= 2;
@@ -3016,6 +3021,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	unsigned long long imageMarkRays = 0, imageMarkPoints = 0, imageCellsMarked = 0;
 	int imageMarkLaunches = 0;
 	double imageMarkMs = 0.0;		// (in tCamera below; taken out where the camera's time is reported)
+	std::vector<unsigned char> imageMarksHost;		// mrt-199: the marks as the counting points read them, for their order
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
 		const size_t w = (size_t)P.lamp.cam.w, h = T.open.size() / w;
@@ -3026,6 +3032,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.marking = 1;
 			L.lampSeen.jobsEach = ( T.markEach + IMAGE_JOB - 1 ) / IMAGE_JOB;
 			L.lampSeen.jobs = (unsigned)( T.pixels.size() * L.lampSeen.jobsEach );
+			if( imageOrder ){		// mrt-199: in their own order, dealt in rounds
+				std::vector<unsigned> order( L.lampSeen.jobs );
+				for( unsigned k = 0; k < L.lampSeen.jobs; k++ ) order[k] = k;
+				CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+				L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = L.lampSeen.jobs;
+			}
 			if( !launchImages( L ) ) return false;
 			CUDA_CHECK( cudaMemcpy( marks.data(), dImageMarks.p, marks.size(), cudaMemcpyDeviceToHost ) );
 			CUDA_CHECK( cudaMemcpy( &imageMarkRays, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( imageMarkRays ), cudaMemcpyDeviceToHost ) );
@@ -3039,9 +3051,32 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		CUDA_CHECK( cudaMemcpy( dImageMarks.p, marks.data(), marks.size(), cudaMemcpyHostToDevice ) );
 		imageCellsMarked = lampimage::markedCells( T, marks, w );
+		imageMarksHost.swap( marks );
 	}
 	auto traceImages = [&]() -> bool {
 		LaunchParams L = P;
+		if( imageOrder ){
+			// mrt-199: the jobs that have points, those of marked cells first (the long ones, which then share warps), each kind in
+			//  the order of before, by pixel and cell; a job without points is not dealt and brings 0
+			const lampimage::Table& T = B.lampImages;
+			const size_t w = (size_t)P.lamp.cam.w;
+			const int cc = T.cells * T.cells, parts = L.lampSeen.parts, each = L.lampSeen.jobsEach;
+			std::vector<unsigned> order, rest;
+			order.reserve( L.lampSeen.jobs );
+			for( size_t q = 0; q < T.pixels.size(); q++ ){
+				const size_t pixel = (size_t)T.pixels[q];
+				for( int c = 0; c < cc; c++ ){
+					const bool mark = imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )] != 0;
+					const int count = mark ? T.full : T.few;
+					for( int r = 0; r < parts; r++ ) if( r * IMAGE_JOB < count ) ( mark ? order : rest ).push_back( (unsigned)( q * each + c * parts + r ) );
+				}
+			}
+			cerr << "gpu: lamp images: " << order.size() << " jobs of marked cells, then " << rest.size() << " others, of " << L.lampSeen.jobs << endl;
+			order.insert( order.end(), rest.begin(), rest.end() );
+			CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaMemset( dImageOut.p, 0, dImageOut.bytes ) );
+			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();
+		}
 		if( !launchImages( L ) ) return false;
 		std::vector<float3> brought( P.lampSeen.jobs );
 		CUDA_CHECK( cudaMemcpy( brought.data(), dImageOut.p, dImageOut.bytes, cudaMemcpyDeviceToHost ) );
