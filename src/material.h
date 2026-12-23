@@ -216,7 +216,7 @@ class material{
 		//  Skin without such maps is NOT of these since part 6 (skin_lamp.h): lamp paths join at it
 		bool cameraOnly( void ){
 			return cloth.on || ( ( roughMap || slopeMap || specMap ) && !( bIsDielectric && refrIndex > 0.0 ) ); }
-		// the card's lamp paths do not know skin's lobes yet (gpu_host.cc): there it stays the camera's
+		// the card's lamp paths take skin only with MRT_SKIN_LAMP=1 until seen on a card (gpu_host.cc): else it stays the camera's there
 		bool cameraOnlyCard( void ){
 			return cameraOnly() || ( lobeTable != nullptr && !( bIsDielectric && refrIndex > 0.0 ) ); }
 		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }

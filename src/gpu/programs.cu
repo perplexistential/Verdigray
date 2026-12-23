@@ -1969,10 +1969,36 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 // mrt-169: the density of a glossy vertex's bounce toward wi, over a matt one's cos / pi
 //  (lamp::glossySeen): bs seen from the camera. A Phong surface's lobe pick is its own colour's,
 //  not its texture's (path.cc lampPS), so tracePath and __raygen__lamps get the same weight
+// mrt-194 (skin_lamp.h skin::lampPicks; part 6): skin's two picks as every weight takes them, from the
+//  material's OWN colour: all: of the lobes and the fuzz against the diffuse or the walk; lobe: of a
+//  lobe's own direction, all x ( 1 - the fuzz's pick ). bs: a `gen` one (init with params.lobeTables)
+static __device__ __noinline__ void lampSkinPicks( const GpuMaterial& m, const Bsdf& bs, float& all, float& lobe ){
+	const float3 base = toLinear( m.color );
+	const float E = bs.specAlbedo( bs.woL.z );
+	float shEs = 0.0f;
+	if( m.skin && m.sheen > 0.0f ){		// the fuzz over the own colour (Bsdf::init has it over the albedo)
+		const float lum = 0.3f * base.x + 0.6f * base.y + 0.1f * base.z;
+		const float3 hue = lum > 0.0f ? base / lum : f3( 1 );
+		float3 cs = f3( 1.0f - m.sheenTint ) + hue * m.sheenTint;
+		cs = f3( fmaxf_( 0.0f, cs.x ), fmaxf_( 0.0f, cs.y ), fmaxf_( 0.0f, cs.z ) );
+		shEs = m.sheen * fminf_( 1.0f, max3( cs ) ) * principled::sheenAlbedo( m, bs.woL.z );
+	}
+	const float shK = 1.0f - shEs, wF = shEs, wS = shK * mean3( bs.kS ) * E,
+		wD = shK * mean3( mul( base, f3( 1 ) - bs.R ) ) * ( 1.0f - bs.ksG * E );
+	all = wD <= 0.0f ? 1.0f : clampf( ( wS + wF ) / ( wS + wF + wD ), 0.15f, 0.85f );
+	const float pSh = wF > 0.0f ? clampf( wF / ( wF + wS ), 0.1f, 0.9f ) : 0.0f;
+	lobe = all * ( 1.0f - pSh );
+}
+
 static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf& bs, float3 wi ){
 	const float c = dot( bs.ns, wi );
 	if( bs.kind != MAT_PHONG ) return lamp::glossySeen( 1.0f, 1.0f, c, bs.pdf( wi ) );
 	if( !bs.ggxSpec ) return lamp::glossySeen( 1.0f, 0.0f, c, 0.0f );
+	if( bs.gen ){		// mrt-194: skin's two lobes and its fuzz (path.cc lampLobe, lampPick)
+		float all, lobe;
+		lampSkinPicks( m, bs, all, lobe );
+		return lamp::glossySeen( 1.0f, lobe, c, bs.lobePdf( bs.toLocal( wi ) ) );
+	}
 	const float pS = lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
 		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
 	return lamp::glossySeen( 1.0f, pS, c, ggx::pdfVNDF( bs.woL, bs.toLocal( wi ), bs.sA, bs.sA ) );
@@ -1984,7 +2010,7 @@ static __device__ __noinline__ float lampSeen( const GpuMaterial& m, const Bsdf&
 static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 albedo, float3 p, float3 ns,
 		float3 c, float3 wi, float& dens ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );		// (the tables: skin's lobes, mrt-194)
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
@@ -1996,18 +2022,24 @@ static __device__ __noinline__ float3 lampGlossyF( const GpuMaterial& m, float3 
 // lampSeen's pS (written twice: sharing it would change the code of pictures without wax)
 static __forceinline__ __device__ float lampPick( const GpuMaterial& m, const Bsdf& bs ){
 	if( !bs.ggxSpec ) return 0.0f;
+	if( bs.gen ){		// mrt-194: of all that is not the diffuse or the walk (path.cc lampPW)
+		float all, lobe;
+		lampSkinPicks( m, bs, all, lobe );
+		return all;
+	}
 	return lamp::specPick( mean3( bs.kS ) * bs.specAlbedo( bs.woL.z ),
 		mean3( mul( toLinear( m.color ), f3( 1 ) - bs.R ) ) * ( 1.0f - bs.Eo ) );
 }
 // lamp_paths.cc lampCoat: the highlight's albedo toward the camera along c, and its pick there
 static __device__ __noinline__ float lampCoat( const GpuMaterial& m, float3 albedo, float3 p, float3 ns, float3 c, float& pS ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, ns, c, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
 	pS = lampPick( m, bs );
-	return bs.ggxSpec ? bs.Eo : 0.0f;
+	// mrt-194 (skin_lamp.h lampOver): under skin the walk loses the fuzz's share too, tracePath's ( 1 - Eo ) shK
+	return !bs.ggxSpec ? 0.0f : bs.gen ? 1.0f - ( 1.0f - bs.Eo ) * bs.shK : bs.Eo;
 }
 #endif
 // mrt-170 (path.cc lampSeenAt): the density at p of the camera's paths that left the eye along w
@@ -2023,10 +2055,11 @@ static __device__ __noinline__ float lampBallDensity( int b, float3 p, float3 w,
 static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 albedo, float3 p, float3 N, float3 G, float3 d,
 		bool wax, float pMirror, Rng& rng, bool& walk, float& pWalk, float3& out, float3& w ){
 	Bsdf bs;
-	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0 );
+	bs.init( m, albedo, toLinear( m.f0 ), p, N, -d, nullptr, params.glossCone != 0, false, params.shadingPhong != 0, params.lobeTables );
 #ifdef MRT_GLOSS_LIGHTS
 	bs.setMirrorLights( false );
 #endif
+	// (skin, mrt-194: Eo is the lobes' alone here, the fuzz's share is the camera's side's: skin_lamp.h lampOver)
 	const float pS = bs.ggxSpec ? bs.pS : 0.0f, Eo = bs.ggxSpec ? bs.Eo : 0.0f;
 	const float wS = mean3( f3( 1 ) - bs.R ) * Eo, wD = bs.aD * ( 1.0f - Eo );
 	pWalk = wax ? fminf_( 0.85f, m.sss * wD / ( wS + wD ) ) : 0.0f;
@@ -2034,7 +2067,11 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 	if( walk ) return true;
 	const bool lobe = pS > 0.0f && rng.uniform() < pS;
 	const float u = rng.uniform(), v = rng.uniform();
-	if( lobe ){
+	if( lobe && bs.gen ){		// mrt-194: one of skin's two lobes, by its share
+		const float3 o = lobesSample( bs.woL, bs.la1, bs.la2, bs.lw1, u, v );
+		out = normalize( bs.tX * o.x + bs.tY * o.y + N * o.z );
+	}
+	else if( lobe ){
 		const float3 wm = ggx::sampleVNDF( bs.woL, bs.sA, bs.sA, u, v ), o = wm * ( 2.0f * dot( bs.woL, wm ) ) - bs.woL;
 		out = normalize( bs.tX * o.x + bs.tY * o.y + N * o.z );
 	}
@@ -2048,8 +2085,15 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 	const float oN = dot( out, N ), oG = dot( out, G );
 	if( !( oN > 1e-6f && oG > 1e-6f ) ) return false;
 	const float pdf = ( 1.0f - pMirror ) * ( 1.0f - pWalk )
-		* ( ( 1.0f - pS ) * oG * INV_PI + ( pS > 0.0f ? pS * ggx::pdfVNDF( bs.woL, bs.toLocal( out ), bs.sA, bs.sA ) : 0.0f ) );
+		* ( ( 1.0f - pS ) * oG * INV_PI + ( pS > 0.0f ? pS * ( bs.gen ? bs.lobePdf( bs.toLocal( out ) ) : ggx::pdfVNDF( bs.woL, bs.toLocal( out ), bs.sA, bs.sA ) ) : 0.0f ) );
 	if( !( pdf > 0.0f ) ) return false;
+	if( bs.gen ){
+		// mrt-194: skin's f is NOT the same both ways (its fuzz takes ( 1 - Es ) at the camera's side alone,
+		//  skin.h), so here it is taken as the camera sees it: from `out`, lit along -d (lamp_paths.cc glossyF)
+		float dens;
+		w = lampGlossyF( m, albedo, p, N, out, -d, dens ) * ( oG / ( fabsf( dot( d, G ) ) * pdf ) );
+		return true;
+	}
 	w = bs.evalF( out, m.sss > 0.0f ? 1.0f - m.sss : 1.0f )
 		* ( fabsf( dot( d, N ) ) * oG / ( oN * fabsf( dot( d, G ) ) * pdf ) );
 	return true;

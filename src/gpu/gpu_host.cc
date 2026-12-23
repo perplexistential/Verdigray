@@ -987,6 +987,13 @@ void GpuSceneBuilder::build( Scene& scene ){
 		}
 		std::sort( lampLights.begin(), lampLights.end(), []( const GpuLampLight& a, const GpuLampLight& b ){ return a.upTo < b.upTo; } );
 		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f, -1 } );		// (an edge shell: none)
+		// mrt-194, part 6: the card's lamp paths know skin's lobes and fuzz (programs.cu lampSkinPicks) but have
+		//  not been run on a card yet: skin takes them only with MRT_SKIN_LAMP=1 until a card picture has been
+		//  seen beside the CPU's (scenes/film_skin_lamp.ray). Else skin stays the camera's there (the same light)
+		const char* skinEnv = getenv( "MRT_SKIN_LAMP" );
+		const bool skinLamps = skinEnv && atoi( skinEnv ) != 0;
+		auto cameraOnly = [&]( ::material* m ){ return skinLamps ? m->cameraOnly() : m->cameraOnlyCard(); };
+		auto lobed = [&]( ::material* m ){ return m->hasLobes() && !scene.settings.shadingPhong; };		// (never matt: lamp_paths.cc `lobed`)
 		size_t i = 0;
 		for( surface_t* s : *scene.getSurfaceList() ){
 			::material* m = s->getMaterial();
@@ -995,13 +1002,13 @@ void GpuSceneBuilder::build( Scene& scene ){
 			o.pA = (float)scene.lampDensity( s );
 			if( ( o.ball = T.ballOf( s ) ) >= 0 ) lampBalls[o.ball].surf = (int)i - 1;
 			if( lampGlass( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 );
-			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !m->cameraOnlyCard() )		// (mrt-194: material.h, the camera's paths' alone)
-				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
+			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !cameraOnly( m ) )		// (mrt-194: material.h, the camera's paths' alone)
+				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() && !lobed( m ) ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
 					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
 					| ( T.everywhere && lampMirror( s, scene.settings.glossCone ) ? LAMP_MIRROR : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
-					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !m->cameraOnlyCard() )
+					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() && !cameraOnly( m ) )
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
 			if( scene.meshJoin.on && ( o.bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && scene.meshJoinable( s ) ) o.bits |= LAMP_JOIN;
 			if( T.gloss && ( o.bits & LAMP_BASE ) && ( o.bits & LAMP_GLOSSY ) ) onFromGloss = true;
