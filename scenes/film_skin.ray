@@ -31,6 +31,7 @@ begin_frame
       begin_material
         color 0.35 0.35 0.35
         ambient .1 .1 .1
+        phong 10
         specular 0
       end_material
     end_poly

@@ -201,6 +201,7 @@ FLOOR = """    begin_poly
       begin_material
         color 0.35 0.35 0.35
         ambient .1 .1 .1
+        phong 10
         specular 0
       end_material
     end_poly
@@ -209,6 +210,7 @@ FLOOR = """    begin_poly
 PLAIN_SKIN = """      begin_material
         color 0.62 0.42 0.33
         ambient .05 .05 .05
+        phong 10
         specular 0
       end_material
 """
@@ -246,7 +248,7 @@ def curves_scene():
                            0.004 + (0.0008 - 0.004) * s))
         for x, y, z, r in centre:
             beads += ("    begin_sphere\n      position %.5f %.5f %.5f\n      radius %.5f\n      begin_material\n"
-                      "        color 0.02 0.02 0.02\n        ambient 0 0 0\n        specular 0\n      end_material\n    end_sphere\n"
+                      "        color 0.02 0.02 0.02\n        ambient 0 0 0\n        phong 10\n        specular 0\n      end_material\n    end_sphere\n"
                       % (x, y, z - (0.006 if lock else 0.0), r * (0.6 if lock else 1.35)))
         if not lock:
             strands.append([c + cols[k] for k, c in enumerate(centre)])
