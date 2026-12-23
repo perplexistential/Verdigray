@@ -1344,8 +1344,11 @@ struct PipeSet {
 	OptixProgramGroup groups[19] = {};
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
+	OptixPipeline images = nullptr;		// mrt-199: the film points' launches alone (only join), linked from the same module
 	void destroy( void ){
 		if( pipeline ) optixPipelineDestroy( pipeline );
+		if( images ) optixPipelineDestroy( images );
+		images = nullptr;
 		for( unsigned g : used ) if( groups[g] ) optixProgramGroupDestroy( groups[g] );
 		if( module ) optixModuleDestroy( module );
 		pipeline = nullptr;  module = nullptr;  used.clear();
@@ -1658,6 +1661,22 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		unsigned dcTrav, dcState, cont;
 		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, traceDepth, 1, 0, &dcTrav, &dcState, &cont ) );		// raygen -> mnee or direct callable
 		OPTIX_CHECK( optixPipelineSetStackSize( P.pipeline, dcTrav, dcState, cont, 2 ) );
+	}
+	// mrt-199: a second pipeline for the film points' launches, of the same module's program groups: their raygen
+	//  (__raygen__images), the misses and the hits they trace into, no callable. Tracing from the raygen alone, depth 1
+	if( P.join ){
+		std::vector<OptixProgramGroup> few{ P.groups[18], P.groups[1], P.groups[2], P.groups[3], P.groups[4] };
+		if( P.curves ){ few.push_back( P.groups[6] );  few.push_back( P.groups[7] ); }
+		OptixPipelineLinkOptions fewOpt = {};
+		fewOpt.maxTraceDepth = 1;
+		logSize = sizeof( log );
+		OPTIX_CHECK( optixPipelineCreate( ctx, &pipeOpt, &fewOpt, few.data(), (unsigned)few.size(), log, &logSize, &P.images ) );
+		OptixStackSizes ss = {};
+		for( OptixProgramGroup g : few ) OPTIX_CHECK( optixUtilAccumulateStackSizes( g, &ss, P.images ) );
+		unsigned dcTrav, dcState, cont;
+		OPTIX_CHECK( optixUtilComputeStackSizes( &ss, 1, 0, 0, &dcTrav, &dcState, &cont ) );
+		OPTIX_CHECK( optixPipelineSetStackSize( P.images, dcTrav, dcState, cont, 2 ) );
+		stage( "film points' pipeline created" );
 	}
 	return true;
 }
@@ -2217,6 +2236,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			|| !dCc.upload( cc ) )
 		return false;
 	stage( "pipeline linked" );
+	// mrt-199: the film points' own pipeline's table: its raygen, and where a record's group is not in that pipeline
+	//  (Whitted's, ray type 1, which the points never trace) the same kind of hit or miss of ray type 0
+	DevBuf dMsImages, dHgImages;
+	if( joinCode ){
+		std::vector<SbtRecord<Empty>> hitFew{ hg[3], hg[3], hg[4], hg[4] };
+		if( hasCurves ){ hitFew.push_back( hg[6] );  hitFew.push_back( hg[6] );  hitFew.push_back( hg[7] );  hitFew.push_back( hg[7] ); }
+		else for( int k = 0; k < 2; k++ ){ hitFew.push_back( hg[3] );  hitFew.push_back( hg[3] ); }
+		if( !dMsImages.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[0] } ) || !dHgImages.upload( hitFew ) ) return false;
+	}
 	OptixShaderBindingTable sbt = {};
 	sbt.raygenRecord = dRg.dptr();
 	sbt.missRecordBase = dMs.dptr();
@@ -2929,7 +2957,19 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		// mrt-199: their own raygen (mesh_join.cuh __raygen__images); MRT_IMAGE_CC=1 (to time one against the other): by the
 		//  lamp paths' raygen and the continuation callable, as before
 		const char* cc = getenv( "MRT_IMAGE_CC" );
-		sbt.raygenRecord = cc && !strcmp( cc, "1" ) ? dRgLamps.dptr() : dRgImages.dptr();
+		const bool byCallable = cc && !strcmp( cc, "1" );
+		sbt.raygenRecord = byCallable ? dRgLamps.dptr() : dRgImages.dptr();
+		// mrt-199: and in a pipeline of their own (MRT_IMAGE_PIPE=0: in the camera's, to time one against the other)
+		const char* own = getenv( "MRT_IMAGE_PIPE" );
+		const bool apart = !byCallable && !( own && !strcmp( own, "0" ) ) && ps->images;
+		OptixShaderBindingTable sbtFew = sbt;
+		if( apart ){
+			sbtFew.missRecordBase = dMsImages.dptr();  sbtFew.hitgroupRecordBase = dHgImages.dptr();
+			sbtFew.callablesRecordBase = 0;  sbtFew.callablesRecordStrideInBytes = 0;  sbtFew.callablesRecordCount = 0;
+		}
+		static bool told = false;
+		if( !told ){ told = true;  cerr << "gpu: lamp images: their points by " << ( byCallable ? "the lamp paths' raygen and a callable (MRT_IMAGE_CC=1)" : "their own raygen" )
+			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		for( unsigned state[2] = { 0, 1 }; state[1] || state[0] < L.lampSeen.jobs; imageLaunches++ ){
@@ -2937,7 +2977,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaMemset( dImageState.as<unsigned>() + 1, 0, sizeof( unsigned ) ) );
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaEventRecord( e0 ) );
-			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)imageLanes, 1, 1 ) );
+			OPTIX_CHECK( optixLaunch( apart ? ps->images : pipeline, 0, dParams.dptr(), paramsSize, apart ? &sbtFew : &sbt, (unsigned)imageLanes, 1, 1 ) );
 			CUDA_CHECK( cudaEventRecord( e1 ) );
 			CUDA_CHECK( cudaEventSynchronize( e1 ) );
 			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
