@@ -2799,8 +2799,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  number, as before; 2 the list in rounds (lane i takes i, i + width, ...). The picture is the same: a job's points are traced
 	//  by one lane, in their order, with its own random numbers, whatever lane and whenever. 3: the counting jobs the costliest
 	//  first (by their points and the rays a marking point of their pixel took: buckets of 2x, each in the order of 1), so that the
-	//  last jobs dealt are short and the card does not run with a few long jobs alone at the end (the tail: imageTail)
-	const int imageOrderMode = getenv( "MRT_IMAGE_ORDER" ) ? atoi( getenv( "MRT_IMAGE_ORDER" ) ) : 1;
+	//  last jobs dealt are short and the card does not run with a few long jobs alone at the end (the tail: imageTail).
+	//  The default is 3 (measured, 480 wine, g4, o/j7.win: counting 27.65 s against 29.96 by 1, the same bytes)
+	const int imageOrderMode = getenv( "MRT_IMAGE_ORDER" ) ? atoi( getenv( "MRT_IMAGE_ORDER" ) ) : 3;
 	const bool imageOrder = imageOrderMode != 0;
 	// the open pixels' numbers (lampimage::Table::pixels) in Z order of their place
 	auto imageZ = [&]( const lampimage::Table& T, size_t w ){
@@ -3187,11 +3188,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.marking = 1;
 			L.lampSeen.jobsEach = ( T.markEach + IMAGE_JOB - 1 ) / IMAGE_JOB;
 			L.lampSeen.jobs = (unsigned)( T.pixels.size() * L.lampSeen.jobsEach );
-			// mrt-199 (ORDER 3): a probe first, MRT_IMAGE_PROBE points a pixel (default 16), with random numbers of their own and
+			// mrt-199 (ORDER 3): a probe first, MRT_IMAGE_PROBE points a pixel (16 if asked; default 0), with random numbers of their own and
 			//  marking nothing: the rays they take a point order the marking jobs as the marking points' order the counting ones.
-			//  Its rays, launches and clocks are its own (reported, then taken out of the marking's)
+			//  Its rays, launches and clocks are its own (reported, then taken out of the marking's). Off by default: it did not
+			//  pay (measured, 480 wine, g4: marking 8.62 s with it, 8.20 without)
 			std::vector<float> probeRays;
-			const int probe = imageOrderMode == 3 && dImageJobRays.p ? ( getenv( "MRT_IMAGE_PROBE" ) ? atoi( getenv( "MRT_IMAGE_PROBE" ) ) : 16 ) : 0;
+			const int probe = imageOrderMode == 3 && dImageJobRays.p ? ( getenv( "MRT_IMAGE_PROBE" ) ? atoi( getenv( "MRT_IMAGE_PROBE" ) ) : 0 ) : 0;
 			if( probe > 0 ){
 				const double tProbe = ms( tRender );
 				LaunchParams Q = L;
