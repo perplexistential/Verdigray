@@ -221,6 +221,99 @@ static __forceinline__ __device__ Hit traceClosest( float3 o, float3 d, float tm
 	return h;
 }
 
+// mrt-193, the card kept full (OptiX's shader execution reordering). All the shading is in the
+//  ray generation programs, so a card's threads that run together are each at another kind of
+//  surface and most wait for the others' code. Between finding a path's next surface and
+//  running its closest-hit program the card can put the threads in order (optixReorder: the
+//  RTX 40 cards and later; older ones do nothing there), by the hit and by this hint: what
+//  tracePath will do at the surface found. REORDER_BITS bits, the most significant first:
+//    bit 6      a hit (0: a miss: the background, and the path ends)
+//    bits 5-3   a hit: the branch its material takes there (WAY_...)
+//    bit 2      a hit: the surface has a texture (surfaceAlbedo)
+//    bits 1-0   the path's depth, 3 for all deeper (a lamp path: its vertex)
+//  Read from the outgoing hit object, after optixTraverse and before optixInvoke: the
+//  primitive as primIndex() numbers it, its kind as __closesthit__whitted tells it. Only on
+//  mask 1 (the scene), where a custom primitive is a sphere; a strand is hair without a look.
+//  A hint and no more: traceClosestSorted may still find a strand or an edge shell in front,
+//  and nothing but the threads' order comes of it. Few bits: they are taken from those the
+//  hit itself is sorted by (optix_device.h, optixReorder).
+//  Not inlined: one copy a program, and none of it in tracePath
+static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m );		// (below)
+enum { WAY_WHITTED, WAY_SHEET, WAY_GLASS, WAY_HAIR, WAY_METAL, WAY_LAYERED, WAY_WALK, WAY_MATT, REORDER_BITS = 7 };
+static __device__ __noinline__ unsigned reorderHint( int depth ){
+	const unsigned deep = depth < 3 ? (unsigned)depth : 3u;
+	if( !optixHitObjectIsHit() ) return deep;
+	const OptixPrimitiveType pt = optixGetPrimitiveType( optixHitObjectGetHitKind() );
+	if( pt != OPTIX_PRIMITIVE_TYPE_TRIANGLE && pt != OPTIX_PRIMITIVE_TYPE_CUSTOM )
+		return 1u << 6 | (unsigned)WAY_HAIR << 3 | deep;
+	const unsigned prim = optixHitObjectGetPrimitiveIndex() + (unsigned)params.instBase[optixHitObjectGetInstanceId()];
+	const GpuMaterial& m = params.materials[pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ? params.triangles[prim].surface : params.spheres[prim].surface];
+	const unsigned way = m.w.pathWhitted ? WAY_WHITTED : m.kind == MAT_SHEET ? WAY_SHEET : m.glass.on ? WAY_GLASS
+		: m.kind == MAT_METAL ? WAY_METAL : m.kind == MAT_LAYERED ? WAY_LAYERED
+		: m.sss > 0.0f && m.sssWalk ? WAY_WALK : WAY_MATT;
+	return 1u << 6 | way << 3 | ( hasTexture( m ) ? 4u : 0u ) | deep;
+}
+
+// traceMask on mask 1, for the ray to a path's next surface alone (tracePath's and
+//  __raygen__lamps' loops): the same ray, the same payloads through any-hit and closest-hit or
+//  miss, the same Hit bit for bit; between the two the threads may be put in order.
+//  params.lamp.reorder 0 (MRT_REORDER=0): they are not, all else the same, to time it.
+//  optixReorder is for ray generation programs only (optix_device.h: "Available in RG"): never
+//  from a callable's code (mesh_join.cuh, mnee.cuh, __continuation_callable__direct), and
+//  not for shadow rays or one-off rays, which have no shading of their own to sort by
+static __forceinline__ __device__ Hit traceSorted( float3 o, float3 d, float tmin, float tmax, int skip, float time, int depth ){
+	unsigned p0 = 0, p1 = (unsigned)skip, p2 = HIT_MISS, p3 = 0, p4 = 0;
+	optixTraverse( params.handle, o, d, tmin, tmax, time, OptixVisibilityMask( 1 ),
+		OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
+	if( params.lamp.reorder ) optixReorder( reorderHint( depth ), REORDER_BITS );
+	optixInvoke( p0, p1, p2, p3, p4 );
+	Hit h;
+	h.time = time;
+	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
+	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
+	return h;
+}
+
+// traceClosest with its first ray by traceSorted, and the rest as it is there, line for line
+//  (what is changed there is to be changed here)
+static __forceinline__ __device__ Hit traceClosestSorted( float3 o, float3 d, float tmin, float tmax, int skip, float time, int depth ){
+	Hit h = traceSorted( o, d, tmin, tmax, skip, time, depth );
+	if( params.curveInside ){
+		unsigned prim;
+		float u;
+		const float te = insideStrand( o, d, skip, prim, u, time );
+		if( te > tmin && te < tmax && ( h.kind == HIT_MISS || te < h.t ) ){
+			h.t = te;  h.prim = prim;  h.kind = HIT_CURVE;  h.b1 = u;  h.b2 = 0.0f;
+		}
+	}
+	if( params.hasShells ){
+		const float tm = h.kind == HIT_MISS ? tmax : h.t;
+		int excl[8];
+		int nEx = 0;
+		if( h.kind != HIT_MISS ) excl[nEx++] = hitObject( h );
+		float from = tmin;
+		for( int it = 0; it < 64 && nEx < 8; it++ ){
+			const Hit s = traceMask( o, d, from, tm, -1, 4, time );
+			if( s.kind != HIT_TRIANGLE ) break;
+			const int A = params.materials[params.triangles[s.prim].surface].w.shellOwner;
+			bool excluded = false;
+			for( int i = 0; i < nEx; i++ ) excluded |= excl[i] == A;
+			if( !excluded ){
+				bool counts = true;
+				float at;
+				if( ownFacesHit( A, o, d, tmin, tmax, time, at ) ){
+					const float bA = hitBefore( A, o, d, tmin, fmaxf( at, s.t ) * ( 1.0f + 1e-6f ), time );
+					counts = !( at < bA ) && s.t < bA;
+				}
+				if( counts ){ h = s;  break; }
+				excl[nEx++] = A;
+			}
+			from = pastHit( s.t );
+		}
+	}
+	return h;
+}
+
 // a traced light in the way of o + t d, t in (0, tmax) (Scene::lightBlocks): tmax is
 //  shrunk, and the light whose surface holds the ray's end (its target) is skipped.
 //  Not inlined: visible() is inlined everywhere, and growing it changed the megakernel's
@@ -1373,6 +1466,7 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #include "mesh_join.cuh"	// mrt-174: lamp paths joined through glass (__continuation_callable__join)
 #ifdef MRT_LAMP_ALL
 #include "aim.cuh"		// mrt-179
+#include "shared/merge_grid.h"	// mrt-193: lamp paths merged with the camera's (merge_here.cuh, mergeKeep)
 #endif
 #endif
 #ifdef MRT_LAMP_ALL		// (tracePath's roulette)
@@ -1962,6 +2056,96 @@ static __device__ __noinline__ bool lampGlossOn( const GpuMaterial& m, float3 al
 }
 #endif
 
+#ifdef MRT_LAMP_ALL
+// mrt-193 (path.cc lampMerged, merge.h): the look of a camera path at a surface it sees through glass: the
+//  light of every kept hit of the lamp paths within a.rad of a.p, toward the camera, lane by lane (sum[0]: lane 0,
+//  then the a.nS secondaries), before 1 / (pi rad^2 x the lamp paths) and the camera's throughput. Each hit weighed
+//  as a joined lamp path with a.seen = 1 / (pi rad^2) in the place of the pixel's density. The hit must lie on
+//  this surface, lit from the side seen, and the whole path be one the camera's bounces could make (a.room).
+//  Returns the hits taken. Its own function, not a piece of tracePath: there it made the first compile much longer.
+//
+//  The hits of a bucket stand in the order the lamp paths' threads kept them in, which no two runs share. One or
+//  two are added as they come (a + b is b + a); three or more are gone through a second time and added in whole
+//  steps of their largest term x 2^-40, so the order changes nothing
+struct MergeAt {
+	float3 p, ns, lampG;		// the point, its shading normal, the true normal on the camera's side
+	float rad, seen, eyeD;		// eyeD: p's straight distance from the eye
+	float dShare;				// evalF's
+	int surf, room, nS;			// room: maxVertices - depth, more than a hit's number on its lamp path
+	bool matt, laneSurf;		// matt: lampOn > 0 (else the bounce's density, lampSeen)
+};
+static __device__ __noinline__ unsigned mergeLook( const GpuMaterial& m, Bsdf& bs, const MergeAt& a, const float3* kdX, const float3* f0X, float3* sum ){
+	const GpuMerge& MG = params.merge;
+	int lo, hi;
+	merge::levelsNear( a.eyeD, a.rad, MG.ref, lo, hi );
+	long long whole[4][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+	float top = 0.0f, steps = 0.0f;
+	unsigned taken = 0, cells = 0, tried = 0;
+	for( int j = 0; j < 4; j++ ) sum[j] = f3( 0 );
+	for( int round = 0; round < 2; round++ ){
+		for( int l = lo; l <= hi; l++ ){
+			const float inv = merge::levelInv( MG.inv0, l );
+			const long long ax = merge::cellAt( a.p.x - a.rad, inv ), bx = merge::cellAt( a.p.x + a.rad, inv ),
+				ay = merge::cellAt( a.p.y - a.rad, inv ), by = merge::cellAt( a.p.y + a.rad, inv ),
+				az = merge::cellAt( a.p.z - a.rad, inv ), bz = merge::cellAt( a.p.z + a.rad, inv );
+			for( long long z = az; z <= bz; z++ ) for( long long y = ay; y <= by; y++ ) for( long long x = ax; x <= bx; x++ ){
+				if( round == 0 ) cells++;
+				for( int i = MG.head[merge::bucketOf( x, y, z, l, MG.mask )]; i >= 0; ){
+					const GpuMergeHit& h = MG.hits[i];
+					i = h.next;
+					if( round == 0 ) tried++;
+					// (another cell may share the bucket: a hit is taken in its own cell only)
+					if( (int)( h.bits >> 16 ) != l || merge::cellAt( h.p.x, inv ) != x || merge::cellAt( h.p.y, inv ) != y || merge::cellAt( h.p.z, inv ) != z ) continue;
+					const float3 to = h.p - a.p;
+					if( dot( to, to ) > a.rad * a.rad ) continue;
+					if( h.surf != a.surf || (int)( h.bits & 65535u ) >= a.room ) continue;
+					const float ci = dot( a.ns, h.wi );
+					if( !( ci > 0.0f && dot( h.wi, a.lampG ) > 0.0f ) ) continue;
+					const float dens = a.matt ? 1.0f : lampSeen( m, bs, h.wi );
+					if( !( dens > 0.0f ) ) continue;
+					const float r = merge::ratio( lampPaths(), h.kF, a.seen, dens );
+					if( !( r > 0.0f ) ) continue;
+					const float w = lamp::share( r, 1.0f + h.sX );
+					// (mrt-102: a secondary's kd and f0 in bs for the call, lane 0's put back; a lambda-free surface takes lane 0's f)
+					float3 e[4];
+					bool whole3 = true;
+					const float3 kd0 = bs.kd, f00 = bs.f0;
+					for( int j = 0; j <= a.nS; j++ ){
+						if( j > 0 && !a.laneSurf ){ e[j] = e[0];  continue; }
+						if( j > 0 ){ bs.kd = kdX[j - 1];  bs.f0 = f0X[j - 1]; }
+						e[j] = mul( bs.evalF( h.wi, a.dShare ), h.power ) * w;
+						// (a term that is no number is left out, as addRadiance leaves it: here it would also make the
+						//  largest term, and with it the sum, depend on the order)
+						if( !finite3( e[j] ) ) whole3 = false;
+					}
+					bs.kd = kd0;  bs.f0 = f00;
+					if( !whole3 ) continue;
+					if( round == 0 ){
+						taken++;
+						for( int j = 0; j <= a.nS; j++ ){ sum[j] += e[j];  top = fmaxf_( top, max3( e[j] ) ); }
+					}
+					else
+						for( int j = 0; j <= a.nS; j++ ) for( int k = 0; k < 3; k++ )
+							whole[j][k] += (long long)( comp( e[j], k ) * steps + 0.5f );
+				}
+			}
+		}
+		if( round == 1 || taken < 3 || !( top > 0.0f && top < 1e30f ) ) break;
+		steps = 1099511627776.0f / top;		// 2^40 steps to the largest term
+		if( steps > 1e30f ) steps = 1e30f;	// (light of no account: coarser steps, still whole)
+	}
+	if( steps > 0.0f )
+		for( int j = 0; j <= a.nS; j++ ) sum[j] = f3( (float)whole[j][0], (float)whole[j][1], (float)whole[j][2] ) / steps;
+	if( MG.counts ){
+		atomicAdd( MG.counts + MERGE_ASKED, 1ull );
+		atomicAdd( MG.counts + MERGE_TAKEN, (unsigned long long)taken );
+		atomicAdd( MG.counts + MERGE_CELLS, (unsigned long long)cells );
+		atomicAdd( MG.counts + MERGE_TRIED, (unsigned long long)tried );
+	}
+	return taken;
+}
+#endif
+
 // mrt-160 (path.cc lampWeight): the path tracer's share of lamp light that the lamp paths
 //  bring too, met along d at y (normal ny, lampDensity pA); q: tracePath's lampQ
 static __device__ __noinline__ float lampWeight( float3 y, float3 ny, float3 d, float pA, float q ){
@@ -2096,6 +2280,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  are still without that density (farSeen)
 	const float3 camD = d;
 	int eyeLen = 0;
+	float eyeDist = 0.0f;		// mrt-193 (path.cc): the path's length through that glass, up to its last surface
+	// mrt-193 (path.cc eyeMirror): this bit in eyeLen: one of them was no glass but a sharp mirror share, which is
+	//  glass to the look (merge_here.cuh) and to nothing else: no points (mrt-182) and no table's join go that way
+	enum { EYE_MIRROR = 1 << 16 };
 	unsigned long long eyeKey = 0;
 	float eyeK = 1.0f, eyeW = 1.0f;		// mrt-182 (path.cc): camera paths that keep to it, expected; the throughput it comes to a glass with
 	bool eyeFar = false, farAsk = false;
@@ -2161,7 +2349,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_MESH_JOIN
 		unsigned long long eyeKey;
 		int eyeLen;
-		float eyeK;
+		float eyeK, eyeDist;
 #endif
 	};
 	// in a buffer, one list per pixel of the launch (a thread takes its samples one by one). On
@@ -2203,7 +2391,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		b.shellHops = shellHops;  b.splitDone = splitDone;  b.name = ps.branch;
 		b.causticLooked = causticLooked;  b.ball = ballNow();
 #ifdef MRT_MESH_JOIN
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;
+		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;
 #endif
 	};
 	auto take = [&]( const Branch& b ){
@@ -2214,7 +2402,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		causticLooked = b.causticLooked != 0;
 		ballTake( b.ball );
 #ifdef MRT_MESH_JOIN
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
+		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;
 #endif
 	};
 	// (mrt-185: plain0 after both: branches are left before any dye, so it is the camera's)
@@ -2229,7 +2417,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		t = causticLooked;  causticLooked = b.causticLooked != 0;  b.causticLooked = t;
 		t = ballNow();  ballTake( b.ball );  b.ball = t;
 #ifdef MRT_MESH_JOIN
-		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );
+		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );  sw( eyeDist, b.eyeDist );
 #endif
 	};
 	// the lanes' mean throughput
@@ -2281,7 +2469,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		float walkQ = 0.0f;			// mrt-173 (path.cc): there, lampQ past its matt bounce, and the true face
 		float3 walkG = f3( 0 );
 #endif
-		const Hit h = traceClosest( o, d, 0.0f, INF, skip, ps.time );
+		const Hit h = traceClosestSorted( o, d, 0.0f, INF, skip, ps.time, depth );		// mrt-193: the threads in order here
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
@@ -2472,7 +2660,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #endif
 			}
 #ifdef MRT_MESH_JOIN
-			if( params.lampSeen.on && eyeLen > 0 && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
+			if( params.lampSeen.on && eyeLen > 0 && eyeLen < EYE_MIRROR && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
 				w = imageWeight( camD, eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), Le ) ) );
 #endif
 			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
@@ -2725,7 +2913,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			const int ballHere = lampFirst && entering ? params.lamp.surf[surf].ball : -1;
 			lampFirst = false;
 #ifdef MRT_MESH_JOIN
-			if( eyeLen >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;
+			if( ( eyeLen & ( EYE_MIRROR - 1 ) ) >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;		// (-1: stays)
 #endif
 			if( lampQ > 0.0f ){		// mrt-160
 				const int bits = params.lamp.surf[surf].bits;
@@ -2816,8 +3004,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_MESH_JOIN
 				if( eyeLen >= 0 ){
 					const float F = glassReflectance( d, n, ior, false, 0.0f, 0.0f, 0.0f );
-					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen );
-					eyeLen++;  eyeKey = joinKey( eyeKey, surf, reflected );
+					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen & ( EYE_MIRROR - 1 ) );
+					eyeLen++;  eyeDist += tHit;  eyeKey = joinKey( eyeKey, surf, reflected );
 				}
 #endif
 #ifdef MRT_LAMP_ALL
@@ -3073,6 +3261,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 #ifdef MRT_LAMP_ALL
 #include "lamp_here.cuh"
+#include "merge_here.cuh"
 		// mrt-180 (path.cc): and is this the last surface before a lamp for one, so that the light samples
 		//  share with it? Not where the camera sees it first (lamp_paths.h)
 		float lampHere = 0.0f;
@@ -3469,6 +3658,13 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		else if( !b.specular ) aimed = false;
 #endif
 		lampBall = -1;		// always: what was met may stand in the ball
+#if defined( MRT_MESH_JOIN ) && defined( MRT_LAMP_ALL )
+		// mrt-193 (path.cc eyeMirror): a sharp mirror share is glass to the look: the next surface that is neither
+		//  merges the lamp paths' hits. The path's length goes on through it
+		if( b.specular && !b.countsBounce && m.kind == MAT_PHONG && params.merge.hits && eyeWas >= 0 && ( eyeWas & ( EYE_MIRROR - 1 ) ) < IMAGE_FAR ){
+			eyeLen = ( eyeWas + 1 ) | EYE_MIRROR;  eyeDist += tHit;
+		}
+#endif
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
 			if( mneeTrack ){
 				if( mneeLen == 0 && !b.countsBounce && m.kind == MAT_PHONG && m.mneeMirror && !relief && !walkExit ){ mneeLen = 1;  mneeR = true; }
@@ -4517,6 +4713,7 @@ extern "C" __global__ void __raygen__photons(){
 static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3 c ){
 	long long* at = params.lamp.out + 3 * pixel;
 #ifdef MRT_LAMP_ALL
+	if( params.merge.again ) return;		// mrt-193: these paths have added theirs; they are traced again for the store only
 	countBad( c, JOIN_BAD_LAMP, 4.6e18f * params.lamp.unit );
 #endif
 	for( int k = 0; k < 3; k++ ){
@@ -4661,6 +4858,21 @@ static __device__ __noinline__ bool lensJoin( float3 p, float3 G, float3 N, Rng&
 static __device__ void lampAdd( const LensJoin& J, float3 e ){
 	for( int k = 0; k < J.n; k++ )
 		lampAdd( (unsigned long long)(unsigned)J.fy[k] * params.lampCam.w + (unsigned)J.fx[k], mul( e, J.col[k] ) * J.gain );
+}
+#endif
+#ifdef MRT_LAMP_ALL
+// mrt-193 (merge.h): a lamp path's hit, kept for this pass's camera paths: the next free place of the store, and
+//  first in the list of its grid cell's bucket (merge_grid.h). Any thread; the camera reads after all have written
+static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, float sX, int surf, int v ){
+	const GpuMerge& M = params.merge;
+	const unsigned i = atomicAdd( M.count, 1u );
+	if( i >= M.cap ) return;		// lost: the host sees the count, and traces these paths again into a larger store
+	const int level = merge::levelOf( length( p - M.eye ), M.ref );
+	const float inv = merge::levelInv( M.inv0, level );
+	GpuMergeHit& h = M.hits[i];
+	h.p = p;  h.wi = wi;  h.power = power;  h.kF = kF;  h.sX = sX;  h.surf = surf;
+	h.bits = (unsigned)( v < 65535 ? v : 65535 ) | (unsigned)level << 16;
+	h.next = atomicExch( M.head + merge::bucketOf( merge::cellAt( p.x, inv ), merge::cellAt( p.y, inv ), merge::cellAt( p.z, inv ), level, M.mask ), (int)i );
 }
 #endif
 
@@ -4996,7 +5208,7 @@ extern "C" __global__ void __raygen__lamps(){
 	int most = maxBounces;	// and may have: tracePath stops at a mirror once they are used up
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
-		const Hit h = traceClosest( o, d, 0.0f, INF, -1, time );
+		const Hit h = traceClosestSorted( o, d, 0.0f, INF, -1, time, v );		// mrt-193: the threads in order here
 		if( h.kind != HIT_TRIANGLE && h.kind != HIT_SPHERE ) return;
 		float tl;
 		bool front;
@@ -5159,6 +5371,12 @@ extern "C" __global__ void __raygen__lamps(){
 				joinLater( J );
 			}
 		}
+#endif
+#ifdef MRT_LAMP_ALL
+		// mrt-193 (Scene::lampPath): kept for the camera's paths that see this point through glass (merge.h): what
+		//  the joins above cannot reach. The same hits the camera is joined to, with what their weight needs
+		if( params.merge.hits && !straight && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && even && matt < most && Fx > 0.0f )
+			mergeKeep( p, -d, beta / gi, pA * pw * PI / ( cosL * Fx ), sX, surf, v );
 #endif
 
 		// on (not from a metal or layers)

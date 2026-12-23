@@ -11,10 +11,19 @@
 		// mrt-174: seen through glass, and a lamp path finds this point from there: as if seen
 		//  directly from here on, with that density (asked for when it is needed). Seen in one
 		//  glass ball it is mrt-170's, below (LampTracer::ballTakes)
-		const bool farHere =
+#ifdef MRT_LAMP_ALL
+		// mrt-193 (path.cc lampMerged): or the lamp paths' hits near here are merged (merge_here.cuh), through any number of surfaces
+		const bool mergeHere = params.merge.hits && eyeLen > 0 && !( lampBall >= 0 && !lampOpen ) && !walkExit;
+#else
+		const bool mergeHere = false;
+#endif
+		const bool farHere = mergeHere ? !relief && ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f :
 			eyeLen > 0 && eyeLen <= JOIN_MAX_LEN && !( lampBall >= 0 && !lampOpen ) && ( params.lamp.surf[surf].bits & LAMP_JOIN ) && !walkExit && !relief && bounces < maxBounces
 				&& ( m.kind != MAT_PHONG || bs.aD > 0.0f ) && dot( ngFront ? gn : -gn, wo ) > 0.0f;
 		if( farHere ){ lampFirst = true;  farD = p;  farSurf = surf;  farLen = eyeLen; }
+#ifdef MRT_LAMP_ALL
+		const int eyeWas = walkExit ? -1 : eyeLen;		// mrt-193: a sharp mirror share goes on from it (programs.cu, after the bounce)
+#endif
 		eyeLen = -1;
 #endif
 		const bool lampSeenHere = lampFirst || ( lampBall >= 0 && !lampOpen );		// directly or in a glass ball

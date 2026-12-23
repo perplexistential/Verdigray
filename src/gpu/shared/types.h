@@ -358,14 +358,46 @@ struct GpuLamps {
 	float unit;					// one step of the integer picture
 	long long* out;				// the picture: 3 sums a pixel
 	unsigned long long first;	// this launch: paths first .. first + launch size
+	// mrt-193, the card kept full (programs.cu traceSorted): 1: the threads are put in order by what
+	//  their path's next surface is (optixReorder); 0: not (MRT_REORDER=0, to time one against the
+	//  other: the picture is the same). The camera's paths read it too. Here, last in the last
+	//  member that every program's LaunchParams has, so that nothing before it moves
+	int   reorder;
 };
 
 // mrt-180, `lamp_paths_everywhere`: for the MRT_LAMP_ALL IRs (and the MRT_LAMP_LENS ones), which have the code of all the other
 //  switches too: gloss, split, rough (`gloss_light_samples`): whether the picture has those on
 struct GpuLampAll { float aimShare;  int gloss, split, rough;  float each; };		// LampTracer::aimShare, each
+// mrt-193, lamp paths merged with the camera's (merge.h, shared/merge_grid.h), for the MRT_LAMP_ALL IRs: a pass's kept hits,
+//  each in the list of its grid cell's bucket. The lamp paths' launches fill it, the camera's launch of the same pass reads it
+struct GpuMergeHit {			// merge::Hit
+	float3 p;
+	float3 wi;					// unit, towards where its light came from
+	float3 power;				// its light over |wi . the true face's normal|
+	float  kF;					// pA pw pi / (cosL F): lamp::ratio() without the paths' number and `seen`
+	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror)
+	int    surf;
+	unsigned bits;				// its number on the lamp path (16 bits), then its level (merge_grid.h)
+	int    next;				// the next hit of its bucket (-1: none)
+};
+enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED, MERGE_COUNTS };		// merge::Store's, for the report
+struct GpuMerge {
+	GpuMergeHit* hits;			// null: nothing is merged
+	unsigned* count;			// kept so far this pass. Over cap: those are lost, and the host traces the pass's
+								//  lamp paths again into a larger store (again: without their own picture)
+	int*   head;				// a bucket's first hit (-1: none), mask + 1 of them
+	unsigned long long* counts;	// MERGE_COUNTS
+	unsigned cap, mask;
+	float  coef;				// this pass: rad = coef x the camera path's length to its surface
+	float  inv0;				// 1 / ( 2 coef ref ): merge_grid.h's levelInv
+	float  ref;					// merge::Store::ref
+	float3 eye;
+	float  paths;				// lamp paths whose hits are kept this pass
+	int    again;
+};
 // mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
 enum { AIM_RAYS = 16,			// path.cc's
-	AIM_FAN_BYTES = 1240 };		// programs.cu's Fan
+	AIM_FAN_BYTES = 1248 };		// programs.cu's Fan
 #define AIM_ALPHA 0.5f			// guiding::ALPHA
 struct GpuAimPlace { int child[2], axis, leaf; };
 struct GpuAimNode { float sum[4];  int child[4]; };
@@ -382,7 +414,7 @@ struct GpuAim {
 //  the CPU's table of starts, for the MRT_MESH_JOIN IRs
 #ifdef MRT_PARAMS_JOIN
 enum { LAMP_JOIN = 64,			// GpuLampSurf::bits: Scene::meshJoinable
-	JOIN_BRANCH_BYTES = 192,	// programs.cu's Branch in these IRs
+	JOIN_BRANCH_BYTES = 200,	// programs.cu's Branch in these IRs
 	JOIN_MAX_LEN = 32 };		// meshjoin::FILL_LEN (without mesh_join_fill no start is longer than 12)
 enum { JOIN_ASKED, JOIN_FOUND, JOIN_NO_START, JOIN_ANSWERS, JOIN_BY_CAMERA, JOIN_BY_LAMP,
 	JOIN_BAD_LAMP, JOIN_BAD_CAMERA, JOIN_COUNTS };		// (MRT_LAMP_ALL) light that is no finite number, or over the lamp film's limit	// meshjoin::Counts
@@ -672,6 +704,7 @@ struct LaunchParams {
 #ifdef MRT_PARAMS_ALL
 	GpuLampAll           lampAll;		// mrt-180, likewise
 	GpuAim               aim;			// mrt-179
+	GpuMerge             merge;			// mrt-193
 #endif
 #ifdef MRT_PARAMS_AIM
 	GpuCameraAim         camAim;		// mrt-186, likewise

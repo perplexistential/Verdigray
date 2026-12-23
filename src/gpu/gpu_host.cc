@@ -117,6 +117,27 @@ static double launchMost( void ){
 	const char* e = getenv( "MRT_GPU_LAUNCH_MS" );
 	return e && atof( e ) > 0.0 ? std::min( 1200.0, std::max( 50.0, atof( e ) ) ) : 1000.0 * BAND_SECONDS;
 }
+// mrt-193, the card kept full. MRT_REORDER (environment, for measuring only): 0: the paths' threads are not put in order by
+//  what they hit (programs.cu traceSorted: the same calls but optixReorder), to time one against the other. The picture is the same
+static bool reorderOn( void ){
+	const char* e = getenv( "MRT_REORDER" );
+	return !e || strcmp( e, "0" ) != 0;
+}
+// MRT_IMAGE_LANES (environment, for a sweep): the most lanes the lamp images' points are traced in (mrt-182, traceImages), 131072
+//  without it: 32 at least and 4194304 at most (each keeps IMAGE_LANE_BYTES on the device), up to a whole number of the 32
+//  threads the card runs together. The lanes take the jobs as they come, and a job brings the same whatever lane had it
+static size_t imageLaneMost( void ){
+	const size_t usual = (size_t)1 << 17, most = (size_t)1 << 22;
+	const char* e = getenv( "MRT_IMAGE_LANES" );
+	if( !e ) return usual;
+	char* end = nullptr;
+	const long n = strtol( e, &end, 10 );
+	if( end == e || *end || n < 1 ){
+		cerr << "gpu: MRT_IMAGE_LANES=" << e << " is no number of lanes: " << usual << ", as without it" << endl;
+		return usual;
+	}
+	return ( std::min( (size_t)n, most ) + 31 ) / 32 * 32;
+}
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
 	cerr << "gpu: " #call " failed: " << cudaGetErrorString( e_ ) << " (" << __FILE__ << ":" << __LINE__ << ")" << endl; \
@@ -2665,6 +2686,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets, dLampBalls;
 	DevBuf dLampOut;
 	P.lamp = B.lamps;
+	P.lamp.reorder = reorderOn() ? 1 : 0;		// mrt-193 (GpuLamps::reorder: the camera's paths read it too)
+	if( getenv( "MRT_REORDER" ) ){		// a measuring run: what ran, and whether this card reorders at all
+		unsigned sorts = 0;
+		const OptixResult r = optixDeviceContextGetProperty( ctx, OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING, &sorts, sizeof( sorts ) );
+		cerr << "gpu: thread reordering " << ( P.lamp.reorder ? "on" : "off" ) << " (MRT_REORDER); the card "
+			<< ( r != OPTIX_SUCCESS ? "does not say whether it reorders"
+				: ( sorts & OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD ) ? "reorders" : "does not reorder (optixReorder does nothing on it)" ) << endl;
+	}
 	if( P.lamp.on ){
 		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
 				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !put( dLampBalls, "LampBalls", B.lampBalls ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
@@ -2706,7 +2735,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const int each = ( T.points + IMAGE_JOB - 1 ) / IMAGE_JOB;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
-		imageLanes = std::min( jobs, (size_t)1 << 17 );
+		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
 		if( !put( dImageOpen, "ImageOpen", T.open ) || !put( dImagePixels, "ImagePixels", T.pixels ) || !dImageCounts.alloc( IMAGE_COUNTS * sizeof( unsigned long long ) )
 				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * IMAGE_LANE_BYTES ) || !dImageOut.alloc( jobs * sizeof( float3 ) ) ){
 			cerr << "gpu: out of device memory (lamp images)" << endl;
@@ -2789,6 +2818,97 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// lamp paths, lampPathsEach() a camera sample, `count` of these a pixel (mray.cc traceLampPaths): their picture
 	std::vector<gmVector3> lampPic;
 	size_t lampStretch = 1 << 18;		// paths a launch, as `band`
+	// the integer picture of `total` lamp paths, in lampPic
+	auto lampRead = [&]( unsigned long long total ) -> bool {
+		std::vector<long long> sums( numPix * 3 );
+		CUDA_CHECK( cudaMemcpy( sums.data(), dLampOut.p, dLampOut.bytes, cudaMemcpyDeviceToHost ) );
+		lampPic.resize( numPix );
+		const double scale = (double)P.lamp.unit / (double)total;
+		for( size_t i = 0; i < numPix; i++ )
+			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
+		return true;
+	};
+	// mrt-193 (merge.h, mray.cc renderMerged): lamp paths merged with the camera's. A pass: its lamp paths first, whose
+	//  kept hits fill the store on the card (GpuMerge), then one camera sample a pixel, which looks in it. The paths
+	//  are the same ones, by their numbers, as when they are all traced after the camera's samples
+	const bool merging = scene.merges.on && P.lamp.on && everywhere;
+	const unsigned long long mergeEach = (unsigned long long)numPix * scene.lampPathsEach();		// lamp paths a pass
+	DevBuf dMergeHits, dMergeHead, dMergeCount, dMergeCounts;
+	unsigned long long mergeKept = 0;
+	int mergeGrown = 0;
+	double mergeMs = 0.0;
+	// room for `cap` hits, and a bucket each at least
+	auto mergeRoom = [&]( unsigned long long cap ) -> bool {
+		cap = std::min<unsigned long long>( std::max<unsigned long long>( cap, 1024 ), 1ull << 30 );
+		unsigned size = 1024;
+		while( size < cap ) size <<= 1;
+		if( !dMergeHits.alloc( (size_t)cap * sizeof( GpuMergeHit ) ) || ( dMergeHead.bytes != (size_t)size * sizeof( int ) && !dMergeHead.alloc( (size_t)size * sizeof( int ) ) ) ){
+			cerr << "gpu: out of device memory (--merge: a store of " << cap << " hits)" << endl;
+			return false;
+		}
+		P.merge.hits = dMergeHits.as<GpuMergeHit>();  P.merge.head = dMergeHead.as<int>();
+		P.merge.cap = (unsigned)cap;  P.merge.mask = size - 1;
+		CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );		// (no lists before the first pass: glare_aimed's camera pass)
+		return true;
+	};
+	if( merging && ( P.adaptive || P.noiseMode || ( joining && !B.joinNodes.empty() ) ) ){
+		// (mray.cc rules these out: a pilot pass would trace a pass's lamp paths twice, and the join's queue is not set up here)
+		cerr << "gpu: --merge: not with adaptive or noise-target sampling, nor with the join through glass meshes" << endl;
+		return false;
+	}
+	if( merging ){
+		const ::merge::Store& S = scene.merges;
+		// MRT_MERGE_ROOM: the store's first size in hits (a test of its growing); else a quarter of a hit a lamp path
+		const char* room = getenv( "MRT_MERGE_ROOM" );
+		const unsigned long long zero[MERGE_COUNTS] = {};
+		if( !mergeRoom( room ? strtoull( room, nullptr, 10 ) : mergeEach / 4 ) || !dMergeCount.alloc( sizeof( unsigned ) ) || !dMergeCounts.alloc( sizeof( zero ) ) ){
+			cerr << "gpu: out of device memory (--merge)" << endl;
+			return false;
+		}
+		CUDA_CHECK( cudaMemcpy( dMergeCounts.p, zero, sizeof( zero ), cudaMemcpyHostToDevice ) );
+		P.merge.count = dMergeCount.as<unsigned>();  P.merge.counts = dMergeCounts.as<unsigned long long>();
+		P.merge.ref = (float)S.ref;  P.merge.eye = make_float3( (float)S.eye[0], (float)S.eye[1], (float)S.eye[2] );
+		P.merge.paths = (float)mergeEach;  P.merge.again = 0;
+	}
+	// lamp paths from .. to - 1 of the picture's (again: a second time, for the store only: programs.cu lampAdd)
+	auto mergeLamps = [&]( unsigned long long from, unsigned long long to, int again ) -> bool {
+		sbt.raygenRecord = dRgLamps.dptr();
+		for( unsigned long long at = from; at < to; ){
+			LaunchParams L = P;
+			L.lamp.first = at;  L.merge.again = again;
+			const unsigned long long w = std::min<unsigned long long>( lampStretch, to - at );
+			float launchMs = 0.0f;
+			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaEventRecord( e0 ) );
+			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, (unsigned)w, 1, 1 ) );
+			CUDA_CHECK( cudaEventRecord( e1 ) );
+			CUDA_CHECK( cudaEventSynchronize( e1 ) );
+			CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
+			at += w;  mergeMs += launchMs;
+			if( launchMs > mostMs && lampStretch > 1024 ) lampStretch /= 2;
+			else if( launchMs < fewMs && w == lampStretch && lampStretch < ( (size_t)1 << 28 ) ) lampStretch *= 2;
+		}
+		sbt.raygenRecord = dRg.dptr();
+		return true;
+	};
+	// before the camera's sample k: the pass's radius, its lamp paths, their hits in the store
+	auto mergePass = [&]( int k ) -> bool {
+		const ::merge::Store& S = scene.merges;
+		const double coef = S.c0 * S.pix * std::pow( (double)( k + 1 ), -1.0 / 6.0 );		// merge::Store::begin
+		P.merge.coef = (float)coef;  P.merge.inv0 = (float)( 1.0 / ( 2.0 * coef * S.ref ) );
+		for( int again = 0; ; again++ ){
+			unsigned kept = 0;
+			CUDA_CHECK( cudaMemcpy( dMergeCount.p, &kept, sizeof( kept ), cudaMemcpyHostToDevice ) );
+			CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );
+			if( !mergeLamps( (unsigned long long)k * mergeEach, (unsigned long long)( k + 1 ) * mergeEach, again ) ) return false;
+			CUDA_CHECK( cudaMemcpy( &kept, dMergeCount.p, sizeof( kept ), cudaMemcpyDeviceToHost ) );
+			if( kept <= P.merge.cap ){ mergeKept += kept;  return true; }
+			// some were lost: the same paths again into a store that holds them all, without their own picture
+			if( again ){ cerr << "gpu: --merge: pass " << k << " kept " << kept << " hits the second time, more than the " << P.merge.cap << " of the first" << endl;  return false; }
+			if( !mergeRoom( (unsigned long long)kept + kept / 4 ) ) return false;
+			mergeGrown++;
+		}
+	};
 	auto traceLamps = [&]( unsigned long long count ) -> bool {
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
 		const unsigned long long total = count * numPix * scene.lampPathsEach();
@@ -2858,13 +2978,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( queue ) cerr << "gpu: lamp paths in " << launches << " launches, " << (long long)pathMs << " ms, the longest " << (int)pathLongest << " ms; the join's trials: " << jobsDone << " in " << jobRuns << " launches, "
 			<< (long long)jobMs << " ms, the longest " << (int)longest << " ms" << endl;
 		sbt.raygenRecord = dRg.dptr();
-		std::vector<long long> sums( numPix * 3 );
-		CUDA_CHECK( cudaMemcpy( sums.data(), dLampOut.p, dLampOut.bytes, cudaMemcpyDeviceToHost ) );
-		lampPic.resize( numPix );
-		const double scale = (double)P.lamp.unit / (double)total;
-		for( size_t i = 0; i < numPix; i++ )
-			lampPic[i] = gmVector3( (double)sums[3 * i], (double)sums[3 * i + 1], (double)sums[3 * i + 2] ) * scale;
-		return true;
+		return lampRead( total );
 	};
 	// lamps seen through glass alone (mrt-182): what the pixels' own points bring, into imagePic
 	std::vector<gmVector3> imagePic;
@@ -2991,9 +3105,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
 	const int pilotN = P.adaptive ? ADAPT_BASE : 0;
 	const unsigned long long seed = P.seed;
+	if( merging ){		// (traceLamps' start: the lamp paths' picture grows pass by pass)
+		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
+		P.lamp.unit = (float)scene.lampUnit( (double)( (unsigned long long)P.sampleCount * mergeEach ) );
+	}
 	for( int j = 0; j < pilotN + P.sampleCount; j++ ){
 		const int k = j < pilotN ? j : j - pilotN;
 		P.sampleIndex = k;
+		if( merging && !mergePass( k ) ) return false;
 		P.pilot = j < pilotN;
 		P.seed = P.pilot ? opt.pilotSeed : seed;
 		// noise mode: at 16, 32, 64 ... the error test (mray.cc noiseRound) decides who goes on
@@ -3028,7 +3147,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	P.seed = seed;
 	const double tCamera = ms( tRender );
-	if( P.lamp.on && !traceLamps( P.sampleCount ) ) return false;
+	if( P.lamp.on && !( merging ? lampRead( (unsigned long long)P.sampleCount * mergeEach ) : traceLamps( P.sampleCount ) ) ) return false;
+	if( merging ){
+		unsigned long long c[MERGE_COUNTS];
+		CUDA_CHECK( cudaMemcpy( c, dMergeCounts.p, sizeof( c ), cudaMemcpyDeviceToHost ) );
+		const double n = (double)numPix * P.sampleCount, asked = (double)c[MERGE_ASKED];
+		cerr << "gpu merge: rad " << scene.merges.c0 << " pixel widths at the first pass, " << scene.merges.c0 * std::pow( (double)P.sampleCount, -1.0 / 6.0 ) << " at the last; "
+			<< (double)mergeKept / P.sampleCount << " lamp hits kept a pass, " << asked / n << " of the camera's samples looked, "
+			<< ( asked > 0.0 ? (double)c[MERGE_TAKEN] / asked : 0.0 ) << " hits taken a look, of " << ( asked > 0.0 ? (double)c[MERGE_TRIED] / asked : 0.0 )
+			<< " in " << ( asked > 0.0 ? (double)c[MERGE_CELLS] / asked : 0.0 ) << " cells" << endl;
+		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
+			<< " times; the passes' lamp paths " << (long long)mergeMs << " ms" << endl;
+	}
 	if( B.lensLamps.on && !joinLensLamps( P.sampleCount ) ) return false;
 	const double tLamps = ms( tRender );
 	if( imaging ){		// (lampImageReport)
@@ -3038,7 +3168,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const double n = P.lampSeen.n * 1024.0;
 		cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA] / n << " (" << c[IMAGE_FINDS] << " finds), by the points "
 			<< c[IMAGE_BY_POINTS] / 1048576.0 << " (" << c[IMAGE_HITS] << "); in pixels without points " << c[IMAGE_MISSED] / n << " (" << c[IMAGE_MISSES] << " finds, " << c[IMAGE_STRONG] << " of them over the limit)" << endl;
-		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] << " rays in " << imageLaunches << " launches, " << (int)( ms( tRender ) - tLamps ) << " ms" << endl;
+		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] << " rays in " << imageLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps ) << " ms" << endl;
 	}
 	if( joining && !B.joinNodes.empty() ){		// (meshJoinReport)
 		cerr << "gpu: camera paths " << (int)tCamera << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "
