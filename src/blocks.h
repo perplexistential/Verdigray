@@ -141,41 +141,86 @@ inline std::vector<double> spreads( const Table& t, const std::vector<gmVector3>
 	return s;
 }
 
-// the counts from the blocks' spreads `own`: t.size() was called
-inline Report allot( Table& t, const std::vector<double>& own, double least ){
+// How a block's variance answers to its count t (its samples over the picture's passes), over that at t = 1, where
+//  sigma is the share of its variance at t = 1 that the camera's samples make and the rest the lamp paths', whose
+//  number stays. DERIVED, and MEASURED on the wine (36 passes; every pixel 1/4, 1 and 4 times the count;
+//  topics/verdigray-samples-by-block):
+//    t <= 1: ( 1 - sigma ) + sigma / t. The weights of t = 1 kept: exact for them, and the balance heuristic is
+//            not worse but for Veach's bound (1997, theorem 9.2). Measured at t = 1/4: 1.6 to 2.9, as this says.
+//    t >= 1: 1 / ( ( 1 - sigma ) + sigma t ). Two makers of the same light, each weighed by the other's variance:
+//            the camera's falls as 1 / t. Measured at t = 4: 0.32 to 0.52, this says 0.36 to 0.64.
+//  The two meet at t = 1 with the same slope, -sigma: the slope the weights give there (the task's note).
+inline double answer( double sigma, double t ){
+	return t <= 1.0 ? ( 1.0 - sigma ) + sigma / t : 1.0 / ( ( 1.0 - sigma ) + sigma * t );
+}
+
+// The rule the counts are made by. MRT_BLOCK_RULE=0, 1, 2, for the checks
+enum Rule {
+	RULE_PLAIN = 0,		// n ~ s^2: every block to the same grain if all grain fell as 1 / n (Dammertz 2010's measure
+						//  with a fixed budget). The lamp paths' grain does not, so it sends samples where they change little
+	RULE_EVEN = 1,		// every block to the same grain by answer(): the count that brings s^2 answer( t ) to one level
+	RULE_LEAST_SUM = 2	// the least summed variance of the picture for its budget: one more sample gains the same in
+						//  every block, s^2 answer'( t ) alike (Neyman 1934's allocation, here with answer() for 1 / n)
+};
+const Rule RULE = RULE_EVEN;		// NOT settled: to be set from the wine's two-seed grain table
+inline Rule ruleByEnv( Rule other ){
+	const char* e = getenv( "MRT_BLOCK_RULE" );
+	return e && e[0] >= '0' && e[0] <= '2' ? (Rule)( e[0] - '0' ) : other;
+}
+
+// the counts from the blocks' spreads (the whole `own`, the camera's samples' `cam`, the lamp paths' `lamp`): t.size() was called
+inline Report allot( Table& t, const std::vector<double>& own, const std::vector<double>& cam, const std::vector<double>& lamp, double least, Rule rule ){
 	const size_t N = (size_t)t.cols * t.rows;
-	// the largest of a block and the 8 around
-	std::vector<double> s( N, 0.0 );
+	// of a block and the 8 around: the largest variance (a grainy thing that reaches a few pixels into a calm block
+	//  is lost in that block's mean), and the camera's share of all nine's (576 pixels: good to 6%)
+	std::vector<double> V( N, 0.0 ), sg( N, 1.0 );
 	for( int by = 0; by < t.rows; by++ ) for( int bx = 0; bx < t.cols; bx++ ){
-		double m = 0.0;
+		double m = 0.0, c2 = 0.0, l2 = 0.0;
 		for( int j = std::max( 0, by - 1 ); j <= std::min( t.rows - 1, by + 1 ); j++ )
-			for( int i = std::max( 0, bx - 1 ); i <= std::min( t.cols - 1, bx + 1 ); i++ ) m = std::max( m, own[(size_t)j * t.cols + i] );
-		s[(size_t)by * t.cols + bx] = m;
+			for( int i = std::max( 0, bx - 1 ); i <= std::min( t.cols - 1, bx + 1 ); i++ ){
+				const size_t b = (size_t)j * t.cols + i;
+				m = std::max( m, own[b] );  c2 += cam[b] * cam[b];  l2 += lamp[b] * lamp[b];
+			}
+		const size_t b = (size_t)by * t.cols + bx;
+		V[b] = m * m;
+		if( rule != RULE_PLAIN && c2 + l2 > 0.0 ) sg[b] = c2 / ( c2 + l2 );
 	}
 	const int lo = std::max( 1, (int)ceil( least * t.passes ) ), hi = 65535;
 	const uint64_t all = (uint64_t)t.w * t.h * t.passes;
-	// n_b = a s_b^2 (a = 1 / tau^2), rounded, within lo .. hi: the largest a whose counts do not pass `all`
-	auto countOf = [&]( double a, size_t b ){ return (int)std::min( (double)hi, std::max( (double)lo, floor( a * s[b] * s[b] + 0.5 ) ) ); };
+	// a block's count over the passes at the rule's one number a, with which it grows.
+	//  RULE_EVEN (RULE_PLAIN: sigma = 1): V answer( t ) = 1 / a. RULE_LEAST_SUM: -V answer'( t ) = 1 / a
+	auto shareOf = [&]( double a, size_t b ) -> double {
+		const double v = V[b], sig = sg[b];
+		if( !( v > 0.0 ) || !( sig > 0.0 ) ) return 0.0;		// (nothing the camera's count changes)
+		if( rule == RULE_LEAST_SUM ){
+			const double r = sqrt( v * sig * a );
+			return r <= 1.0 ? r : ( r - ( 1.0 - sig ) ) / sig;
+		}
+		const double q = 1.0 / ( a * v );
+		return q >= 1.0 ? sig / ( q - ( 1.0 - sig ) ) : ( 1.0 / q - ( 1.0 - sig ) ) / sig;
+	};
+	auto countOf = [&]( double a, size_t b ){ return (int)std::min( (double)hi, std::max( (double)lo, floor( shareOf( a, b ) * t.passes + 0.5 ) ) ); };
 	auto total = [&]( double a ){
 		uint64_t sum = 0;
 		for( int by = 0; by < t.rows; by++ ) for( int bx = 0; bx < t.cols; bx++ ) sum += (uint64_t)countOf( a, (size_t)by * t.cols + bx ) * t.pixelsOf( bx, by );
 		return sum;
 	};
 	double top = 0.0;
-	for( double v : s ) top = std::max( top, v );
+	for( double v : V ) top = std::max( top, v );
 	Report r;
 	t.n.assign( N, (uint16_t)t.passes );
 	t.on = true;  t.weighAs = 0.0;
 	if( top > 0.0 && lo < t.passes ){
-		double a0 = 0.0, a1 = 1.0;
-		while( total( a1 ) <= all && a1 * top * top < hi ) a1 *= 2.0;
-		if( total( a1 ) <= all ) a0 = a1;		// (every block that has any grain at the most a block may take)
-		else for( int i = 0; i < 100; i++ ){
+		// the largest a whose counts do not pass `all`
+		double a0 = 0.0, a1 = 1.0 / top;
+		for( int i = 0; i < 200 && total( a1 ) <= all; i++ ){ a0 = a1;  a1 *= 2.0; }
+		if( total( a1 ) > all ) for( int i = 0; i < 100; i++ ){
 			const double a = 0.5 * ( a0 + a1 );
 			if( total( a ) <= all ) a0 = a; else a1 = a;
 		}
-		for( size_t b = 0; b < N; b++ ) t.n[b] = (uint16_t)countOf( a0, b );
-		r.tau = a0 > 0.0 ? 1.0 / sqrt( a0 ) : 0.0;
+		else a0 = a1;		// (every block that has any grain at the most a block may take)
+		if( a0 > 0.0 ) for( size_t b = 0; b < N; b++ ) t.n[b] = (uint16_t)countOf( a0, b );
+		r.tau = a0 > 0.0 && rule != RULE_LEAST_SUM ? 1.0 / sqrt( a0 * t.passes ) : 0.0;
 	}
 	// (no grain anywhere, or no room under the picture's count: the picture's count everywhere)
 	r.least = hi;
@@ -186,9 +231,10 @@ inline Report allot( Table& t, const std::vector<double>& own, double least ){
 		r.least = std::min( r.least, n );  r.most = std::max( r.most, n );
 		if( n <= lo ) low += p;
 		pix += p;
-		r.before += p * own[b] / sqrt( (double)t.passes );
-		r.after += p * own[b] / sqrt( (double)n );
-		r.worst = std::max( r.worst, own[b] / sqrt( (double)t.passes ) );
+		const double at1 = own[b] / sqrt( (double)t.passes );
+		r.before += p * at1;
+		r.after += p * at1 * sqrt( answer( sg[b], (double)n / t.passes ) );
+		r.worst = std::max( r.worst, at1 );
 	}
 	r.before /= pix;  r.after /= pix;
 	r.atLeast = (double)low / pix;
@@ -207,9 +253,9 @@ inline void fromPilot( Table& t, int W, int H, int passes, int half, const std::
 	double least = LEAST;
 	{ const char* e = getenv( "MRT_BLOCK_LEAST" );  if( e && atof( e ) > 0.0 ) least = std::min( 1.0, atof( e ) ); }
 	t.size( W, H, passes );
-	const std::vector<double> whole = spreads( t, pic[0], pic[1], pic[0], pic[1], half, shown );
+	const std::vector<double> whole = spreads( t, pic[0], pic[1], pic[0], pic[1], half, shown ),
+		c = spreads( t, pic[0], pic[1], byCam[0], byCam[1], half, shown ), l = spreads( t, pic[0], pic[1], byLamp[0], byLamp[1], half, shown );
 	if( const char* e = getenv( "MRT_BLOCK_SPREADS" ) ){
-		const std::vector<double> c = spreads( t, pic[0], pic[1], byCam[0], byCam[1], half, shown ), l = spreads( t, pic[0], pic[1], byLamp[0], byLamp[1], half, shown );
 		FILE* f = fopen( e, "wb" );
 		if( f ){
 			for( size_t b = 0; b < whole.size(); b++ ){ const float v[3] = { (float)whole[b], (float)c[b], (float)l[b] };  fwrite( v, sizeof( float ), 3, f ); }
@@ -217,12 +263,13 @@ inline void fromPilot( Table& t, int W, int H, int passes, int half, const std::
 		}
 		else std::cerr << "MRT_BLOCK_SPREADS: cannot write " << e << std::endl;
 	}
-	const Report r = allot( t, whole, least );
-	std::cerr << who << ": a pilot of 2 x " << half << " samples a pixel, " << seconds << " s; " << t.cols << " x " << t.rows << " blocks of " << (int)SIDE
+	const Rule rule = ruleByEnv( RULE );
+	const Report r = allot( t, whole, c, l, least, rule );
+	std::cerr << who << ": a pilot of 2 x " << half << " samples a pixel, " << seconds << " s; rule " << (int)rule << "; " << t.cols << " x " << t.rows << " blocks of " << (int)SIDE
 		<< " pixels take " << r.least << " to " << r.most << " samples a pixel, " << (double)r.samples / ( (double)W * H ) << " in the mean (" << passes
 		<< " without); " << r.atLeast << " of the pixels at the least" << std::endl;
 	std::cerr << who << ": forecast grain in the screen's steps, mean of the blocks: " << r.before << " with " << passes << " everywhere (worst block "
-		<< r.worst << "), " << r.after << " with these counts, none over " << r.tau << " but for what the lamp paths bring" << std::endl;
+		<< r.worst << "), " << r.after << " with these counts, by answer(); the level " << r.tau << std::endl;
 	if( const char* e = getenv( "MRT_BLOCK_OUT" ) ){
 		FILE* f = fopen( e, "wb" );
 		if( f ){
@@ -243,6 +290,9 @@ inline bool evenByEnv( Table& t, int W, int H, int passes, const char* who ){
 	std::cerr << who << ": no pilot (MRT_BLOCK_EVEN): every pixel takes " << c << " samples in " << passes << " passes" << std::endl;
 	return true;
 }
+// MRT_BLOCK_BREAK=1, to see the light's check fail (CPU): the camera's side leaves the pixel's count out of its
+//  weights and the lamp paths' side keeps it, so that the two no longer add up to 1
+inline bool brokenByEnv( void ){ const char* e = getenv( "MRT_BLOCK_BREAK" );  return e && e[0] == '1'; }
 // MRT_BLOCKS=0, for the checks: the part off, every pixel the picture's count as before mrt-197
 inline bool offByEnv( void ){ const char* e = getenv( "MRT_BLOCKS" );  return e && e[0] == '0'; }
 
