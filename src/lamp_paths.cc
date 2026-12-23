@@ -601,11 +601,14 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 
 		// joined to the camera
 		// its light toward c there, seen with density Pc; kdS: the albedo as the camera sees it; false: not shared
-		auto shared = [&]( const gmVector3& c, double Pc, const gmVector3& kdS, gmVector3& e ) -> bool {
+		//  mrt-197: cnt: byBlock.share() of the pixel it lands on: the camera's samples there over the picture's, which
+		//  makes its paths that much denser than Pc in the weight alone (path.cc lampSeenAt does the same). again: the
+		//  same hit for another pixel, not counted twice by --lamp-check
+		auto shared = [&]( const gmVector3& c, double Pc, const gmVector3& kdS, gmVector3& e, double cnt, bool again = false ) -> bool {
 			if( matte ){
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * Fx );
+				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * cnt * Fx );
 				e = mul( beta, kdS ) * ( si / ( gi * M_PI ) * Pc * part( r ) );
-				check( e, r );
+				if( !again ) check( e, r );
 				return true;
 			}
 			gmVector3 fc;
@@ -616,9 +619,9 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				dens = mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf );
 			}
 			else fc = glossyF( m, kdS, R, N, c, -d, linear, settings.shadingPhong, dens );
-			const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * dens * Fx );
+			const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * cnt * dens * Fx );
 			e = mul( beta, fc ) * ( Pc * part( r ) / gi );
-			check( e, r );
+			if( !again ) check( e, r );
 			return true;
 		};
 		if( !learns && !straight && ( matte || gloss || layer ) && matt < most ){
@@ -667,10 +670,17 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					// (a glossy surface with no diffuse: path.cc keeps all its light, aD > 0)
 					if( flat && ( matte || layer || mean3( kdSeen ) > 0.0 ) && !occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ){
 						gmVector3 e;
-						shared( c, Pc, kdSeen, e );
+						double cnt = -1.0;		// (a traced lens lands a hit on up to 4 pixels: each with its own count)
 						for( int k = 0; k < at.n; k++ ){
+							const size_t pixel = (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w;
+							if( byBlock.share( pixel ) != cnt ){
+								const bool again = cnt >= 0.0;
+								cnt = byBlock.share( pixel );
+								e = gmVector3();
+								shared( c, Pc, kdSeen, e, cnt, again );
+							}
 							const double rgb[3] = { e[0] * at.c[k][0] * gain, e[1] * at.c[k][1] * gain, e[2] * at.c[k][2] * gain };
-							out.add( (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w, rgb, lamp.unit );
+							out.add( pixel, rgb, lamp.unit );
 						}
 					}
 				}
@@ -690,7 +700,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 				}
 				gmVector3 e;
-				if( !flat || !( matte || layer || mean3( kdSeen ) > 0.0 ) || !shared( c, Pc, kdSeen, e ) ) return;
+				if( !flat || !( matte || layer || mean3( kdSeen ) > 0.0 ) || !shared( c, Pc, kdSeen, e, byBlock.share( pixel ) ) ) return;
 				const double rgb[3] = { e[0] * through[0], e[1] * through[1], e[2] * through[2] };
 				out.add( pixel, rgb, lamp.unit );
 			} );
@@ -796,14 +806,22 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 				sr.set_origin( x );
 				sr.set_dir( c );
 				if( occluded( sr, gmEPSILON, dist - gmEPSILON, time ) ) return;
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenW * Fx );
-				// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
-				const gmVector3 e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
-					* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * part( r ) );
-				check( e1 / pWalk, r );
+				// (mrt-197: with the count of the pixel it lands on, as shared())
+				gmVector3 e1;
+				double cnt = -1.0;
 				for( int j = 0; j < at.n; j++ ){
+					const size_t pixel = (size_t)at.fx[j] + (size_t)at.fy[j] * cam.w;
+					if( byBlock.share( pixel ) != cnt ){
+						const bool again = cnt >= 0.0;
+						cnt = byBlock.share( pixel );
+						const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenW * cnt * Fx );
+						// 1 / pi: the matt bounce at p; the highlight dims the walk where the camera's goes in, as in tracePath
+						e1 = mul( mul( beta, T ), gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) )
+							* ( si / ( gi * M_PI * ( 1.0 - pMirror ) ) * k * ( 1.0 - Eo ) * cosS / cosG * Pc * part( r ) );
+						if( !again ) check( e1 / pWalk, r );
+					}
 					const double rgb[3] = { e1[0] / pWalk * at.c[j][0] * gain, e1[1] / pWalk * at.c[j][1] * gain, e1[2] / pWalk * at.c[j][2] * gain };
-					out.add( (size_t)at.fx[j] + (size_t)at.fy[j] * cam.w, rgb, lamp.unit );
+					out.add( pixel, rgb, lamp.unit );
 				}
 				};
 				if( !learns ) join();
@@ -1012,7 +1030,8 @@ double Scene::lensLampShare( int i, const gmVector3& o, const gmVector3& w, cons
 		pw = 1.0 / ( 2.0 * M_PI * m );
 	}
 	const double g = ll::dirDensity( lensLamps.cam, -dot( w, toG( lensLamps.cam.W ) ) );
-	return 1.0 / ( 1.0 + ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) );
+	// (mrt-197: joins go by the picture's count, the camera's rays by this pixel's: blocks.h)
+	return 1.0 / ( 1.0 + ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) / byBlock.share( pixSamp.pixel ) );
 }
 
 void Scene::lensLampShift( uint64_t seed, unsigned long long* shift ) const {
@@ -1088,11 +1107,13 @@ void Scene::lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out ){
 		gmVector3 face;
 		if( !lampFace( s, hit, n, face ) || !( dot( face, w ) < 0.0 ) ) return;
 	}
-	const double r = ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g );
+	const double r0 = ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g );
 	const double gain = cam.lens == mrt::lamp::LENS_TRACED ? cam.gain / cam.dens : 1.0;
-	const gmVector3 e = l.Le * ( g * gain / ( l.p * pw ) * r / ( 1.0 + r ) );
 	for( int k = 0; k < at.n; k++ ){
+		const size_t pixel = (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w;
+		const double r = r0 / byBlock.share( pixel );		// (mrt-197: the count of the pixel it lands on, as lensLampShare)
+		const gmVector3 e = l.Le * ( g * gain / ( l.p * pw ) * r / ( 1.0 + r ) );
 		const double rgb[3] = { e[0] * at.c[k][0], e[1] * at.c[k][1], e[2] * at.c[k][2] };
-		out.add( (size_t)at.fx[k] + (size_t)at.fy[k] * cam.w, rgb, lensLamps.unit );
+		out.add( pixel, rgb, lensLamps.unit );
 	}
 }

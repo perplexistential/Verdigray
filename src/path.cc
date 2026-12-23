@@ -1861,9 +1861,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		int ball = -1, in = 0;  bool open = false;  gmVector3 d0;
 		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
 	// where lt.seen(): the density of the camera's paths at p, true normal n on their side
+	//  mrt-197 (blocks.h): times this pixel's samples over the picture's: lamp paths go by the picture's count, so
+	//  where a block takes more samples the camera's paths are that much denser. The lamp path's side asks the
+	//  same of the pixel it lands on (lamp_paths.cc), which is this one
+	const double lampCount = byBlock.share( pixSamp.pixel );
 	auto lampSeenAt = [&]( const gmVector3& p, const gmVector3& n ){
-		if( lt.first ) return mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
-		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.ballOneIn[lt.ball], toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
+		if( lt.first ) return lampCount * mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
+		return lampCount * mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.ballOneIn[lt.ball], toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
 	};
 	lt.first = lamp.on;
 	// mrt-174 (mesh_join.h): or was its first vertex D seen through glass? eyeLen: the glass
