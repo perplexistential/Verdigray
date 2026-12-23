@@ -198,40 +198,70 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		cerr << "lamp paths: off (not with " << why << ")" << endl;
 		return;
 	}
-	// the glass objects' bounding spheres, in scene-file order
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( glass, prims, shells );
-	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;
-	for( const AccelPrim& p : prims ){
-		const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
-		auto it = box.find( p.surf );
-		if( it == box.end() ){ box[p.surf] = std::make_pair( lo, hi );  continue; }
-		for( int a = 0; a < 3; a++ ){
-			it->second.first[a] = std::min( it->second.first[a], lo[a] );
-			it->second.second[a] = std::max( it->second.second[a], hi[a] );
+	// the bounding spheres of a list of surfaces, the largest first (stable: scene-file order among equals)
+	auto spheresOf = [&]( std::list<surface_t*>& list ){
+		std::vector<AccelPrim> prims, shells;
+		gatherAccelPrims( list, prims, shells );
+		std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;
+		for( const AccelPrim& p : prims ){
+			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
+			auto it = box.find( p.surf );
+			if( it == box.end() ){ box[p.surf] = std::make_pair( lo, hi );  continue; }
+			for( int a = 0; a < 3; a++ ){
+				it->second.first[a] = std::min( it->second.first[a], lo[a] );
+				it->second.second[a] = std::max( it->second.second[a], hi[a] );
+			}
 		}
-	}
-	std::vector<std::pair<LampTarget, surface_t*> > all;
-	for( surface_t* s : glass ){
-		auto it = box.find( s );
-		if( it == box.end() ) continue;
-		LampTarget t;
-		t.c = toD( ( it->second.first + it->second.second ) * 0.5 );
-		t.r = ( it->second.second - it->second.first ).length() * 0.5;
-		// a sphere is its own bounding sphere (its box's is 1.7 times as large)
-		if( !strcmp( s->name(), "sphere" ) ) t.r = ( (sphere*)s )->getRadius() * ( 1.0 + 1e-6 );
-		if( t.r > 0.0 ) all.push_back( std::make_pair( t, s ) );
-	}
-	std::stable_sort( all.begin(), all.end(), []( const std::pair<LampTarget, surface_t*>& a, const std::pair<LampTarget, surface_t*>& b ){
-		return a.first.r > b.first.r; } );
+		std::vector<std::pair<LampTarget, surface_t*> > all;
+		for( surface_t* s : list ){
+			auto it = box.find( s );
+			if( it == box.end() ) continue;
+			LampTarget t;
+			t.c = toD( ( it->second.first + it->second.second ) * 0.5 );
+			t.r = ( it->second.second - it->second.first ).length() * 0.5;
+			t.p = 0.0;
+			// a sphere is its own bounding sphere (its box's is 1.7 times as large)
+			if( !strcmp( s->name(), "sphere" ) ) t.r = ( (sphere*)s )->getRadius() * ( 1.0 + 1e-6 );
+			if( t.r > 0.0 ) all.push_back( std::make_pair( t, s ) );
+		}
+		std::stable_sort( all.begin(), all.end(), []( const std::pair<LampTarget, surface_t*>& a, const std::pair<LampTarget, surface_t*>& b ){
+			return a.first.r > b.first.r; } );
+		return all;
+	};
+	std::vector<std::pair<LampTarget, surface_t*> > all = spheresOf( glass );
 	if( all.size() > mrt::lamp::MAX_TARGETS ) all.resize( mrt::lamp::MAX_TARGETS );
 	if( all.empty() && !settings.lampPathsEverywhere ) return;
 	lamp.everywhere = settings.lampPathsEverywhere;
-	// half of them at the glass, if any: each of the two aims keeps at least half the paths it
-	//  would have alone (a choice of noise, not of light)
-	lamp.aimShare = !lamp.everywhere ? 1.0 : all.empty() ? 0.0 : 0.5;
+	// mrt-193: going everywhere, they aim at the surfaces with a sharp mirror share too. The lamp's
+	//  light off such a share onto a matt surface the camera sees (lamp, mirror share, matt, eye) is
+	//  the lamp paths' to find: the camera's bounce reaches it only by hitting the lamp's small image
+	//  in the share, and its light samples cannot pass a mirror. By the cosine a lamp path meets a
+	//  small object seldom, and then brings much (the wine's grapes: the fine sparkle on the table
+	//  under them, MEASURED as the largest part of its variance). Aimed at the objects that make such
+	//  light, as Jensen's photon maps send their caustic photons only toward specular objects
+	//  ("Global Illumination using Photon Maps", 1996, section 3: "emitting photons towards the specular
+	//  objects in the scene"). Weighed by the density of the mixture
+	//  (pdfW), so a choice of noise, not of light
+	std::vector<std::pair<LampTarget, surface_t*> > shiny;
+	if( lamp.everywhere ){
+		std::list<surface_t*> mirrors;
+		for( surface_t* s : surfacesInScene ) if( lampMirrorShare( s ) && !s->movesWithTime() && !lampGlass( s ) ) mirrors.push_back( s );
+		shiny = spheresOf( mirrors );
+		if( all.size() + shiny.size() > mrt::lamp::MAX_TARGETS ) shiny.resize( mrt::lamp::MAX_TARGETS - all.size() );
+	}
+	// an equal share for each kind there is: by the cosine, at the glass, at the mirror shares. Each
+	//  keeps at least a third of the paths it would have alone (a choice of noise, not of light)
+	const int kinds = 1 + ( all.empty() ? 0 : 1 ) + ( shiny.empty() ? 0 : 1 );
+	lamp.aimShare = !lamp.everywhere ? 1.0 : (double)( kinds - 1 ) / (double)kinds;
+	const double toGlass = shiny.empty() ? 1.0 : all.empty() ? 0.0 : 0.5;
+	for( auto& a : all ) a.first.p = toGlass / (double)all.size();
+	for( auto& a : shiny ) a.first.p = ( 1.0 - toGlass ) / (double)shiny.size();
+	lamp.glassTargets = (int)all.size();
+	all.insert( all.end(), shiny.begin(), shiny.end() );
 	lamp.each = lamp.everywhere ? settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH : 1;
 	for( const auto& a : all ){ lamp.targets.push_back( a.first );  lamp.objects.push_back( a.second ); }
+	if( !shiny.empty() ) cerr << "lamp paths: aimed at " << lamp.glassTargets << " glass object(s) and " << shiny.size() << " with a sharp mirror share, "
+		<< 100.0 * lamp.aimShare << "% of them" << endl;
 	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
 		[&]( surface_t* s ){ return lampGlass( s ) && lamp.startsAt( s ); } );
 	lamp.cam = cam;
@@ -251,7 +281,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	double covered = 0.0;
 	std::vector<double> covers;
 	if( settings.glassJoin ) for( surface_t* s : lamp.objects ){
-		if( strcmp( s->name(), "sphere" ) ) continue;
+		if( strcmp( s->name(), "sphere" ) || !lampGlass( s ) ) continue;
 		sphere* b = (sphere*)s;
 		const JoinBall q = { toD( b->getCenter() ), b->getRadius(), s->getMaterial()->getRefractIndex() };
 		const double seen = q.r > 0.0 && q.n > 1.000001 ? mrt::glassjoin::covers( cam, q ) : 0.0;
@@ -286,7 +316,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( lamp.gloss ) cerr << "lamp paths: and on from glossy and waxy surfaces" << endl;
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
-		<< ( lamp.everywhere ? " towards everything, and" : "" ) << " through " << all.size() << " glass object(s)"
+		<< ( lamp.everywhere ? " towards everything, and" : "" ) << " through " << lamp.glassTargets << " glass object(s)"
 		<< ( cam.lens == mrt::lamp::LENS_THIN ? cam.radius > 0.0 ? ", joined to the thin lens" : ", joined to the eye" : cam.lens ? ", joined through the traced lens" : "" )
 		<< ( cam.turn & mrt::lamp::TURN_GLARE ? ", spread by the glare" : "" ) << ( cam.turn & mrt::lamp::TURN_DIFFRACT ? ", spread by the diffraction" : "" ) << endl;
 	if( ballsLeft ) cerr << "glass join: off (not with a lens or glare): " << ballsLeft << " glass ball(s) left to the path tracer" << endl;
@@ -470,7 +500,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	}
 	const double pA = mean3( Le ) / lamp.total;
 	const bool aimed = !lamp.everywhere || ( lamp.aimShare > 0.0 && randDouble() < lamp.aimShare );
-	const int K = (int)lamp.targets.size(), j = aimed ? std::min( K - 1, (int)( randDouble() * K ) ) : 0;
+	const int K = (int)lamp.targets.size(), j = aimed ? mrt::lamp::pickTarget( lamp.targets.data(), K, randDouble() ) : 0;
 	const double ua = randDouble(), ph = 2.0 * M_PI * randDouble();
 	const double time = randDouble();		// in the shutter: what moves can stand in the light's way
 	gmVector3 d;
