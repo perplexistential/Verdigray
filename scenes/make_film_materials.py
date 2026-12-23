@@ -16,6 +16,8 @@ says where it is from.
                         from a `curves` file (colour along and between strands), a short
                         fuzz grown with on_previous, both tied to the mesh (rest_file)
   film_strands_still.ray  the same at the shutter's opening only (no keys)
+  film_head_NN.ray      the same head with `skin` under the strands and the fuzz, one scene a frame
+                        (argument: the number of frames, default 1)
   film_skin.ray         three heads: the plain material over the subsurface walk, `skin`,
                         `skin` with the fuzz
   film_maps.ray         five heads: `roughness_map` (bands) on skin, `specular_map`
@@ -504,6 +506,15 @@ def main():
         with open(os.path.join(here, name + ".ray"), "w") as o:
             o.write(scene("scenes/%s.ray: groomed strands and a fuzz tied to a head that nods and turns%s"
                           % (name, " in the shutter (3 keys)" if moving else ", the shutter closed"), 0, moving))
+    # the turning head: skin under the same strands and fuzz, one scene a frame
+    skin_mat = ("      begin_material\n        color %s\n        ambient 0 0 0\n        skin\n%s      end_material\n"
+                % (enc(SKIN_COLOUR), SKIN_UNDER))
+    for fr in range(frames):
+        with open(os.path.join(here, "film_head_%02d.ray" % fr), "w") as o:
+            o.write(scene("scenes/film_head_%02d.ray: the turning head, frame %d of a shot (%g degrees a frame, the shutter open %g of it,\n"
+                          "#  %d keys): `skin` (two lobes over the subsurface walk; Jensen 2001 Skin2), groomed strands and a fuzz of\n"
+                          "#  60000 short strands, both tied to the mesh. All frames: python3 scenes/make_film_materials.py 4"
+                          % (fr, fr, TURN, SHUTTER, KEYS), fr, True, material=skin_mat))
     with open(os.path.join(here, "film_curves.ray"), "w") as o:
         o.write(curves_scene())
     with open(os.path.join(here, "film_skin.ray"), "w") as o:
