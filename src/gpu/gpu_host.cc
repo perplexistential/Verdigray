@@ -2960,12 +2960,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	unsigned long long camLaunches = 0;
 	double camMs = 0.0, camLongest = 0.0;
-	// one camera sample of every pixel, band by band; after( L ) after each. (mrt-197: of rows rowFrom .. rowTo - 1)
-	unsigned rowFrom = 0, rowTo = camIn.numY;
+	// one camera sample of every pixel (mrt-197: with blocks, each pixel's share of the pass), band by band; after( L ) after each
 	auto launchRows = [&]( LaunchParams& L, auto&& after ) -> bool {
-		for( unsigned row = rowFrom; row < rowTo; ){
+		for( unsigned row = 0; row < camIn.numY; ){
 			L.rowStart = row;
-			L.rowCount = std::min( band, rowTo - row );
+			L.rowCount = std::min( band, camIn.numY - row );
 			CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaEventRecord( e0 ) );
 			OPTIX_CHECK( optixLaunch( pipeline, 0, dParams.dptr(), paramsSize, &sbt, camIn.numX, L.rowCount, 1 ) );
@@ -3056,45 +3055,28 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const unsigned long long seed = P.seed;
 	// mrt-197 (src/blocks.h, mray.cc blockPilot and mergeTile): camera samples by block, wherever the picture is made by
 	//  passes. As on the CPU: a pilot of two pictures of a few passes each, of seeds of their own, lamp paths and all,
-	//  which is thrown away, fixes every block's count. Then a pass's camera samples go in as many launches as the
-	//  largest share of a pixel's count in that pass, each over the rows that have such pixels.
+	//  which is thrown away, fixes every block's count. Then a pass's camera samples go in one launch, in which each
+	//  pixel loops over its own share of that pass (blockSamples).
 	//  Not with a lens or a turn (glare, diffraction): a join then lands on several pixels (programs.cu LAMP_BLOCK), and the lens joins hold the count
 	DevBuf dBlocks;
 	::blocks::Table byBlock;
 	unsigned long long blockLaunches = 0;
 	auto blocksToCard = [&]( float weighAs ) -> bool {
 		if( !dBlocks.upload( byBlock.n ) ){ cerr << "gpu: out of device memory (blocks)" << endl;  return false; }
-		P.blocks = { dBlocks.as<unsigned short>(), byBlock.cols, byBlock.passes, 0, weighAs };
+		P.blocks = { dBlocks.as<unsigned short>(), byBlock.cols, byBlock.passes, weighAs };
 		return true;
 	};
-	// the camera's samples of pass k of a picture of byBlock.passes passes
+	// the camera's samples of pass k of a picture of byBlock.passes passes: one launch (band by band, as launchRows), in which
+	//  each pixel takes its own share of the pass, none, one or many (programs.cu renderSample). The bands grow and shrink by
+	//  their time as without blocks, so a band of many samples is made smaller, not longer than mostMs
 	auto blockSamples = [&]( int k ) -> bool {
-		// by launch: the first and one past the last row of blocks that have a sample in it
-		std::vector<unsigned> lo, hi;
-		for( int by = 0; by < byBlock.rows; by++ ){
-			int most = 0;
-			for( int bx = 0; bx < byBlock.cols; bx++ ){
-				const int nb = byBlock.n[(size_t)by * byBlock.cols + bx];
-				most = std::max( most, mrt::blocks::firstOf( k + 1, nb, byBlock.passes ) - mrt::blocks::firstOf( k, nb, byBlock.passes ) );
-			}
-			if( (size_t)most > lo.size() ){ lo.resize( most, (unsigned)by );  hi.resize( most, 0u ); }
-			for( int j = 0; j < most; j++ ) hi[j] = (unsigned)by + 1;
-		}
-		unsigned first = band;		// the band's height goes by the launches that every pixel is in
-		for( size_t j = 0; j < lo.size(); j++ ){
-			LaunchParams L = P;
-			L.blocks.sub = (int)j;
-			rowFrom = lo[j] * mrt::blocks::SIDE;  rowTo = std::min( camIn.numY, hi[j] * (unsigned)mrt::blocks::SIDE );
-			const bool ok = launchRows( L, []( const LaunchParams& ){ return true; } );
-			rowFrom = 0;  rowTo = camIn.numY;
-			if( !ok ) return false;
-			if( j == 0 ) first = band;
-			blockLaunches++;
-		}
-		band = first;
+		LaunchParams L = P;
+		L.sampleIndex = k;
+		if( !launchRows( L, []( const LaunchParams& ){ return true; } ) ) return false;
+		blockLaunches++;
 		return true;
 	};
-	P.blocks = { nullptr, 0, 0, 0, 0.0f };
+	P.blocks = { nullptr, 0, 0, 0.0f };
 	if( merging && B.lampCam.lens == 0 && B.lampCam.turn == 0 && !B.lensLamps.on && !::blocks::offByEnv() ){		// (a turn: a join on several film points)
 		const int half = ::blocks::halfOf( P.sampleCount ), W = (int)camIn.numX, H = (int)camIn.numY;
 		if( ::blocks::evenByEnv( byBlock, W, H, P.sampleCount, "gpu blocks" ) ){}
@@ -3193,7 +3175,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< (double)mergeKept / P.sampleCount << " lamp hits kept a pass, " << asked / n << " of the camera's samples looked, "
 			<< ( asked > 0.0 ? (double)c[MERGE_TAKEN] / asked : 0.0 ) << " hits taken a look, of " << ( asked > 0.0 ? (double)c[MERGE_TRIED] / asked : 0.0 )
 			<< " in " << ( asked > 0.0 ? (double)c[MERGE_CELLS] / asked : 0.0 ) << " cells" << endl;
-		if( byBlock.on ) cerr << "gpu blocks: the camera's samples in " << blockLaunches << " launches by share over " << P.sampleCount << " passes, " << camLaunches << " bands, " << (long long)camMs << " ms" << endl;
+		if( byBlock.on ) cerr << "gpu blocks: the camera's samples in " << blockLaunches << " passes of one launch each, " << camLaunches << " bands, " << (long long)camMs << " ms, the longest band " << camLongest << " ms" << endl;
 		cerr << "gpu merge: where a walk through wax comes out" << ( P.merge.wax ? "" : " (MRT_MERGE_WAX=0: not looked for)" ) << ": " << (double)c[MERGE_WAX_ASKED] / n
 			<< " of the camera's samples looked, " << ( c[MERGE_WAX_ASKED] ? (double)c[MERGE_WAX_TAKEN] / (double)c[MERGE_WAX_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
