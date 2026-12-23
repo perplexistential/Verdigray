@@ -15,6 +15,7 @@
 #include <gm.h>
 #include "lamp_paths.h"
 #include "merge.h"
+#include "blocks.h"
 #include "mesh_join.h"
 #include "lamp_image.h"
 #include "surfaces.h"
@@ -551,6 +552,9 @@ class Scene{
 		bool lampAimLearns = false;
 		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
 		merge::Store merges;
+		// mrt-197 (blocks.h): a pixel's camera samples, where they differ by block. Every weight that holds
+		//  the count asks byBlock.share() or byBlock.count()
+		blocks::Table byBlock;
 		// builds the accelerator if there is none yet (--gpu); true: it did, and dropAccel is due
 		bool ownAccel( void );
 		void dropAccel( void );

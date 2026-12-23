@@ -175,7 +175,8 @@ double Scene::lampImageWeight( const gmVector3& camDir, double k, double T, doub
 	}
 	meshjoin::addTo( counts.byCamera, light );
 	counts.finds.fetch_add( 1, std::memory_order_relaxed );
-	const double cam = lampImages.n * k;
+	// (mrt-197: n is the pixel's own count where blocks differ, blocks.h; the points ask the same pixel's)
+	const double cam = byBlock.count( (size_t)fx + (size_t)fy * c.w, lampImages.n ) * k;
 	return cam / ( cam + lampImages.points * lampimage::share( T ) );
 }
 
@@ -196,7 +197,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel ){
 		glassWays( px + u - floor( u ), py + v - floor( v ), randDouble(), [&]( const lampimage::Way& w ){
 			const double own = lampImages.points * lampimage::share( max3( w.T ) );
 			const gmVector3 E = mul( Le[w.lamp], w.T );
-			sum += E / ( lampImages.n * w.k + own );
+			sum += E / ( byBlock.count( pixel, lampImages.n ) * w.k + own );
 			light += ( E[0] + E[1] + E[2] ) / 3.0 / own;
 			hits++;
 		} );
