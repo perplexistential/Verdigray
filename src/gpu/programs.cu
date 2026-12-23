@@ -1329,6 +1329,7 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 #include "mesh_join.cuh"	// mrt-174: lamp paths joined through glass (__continuation_callable__join)
 #ifdef MRT_LAMP_ALL
 #include "aim.cuh"		// mrt-179
+#include "shared/merge_grid.h"	// mrt-193: lamp paths merged with the camera's (merge_here.cuh, mergeKeep)
 #endif
 #endif
 #ifdef MRT_LAMP_ALL		// (tracePath's roulette)
@@ -2052,6 +2053,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	//  are still without that density (farSeen)
 	const float3 camD = d;
 	int eyeLen = 0;
+	float eyeDist = 0.0f;		// mrt-193 (path.cc): the path's length through that glass, up to its last surface
 	unsigned long long eyeKey = 0;
 	float eyeK = 1.0f, eyeW = 1.0f;		// mrt-182 (path.cc): camera paths that keep to it, expected; the throughput it comes to a glass with
 	bool eyeFar = false, farAsk = false;
@@ -2117,7 +2119,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #ifdef MRT_MESH_JOIN
 		unsigned long long eyeKey;
 		int eyeLen;
-		float eyeK;
+		float eyeK, eyeDist;
 #endif
 	};
 	// in a buffer, one list per pixel of the launch (a thread takes its samples one by one). On
@@ -2159,7 +2161,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		b.shellHops = shellHops;  b.splitDone = splitDone;  b.name = ps.branch;
 		b.causticLooked = causticLooked;  b.ball = ballNow();
 #ifdef MRT_MESH_JOIN
-		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;
+		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;
 #endif
 	};
 	auto take = [&]( const Branch& b ){
@@ -2170,7 +2172,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		causticLooked = b.causticLooked != 0;
 		ballTake( b.ball );
 #ifdef MRT_MESH_JOIN
-		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;
+		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;
 #endif
 	};
 	// (mrt-185: plain0 after both: branches are left before any dye, so it is the camera's)
@@ -2185,7 +2187,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		t = causticLooked;  causticLooked = b.causticLooked != 0;  b.causticLooked = t;
 		t = ballNow();  ballTake( b.ball );  b.ball = t;
 #ifdef MRT_MESH_JOIN
-		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );
+		sw( eyeKey, b.eyeKey );  sw( eyeLen, b.eyeLen );  sw( eyeK, b.eyeK );  sw( eyeDist, b.eyeDist );
 #endif
 	};
 	// the lanes' mean throughput
@@ -2772,7 +2774,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( eyeLen >= 0 ){
 					const float F = glassReflectance( d, n, ior, false, 0.0f, 0.0f, 0.0f );
 					eyeK = split::along( eyeK, reflected ? F : 1.0f - F, eyeW, eyeLen );
-					eyeLen++;  eyeKey = joinKey( eyeKey, surf, reflected );
+					eyeLen++;  eyeDist += tHit;  eyeKey = joinKey( eyeKey, surf, reflected );
 				}
 #endif
 #ifdef MRT_LAMP_ALL
@@ -3025,6 +3027,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 
 #ifdef MRT_LAMP_ALL
 #include "lamp_here.cuh"
+#include "merge_here.cuh"
 		// mrt-180 (path.cc): and is this the last surface before a lamp for one, so that the light samples
 		//  share with it? Not where the camera sees it first (lamp_paths.h)
 		float lampHere = 0.0f;
@@ -4469,6 +4472,7 @@ extern "C" __global__ void __raygen__photons(){
 static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3 c ){
 	long long* at = params.lamp.out + 3 * pixel;
 #ifdef MRT_LAMP_ALL
+	if( params.merge.again ) return;		// mrt-193: these paths have added theirs; they are traced again for the store only
 	countBad( c, JOIN_BAD_LAMP, 4.6e18f * params.lamp.unit );
 #endif
 	for( int k = 0; k < 3; k++ ){
@@ -4613,6 +4617,21 @@ static __device__ __noinline__ bool lensJoin( float3 p, float3 G, float3 N, Rng&
 static __device__ void lampAdd( const LensJoin& J, float3 e ){
 	for( int k = 0; k < J.n; k++ )
 		lampAdd( (unsigned long long)(unsigned)J.fy[k] * params.lampCam.w + (unsigned)J.fx[k], mul( e, J.col[k] ) * J.gain );
+}
+#endif
+#ifdef MRT_LAMP_ALL
+// mrt-193 (merge.h): a lamp path's hit, kept for this pass's camera paths: the next free place of the store, and
+//  first in the list of its grid cell's bucket (merge_grid.h). Any thread; the camera reads after all have written
+static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, float sX, int surf, int v ){
+	const GpuMerge& M = params.merge;
+	const unsigned i = atomicAdd( M.count, 1u );
+	if( i >= M.cap ) return;		// lost: the host sees the count, and traces these paths again into a larger store
+	const int level = merge::levelOf( length( p - M.eye ), M.ref );
+	const float inv = merge::levelInv( M.inv0, level );
+	GpuMergeHit& h = M.hits[i];
+	h.p = p;  h.wi = wi;  h.power = power;  h.kF = kF;  h.sX = sX;  h.surf = surf;
+	h.bits = (unsigned)( v < 65535 ? v : 65535 ) | (unsigned)level << 16;
+	h.next = atomicExch( M.head + merge::bucketOf( merge::cellAt( p.x, inv ), merge::cellAt( p.y, inv ), merge::cellAt( p.z, inv ), level, M.mask ), (int)i );
 }
 #endif
 
@@ -5111,6 +5130,12 @@ extern "C" __global__ void __raygen__lamps(){
 				joinLater( J );
 			}
 		}
+#endif
+#ifdef MRT_LAMP_ALL
+		// mrt-193 (Scene::lampPath): kept for the camera's paths that see this point through glass (merge.h): what
+		//  the joins above cannot reach. The same hits the camera is joined to, with what their weight needs
+		if( params.merge.hits && !straight && ( bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && even && matt < most && Fx > 0.0f )
+			mergeKeep( p, -d, beta / gi, pA * pw * PI / ( cosL * Fx ), sX, surf, v );
 #endif
 
 		// on (not from a metal or layers)
