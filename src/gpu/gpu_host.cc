@@ -76,37 +76,24 @@ extern "C" unsigned char mrt_programs_ir[];
 extern "C" unsigned int mrt_programs_ir_len;
 extern "C" unsigned char mrt_programs_motion_ir[];		// programs.cu with MRT_MESH_KEYS (makePipeline)
 extern "C" unsigned int mrt_programs_motion_ir_len;
-// ... and with the code of a switch, for the pictures that use it: MRT_GLASS_SPLIT (mrt-168),
-//  MRT_LAMP_WAX (mrt-173), or both; MRT_LAMP_GLOSS (mrt-176) has the wax's too
-extern "C" unsigned char mrt_programs_split_ir[], mrt_programs_motion_split_ir[], mrt_programs_wax_ir[],
-	mrt_programs_motion_wax_ir[], mrt_programs_split_wax_ir[], mrt_programs_motion_split_wax_ir[];
-// ... and MRT_MESH_JOIN (mrt-174), with MRT_GLASS_SPLIT
-extern "C" unsigned char mrt_programs_split_join_ir[], mrt_programs_motion_split_join_ir[],
-	mrt_programs_split_wax_join_ir[], mrt_programs_motion_split_wax_join_ir[], mrt_programs_split_wax_gloss_join_ir[],
-	mrt_programs_motion_split_wax_gloss_join_ir[];
-extern "C" unsigned int mrt_programs_split_join_ir_len, mrt_programs_motion_split_join_ir_len,
-	mrt_programs_split_wax_join_ir_len, mrt_programs_motion_split_wax_join_ir_len, mrt_programs_split_wax_gloss_join_ir_len,
-	mrt_programs_motion_split_wax_gloss_join_ir_len;
-extern "C" unsigned int mrt_programs_split_ir_len, mrt_programs_motion_split_ir_len, mrt_programs_wax_ir_len,
-	mrt_programs_motion_wax_ir_len, mrt_programs_split_wax_ir_len, mrt_programs_motion_split_wax_ir_len;
-extern "C" unsigned char mrt_programs_wax_gloss_ir[], mrt_programs_motion_wax_gloss_ir[], mrt_programs_split_wax_gloss_ir[],
-	mrt_programs_motion_split_wax_gloss_ir[];
-extern "C" unsigned int mrt_programs_wax_gloss_ir_len, mrt_programs_motion_wax_gloss_ir_len, mrt_programs_split_wax_gloss_ir_len,
-	mrt_programs_motion_split_wax_gloss_ir_len;
-
-// ... and MRT_LAMP_ALL (mrt-180, `lamp_paths_everywhere`), with all of those
+// ... and with the code of a switch, for the pictures that use it: MRT_GLASS_SPLIT (mrt-168)
+extern "C" unsigned char mrt_programs_split_ir[], mrt_programs_motion_split_ir[];
+extern "C" unsigned int mrt_programs_split_ir_len, mrt_programs_motion_split_ir_len;
+// ... and MRT_LAMP_ALL (mrt-180), with all of the lamp paths' (MRT_LAMP_WAX, MRT_LAMP_GLOSS, MRT_MESH_JOIN, MRT_LAMP_LENS,
+//  MRT_GLOSS_LIGHTS): every picture with lamp paths runs it (mrt-193: they always go everywhere, and the programs with
+//  some of the lamp paths' code alone, `_wax`, `_gloss` and `_join` without `_all`, are gone)
 extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_lens_ir[], mrt_programs_motion_split_wax_gloss_join_all_lens_ir[];
 extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_lens_ir_len, mrt_programs_motion_split_wax_gloss_join_all_lens_ir_len;
 extern "C" unsigned char mrt_programs_split_wax_gloss_join_all_ir[], mrt_programs_motion_split_wax_gloss_join_all_ir[];
 extern "C" unsigned int mrt_programs_split_wax_gloss_join_all_ir_len, mrt_programs_motion_split_wax_gloss_join_all_ir_len;
 // ... and MRT_GLOSS_LIGHTS (mrt-184), with MRT_GLASS_SPLIT
-extern "C" unsigned char mrt_programs_split_rough_ir[], mrt_programs_motion_split_rough_ir[], mrt_programs_split_wax_gloss_rough_ir[], mrt_programs_motion_split_wax_gloss_rough_ir[], mrt_programs_split_join_rough_ir[], mrt_programs_motion_split_join_rough_ir[], mrt_programs_split_wax_gloss_join_rough_ir[], mrt_programs_motion_split_wax_gloss_join_rough_ir[];
-extern "C" unsigned int mrt_programs_split_rough_ir_len, mrt_programs_motion_split_rough_ir_len, mrt_programs_split_wax_gloss_rough_ir_len, mrt_programs_motion_split_wax_gloss_rough_ir_len, mrt_programs_split_join_rough_ir_len, mrt_programs_motion_split_join_rough_ir_len, mrt_programs_split_wax_gloss_join_rough_ir_len, mrt_programs_motion_split_wax_gloss_join_rough_ir_len;
-
+extern "C" unsigned char mrt_programs_split_rough_ir[], mrt_programs_motion_split_rough_ir[];
+extern "C" unsigned int mrt_programs_split_rough_ir_len, mrt_programs_motion_split_rough_ir_len;
 // ... and MRT_CAMERA_AIM (mrt-186), with MRT_GLASS_SPLIT
 extern "C" unsigned char mrt_programs_split_aim_ir[], mrt_programs_motion_split_aim_ir[], mrt_programs_split_rough_aim_ir[], mrt_programs_motion_split_rough_aim_ir[];
 extern "C" unsigned int mrt_programs_split_aim_ir_len, mrt_programs_motion_split_aim_ir_len, mrt_programs_split_rough_aim_ir_len, mrt_programs_motion_split_rough_aim_ir_len;
-// ... and MRT_LAMP_LENS (mrt-171, 181), with split, wax and gloss
+// ... and MRT_LAMP_LENS (mrt-171, 181), with split, wax and gloss: since mrt-193 for the lamps seen through a lens
+//  (lens_lamps) in a picture without lamp paths
 extern "C" unsigned char mrt_programs_split_wax_gloss_eye_ir[], mrt_programs_motion_split_wax_gloss_eye_ir[], mrt_programs_split_wax_gloss_eye_lens_ir[], mrt_programs_motion_split_wax_gloss_eye_lens_ir[];
 extern "C" unsigned int mrt_programs_split_wax_gloss_eye_ir_len, mrt_programs_motion_split_wax_gloss_eye_ir_len, mrt_programs_split_wax_gloss_eye_lens_ir_len, mrt_programs_motion_split_wax_gloss_eye_lens_ir_len;
 
@@ -1554,20 +1541,11 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  meshes with vertex keys, mesh.h motion_file, and tangents that move); the static one
 	//  the IR without that code, so a scene without motion runs exactly the code it ran
 	//  before (gpu README; topics/gpu-byte-identity-merged-branch-codegen)
-	// the same again for both ways at glass (mrt-168: a path-traced scene with glass) and for the
-	//  lamp paths' walk through wax (mrt-173), alone and together: every other scene runs the IR
-	//  without them
-	const struct { const unsigned char* ir; size_t len; } irs[2][3][2] = {		// [split][none, wax, gloss][motion]
-		{ { { mrt_programs_ir, mrt_programs_ir_len }, { mrt_programs_motion_ir, mrt_programs_motion_ir_len } },
-		  { { mrt_programs_wax_ir, mrt_programs_wax_ir_len }, { mrt_programs_motion_wax_ir, mrt_programs_motion_wax_ir_len } },
-		  { { mrt_programs_wax_gloss_ir, mrt_programs_wax_gloss_ir_len }, { mrt_programs_motion_wax_gloss_ir, mrt_programs_motion_wax_gloss_ir_len } } },
-		{ { { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } },
-		  { { mrt_programs_split_wax_ir, mrt_programs_split_wax_ir_len }, { mrt_programs_motion_split_wax_ir, mrt_programs_motion_split_wax_ir_len } },
-		  { { mrt_programs_split_wax_gloss_ir, mrt_programs_split_wax_gloss_ir_len }, { mrt_programs_motion_split_wax_gloss_ir, mrt_programs_motion_split_wax_gloss_ir_len } } } };
-	const struct { const unsigned char* ir; size_t len; } joinIrs[3][2] = {		// [none, wax, gloss][motion], all with split
-		{ { mrt_programs_split_join_ir, mrt_programs_split_join_ir_len }, { mrt_programs_motion_split_join_ir, mrt_programs_motion_split_join_ir_len } },
-		{ { mrt_programs_split_wax_join_ir, mrt_programs_split_wax_join_ir_len }, { mrt_programs_motion_split_wax_join_ir, mrt_programs_motion_split_wax_join_ir_len } },
-		{ { mrt_programs_split_wax_gloss_join_ir, mrt_programs_split_wax_gloss_join_ir_len }, { mrt_programs_motion_split_wax_gloss_join_ir, mrt_programs_motion_split_wax_gloss_join_ir_len } } };
+	// the same again for both ways at glass (mrt-168: a path-traced scene with glass): every other scene runs
+	//  the IR without it
+	const struct { const unsigned char* ir; size_t len; } irs[2][2] = {		// [split][motion]
+		{ { mrt_programs_ir, mrt_programs_ir_len }, { mrt_programs_motion_ir, mrt_programs_motion_ir_len } },
+		{ { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } } };
 	const struct { const unsigned char* ir; size_t len; } allIrs[2][2] = {		// [stars or glare][motion]
 		{ { mrt_programs_split_wax_gloss_join_all_ir, mrt_programs_split_wax_gloss_join_all_ir_len },
 		  { mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } },
@@ -1577,17 +1555,18 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		{ { mrt_programs_split_wax_gloss_eye_ir, mrt_programs_split_wax_gloss_eye_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_ir, mrt_programs_motion_split_wax_gloss_eye_ir_len } },
 		{ { mrt_programs_split_wax_gloss_eye_lens_ir, mrt_programs_split_wax_gloss_eye_lens_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_lens_ir, mrt_programs_motion_split_wax_gloss_eye_lens_ir_len } } };
 	const bool lens = P.stars || P.glare || P.aim;
-	const int on = P.gloss ? 2 : P.wax ? 1 : 0;
-	const struct { const unsigned char* ir; size_t len; } roughIrs[2][2][2] = {		// [join][gloss][motion], all with split
-		{ { { mrt_programs_split_rough_ir, mrt_programs_split_rough_ir_len }, { mrt_programs_motion_split_rough_ir, mrt_programs_motion_split_rough_ir_len } },
-		  { { mrt_programs_split_wax_gloss_rough_ir, mrt_programs_split_wax_gloss_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_rough_ir, mrt_programs_motion_split_wax_gloss_rough_ir_len } } },
-		{ { { mrt_programs_split_join_rough_ir, mrt_programs_split_join_rough_ir_len }, { mrt_programs_motion_split_join_rough_ir, mrt_programs_motion_split_join_rough_ir_len } },
-		  { { mrt_programs_split_wax_gloss_join_rough_ir, mrt_programs_split_wax_gloss_join_rough_ir_len }, { mrt_programs_motion_split_wax_gloss_join_rough_ir, mrt_programs_motion_split_wax_gloss_join_rough_ir_len } } } };
+	const struct { const unsigned char* ir; size_t len; } roughIrs[2] = {		// [motion], with split
+		{ mrt_programs_split_rough_ir, mrt_programs_split_rough_ir_len }, { mrt_programs_motion_split_rough_ir, mrt_programs_motion_split_rough_ir_len } };
 	const struct { const unsigned char* ir; size_t len; } aimIrs[2][2] = {		// [rough][motion], all with split
 		{ { mrt_programs_split_aim_ir, mrt_programs_split_aim_ir_len }, { mrt_programs_motion_split_aim_ir, mrt_programs_motion_split_aim_ir_len } },
 		{ { mrt_programs_split_rough_aim_ir, mrt_programs_split_rough_aim_ir_len }, { mrt_programs_motion_split_rough_aim_ir, mrt_programs_motion_split_rough_aim_ir_len } } };
-	const unsigned char* ir = P.all ? allIrs[lens][P.motion].ir : P.lens ? eyeIrs[lens][P.motion].ir : P.aim ? aimIrs[P.rough][P.motion].ir : P.rough ? roughIrs[P.join][P.gloss][P.motion].ir : P.join ? joinIrs[on][P.motion].ir : irs[P.split][on][P.motion].ir;
-	const size_t irLen = P.all ? allIrs[lens][P.motion].len : P.lens ? eyeIrs[lens][P.motion].len : P.aim ? aimIrs[P.rough][P.motion].len : P.rough ? roughIrs[P.join][P.gloss][P.motion].len : P.join ? joinIrs[on][P.motion].len : irs[P.split][on][P.motion].len;
+	// (mrt-193: lamp paths always go everywhere, so their code comes only with `all`; `lens` without it: lens_lamps alone)
+	if( !P.all && ( P.join || P.wax || P.gloss ) ){
+		cerr << "gpu: no program has the lamp paths' code without lamp_paths_everywhere's (mrt-193)" << endl;
+		return false;
+	}
+	const unsigned char* ir = P.all ? allIrs[lens][P.motion].ir : P.lens ? eyeIrs[lens][P.motion].ir : P.aim ? aimIrs[P.rough][P.motion].ir : P.rough ? roughIrs[P.motion].ir : irs[P.split][P.motion].ir;
+	const size_t irLen = P.all ? allIrs[lens][P.motion].len : P.lens ? eyeIrs[lens][P.motion].len : P.aim ? aimIrs[P.rough][P.motion].len : P.rough ? roughIrs[P.motion].len : irs[P.split][P.motion].len;
 	char log[4096];
 	size_t logSize = sizeof( log );
 	OPTIX_CHECK( compileModule( ctx, &modOpt, &pipeOpt, (const char*)ir, irLen,
@@ -2189,7 +2168,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( roughLights && !everywhere && !lampLens ){
 		bool glass = false;
 		for( const GpuMaterial& m : B.materials ) if( m.glass.on || m.kind == MAT_SHEET ) glass = true;
-		const char* needs = glass && !bothWays ? "glass_split on" : B.throughWax && !B.onFromGloss ? "gloss_lamp_paths on" : nullptr;
+		const char* needs = glass && !bothWays ? "glass_split on" : nullptr;		// (wax or gloss: lamp paths, so `everywhere`)
 		if( needs ){ cerr << "gloss light samples: off (with --gpu they need " << needs << " here)" << endl;  roughLights = false; }
 		else bothWays = true;
 	}
