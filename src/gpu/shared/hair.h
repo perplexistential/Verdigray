@@ -233,6 +233,17 @@ struct Bsdf {
 	}
 };
 
+// hair_bsdf.h's sigmaA() from a colour (pbrt SigmaAFromReflectance, Chiang eq. 9): the
+//  absorption a `curves` file's colour stands for at a point of the strand (hair.h)
+MRT_HD float3 sigmaFromColor( float3 c, float betaN ){
+	const float bn = clampf( betaN, 0, 1 );
+	const float k = 5.969f - 0.215f * bn + 2.532f * bn * bn - 10.73f * bn * bn * bn
+		+ 5.574f * bn * bn * bn * bn + 0.245f * bn * bn * bn * bn * bn;
+	const float lx = logf( clampf( c.x, 1e-4f, 1.0f ) ) / k, ly = logf( clampf( c.y, 1e-4f, 1.0f ) ) / k,
+	            lz = logf( clampf( c.z, 1e-4f, 1.0f ) ) / k;
+	return f3( lx * lx, ly * ly, lz * lz );
+}
+
 // a round uniform cubic B-spline segment (hair.cc's Embree curves, OptiX's
 //  ROUND_CUBIC_BSPLINE): its centre and its tangent (derivative) at u in [0, 1]
 MRT_HD float3 bsplineCentre( float4 p0, float4 p1, float4 p2, float4 p3, float u ){

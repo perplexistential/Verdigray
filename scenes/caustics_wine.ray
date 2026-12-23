@@ -6,7 +6,7 @@
 # The arches come from the caustic photon map (`caustic_photons`, src/photon.cc): photons are traced from the lamps
 # through the glass and the wine and stored where they land on the cloth. Without it (caustic_photons 0) the path
 # tracer alone finds them only as speckle. The wine's red is its Beer absorption (`refract_extinct`, per unit length).
-# Path traced (integrator path), AgX, denoised. Units: 1 = 10 cm, y up. The lathe models are in models/wine/.
+# Path traced (integrator path), AgX, denoised. Units: 1 = 10 cm, y up. The lathe models are in models/wine_fine/.
 # Render (from scenes/):  ../mray --denoise < caustics_wine.ray | magick - -flip out.png
 begin_frame
 
@@ -60,7 +60,7 @@ begin_frame
 
     # wine glass (lathe, tools/make_wine_models.py)
     begin_mesh
-      file "../models/wine/glass.obj"
+      file "../models/wine_fine/glass.obj"
       smooth 1
       begin_material
         color .01 .01 .01
@@ -75,7 +75,7 @@ begin_frame
 
     # the wine: a separate lathe inside the glass; refract_extinct is what is left per unit (10 cm) of wine
     begin_mesh
-      file "../models/wine/wine_two_thirds.obj"
+      file "../models/wine_fine/wine_two_thirds.obj"
       smooth 1
       begin_material
         color .02 0 0

@@ -814,8 +814,13 @@ void Scene::read( istream& ins ){
 		else if( cmd == "begin_hair" ){
 			// strands as Embree curves, grown on a sphere, a rectangle or the
 			//  surface listed before (hair.h)
+			//  "the surface listed before": hair blocks between are passed over, so several
+			//  blocks (a groom, a fuzz) can grow on or be tied to the same mesh (mrt-194)
 			hairSurface* h = new hairSurface();
-			h->read( ins, surfacesInScene.empty() ? NULL : surfacesInScene.back() );
+			surface_t* before = NULL;
+			for( auto it = surfacesInScene.rbegin(); it != surfacesInScene.rend() && !before; ++it )
+				if( !dynamic_cast<hairSurface*>( *it ) ) before = *it;
+			h->read( ins, before );
 			if( h->numStrands() > 0 ){
 				surfacesInScene.push_back( h );
 				seen_a_surface = true;
@@ -2176,6 +2181,7 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	// texture filtering (texfilter.h): the footprint of this ray's pixel here; none
 	//  (point samples, as before) when it is off or the ray has no differentials
 	const texfilter::Footprint fp = texfilter::footprint( ray.diff, hit, ray.get_p() );
+	hit.mapRough = -1.0;  hit.mapSpec = 1.0;  hit.bumpVar = 0.0;		// mrt-194 (hit.h)
 	if( surfaceMat->usesUVs() && hit.hasUV() ){
 		const double u = hit.getU() * surfaceMat->getUScale(), v = hit.getV() * surfaceMat->getVScale();
 		double dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
@@ -2189,6 +2195,20 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 		};
 		if( image_texture* cm = surfaceMat->getColorMap() )
 			matColor = lookup( cm );
+		// mrt-194: the highlight's maps (material.h), and the slope variance the footprint
+		//  averaged out of the normal map (skin.h): mean of the squares less the square
+		//  of the mean, the two axes' mean, at the normal map's strength
+		if( image_texture* rm = surfaceMat->getRoughMap() )
+			hit.mapRough = std::min( 1.0, std::max( 0.0, lookup( rm )[0] ) );
+		if( image_texture* sm = surfaceMat->getSpecMap() )
+			hit.mapSpec = std::min( 1.0, std::max( 0.0, lookup( sm )[0] ) );
+		if( image_texture* sl = surfaceMat->getSlopeMap() ){
+			if( filt && hit.hasTangent() ){
+				const gmVector3 mo = sl->filter( u, v, dudx, dvdx, dudy, dvdy );
+				const double S = surfaceMat->getNormalStrength();
+				hit.bumpVar = 0.5 * S * S * std::max( 0.0, mo[2] - mo[0] * mo[0] - mo[1] * mo[1] );
+			}
+		}
 		image_texture* nm = surfaceMat->getNormalMap();
 		if( nm && hit.hasTangent() ){
 			gmVector3 n = hit.getNormal();

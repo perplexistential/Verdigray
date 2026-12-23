@@ -40,6 +40,58 @@ Not exported: motion blur of the camera, lights and materials, animated world or
 maps (frame FIRST's), and objects that appear or vanish mid-shot (an error: hide them with a
 material instead).
 
+Hair Curves objects (the new Curves type, not particle hair) are written as begin_hair blocks
+with `curves meshes/NAME.vcrv` (src/hair.h): every curve's points with their radius and, if the
+object has a point attribute `hair_color` (or `color`; linear 0..1: the strand's reflectance
+at that point), their colour. A curve attribute `ior` splits the object into one block per
+value. The block's material is the first material's `verdigray` words (hair_bsdf.h: hair_color,
+hair_roughness, hair_azimuthal_roughness, hair_scale_angle, hair_ior, or eumelanin /
+pheomelanin), else its Principled Hair BSDF (by colour), else its viewport colour. The curve
+is drawn through the points (a cubic spline), as Blender draws Catmull-Rom curves through them;
+between the points the two splines differ slightly. In --animation the strands
+are written as Blender has them on each frame (and, with --shutter, at each shutter time): where
+they move (a surface deform, a parent, an armature), a file per time, `curves
+meshes/NAME_{frame:.4f}.vcrv`, which movie.py turns into the block's `motion_curves` keys; so
+the strands follow whatever Blender makes them follow. The curves must keep their count and
+their points' counts through the shot.
+
+A thin sheet of cloth that lets light through (mrt-194; src/cloth.h): a Mix Shader of a Diffuse
+BSDF and a Translucent BSDF (either order) becomes `cloth F`, F the Translucent's share (Fac, or
+1 - Fac); a Translucent BSDF alone is `cloth 1`. Cycles draws that setup as the same two
+Lambertian lobes. Give both shaders the same colour (or the same image): that colour is all the
+light the sheet scatters, both sides together. Colours that differ are folded into one, with a
+warning (an image among them is then replaced by its mean colour). A share of 0 is written as a
+plain matt surface, a share of 1 takes the Translucent's colour. The shaders' Normal inputs are
+not exported. A doubled hem is two faces in the mesh, 5 mm apart or more (the card starts a ray
+up to 2 mm off its face when the scene is a hundred units from the origin).
+
+Skin and the highlight's maps (mrt-194; src/skin.h, src/material.h), from a Principled BSDF:
+  - Subsurface Weight > 0 (not metallic, not glass) makes the material `skin`: the base colour
+    (or its image) under two highlight lobes, with
+      skin_ior       from IOR and a constant Specular IOR Level (F0 = F0(IOR) x 2 x level, as
+                     Blender has it);
+      skin_lobes     Roughness for the wide lobe, the tight one at half its alpha, 85 : 15 (the
+                     renderer's default pair, Graham et al. 2013's forehead: Blender has one lobe);
+      subsurface     Subsurface Radius x Scale is Cycles' mean free path per channel (Random Walk: sigma_t =
+                     1 / radius: intern/cycles/kernel/integrator/subsurface_random_walk.h); the
+                     renderer's word takes the profile width d with mean free path = d x s,
+                     s = 1.9 - A + 3.5 (A - 0.8)^2 of the colour A (src/gpu/shared/sss_walk.h), so
+                     d = radius x scale / s(A), with A the base colour (an image's mean colour);
+                     Subsurface Weight is its strength. Both walks take the scattering albedo from
+                     the colour by the same inversion. Subsurface Anisotropy and Subsurface IOR
+                     are not exported (a warning when set);
+      sheen          Sheen Weight, Tint and Roughness: the fuzz on the same material.
+  - Roughness from an Image Texture (Non-Color, its first channel) is `roughness_map`, on skin,
+    plastic and metal; the constant written beside it is the image's mean.
+  - Specular IOR Level from an Image Texture is `specular_map` on skin: the highlight is the
+    image's value x that of level 1 (twice the index's F0), as in Blender at the normal; toward
+    grazing angles the renderer scales the whole lobe where Blender scales F0 alone. On a plastic
+    the image's mean is used (a warning).
+  - A normal map on skin gets `bump_roughness on`: the bumps a pixel no longer resolves widen the
+    highlight (Hery, Kass, Ling 2014). --bump-roughness does the same for every other material
+    with a normal map. Such surfaces, and those with a roughness map, are lit by the camera's
+    paths alone (no lamp path ends on them).
+
 A material with a custom property `verdigray` (a string) is written as those lines
 instead of being converted: one material word per line (or separated by `;`), e.g. the
 cel words `tone_bands 3; edge_pixels 2`, which no Blender shader expresses. The scene's
@@ -102,8 +154,52 @@ def safe_name(name):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
 
 
+def rows_text(head, a):
+    """`head x y ..` lines of an (n, k) array: what num() writes, many rows per format call (mrt-150)."""
+    a = np.array(a, dtype=np.float64)
+    a[np.abs(a) < 1e-12] = 0.0
+    line, out, step = head + " %.6g" * a.shape[1] + "\n", [], 4096
+    full = line * step
+    for i in range(0, len(a), step):
+        b = a[i:i + step]
+        out.append((full if len(b) == step else line * len(b)) % tuple(b.ravel().tolist()))
+    return "".join(out)
+
+
+def first_seen(x):
+    """The distinct values of x in order of first appearance, and each element's place among them."""
+    u, first, inv = np.unique(x, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(len(u), np.int64)
+    rank[order] = np.arange(len(u))
+    return u[order], rank[inv.ravel()]
+
+
+def matvec(m, v):
+    """mathutils' Matrix @ Vector for the rows of v: float products summed as doubles, stored as float."""
+    m = np.array(m, np.float32)
+    out = np.zeros((len(v), 3), np.float64)
+    for r in range(3):
+        for c in range(3):
+            out[:, r] += (m[r, c] * v[:, c]).astype(np.float64)
+        if m.shape[1] == 4:
+            out[:, r] += np.float64(m[r, 3])
+    return out.astype(np.float32)
+
+
+def unit(v):
+    """mathutils' Vector.normalized() for the rows of v, to the last bit."""
+    size = np.sqrt((v.astype(np.float64) ** 2).sum(1)).astype(np.float32)
+    return v * (np.float32(1) / np.where(size > 0, size, np.float32(1)))[:, None]
+
+
 class Exporter:
+    means = {}                      # image name -> its mean linear colour
+
+    bump_roughness = False          # --bump-roughness: on every normal-mapped material, not skin alone
+
     def __init__(self, out_dir):
+        self.topology = {}          # mesh name -> (key, [per slot: (slot, point order, corner order, uv + face text)])
         self.out = out_dir
         self.images = {}
         self.names = set()
@@ -187,6 +283,36 @@ class Exporter:
         warn("%s: texture coordinates from %s ignored; using the UVs" % (where, src.bl_idname))
         return None
 
+    def scalar_map(self, node, name, where):
+        """An Image Texture driving a scalar input: (the exported copy's path, the mean of its first
+        channel, its uv scale or None), or None when the input is not an image."""
+        sock = node.inputs.get(name)
+        if sock is None:
+            return None
+        src, out = self.source(sock)
+        if src is None or src.type != "TEX_IMAGE" or not src.image:
+            return None
+        img = src.image
+        if out is not None and out.name != "Color":
+            warn("%s: '%s' reads the image's %s output; its first colour channel is exported" % (where, name, out.name))
+        if not img.is_float and img.colorspace_settings.name == "sRGB":
+            warn("%s: the image '%s' on '%s' is sRGB; the renderer reads the file's values as they are "
+                 "(set it to Non-Color)" % (where, img.name, name))
+            mean = self._mean_raw(img)
+        else:
+            mean = self.mean_colour(img)[0]
+        return self.save_image(img), min(max(mean, 0.0), 1.0), self.uv_scale(src, where)
+
+    @staticmethod
+    def _mean_raw(img):
+        """the mean of an image's first channel as the file stores it (no sRGB decoding)"""
+        w, h = img.size
+        if not w or not h:
+            return 0.5
+        px = np.empty(w * h * img.channels, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        return float(px.reshape(-1, img.channels)[::7, 0].mean())
+
     # ------------------------------------------------------------ materials
     @staticmethod
     def block(lines):
@@ -219,6 +345,8 @@ class Exporter:
         raw = mat.get("verdigray")
         if isinstance(raw, str) and raw.strip():
             # the material's own Verdigray words, as written (module docstring)
+            # `{image NAME}` in them becomes the exported copy of that Blender image (mrt-147)
+            raw = re.sub(r"\{image ([^}]+)\}", lambda m: self.save_image(bpy.data.images[m.group(1)]), raw)
             return self.block([w.strip() for w in re.split(r"[;\n]", raw) if w.strip()])
         tree = mat.node_tree
         if tree is None:
@@ -242,9 +370,69 @@ class Exporter:
         if node.type == "BSDF_DIFFUSE":
             return self.block(["color " + num(*srgb(self.value(node, "Color", GREY, where))),
                                "ambient 0 0 0", "phong 1", "specular 0"])
+        if node.type in ("MIX_SHADER", "BSDF_TRANSLUCENT"):
+            lines = self.cloth_lines(node, where)
+            if lines:
+                return self.block(lines)
         if node.type != "BSDF_PRINCIPLED":
             return self.fallback("%s: unsupported shader node %s" % (where, node.bl_idname))
         return self.principled(node, where, thickness)
+
+    def cloth_lines(self, node, where):
+        """A thin sheet that lets light through (mrt-194, src/cloth.h): Mix Shader of a Diffuse BSDF
+        and a Translucent BSDF (Cycles: a Lambertian lobe toward each side, (1 - Fac) and Fac of
+        the light), or a Translucent BSDF alone. None: not that setup."""
+        if node.type == "BSDF_TRANSLUCENT":
+            diff, tran, f = None, node, 1.0
+        else:
+            a, b = self.source(node.inputs[1])[0], self.source(node.inputs[2])[0]
+            kinds = (a.type if a else None, b.type if b else None)
+            if kinds == ("BSDF_DIFFUSE", "BSDF_TRANSLUCENT"):
+                diff, tran, f = a, b, self.value(node, node.inputs[0].name, 0.5, where)
+            elif kinds == ("BSDF_TRANSLUCENT", "BSDF_DIFFUSE"):
+                diff, tran, f = b, a, 1.0 - self.value(node, node.inputs[0].name, 0.5, where)
+            else:
+                return None
+            f = min(max(f, 0.0), 1.0)
+
+        def colour(n):
+            """(colour, image node or None) of a shader's Color input"""
+            src, _ = self.source(n.inputs["Color"])
+            if src is not None and src.type == "TEX_IMAGE" and src.image:
+                return tuple(self.mean_colour(src.image))[:3], src
+            return tuple(self.value(n, "Color", GREY, where))[:3], None
+
+        for n in (diff, tran):
+            if n is not None and n.inputs.get("Normal") is not None and n.inputs["Normal"].is_linked:
+                warn(where + ": the Normal input of %s is not exported (cloth has no relief)" % n.name)
+        ct, tex_t = colour(tran)
+        cd, tex_d = colour(diff) if diff else (ct, tex_t)
+        if f <= 0.0:
+            # all of it Diffuse: a plain matt surface (lamp paths and caustics reach it, which cloth has not)
+            lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "phong 1", "specular 0"]
+            tex = tex_d
+        else:
+            if f >= 1.0:
+                cd, tex_d = ct, tex_t           # all of it Translucent: its colour is the sheet's
+            tex = tex_d or tex_t
+            same = (tex_d.image == tex_t.image) if (tex_d and tex_t) else (
+                not tex and max(abs(x - y) for x, y in zip(cd, ct)) < 1e-4)
+            if diff is not None and not same and f < 1.0:
+                # one colour for both sides: all the light the sheet scatters; F its share that goes through
+                warn(where + ": the Diffuse and the Translucent colours differ; the sheet gets one colour "
+                     "(their sum by Fac) and the mean share that goes through"
+                     + ("; an image on them is replaced by its mean colour" if tex else ""))
+                r, t = [(1.0 - f) * x for x in cd], [f * x for x in ct]
+                s = [x + y for x, y in zip(r, t)]
+                f = sum(t) / max(sum(s), 1e-9)
+                cd, tex = s, None
+            lines = ["color " + num(*srgb(cd)), "ambient 0 0 0", "specular 0", "cloth " + num(f)]
+        if tex is not None:
+            lines.append("texture_map " + self.save_image(tex.image))
+            uvs = self.uv_scale(tex, where)
+            if uvs:
+                lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
+        return lines
 
     def principled(self, node, where, thickness):
         v = lambda name, default: self.value(node, name, default, where)
@@ -261,7 +449,12 @@ class Exporter:
         else:
             base = v("Base Color", GREY)
 
-        rough = v("Roughness", 0.5)
+        # roughness and the specular level: a constant, or an image (mrt-194)
+        rough_map = self.scalar_map(node, "Roughness", where)
+        rough = rough_map[1] if rough_map else v("Roughness", 0.5)
+        level_map = self.scalar_map(node, "Specular IOR Level", where)
+        level = level_map[1] if level_map else v("Specular IOR Level", 0.5)
+        sss = v("Subsurface Weight", 0.0)
         metallic = v("Metallic", 0.0)
         trans = v("Transmission Weight", 0.0)
         ior = v("IOR", 1.5)
@@ -273,8 +466,7 @@ class Exporter:
             ec = v("Emission Color", (1.0, 1.0, 1.0))
             if max(ec) > 0:
                 emission = [x * es for x in ec]
-        for name, neutral in (("Alpha", 1.0), ("Subsurface Weight", 0.0), ("Anisotropic", 0.0),
-                              ("Thin Film Thickness", 0.0)):
+        for name, neutral in (("Alpha", 1.0), ("Anisotropic", 0.0), ("Thin Film Thickness", 0.0)):
             if abs(v(name, neutral) - neutral) > 1e-3:
                 warn("%s: '%s' is not exported" % (where, name))
 
@@ -291,12 +483,51 @@ class Exporter:
                 warn("%s: Normal input (%s) is not a tangent-space image normal map; ignored" %
                      (where, nsrc.bl_idname))
 
+        skin = sss > 1e-3 and trans < 0.5 and metallic < 0.5
+        if sss > 1e-3 and not skin:
+            warn(where + ": 'Subsurface Weight' is not exported on glass or metal")
+        maps = []                   # the highlight's maps and what goes with them
         if trans >= 0.5:
             if texture:
                 warn(where + ": texture on glass ignored (average colour used)")
             lines = self.glass_lines(base, ior, rough, thickness)
-            if coat > 0 or sheen > 0 or normal:
-                warn(where + ": coat / sheen / normal map ignored on glass")
+            if coat > 0 or sheen > 0 or normal or rough_map or level_map:
+                warn(where + ": coat / sheen / normal, roughness and specular maps ignored on glass")
+        elif skin:
+            if trans > 0.01:
+                warn("%s: partial transmission %.2f ignored (>= 0.5 becomes glass)" % (where, trans))
+            if coat > 0:
+                warn(where + ": coat ignored on skin (subsurface)")
+            # the highlight: Blender's F0 = F0(IOR) x 2 x level. A constant level goes into the index;
+            #  an image scales the highlight of level 1 (module docstring)
+            f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * (1.0 if level_map else level)
+            f0 = min(max(f0, 1e-6), 0.9)
+            sior = min(max((1 + math.sqrt(f0)) / (1 - math.sqrt(f0)), 1.001), 3.0)
+            # subsurface: Cycles' mean free path (radius x scale) as the renderer's profile width
+            radius = v("Subsurface Radius", (1.0, 0.2, 0.1))
+            scale = v("Subsurface Scale", 0.05)
+            d = [max(radius[c] * scale, 1e-7) / (1.9 - min(max(base[c], 0.0), 1.0) + 3.5 * (min(max(base[c], 0.0), 1.0) - 0.8) ** 2)
+                 for c in range(3)]
+            if abs(v("Subsurface Anisotropy", 0.0)) > 1e-3:
+                warn(where + ": 'Subsurface Anisotropy' is not exported (the walk scatters evenly)")
+            lines = ["color " + num(*srgb(base)), "ambient 0 0 0", "skin", "skin_ior " + num(sior),
+                     "skin_lobes %s %s 0.85" % (num(rough), num(rough * math.sqrt(0.5))),
+                     # (the widest channel as the radius, the others as its shares: the scene word
+                     #  takes no R G B under 0.001, so widths written in metres would all become 1 mm)
+                     "subsurface %s %s %s" % (num(*[x / max(d) for x in d]), num(max(d)), num(min(sss, 1.0)))]
+            if sheen > 0:
+                tint = v("Sheen Tint", (1.0, 1.0, 1.0))
+                sat = 1.0 - min(tint) / max(max(tint), 1e-6)
+                lines += ["sheen " + num(min(sheen, 1.0)), "sheen_tint " + num(sat),
+                          "sheen_roughness " + num(v("Sheen Roughness", 0.5))]
+            if texture:
+                lines.append("texture_map " + texture)
+            if normal:
+                lines += [normal, "bump_roughness on"]
+            if rough_map:
+                maps.append((rough_map, "roughness_map"))
+            if level_map:
+                maps.append((level_map, "specular_map"))
         else:
             if trans > 0.01:
                 warn("%s: partial transmission %.2f ignored (>= 0.5 becomes glass)" % (where, trans))
@@ -307,7 +538,9 @@ class Exporter:
                 lines = ["metal " + num(*srgb(base)), "roughness " + num(rough)]
             else:
                 # Blender: F0 from IOR, scaled by 2 x Specular IOR Level
-                f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * v("Specular IOR Level", 0.5)
+                if level_map:
+                    warn(where + ": 'Specular IOR Level' image on a plastic: its mean %.3f is used" % level)
+                f0 = ((ior - 1) / (ior + 1)) ** 2 * 2 * level
                 f0 = min(max(f0, 0.0), 0.9)
                 pior = max((1 + math.sqrt(f0)) / (1 - math.sqrt(f0)), 1.001)
                 lines = ["color " + num(*srgb(base)), "plastic", "plastic_ior " + num(pior),
@@ -325,14 +558,35 @@ class Exporter:
                 lines.append("texture_map " + texture)
             if normal:
                 lines.append(normal)
-            if uvs and (texture or normal):
-                lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
+                if self.bump_roughness:
+                    lines.append("bump_roughness on")
+            if rough_map:
+                maps.append((rough_map, "roughness_map"))
+        # the highlight's maps; one uv_scale for all of a material's images
+        used = bool(texture or normal)
+        for (path, _, muv), word in maps:
+            lines.append("%s %s" % (word, path))
+            if not used:
+                uvs = muv
+            elif tuple(muv or (1.0, 1.0)) != tuple(uvs or (1.0, 1.0)):
+                warn("%s: the %s image has another Mapping scale than the material's other images; "
+                     "one uv_scale is used for all" % (where, word))
+            used = True
+        if uvs and trans < 0.5 and (texture or normal or maps):
+            lines.append("uv_scale " + num(abs(uvs[0]), abs(uvs[1])))
         if emission:
             lines.append("emission " + num(*emission))
         return self.block(lines)
 
     @staticmethod
     def mean_colour(img):
+        """_mean_colour, worked out once per picture: an image does not change during an export (mrt-150)."""
+        if img.name not in Exporter.means:
+            Exporter.means[img.name] = Exporter._mean_colour(img)
+        return list(Exporter.means[img.name])
+
+    @staticmethod
+    def _mean_colour(img):
         w, h = img.size
         if not w or not h:
             return GREY
@@ -345,27 +599,48 @@ class Exporter:
         return c
 
     # --------------------------------------------------------------- meshes
-    def write_obj(self, name, verts, uvs, normals, tris):
-        out = ["v %s\n" % num(*p) for p in verts]
-        if uvs is not None:
-            out += ["vt %s\n" % num(*t) for t in uvs]
-        if normals is not None:
-            out += ["vn %s\n" % num(*n) for n in normals]
-        for tri in tris:
-            parts = []
-            for vi, li in tri:
-                if normals is None:
-                    parts.append(str(vi + 1))
-                else:
-                    parts.append("%d/%s/%d" % (vi + 1, li + 1 if uvs is not None else "", li + 1))
-            out.append("f %s\n" % " ".join(parts))
-        text = "".join(out)
+    def write_obj(self, name, text):
         if self.anim:
             return self.anim.obj(name, text)
         rel = "meshes/%s.obj" % name
         with open(os.path.join(self.out, rel), "w") as f:
             f.write(text)
         return rel
+
+    def slots(self, key, me, flip):
+        """Per used material slot, what does not change while only the points move: which points and corners its OBJ lists, in
+        order of first use, and the texture-coordinate and face lines as text. Kept per object until any of it differs (mrt-150)."""
+        n = len(me.loop_triangles)
+        tv, tl, tm = np.empty(n * 3, np.int32), np.empty(n * 3, np.int32), np.empty(n, np.int32)
+        me.loop_triangles.foreach_get("vertices", tv)
+        me.loop_triangles.foreach_get("loops", tl)
+        me.loop_triangles.foreach_get("material_index", tm)
+        layer = me.uv_layers.active
+        uv = None
+        if layer:
+            uv = np.empty(len(layer.uv) * 2, np.float32)
+            layer.uv.foreach_get("vector", uv)
+        h = hashlib.sha1()
+        for x in (tv, tl, tm) + (() if uv is None else (uv,)):
+            h.update(x.tobytes())
+        sig = (h.hexdigest(), n, uv is None, flip)
+        got = self.topology.get(key)
+        if got is not None and got[0] == sig:
+            return got[1]
+        out = []
+        for slot in np.unique(tm):
+            pick = tm == slot
+            v, vi = first_seen(tv.reshape(-1, 3)[pick].ravel())
+            l, li = first_seen(tl.reshape(-1, 3)[pick].ravel())
+            vi, li = vi.reshape(-1, 3) + 1, li.reshape(-1, 3) + 1
+            if flip:
+                vi, li = vi[:, ::-1], li[:, ::-1]
+            nine = np.stack([vi, li, li], 2) if uv is not None else np.stack([vi, li], 2)
+            line = "f" + (" %d/%d/%d" if uv is not None else " %d//%d") * 3 + "\n"
+            faces = (line * len(nine)) % tuple(nine.ravel().tolist())
+            out.append((int(slot), v, l, "" if uv is None else rows_text("vt", uv.reshape(-1, 2)[l]), faces, len(nine)))
+        self.topology[key] = (sig, out)
+        return out
 
     def mesh_block(self, rel, material, smooth=1):
         self.blocks.append(["    begin_mesh", "      file " + rel, "      smooth %d" % smooth]
@@ -425,35 +700,21 @@ class Exporter:
                 return 0
             flip = linear.determinant() < 0          # mirrored: reverse the winding
             nmat = linear.inverted().transposed()
-            verts = [world @ v.co for v in me.vertices]
-            normals = [(nmat @ Vector(c.vector)).normalized() for c in me.corner_normals]
-            layer = me.uv_layers.active
-            uvs = [tuple(d.vector) for d in layer.uv] if layer else None
-            groups = {}
-            for t in me.loop_triangles:
-                groups.setdefault(t.material_index, []).append(t)
-            dims = [max(p[i] for p in verts) - min(p[i] for p in verts) for i in range(3)]
+            co, cn = np.empty(len(me.vertices) * 3, np.float32), np.empty(len(me.loops) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            me.corner_normals.foreach_get("vector", cn)
+            verts = matvec(world, co.reshape(-1, 3))
+            normals = unit(matvec(nmat, cn.reshape(-1, 3)))
+            dims = (verts.max(0).astype(np.float64) - verts.min(0)).tolist()
             thickness = max(min(dims), 1e-3)
-            for slot, tris in sorted(groups.items()):
+            key_ = (obj.name, tuple(inst.persistent_id) if inst.is_instance else ())
+            groups = self.slots(key_, me, flip)
+            for slot, v_at, l_at, uv_text, face_text, count in groups:
                 mat = obj.material_slots[slot].material if slot < len(obj.material_slots) else None
-                vmap, lmap, v_out, t_out, n_out, f_out = {}, {}, [], [], [], []
-                for t in tris:
-                    corners = []
-                    for vi, li in zip(t.vertices, t.loops):
-                        if vi not in vmap:
-                            vmap[vi] = len(v_out)
-                            v_out.append(verts[vi])
-                        if li not in lmap:
-                            lmap[li] = len(n_out)
-                            n_out.append(normals[li])
-                            if uvs is not None:
-                                t_out.append(uvs[li])
-                        corners.append((vmap[vi], lmap[li]))
-                    f_out.append(corners[::-1] if flip else corners)
                 name = self.unique("%s_%d" % (obj.name, slot) if len(groups) > 1 else obj.name)
-                rel = self.write_obj(name, v_out, t_out if uvs is not None else None, n_out, f_out)
+                rel = self.write_obj(name, rows_text("v", verts[v_at]) + uv_text + rows_text("vn", normals[l_at]) + face_text)
                 self.mesh_block(rel, self.material(mat, thickness))
-                total += len(f_out)
+                total += count
                 if self.anim:
                     parts.append((rel, mat, thickness))
             if self.anim:
@@ -461,6 +722,111 @@ class Exporter:
         finally:
             obj.to_mesh_clear()
         return total
+
+    # --------------------------------------------------------------- strands
+    def hair_material(self, mat, where):
+        """The begin_material lines of a strand block (src/hair_bsdf.h): the material's own
+        `verdigray` words, else its Principled Hair BSDF, else its viewport colour."""
+        raw = mat.get("verdigray") if mat is not None else None
+        if isinstance(raw, str) and raw.strip():
+            return self.block([w.strip() for w in re.split(r"[;\n]", raw) if w.strip()])
+        node = None
+        if mat is not None and mat.node_tree is not None:
+            out = mat.node_tree.get_output_node("CYCLES") or mat.node_tree.get_output_node("ALL")
+            node = self.source(out.inputs["Surface"])[0] if out else None
+        if node is not None and node.type == "BSDF_HAIR_PRINCIPLED":
+            # Cycles' Chiang model: the same parameters as hair_bsdf.h (colour as reflectance,
+            #  longitudinal and azimuthal roughness, the scales' tilt in degrees, the index)
+            name = lambda *names: next((n for n in names if n in node.inputs), names[0])
+            lines = []
+            if getattr(node, "parametrization", "COLOR") == "MELANIN":
+                # pbrt's eumelanin/pheomelanin concentrations are not Cycles' melanin 0..1
+                warn(where + ": Principled Hair by melanin: exported by its Color input instead")
+            lines.append("hair_color " + num(*self.value(node, "Color", (0.017513, 0.005763, 0.002059), where)[:3]))
+            lines.append("hair_roughness " + num(self.value(node, "Roughness", 0.3, where)))
+            lines.append("hair_azimuthal_roughness " + num(self.value(node, name("Radial Roughness"), 0.3, where)))
+            lines.append("hair_scale_angle " + num(math.degrees(self.value(node, "Offset", math.radians(2.0), where))))
+            lines.append("hair_ior " + num(self.value(node, "IOR", 1.55, where)))
+            return self.block(lines)
+        if mat is not None:
+            # no hair shader: the viewport colour, linear, as the strands' reflectance
+            return self.block(["hair_color " + num(*mat.diffuse_color[:3])])
+        warn(where + ": no material: Verdigray's default hair")
+        return self.block([])
+
+    def curves(self, inst):
+        """A hair Curves object as begin_hair blocks with `curves FILE` (src/hair.h): every
+        curve's points with their radius and, with a point attribute `hair_color` (or
+        `color`), their colour (linear 0..1, the strand's reflectance there). A curve
+        attribute `ior` splits the object into one block per value (hair_ior)."""
+        obj = inst.object
+        me = obj.data
+        where = "curves '%s'" % obj.name
+        n_curves, n_points = len(me.curves), len(me.points)
+        if n_curves == 0 or n_points == 0:
+            return
+        world = AXIS @ inst.matrix_world
+        scale = abs(world.to_3x3().determinant()) ** (1.0 / 3.0)       # radii: the mean scale
+        co = np.empty(n_points * 3, np.float32)
+        me.attributes["position"].data.foreach_get("vector", co)
+        pos = matvec(world, co.reshape(-1, 3)).astype(np.float32)
+        rad = np.full(n_points, 0.00004, np.float32)
+        if "radius" in me.attributes:
+            me.attributes["radius"].data.foreach_get("value", rad)
+        else:
+            warn(where + ": no radius attribute: 0.04 mm")
+        rad = rad * scale
+        first, count = np.empty(n_curves, np.int32), np.empty(n_curves, np.int32)
+        me.curves.foreach_get("first_point_index", first)
+        me.curves.foreach_get("points_length", count)
+        col = None
+        for attr in ("hair_color", "color"):
+            a = me.attributes.get(attr)
+            if a is not None and a.domain == "POINT" and a.data_type in ("FLOAT_VECTOR", "FLOAT_COLOR"):
+                k = 3 if a.data_type == "FLOAT_VECTOR" else 4
+                raw = np.empty(n_points * k, np.float32)
+                a.data.foreach_get("vector" if k == 3 else "color", raw)
+                col = np.clip(raw.reshape(-1, k)[:, :3], 0.0, 1.0)
+                break
+        ior = None
+        a = me.attributes.get("ior")
+        if a is not None and a.domain == "CURVE" and a.data_type == "FLOAT":
+            ior = np.empty(n_curves, np.float32)
+            a.data.foreach_get("value", ior)
+            ior = np.round(ior, 3)
+        mat = obj.material_slots[0].material if obj.material_slots else None
+        material = self.hair_material(mat, where)
+        groups = [(None, np.arange(n_curves))] if ior is None else [(float(v), np.nonzero(ior == v)[0]) for v in np.unique(ior)]
+        if len(groups) > 16:
+            warn("%s: %d different `ior` values: a block for each" % (where, len(groups)))
+        pts = np.concatenate([pos, rad[:, None]] + ([col] if col is not None else []), axis=1).astype("<f4")
+        for value, which in groups:
+            keep = which[count[which] >= 2]
+            if len(keep) == 0:
+                continue
+            # the points of the kept curves, in order
+            if len(keep) == n_curves and np.array_equal(first, np.concatenate([[0], np.cumsum(count)[:-1]])):
+                idx = np.arange(n_points)
+            else:
+                idx = np.concatenate([np.arange(first[c], first[c] + count[c]) for c in keep])
+            name = self.unique(obj.name if value is None else "%s_ior%g" % (obj.name, value))
+            data = (b"VCRV" + np.array([1, len(keep), len(idx), pts.shape[1]], "<u4").tobytes()
+                    + count[keep].astype("<u4").tobytes() + pts[idx].tobytes())
+            os.makedirs(os.path.join(self.out, "meshes"), exist_ok=True)
+            if self.anim:
+                # --animation: the file per frame (and per shutter time) once the strands move
+                rel = self.anim.obj(name, data, "vcrv")
+            else:
+                rel = "meshes/%s.vcrv" % name
+                with open(os.path.join(self.out, rel), "wb") as f:
+                    f.write(data)
+            lines = list(material)
+            if value is not None:
+                # the curve's own index replaces the material's
+                lines = [ln for ln in lines if not ln.strip().startswith("hair_ior")]
+                lines.insert(len(lines) - 1, "        hair_ior " + num(value))
+            self.blocks.append(["    begin_hair", "      curves " + rel] + lines + ["    end_hair"])
+        self.strands = getattr(self, "strands", 0) + int((count >= 2).sum())
 
     # --------------------------------------------------------------- lights
     def light(self, inst, scene, camera):
@@ -658,10 +1024,13 @@ class Exporter:
             warn("view look '%s' ignored" % vs.look)
         lines = ["  integrator path",
                  "  max_bounces %d" % bounces,
-                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 0),
+                 # no clamp and no denoiser: the picture is what the paths bring (a clamp darkens,
+                 #  a denoiser paints; decisions/verdigray-no-hacks). The scene's `verdigray`
+                 #  property can still ask for either
+                 "  clamp_indirect 0",
                  "  tonemap agx",
                  "  exposure " + num(vs.exposure),
-                 "  denoise on"]
+                 "  denoise off"]
         # the scene's own `verdigray` property: frame settings that replace (or add to) these
         raw = scene.get("verdigray")
         if isinstance(raw, str) and raw.strip():
@@ -681,7 +1050,9 @@ class Exporter:
                 triangles += self.mesh(inst)
             elif obj.type == "LIGHT":
                 self.light(inst, scene, cam)
-            elif obj.type in ("VOLUME", "CURVES", "POINTCLOUD"):
+            elif obj.type == "CURVES":
+                self.curves(inst)
+            elif obj.type in ("VOLUME", "POINTCLOUD"):
                 warn("object '%s': %s objects are not supported" % (obj.name, obj.type))
             if obj.type == "MESH" and obj.particle_systems:
                 warn("object '%s': particle systems are not exported" % obj.name)
@@ -747,6 +1118,8 @@ class Exporter:
             frames.append(self.frame_lines(settings, world_lines, self.camera(scene, cam, width, n), bg))
             blocks = len(self.blocks)
             for j, o in enumerate(offsets):        # the meshes at the sub-frame times
+                if o == 0.0:                       # the frame itself, just evaluated: its files serve (keyed, mesh_files) (mrt-150)
+                    continue
                 at = f + o
                 scene.frame_set(math.floor(at), subframe=at - math.floor(at))
                 deps = bpy.context.evaluated_depsgraph_get()
@@ -790,6 +1163,7 @@ class Animation:
         self.out = out
         self.frame = 0
         self.files = {}         # mesh name -> [content hash per frame]
+        self.ext = {}           # mesh name -> its files' ending: obj, or vcrv (a hair Curves object's strands)
         self.sub = None         # (frame, key) while a sub-frame time is evaluated (--shutter)
         self.subs = {}          # mesh name -> {(frame, key): content hash}
         self.offsets = []       # the sub-frame times, in frames after the frame's
@@ -818,13 +1192,16 @@ class Animation:
         if key not in self.shapes and self.sub is None:
             self.shapes[key] = (sig, set(names), list(parts), triangles)
 
-    def obj(self, name, text):
-        """Store one frame's OBJ text for mesh `name`; the placeholder the scene names it by."""
-        h = hashlib.sha1(text.encode()).hexdigest()[:16]
-        path = os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+    def obj(self, name, text, ext="obj"):
+        """Store one frame's OBJ text (or a curves file's bytes, ext vcrv) for mesh `name`; the
+        placeholder the scene names it by."""
+        data = text if isinstance(text, bytes) else text.encode()
+        h = hashlib.sha1(data).hexdigest()[:16]
+        self.ext[name] = ext
+        path = os.path.join(self.out, "meshes", "%s.%s.%s" % (name, h, ext))
         if not os.path.exists(path):
-            with open(path, "w") as f:
-                f.write(text)
+            with open(path, "wb") as f:
+                f.write(data)
         if self.sub is not None:
             self.subs.setdefault(name, {})[self.sub] = h
             return "@MESH:%s@" % name
@@ -854,7 +1231,9 @@ class Animation:
             if len(hashes) != frames:
                 raise SystemExit("mesh '%s' is not in every frame; objects that appear or vanish mid-shot "
                                  "are not supported" % name)
-            src = lambda h: os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+            ext = self.ext.get(name, "obj")
+            word, tail = ("curves", []) if ext == "vcrv" else ("file", ["deforming"])
+            src = lambda h: os.path.join(self.out, "meshes", "%s.%s.%s" % (name, h, ext))
             sub = self.subs.get(name, {})
             if self.keyed(name) or (self.offsets and len(set(hashes)) > 1):
                 # --shutter: a file per frame and per sub-frame time, named by the frame number
@@ -865,7 +1244,7 @@ class Animation:
                     for j, o in enumerate(self.offsets):
                         named[format(k + o, ".4f")] = sub.get((k, j), h)
                 for tag, h in named.items():
-                    dst = os.path.join(self.out, "meshes", "%s_%s.obj" % (name, tag))
+                    dst = os.path.join(self.out, "meshes", "%s_%s.%s" % (name, tag, ext))
                     if os.path.exists(dst):
                         os.remove(dst)
                     try:
@@ -875,17 +1254,17 @@ class Animation:
                 for h in set(named.values()) | set(sub.values()):
                     if os.path.exists(src(h)):
                         os.remove(src(h))
-                lines[name] = ["file meshes/%s_{frame:.4f}.obj" % name, "deforming"]
+                lines[name] = ["%s meshes/%s_{frame:.4f}.%s" % (word, name, ext)] + tail
                 continue
             for h in set(sub.values()) - set(hashes):     # sub-frame contents of a mesh not kept keyed
                 if os.path.exists(src(h)):
                     os.remove(src(h))
             if len(set(hashes)) == 1:
-                os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + ".obj"))
-                lines[name] = ["file meshes/%s.obj" % name]
+                os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + "." + ext))
+                lines[name] = ["%s meshes/%s.%s" % (word, name, ext)]
                 continue
             for k, h in enumerate(hashes):
-                dst = os.path.join(self.out, "meshes", "%s_%04d.obj" % (name, k))
+                dst = os.path.join(self.out, "meshes", "%s_%04d.%s" % (name, k, ext))
                 if os.path.exists(dst):
                     os.remove(dst)
                 try:
@@ -894,7 +1273,7 @@ class Animation:
                     shutil.copyfile(src(h), dst)
             for h in set(hashes):
                 os.remove(src(h))
-            lines[name] = ["file meshes/%s_{frame:04d}.obj" % name, "deforming"]
+            lines[name] = ["%s meshes/%s_{frame:04d}.%s" % (word, name, ext)] + tail
         return lines
 
     def merge(self, frames, fps):
@@ -905,7 +1284,7 @@ class Animation:
         files = self.mesh_files(len(frames))
         body, tracks, used = [], [], set()
         for i, line in enumerate(frames[0]):
-            m = re.match(r"(\s*)file @MESH:(.+)@$", line)
+            m = re.match(r"(\s*)(?:file|curves) @MESH:(.+)@$", line)
             if m:
                 body += [m.group(1) + x for x in files[m.group(2)]]
                 continue
@@ -977,8 +1356,12 @@ def main():
                         "(0.5 = 180 degrees); deforming meshes get sub-frame keys (module docstring)")
     p.add_argument("--shutter-keys", type=int, default=3,
                    help="with --shutter: the sub-frame times per frame (default 3, 2..129)")
+    p.add_argument("--bump-roughness", action="store_true",
+                   help="write `bump_roughness on` with every normal map (skin always has it): the bumps a pixel "
+                        "no longer resolves widen the highlight; such surfaces are lit by the camera's paths alone")
     a = p.parse_args(argv)
     ex = Exporter(os.path.abspath(a.out_dir))
+    ex.bump_roughness = a.bump_roughness
     if a.animation:
         scene = bpy.context.scene
         first, last = scene.frame_start, scene.frame_end

@@ -1,0 +1,82 @@
+# scenes/film_skin_lamp.ray (mrt-194, part 6 of the light method's build order): skin in the lamp paths.
+#  One small lamp and nothing else that gives light. A matt floor, a head of `skin` (two lobes over the
+#  subsurface walk, smooth normals) and a ball of `skin` with the fuzz. Every kind of path the lamp paths
+#  share with the camera at skin is here: lamp, floor, skin, eye (a join at the lobes); lamp, skin, floor,
+#  eye (on from skin by a lobe, the diffuse or the walk); lamp, skin, walk, eye (a join where the walk
+#  comes out).
+#  The check: mray --lamp-check prints the shared light by each maker alone (bounces, light samples, lamp
+#  paths): the three must agree. And the picture's mean (--tonemap none --print-mean) must be the same
+#  with --lamp-paths off.
+#  Needs scenes/film/head_rest.obj: python3 scenes/make_film_materials.py 1
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.6
+  lamp_paths_everywhere on
+
+  begin_scene
+    background 0 0 0
+    begin_light
+      position 0.25 0.32 0.35
+      radius 0.03
+      color 1 1 1
+      falloff 0.7
+    end_light
+
+    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient 0 0 0
+        phong 10
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file film/head_rest.obj
+      translate -0.110 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        subsurface 0.661 0.315 0.225 0.001 1
+      end_material
+    end_mesh
+
+    begin_sphere
+      position 0.130 -0.06 0.0
+      radius 0.1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        sheen 1
+        sheen_roughness 0.5
+        subsurface 0.661 0.315 0.225 0.001 0.5
+      end_material
+    end_sphere
+  end_scene
+
+  begin_view
+    eye 0 0.05 0.7
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.75
+    focal 1
+    aspect 1.6
+    xres 480
+    n 8
+  end_view
+end_frame

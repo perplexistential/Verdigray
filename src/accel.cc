@@ -230,7 +230,17 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 			p.face = -1;
 			p.order = order++;
 			p.keyBox.clear();
-			for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
+			if( hs->numVertexKeys() > 1 ){
+				// moving strands (hair.h): the block's box at each shutter key
+				initBox( p );
+				for( int k = 0; k < hs->numVertexKeys(); k++ ){
+					AccelPrim box;
+					hs->keyBounds( k, box.lo, box.hi );
+					addKeyBox( p, box );
+				}
+			}
+			else
+				for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
 			padBox( p );
 			mainPrims.push_back( p );
 			continue;
