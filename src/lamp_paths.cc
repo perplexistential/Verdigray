@@ -247,6 +247,24 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		std::list<surface_t*> mirrors;
 		for( surface_t* s : surfacesInScene ) if( lampMirrorShare( s ) && !s->movesWithTime() && !lampGlass( s ) ) mirrors.push_back( s );
 		shiny = spheresOf( mirrors );
+		// not one that holds a point of a lamp (a large mirror-like floor, say): from inside it the aim
+		//  is every direction, and half of those leave the lamp backwards (adversarial review)
+		std::vector<gmVector3> at;
+		for( Light* l : lamp.lights ){
+			gmVector3 n;
+			double area;
+			for( int k = 0; k < 5; k++ ) at.push_back( l->surfacePoint( k == 4 ? 0.5 : k & 1, k == 4 ? 0.5 : k >> 1, n, area ) );
+		}
+		if( lamp.emitPower > 0.0 ) for( const Emitter& e : emitters ) if( starSampled( e.surface ) ){
+			at.push_back( e.a );
+			if( !e.sphere ){ at.push_back( e.b );  at.push_back( e.c ); }
+		}
+		shiny.erase( std::remove_if( shiny.begin(), shiny.end(), [&]( const std::pair<LampTarget, surface_t*>& t ){
+			for( const gmVector3& y : at ){
+				const mrt::mnee::D3 v = toD( y ) - t.first.c;
+				if( v.x * v.x + v.y * v.y + v.z * v.z <= t.first.r * t.first.r ) return true;
+			}
+			return false; } ), shiny.end() );
 		if( all.size() + shiny.size() > mrt::lamp::MAX_TARGETS ) shiny.resize( mrt::lamp::MAX_TARGETS - all.size() );
 	}
 	// an equal share for each kind there is: by the cosine, at the glass, at the mirror shares. Each
