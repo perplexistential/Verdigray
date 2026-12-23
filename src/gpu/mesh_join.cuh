@@ -290,7 +290,10 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 
 // a branch of a point's way through the glass, and all a lane keeps between launches
 struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len;  bool glass, mirror; };		// glass, mirror: it has met one (mrt-193)
-struct ImageLane {
+// mrt-199: what a lane works with, ray by ray: a copy of it is kept in registers through a launch (ImageLane::h). The branches
+//  that wait are read and written in the lanes' buffer itself: indexed by a count, they would put the whole copy in the
+//  thread's local memory, so that every ray read and wrote its state through the caches
+struct ImageHot {
 	Rng    rng;
 	double u0, v0;
 	float3 sum;
@@ -302,13 +305,18 @@ struct ImageLane {
 	bool   going;					// `at` has a ray to trace
 	int    pointRays;				// mrt-199 (GpuImages::clocks): the rays of the point on its way
 	unsigned round;					// mrt-199 (GpuImages::order): the jobs it has taken
-	ImageAt at, wait[IMAGE_WAITING];
+	ImageAt at;
+};
+struct ImageLane {
+	ImageHot h;
+	ImageAt  wait[IMAGE_WAITING];
 };
 static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
 
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
 //  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
-static __forceinline__ __device__ void imageRay( ImageLane& L, long long& tTrace, long long& tLights, unsigned& active ){
+//  wait: the lane's waiting branches, in the lanes' buffer (ImageHot)
+static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
 	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	L.going = false;
@@ -390,10 +398,11 @@ static __forceinline__ __device__ void imageRay( ImageLane& L, long long& tTrace
 		const double l = mn::len( wi );
 		const float k = split::along( was.k, share, w, was.len );
 		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
-		ImageAt& to = q ? L.wait[L.waiting++] : a;
+		ImageAt to;
 		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.T = T;  to.k = k;  to.p = p2;  to.len = was.len + 1;
 		to.glass = true;  to.mirror = was.mirror;
-		if( !q ) L.going = true;
+		if( q ) wait[L.waiting++] = to;
+		else{ a = to;  L.going = true; }
 	}
 }
 
@@ -402,7 +411,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L, long long& tTrace
 static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
-	ImageLane L = *lane;
+	ImageHot L = lane->h;
 	int rays = 0;
 	// mrt-199 (GpuImages::clocks, measuring only): this lane's counts
 	unsigned long long* clk = G.clocks ? G.clocks + (size_t)( ( (char*)lane - G.lanes ) / IMAGE_LANE_BYTES ) * IMAGE_CLOCKS : nullptr;
@@ -459,7 +468,7 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 			L.rng.seed( stream, (unsigned long long)j, 3 );
 		}
 		const int j = L.job - 1;
-		if( !L.going && L.waiting ){ L.at = L.wait[--L.waiting];  L.going = true; }
+		if( !L.going && L.waiting ){ L.at = lane->wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
 			if( L.pointRays ) pointEnds();
 			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  L.job = 0;  continue; }
@@ -486,7 +495,7 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 		long long tTrace = 0, tLights = 0;
 		unsigned active = 0;
 		const long long c0 = clk ? clock64() : 0;
-		imageRay( L, tTrace, tLights, active );
+		imageRay( L, lane->wait, tTrace, tLights, active );
 		if( clk ){
 			const long long c1 = clock64();
 			cTrace += tTrace - c0;  cLights += tLights - tTrace;  cShade += c1 - tLights;
@@ -503,7 +512,7 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	}
 	if( L.job ) atomicAdd( G.state + 1, 1u );
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
-	*lane = L;
+	lane->h = L;
 }
 static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
 extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun( lane ); }
