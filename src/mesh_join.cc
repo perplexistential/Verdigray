@@ -449,7 +449,7 @@ bool Scene::meshStarts( double fx, double fy, std::vector<Start>& out, double* p
 		Land o;
 		if( meshChain( fx, fy, q.bits, q.len, 0.5, o ) ){
 			if( !q.len ){ if( plain ) *plain = o.area; }
-			else if( max3( o.T ) >= meshjoin::WEAKEST && !lamp.ballTakes( o.via, q.len ) )
+			else if( max3( o.T ) >= meshjoin::WEAKEST)
 				out.push_back( { o.p, { o.dp[0], o.dp[1] }, fx, fy, { 0.0, 0.0 }, max3( o.T ) / o.area, o.chain, o.s } );
 			continue;
 		}

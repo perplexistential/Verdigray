@@ -1867,18 +1867,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// mrt-160, paths from the lamps (lamp_paths.h): may one make this path too, so far?
 	//  q > 0: yes: the density of its first vertex, seen directly, which scattered
 	//  as matt; glass: the last vertex is glass they aim at. first: no vertex yet
-	//  mrt-170, or seen in a glass ball: ball (its number, -1: none), in: segments inside it so
-	//  far, open: still inside, d0: the camera ray
 	//  mrt-180, lamp paths everywhere: glass: or a sharp mirror; deep: the last vertex is matt, glossy
 	//  or wax and not the first; cosI, dens: there, the bounce's cosine and density (sampledRatio);
 	//  q holds lamp::tilt of every surface the path has left since
 	struct LampTrack { bool first = true, glass = false, deep = false;  double q = 0.0, cosI = 0.0, dens = 1.0;
-		int ball = -1, in = 0;  bool open = false;  gmVector3 d0;
-		bool seen( void ) const { return first || ( ball >= 0 && !open ); } } lt;
+		bool seen( void ) const { return first; } } lt;
 	// where lt.seen(): the density of the camera's paths at p, true normal n on their side
 	auto lampSeenAt = [&]( const gmVector3& p, const gmVector3& n ){
-		if( lt.first ) return mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
-		return mrt::glassjoin::density( lamp.cam, lamp.balls[lt.ball], lamp.ballOneIn[lt.ball], toD( p ), toD( lt.d0 ), lt.in, dot( n, ray.get_dir_norm() ) );
+		return mrt::lamp::seenFrom( lamp.cam, toD( ray.get_origin() ), toD( p ), toD( n ) );
 	};
 	lt.first = lamp.on;
 	// mrt-174 (mesh_join.h): or was its first vertex D seen through glass? eyeLen: the glass
@@ -1998,8 +1994,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray_t ray;
 		gmVector3 bet[PathLanes::N], pPrev;
 		double lambda, tShell, plain;
-		int nA, depth, shellHops, ball, in;		// (ball, in, open: LampTrack's; its d0 is every branch's)
-		bool splitDone, causticLooked, open, eyeMirror, mirrorSince;
+		int nA, depth, shellHops;
+		bool splitDone, causticLooked, eyeMirror, mirrorSince;
 		uint64_t name, eyeKey;
 		int eyeLen;
 		double eyeK, eyeDist;
@@ -2013,7 +2009,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		b.ray = ray;  b.pPrev = pPrev;  b.lambda = lambda;  b.tShell = tShell;  b.plain = plain[0];
 		b.nA = nA;  b.depth = depth;  b.shellHops = shellHops;  b.splitDone = splitDone;
 		b.causticLooked = causticLooked;  b.name = pixSamp.branch;
-		b.ball = lt.ball;  b.in = lt.in;  b.open = lt.open;
 		b.eyeKey = eyeKey;  b.eyeLen = eyeLen;  b.eyeK = eyeK;  b.eyeDist = eyeDist;  b.eyeMirror = eyeMirror;  b.mirrorSince = mirrorSince;
 		for( int k = 0; k < nA; k++ ) b.bet[k] = bet[k];
 		return b;
@@ -2022,7 +2017,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray = b.ray;  pPrev = b.pPrev;  lambda = b.lambda;  tShell = b.tShell;  plain[0] = b.plain;
 		nA = b.nA;  shellHops = b.shellHops;  splitDone = b.splitDone;
 		causticLooked = b.causticLooked;  pixSamp.branch = b.name;
-		lt.ball = b.ball;  lt.in = b.in;  lt.open = b.open;
 		eyeKey = b.eyeKey;  eyeLen = b.eyeLen;  eyeK = b.eyeK;  eyeDist = b.eyeDist;  eyeMirror = b.eyeMirror;  mirrorSince = b.mirrorSince;
 		for( int k = 0; k < nA; k++ ) bet[k] = b.bet[k];
 	};
@@ -2391,7 +2385,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool blended = glassFace( hit, n, ng, gface );
 			const bool entering = dot( d, gface ) < 0.0, facing = dot( d, n ) < 0.0;
 			const bool sheet = m->isThinWalled();		// no inside (thin_film.h)
-			const int ballHere = lt.first && entering ? lamp.ballOf( s ) : -1;
 			lt.first = false;		// seen through glass first: no lamp path gets to the camera
 			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !lampGlass( s ) ) ){ eyeLen = -1;  behind = behindM = false; }	// (but by mrt-174)
 			if( lt.q > 0.0 ){
@@ -2471,12 +2464,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			auto goOn = [&]( bool reflected, const gmVector3* share ) -> bool {
 				gmVector3 wi;
 				RayDiff out;
-				// mrt-170: but by way of one glass ball, off it or through it
-				if( ballHere >= 0 ){ lt.ball = ballHere;  lt.in = reflected ? 0 : 1;  lt.open = !reflected;  lt.d0 = d; }
-				else if( lt.ball >= 0 ){
-					if( !lt.open || entering || lamp.ballObjs[lt.ball] != s || ( reflected && ++lt.in > mrt::glassjoin::MAX_IN ) ) lt.ball = -1;
-					else lt.open = reflected;
-				}
 				if( eyeLen >= 0 ){
 					const double part = reflected ? F : 1.0 - F;
 					eyeK = settings.glassSplit ? mrt::split::along( eyeK, part, max3( meanBeta() ), eyeLen )
@@ -2914,11 +2901,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
 		//  (mrt-169: a metal or traced layers only where seen directly, lampGloss below; not `layers weighted`)
-		const bool lampBall = lt.seen() && !lt.first;		// mrt-170: seen in one glass ball: its join has it, not mrt-174's
 		// mrt-193: seen through glass, any number of surfaces: the lamp paths' hits near here are merged (below)
 		//  (or by a sharp mirror share, eyeMirror: the table's key of the mesh join knows none)
-		const bool lampMerged = merges.on && eyeLen > 0 && ( !eyeMirror || merges.mirror ) && !lampBall && !walkExit;
-		const bool lampFar = lampMerged || ( meshJoin.on && eyeLen > 0 && !eyeMirror && eyeLen <= meshJoin.maxLen && !lampBall && !walkExit && meshJoinable( s ) );		// mrt-174: seen through glass
+		const bool lampMerged = merges.on && eyeLen > 0 && ( !eyeMirror || merges.mirror ) && !walkExit;
+		const bool lampFar = lampMerged || ( meshJoin.on && eyeLen > 0 && !eyeMirror && eyeLen <= meshJoin.maxLen && !walkExit && meshJoinable( s ) );		// mrt-174: seen through glass
 		if( eyeLen >= 0 ){ behind = eyeLen > 0 && !eyeMirror;  behindM = eyeLen > 0 && eyeMirror; }
 		const int eyeWas = walkExit ? -1 : eyeLen;		// (the mirror share below goes on from it)
 		mirrorSince = false;
@@ -3663,7 +3649,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0;
 			else if( lamp.everywhere ){ lt.deep = !lampSeen;  lt.cosI = dot( ns, wi );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
 		}
-		lt.ball = -1;
 		waxBounce = walkKind;		// mrt-193 (the check): this bounce left such a walk's exit
 		if( !specular ){		// a new start for a manifold chain (or none)
 			mneeTrack = mneeHere;

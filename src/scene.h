@@ -239,8 +239,7 @@ typedef list<surface_t*> surfaceList;
 //     default): a path's wavelengths are drawn from the eye's curves; on: from those times what the
 //     scene's lamps send, so that a sodium lamp's lines are always met
 //   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
-//     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
-//     one clear ball alone is glass_join's, where that is on
+//     reach surfaces the camera sees through glass or mirrored in it; off: not
 //   lamp_images on|off   (path only; mrt-182, lamp_image.h) on (the default): a lamp seen through
 //     glass alone is found on purpose, by film points of its own in every pixel that shows glass,
 //     where lamp_paths are on; off: the camera's paths find it by chance
@@ -259,8 +258,6 @@ typedef list<surface_t*> surfaceList;
 //   glare_aimed on|off   (path only, with traced `bloom`; mrt-186, glare_aim.h) off (the default); on:
 //     the camera rays the optics scatter are aimed at the bright places, found by a first pass, and
 //     weighted against the scatter pattern's own draw, so those are not left to rare hits
-//   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
-//     lamp paths also reach surfaces the camera sees in a clear glass ball, mirrored or through it
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -359,8 +356,6 @@ struct RenderSettings {
 	bool       glareWavelengths = false;	// a camera ray's wavelengths compared by the pixel's averaged pattern (mrt-186)
 	bool       glareAimed = false;	// the veiling glare's rays aimed at the bright places (mrt-186, glare_aim.h)
 	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
-	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
-	bool       glassJoin = true;
 	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).
 	//  meshJoinOften: how often against the default (buildMeshJoin)
 	bool       meshJoin = true;
@@ -587,8 +582,6 @@ class Scene{
 		int lampPathsEach( void ) const { return lamp.each; }
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
-		void joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
-			const std::function<void( const gmVector3&, double, const gmVector3&, ray_t*, size_t )>& add );
 		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
 		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
 		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it
