@@ -279,7 +279,10 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 	imageCount( IMAGE_BY_CAMERA, brings );
 	imageCount( IMAGE_FINDS );
 	const float cam = params.lampSeen.n * k;
-	return cam / ( cam + params.lampSeen.points * imageShare( T ) );
+	// mrt-193: against the points of the cell the sample fell into
+	const GpuImages& G = params.lampSeen;
+	const bool mark = G.marks[(size_t)( x * G.cells ) + (size_t)( y * G.cells ) * ( (size_t)C.w * G.cells )] != 0;
+	return cam / ( cam + (float)( ( mark ? G.full : G.few ) * G.cells * G.cells ) * imageShare( T ) );
 }
 
 // a branch of a point's way through the glass, and all a lane keeps between launches
@@ -290,6 +293,9 @@ struct ImageLane {
 	float3 sum;
 	float  time;
 	int    job, point, waiting;		// job: its number + 1, 0: none
+	int    end;						// mrt-193: the job's points are point .. end - 1 of its cell's (marking: of its pixel's)
+	float  own;						//  its cell's points as a pixel's (lamp_image.h: P)
+	unsigned markAt;				//  marking: the cell of the point on its way, in GpuImages::marks
 	bool   going;					// `at` has a ray to trace
 	ImageAt at, wait[IMAGE_WAITING];
 };
@@ -312,9 +318,13 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 	}
 	if( hl >= 0 ){
 		if( !front || !a.len ) return;
+		if( params.lampSeen.marking ){		// mrt-193: a marking point's find is its cell's mark, and no light (many lanes may write the same 1)
+			if( max3( a.T ) > 0.0f ) params.lampSeen.marks[L.markAt] = 1;
+			return;
+		}
 		const GpuLight& Lt = params.lights[hl];
 		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
-		const float own = params.lampSeen.points * imageShare( max3( a.T ) );
+		const float own = L.own * imageShare( max3( a.T ) );
 		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
 		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
 		imageCount( IMAGE_HITS );
@@ -367,22 +377,43 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 			const unsigned j = atomicAdd( G.state, 1u );
 			if( j >= G.jobs ) break;
 			L.job = (int)j + 1;
-			L.point = (int)( j % G.jobsEach ) * IMAGE_JOB;
 			L.sum = f3( 0 );
 			L.waiting = 0;  L.going = false;
-			// (one shift for all of a pixel's points)
-			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)G.pixels[j / G.jobsEach], 2 );
+			const int pixel = G.pixels[j / G.jobsEach], r = (int)( j % G.jobsEach );
+			// mrt-193: the marking points have random numbers of their own, as Scene::markLampImages'
+			const unsigned long long stream = params.seed ^ ( G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
+			int count = G.markEach, cell = 0;
+			L.point = r * IMAGE_JOB;
+			L.own = 0.0f;  L.markAt = 0;
+			if( !G.marking ){
+				cell = r / G.parts;
+				const size_t at = (size_t)( pixel % C.w * G.cells + cell % G.cells ) + (size_t)( pixel / C.w * G.cells + cell / G.cells ) * ( (size_t)C.w * G.cells );
+				count = G.marks[at] ? G.full : G.few;
+				L.point = r % G.parts * IMAGE_JOB;
+				L.own = (float)( count * G.cells * G.cells );
+			}
+			L.end = L.point + IMAGE_JOB < count ? L.point + IMAGE_JOB : count;
+			// (one shift for all the points of a cell; of a pixel: the marking ones, and with 1 cell, where it is the shift of before the cells)
+			L.rng.seed( stream, (unsigned long long)pixel + ( (unsigned long long)cell << 32 ), 2 );
 			L.u0 = L.rng.uniformD();  L.v0 = L.rng.uniformD();
-			L.rng.seed( params.seed ^ 0x5D8E3A1B7C4F2069ULL, (unsigned long long)j, 3 );
+			L.rng.seed( stream, (unsigned long long)j, 3 );
 		}
 		const int j = L.job - 1;
 		if( !L.going && L.waiting ){ L.at = L.wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
-			if( L.point >= G.points || L.point >= ( j % G.jobsEach + 1 ) * IMAGE_JOB ){ G.out[j] = L.sum;  L.job = 0;  continue; }
-			const int pixel = G.pixels[j / G.jobsEach];
+			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  L.job = 0;  continue; }
+			const int pixel = G.pixels[j / G.jobsEach], px = pixel % C.w, py = pixel / C.w;
 			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
-			u = pixel % C.w + u - floor( u );
-			v = pixel / C.w + v - floor( v );
+			if( G.marking ){		// mrt-193: over its pixel
+				u -= floor( u );  v -= floor( v );
+				L.markAt = (unsigned)( px * G.cells + (int)( u * G.cells ) ) + (unsigned)( py * G.cells + (int)( v * G.cells ) ) * (unsigned)( C.w * G.cells );
+				u += px;  v += py;
+			}
+			else{		// over its cell (with 1 cell: px + u - floor( u ), the film point of before the cells to the bit)
+				const int cell = j % G.jobsEach / G.parts;
+				u = ( px * G.cells + cell % G.cells + u - floor( u ) ) / G.cells;
+				v = ( py * G.cells + cell / G.cells + v - floor( v ) ) / G.cells;
+			}
 			L.point++;
 			L.time = L.rng.uniform();
 			ImageAt& a = L.at;
