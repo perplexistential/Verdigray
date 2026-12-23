@@ -51,6 +51,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <limits>
 #include <condition_variable>
 #include <cstdio>
@@ -2227,6 +2229,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sbt.callablesRecordStrideInBytes = sizeof( SbtRecord<Empty> );
 	sbt.callablesRecordCount = (unsigned)cc.size();
 	const double tPipeline = ms( t0 ) - tInit - tBuild;
+	// mrt-199: MRT_GPU_LOCK=FILE: wait for an exclusive flock on FILE here, after the first compile (CPU work, up to a quarter
+	//  of an hour on a loaded machine) and before anything is traced; held until the process ends. So one card job at a
+	//  time, without holding the card's lock through a compile
+	//  (once a process: a second open file's flock would wait for the first, in a sequence of frames)
+	static int lockFd = -1;
+	if( const char* lockFile = getenv( "MRT_GPU_LOCK" ); lockFile && lockFd < 0 ){
+		const double tAsk = ms( t0 );
+		lockFd = open( lockFile, O_RDWR | O_CREAT | O_APPEND, 0666 );
+		if( lockFd < 0 || flock( lockFd, LOCK_EX ) != 0 ){ cerr << "gpu: MRT_GPU_LOCK=" << lockFile << ": no lock" << endl;  return false; }
+		cerr << "gpu: the card's lock " << lockFile << " after " << (int)( ms( t0 ) - tAsk ) << " ms" << endl;
+	}
 
 	// scene data (warm: WarmData, only what changed is sent) and outputs
 	size_t sceneBytes = 0, sentBytes = 0;
