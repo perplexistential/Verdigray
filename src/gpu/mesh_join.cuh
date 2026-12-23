@@ -305,6 +305,7 @@ struct ImageHot {
 	bool   going;					// `at` has a ray to trace
 	int    pointRays;				// mrt-199 (GpuImages::clocks): the rays of the point on its way
 	unsigned round;					// mrt-199 (GpuImages::order): the jobs it has taken
+	unsigned jobRays;				// mrt-199 (GpuImages::jobRays): its job's rays so far (in the padding before `at`: the size is the same)
 	ImageAt at;
 };
 struct ImageLane {
@@ -475,6 +476,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* 
 				if( j >= G.jobs ) break;
 			}
 			L.job = (int)j + 1;
+			L.jobRays = 0;
 			L.sum = f3( 0 );
 			L.waiting = 0;  L.going = false;
 			const int pixel = G.pixels[j / G.jobsEach], r = (int)( j % G.jobsEach );
@@ -500,7 +502,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* 
 		if( !L.going && L.waiting ){ L.at = lane->wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
 			if( L.pointRays ) pointEnds();
-			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  L.job = 0;  continue; }
+			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  if( G.jobRays ) G.jobRays[j] = L.jobRays;  L.job = 0;  continue; }
 			const int pixel = G.pixels[j / G.jobsEach], px = pixel % C.w, py = pixel / C.w;
 			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
 			if( G.marking ){		// mrt-193: over its pixel
@@ -531,6 +533,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* 
 			nActiveT += active;
 			L.pointRays++;
 		}
+		L.jobRays++;
 		rays++;
 	}
 	if( clk ){
