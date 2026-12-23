@@ -477,8 +477,9 @@ struct GpuImages {
 	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
 	int                 mirror;		// mrt-193: the points go by sharp mirror shares too (lampimage::Table::mirror)
 	unsigned long long* clocks;		// mrt-199 (MRT_IMAGE_CLOCKS=1, measuring only): IMAGE_CLOCKS counts a lane, in its own row; null: none
-	const unsigned*     order;		// mrt-199: the jobs in the order they are dealt, orderCount of them, lane i taking numbers i, i + width, ...
-	unsigned            orderCount;	//  of the launch (null: each lane takes the next job as it comes, as before)
+	const unsigned*     order;		// mrt-199: the jobs in the order they are dealt, orderCount of them (null: by number, as before), each
+	unsigned            orderCount;	//  lane taking the next as it comes, or with rounds, lane i numbers i, i + width, ... of the launch
+	int                 rounds;
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
