@@ -90,6 +90,12 @@ void view_t::read( istream& ins )
 		else if( v == "off" || v == "0" )  traced.diffraction = false;
 		else cerr << "diffraction: on or off, not '" << v << "'" << endl;
 	}
+	else if( cmd == "film_diffraction" ) {
+		string v;  ins >> v;
+		if( v == "on" || v == "1" )        traced.filmDiffraction = 1;
+		else if( v == "off" || v == "0" )  traced.filmDiffraction = 0;
+		else cerr << "film_diffraction: on or off, not '" << v << "'" << endl;
+	}
 	else if( cmd == "film_grains" ) {
 		ins >> grains.radius;
 		// the spread is optional: only a number on the same line
