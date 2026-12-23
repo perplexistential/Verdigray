@@ -1428,18 +1428,10 @@ struct PipeSet {
 	std::vector<unsigned> used;
 	OptixPipeline pipeline = nullptr;
 	OptixPipeline images = nullptr;		// mrt-199: the film points' launches alone (only join), linked from the same module
-	// mrt-199 (MRT_IMAGE_REGS=N, to time it): the points' groups (18 raygen, 1-2 misses, 3-4 hits) from a second module of the same
-	//  IR compiled with maxRegisterCount N (OptiX 9.1 guide 6.3: compile options may differ between modules); 0: none
-	int imageRegs = 0;
-	OptixModule imageModule = nullptr;
-	OptixProgramGroup imageGroups[19] = {};
 	void destroy( void ){
 		if( pipeline ) optixPipelineDestroy( pipeline );
 		if( images ) optixPipelineDestroy( images );
 		images = nullptr;
-		for( OptixProgramGroup& g : imageGroups ) if( g ){ optixProgramGroupDestroy( g );  g = nullptr; }
-		if( imageModule ) optixModuleDestroy( imageModule );
-		imageModule = nullptr;
 		for( unsigned g : used ) if( groups[g] ) optixProgramGroupDestroy( groups[g] );
 		if( module ) optixModuleDestroy( module );
 		pipeline = nullptr;  module = nullptr;  used.clear();
@@ -1758,32 +1750,6 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  (__raygen__images), the misses and the hits they trace into, no callable. Tracing from the raygen alone, depth 1
 	if( P.join ){
 		std::vector<OptixProgramGroup> few{ P.groups[18], P.groups[1], P.groups[2], P.groups[3], P.groups[4] };
-		// mrt-199 (MRT_IMAGE_REGS=N, to time it): those five groups from a second module, the same IR with at most N registers a thread
-		//  (the raygen's registers bound how many lanes an SM holds; the same arithmetic, other register use). Not with hair (its
-		//  curve groups would need a built-in intersection module of the same options)
-		const char* regs = getenv( "MRT_IMAGE_REGS" );
-		P.imageRegs = regs && !P.curves ? atoi( regs ) : 0;
-		if( regs && P.curves ) cerr << "gpu: lamp images: MRT_IMAGE_REGS not used with hair" << endl;
-		if( P.imageRegs > 0 ){
-			OptixModuleCompileOptions regOpt = modOpt;
-			regOpt.maxRegisterCount = P.imageRegs;
-			logSize = sizeof( log );
-			OPTIX_CHECK( compileModule( ctx, &regOpt, &pipeOpt, (const char*)ir, irLen, log, &logSize, &P.imageModule ) );
-			for( unsigned g : { 18u, 1u, 2u, 3u, 4u } ){
-				OptixProgramGroupDesc d = desc[g];
-				if( d.kind == OPTIX_PROGRAM_GROUP_KIND_RAYGEN ) d.raygen.module = P.imageModule;
-				else if( d.kind == OPTIX_PROGRAM_GROUP_KIND_MISS ) d.miss.module = P.imageModule;
-				else{
-					d.hitgroup.moduleCH = P.imageModule;  d.hitgroup.moduleAH = P.imageModule;
-					if( d.hitgroup.moduleIS == P.module ) d.hitgroup.moduleIS = P.imageModule;
-				}
-				logSize = sizeof( log );
-				OPTIX_CHECK( optixProgramGroupCreate( ctx, &d, 1, &pgOpt, log, &logSize, &P.imageGroups[g] ) );
-			}
-			few = { P.imageGroups[18], P.imageGroups[1], P.imageGroups[2], P.imageGroups[3], P.imageGroups[4] };
-			cerr << "gpu: lamp images: their programs from a second module, at most " << P.imageRegs << " registers a thread (MRT_IMAGE_REGS)" << endl;
-		}
-		if( P.curves ){ few.push_back( P.groups[6] );  few.push_back( P.groups[7] ); }
 		OptixPipelineLinkOptions fewOpt = {};
 		fewOpt.maxTraceDepth = 1;
 		logSize = sizeof( log );
@@ -2360,7 +2326,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( joinCode ){
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[15], &cc[3] ) );
 		OPTIX_CHECK( optixSbtRecordPackHeader( groups[16], &cc[4] ) );
-		OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageModule ? ps->imageGroups[18] : groups[18], &rgImages ) );
+		OPTIX_CHECK( optixSbtRecordPackHeader( groups[18], &rgImages ) );
 	}
 	DevBuf dRg, dRgPhotons, dRgLamps, dRgImages, dMs, dHg, dCc;
 	if( !dRg.upload( std::vector<SbtRecord<Empty>>{ rg } ) || !dRgPhotons.upload( std::vector<SbtRecord<Empty>>{ rgPhotons } )
@@ -2373,18 +2339,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  (Whitted's, ray type 1, which the points never trace) the same kind of hit or miss of ray type 0
 	DevBuf dMsImages, dHgImages;
 	if( joinCode ){
-		SbtRecord<Empty> msFew[2] = { ms3[0], ms3[1] }, hgFew[5] = {};
-		hgFew[3] = hg[3];  hgFew[4] = hg[4];
-		if( ps->imageModule ){		// (MRT_IMAGE_REGS: the second module's groups; never with hair)
-			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[1], &msFew[0] ) );
-			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[2], &msFew[1] ) );
-			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[3], &hgFew[3] ) );
-			OPTIX_CHECK( optixSbtRecordPackHeader( ps->imageGroups[4], &hgFew[4] ) );
-		}
-		std::vector<SbtRecord<Empty>> hitFew{ hgFew[3], hgFew[3], hgFew[4], hgFew[4] };
+		std::vector<SbtRecord<Empty>> hitFew{ hg[3], hg[3], hg[4], hg[4] };
 		if( hasCurves ){ hitFew.push_back( hg[6] );  hitFew.push_back( hg[6] );  hitFew.push_back( hg[7] );  hitFew.push_back( hg[7] ); }
-		else for( int k = 0; k < 2; k++ ){ hitFew.push_back( hgFew[3] );  hitFew.push_back( hgFew[3] ); }
-		if( !dMsImages.upload( std::vector<SbtRecord<Empty>>{ msFew[0], msFew[1], msFew[0] } ) || !dHgImages.upload( hitFew ) ) return false;
+		else for( int k = 0; k < 2; k++ ){ hitFew.push_back( hg[3] );  hitFew.push_back( hg[3] ); }
+		if( !dMsImages.upload( std::vector<SbtRecord<Empty>>{ ms3[0], ms3[1], ms3[0] } ) || !dHgImages.upload( hitFew ) ) return false;
 	}
 	OptixShaderBindingTable sbt = {};
 	sbt.raygenRecord = dRg.dptr();
@@ -3153,24 +3111,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const char* cc = getenv( "MRT_IMAGE_CC" );
 		const bool byCallable = cc && !strcmp( cc, "1" );
 		sbt.raygenRecord = byCallable ? dRgLamps.dptr() : dRgImages.dptr();
-		// mrt-199: and in a pipeline of their own (MRT_IMAGE_PIPE=0: in the camera's, to time one against the other)
-		const char* own = getenv( "MRT_IMAGE_PIPE" );
-		//  (MRT_IMAGE_REGS: always apart, their raygen record being of the second module's group, which the camera's pipeline does not link)
-		const bool apart = !byCallable && ( !( own && !strcmp( own, "0" ) ) || ps->imageModule ) && ps->images;
+		// mrt-199: and in a pipeline of their own
+		const bool apart = !byCallable && ps->images;
 		OptixShaderBindingTable sbtFew = sbt;
 		if( apart ){
 			sbtFew.missRecordBase = dMsImages.dptr();  sbtFew.hitgroupRecordBase = dHgImages.dptr();
 			sbtFew.callablesRecordBase = 0;  sbtFew.callablesRecordStrideInBytes = 0;  sbtFew.callablesRecordCount = 0;
 		}
-		L.lampSeen.reorder = !byCallable && getenv( "MRT_IMAGE_REORDER" ) && !strcmp( getenv( "MRT_IMAGE_REORDER" ), "1" );		// (mrt-199: mesh_join.cuh imageTrace)
-		L.lampSeen.inlineLights = getenv( "MRT_IMAGE_INLINE_LIGHTS" ) && !strcmp( getenv( "MRT_IMAGE_INLINE_LIGHTS" ), "1" );		// (mrt-199: mesh_join.cuh imageNearestLight)
-		L.lampSeen.direct = !byCallable && getenv( "MRT_IMAGE_DIRECT" ) && !strcmp( getenv( "MRT_IMAGE_DIRECT" ), "1" );		// (mrt-199: mesh_join.cuh imageRun)
 		static bool told = false;
 		if( !told ){ told = true;  cerr << "gpu: lamp images: their points by " << ( byCallable ? "the lamp paths' raygen and a callable (MRT_IMAGE_CC=1)" : "their own raygen" )
-			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << ( L.lampSeen.reorder ? ", their threads put in order at each hit (MRT_IMAGE_REORDER=1)" : "" )
-			<< ( L.lampSeen.inlineLights ? ", the lamps' test inlined (MRT_IMAGE_INLINE_LIGHTS=1)" : "" )
-			<< ( L.lampSeen.direct ? ", a lane's state in place (MRT_IMAGE_DIRECT=1)" : "" )
-			<< ( ps->imageModule ? ( byCallable ? ", MRT_IMAGE_REGS not used (by the callable)" : ", their programs from the second module (MRT_IMAGE_REGS)" ) : "" ) << endl; }
+			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		const unsigned dealt = L.lampSeen.order ? L.lampSeen.orderCount : L.lampSeen.jobs;		// (mrt-199: the jobs to hand out)
@@ -3255,50 +3205,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.marking = 1;
 			L.lampSeen.jobsEach = ( T.markEach + P.lampSeen.jobPoints - 1 ) / P.lampSeen.jobPoints;
 			L.lampSeen.jobs = (unsigned)( T.pixels.size() * L.lampSeen.jobsEach );
-			// mrt-199 (ORDER 3): a probe first, MRT_IMAGE_PROBE points a pixel (16 if asked; default 0), with random numbers of their own and
-			//  marking nothing: the rays they take a point order the marking jobs as the marking points' order the counting ones.
-			//  Its rays, launches and clocks are its own (reported, then taken out of the marking's). Off by default: it did not
-			//  pay (measured, 480 wine, g4: marking 8.62 s with it, 8.20 without)
-			std::vector<float> probeRays;
-			const int probe = imageOrderMode == 3 && dImageJobRays.p ? ( getenv( "MRT_IMAGE_PROBE" ) ? atoi( getenv( "MRT_IMAGE_PROBE" ) ) : 0 ) : 0;
-			if( probe > 0 ){
-				const double tProbe = ms( tRender );
-				LaunchParams Q = L;
-				Q.lampSeen.probe = std::min( probe, P.lampSeen.jobPoints );  Q.lampSeen.jobsEach = 1;  Q.lampSeen.jobs = (unsigned)T.pixels.size();
-				const std::vector<unsigned> zq = imageZ( T, w );
-				CUDA_CHECK( cudaMemcpy( dImageOrder.p, zq.data(), zq.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
-				Q.lampSeen.order = dImageOrder.as<unsigned>();  Q.lampSeen.orderCount = Q.lampSeen.jobs;  Q.lampSeen.rounds = 0;
-				const int launches0 = imageLaunches;
-				if( !launchImages( Q ) ) return false;
-				unsigned long long probeRaysAll = 0;
-				CUDA_CHECK( cudaMemcpy( &probeRaysAll, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( probeRaysAll ), cudaMemcpyDeviceToHost ) );
-				CUDA_CHECK( cudaMemset( dImageCounts.p, 0, dImageCounts.bytes ) );
-				if( dImageClocks.p ) CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
-				if( dImageSm.p ) CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
-				std::vector<unsigned> jr( Q.lampSeen.jobs );
-				CUDA_CHECK( cudaMemcpy( jr.data(), dImageJobRays.p, jr.size() * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
-				CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
-				probeRays.resize( jr.size() );
-				for( size_t q = 0; q < jr.size(); q++ ) probeRays[q] = (float)jr[q] / Q.lampSeen.probe;
-				cerr << "gpu: lamp images: a probe of the marking points' cost, " << Q.lampSeen.probe << " points a pixel (MRT_IMAGE_PROBE): " << probeRaysAll << " rays in "
-					<< imageLaunches - launches0 << " launches, " << (int)( ms( tRender ) - tProbe ) << " ms" << endl;
-				imageLaunches = launches0;  imageTailMs = 0.0;  imageTail = 0;
-			}
 			if( imageOrder ){		// mrt-199: in their own order, dealt in rounds
 				std::vector<unsigned> order;
 				order.reserve( L.lampSeen.jobs );
 				for( unsigned q : imageZ( T, w ) ) for( int r = 0; r < L.lampSeen.jobsEach; r++ ) order.push_back( q * L.lampSeen.jobsEach + r );
-				if( !probeRays.empty() ){		// (ORDER 3: the costliest first, in buckets of 2x, each in Z order)
-					std::vector<std::pair<int, unsigned>> key( order.size() );
-					for( size_t i = 0; i < order.size(); i++ ){
-						const unsigned q = order[i] / L.lampSeen.jobsEach;
-						const int r = (int)( order[i] % L.lampSeen.jobsEach );
-						const double cost = (double)std::min( L.lampSeen.jobPoints, T.markEach - r * L.lampSeen.jobPoints ) * probeRays[q];
-						key[i] = { cost < 1.0 ? 0 : -1 - (int)std::log2( cost ), order[i] };
-					}
-					std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
-					for( size_t i = 0; i < order.size(); i++ ) order[i] = key[i].second;
-				}
 				CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
 				L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = L.lampSeen.jobs;  L.lampSeen.rounds = imageOrderMode == 2;
 			}

@@ -491,14 +491,10 @@ struct GpuImages {
 	const unsigned*     order;		// mrt-199: the jobs in the order they are dealt, orderCount of them (null: by number, as before), each
 	unsigned            orderCount;	//  lane taking the next as it comes, or with rounds, lane i numbers i, i + width, ... of the launch
 	int                 rounds;
-	int                 reorder;	// mrt-199 (MRT_IMAGE_REORDER=1, to time it): the points' threads put in order between finding a hit and its program
 	unsigned*           jobRays;	// mrt-199 (null: not kept): each job's rays, by its number, written as it ends (gpu_host.cc: the counting jobs' order)
-	int                 direct;		// mrt-199 (MRT_IMAGE_DIRECT=1, to time it): a lane's state worked on in the lanes' buffer, not a copy (mesh_join.cuh imageRun)
-	int                 inlineLights;	// mrt-199 (MRT_IMAGE_INLINE_LIGHTS=1, to time it): the traced lamps' test inlined (mesh_join.cuh imageNearestLight)
-	int                 probe;		// mrt-199 (with marking): a probe of the marking jobs' cost, this many points a pixel, one job a pixel, random numbers
-									//  of their own, marking nothing: their rays (jobRays) order the marking jobs (gpu_host.cc, MRT_IMAGE_PROBE)
 	unsigned*           smLanes;	// mrt-199 (with clocks, measuring only): by SM (%smid & 127), 2 counts: the lanes at work on it now, and the
-									//  most at once (the occupancy the card gives the points' raygen); null: not counted	// mrt-199: each point its own random numbers (mesh_join.cuh imagePointSeed), so a job may hold any number of them: jobPoints
+									//  most at once (the occupancy the card gives the points' raygen); null: not counted
+	// mrt-199: each point its own random numbers (mesh_join.cuh imagePointSeed), so a job may hold any number of them: jobPoints
 	//  points a job (at most IMAGE_JOB), and the light summed by pixel in fixed point (pixelSum, 3 a pixel of `pixels`, units of
 	//  2^-32), whole numbers whose sum is the same in any order: the picture is the same for every job size and every order
 	int                 jobPoints;
