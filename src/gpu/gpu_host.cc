@@ -3006,10 +3006,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		L.lampSeen.reorder = !byCallable && getenv( "MRT_IMAGE_REORDER" ) && !strcmp( getenv( "MRT_IMAGE_REORDER" ), "1" );		// (mrt-199: mesh_join.cuh imageTrace)
 		L.lampSeen.inlineLights = getenv( "MRT_IMAGE_INLINE_LIGHTS" ) && !strcmp( getenv( "MRT_IMAGE_INLINE_LIGHTS" ), "1" );		// (mrt-199: mesh_join.cuh imageNearestLight)
+		L.lampSeen.direct = !byCallable && getenv( "MRT_IMAGE_DIRECT" ) && !strcmp( getenv( "MRT_IMAGE_DIRECT" ), "1" );		// (mrt-199: mesh_join.cuh imageRun)
 		static bool told = false;
 		if( !told ){ told = true;  cerr << "gpu: lamp images: their points by " << ( byCallable ? "the lamp paths' raygen and a callable (MRT_IMAGE_CC=1)" : "their own raygen" )
 			<< ( apart ? ", in a pipeline of their own" : ", in the camera's pipeline" ) << ( L.lampSeen.reorder ? ", their threads put in order at each hit (MRT_IMAGE_REORDER=1)" : "" )
-			<< ( L.lampSeen.inlineLights ? ", the lamps' test inlined (MRT_IMAGE_INLINE_LIGHTS=1)" : "" ) << endl; }
+			<< ( L.lampSeen.inlineLights ? ", the lamps' test inlined (MRT_IMAGE_INLINE_LIGHTS=1)" : "" )
+			<< ( L.lampSeen.direct ? ", a lane's state in place (MRT_IMAGE_DIRECT=1)" : "" ) << endl; }
 		L.lampSeen.run = 1;
 		L.lampSeen.rays = 32;		// by the time a launch takes, as `band`
 		const unsigned dealt = L.lampSeen.order ? L.lampSeen.orderCount : L.lampSeen.jobs;		// (mrt-199: the jobs to hand out)

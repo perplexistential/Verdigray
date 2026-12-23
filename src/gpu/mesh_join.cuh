@@ -482,10 +482,16 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 
 // a lane's share of a launch: run by the points' own ray generation program (__raygen__images), or with MRT_IMAGE_CC=1
 //  as SBT callable 4, as before mrt-199 (gpu_host.cc launchImages)
-template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* lane ){
+//  mrt-199, DIRECT (GpuImages::direct, MRT_IMAGE_DIRECT=1, to time it): the lane's state worked on where it lies, in the lanes'
+//  buffer, not in a copy held in registers. The copy is live across each trace, so it is kept and read back there (the
+//  points' raygen's continuation stack: 352 B a thread, MEASURED, o/comp.g4.log); in place, only the lane's address is.
+//  The same arithmetic, the same order: the same picture
+template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
-	ImageHot L = lane->h;
+	ImageHot copy;
+	if constexpr( !DIRECT ) copy = lane->h;
+	ImageHot& L = DIRECT ? lane->h : copy;
 	int rays = 0;
 	// mrt-199 (GpuImages::clocks, measuring only): this lane's counts
 	unsigned long long* clk = G.clocks ? G.clocks + (size_t)( ( (char*)lane - G.lanes ) / IMAGE_LANE_BYTES ) * IMAGE_CLOCKS : nullptr;
@@ -589,7 +595,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRun( ImageLane* 
 	}
 	if( L.job ) atomicAdd( G.state + 1, 1u );
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
-	lane->h = L;
+	if constexpr( !DIRECT ) lane->h = L;
 }
 static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
 extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun<false>( lane ); }
@@ -597,4 +603,7 @@ static __forceinline__ __device__ void imageLane(){ optixContinuationCall<void, 
 // mrt-199: the points' launches by a ray generation program of their own. OptiX 9.1 guide, 15.2: continuation callables
 //  "need to be executed by the scheduler to support recursive rays with optixTrace. This support of recursion may result in
 //  additional overhead"; a ray generation program traces with no callable between
-extern "C" __global__ void __raygen__images(){ imageRun<true>( imageLaneAt() ); }
+extern "C" __global__ void __raygen__images(){
+	if( params.lampSeen.direct ) imageRun<true, true>( imageLaneAt() );
+	else imageRun<true>( imageLaneAt() );
+}
