@@ -202,7 +202,7 @@ static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max
 // light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
 static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
 	if( !std::isfinite( c[0] + c[1] + c[2] ) )
-		return;		// NaN, or an infinity a tiny divisor made (as programs.cu's finite3)
+		return;		// NaN, or an infinity a tiny divisor made (programs.cu's finite3 drops NaN only: the card keeps an infinity)
 	if( depth > 0 && clampMax > 0.0 ){
 		double m = max3( c );
 		if( m > clampMax )
