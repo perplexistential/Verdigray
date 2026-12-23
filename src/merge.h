@@ -16,7 +16,8 @@
 // pixel's density `seen`. The camera's own makers of the same path (its bounce, a light sample
 // further on) use the same number, so nothing is counted twice.
 //
-// Merging blurs the light over rad. rad = coef x the length of the camera's path to x1, and coef
+// Merging blurs the light over rad. rad = coef x the length of the camera's path to x1 (at most
+// coef x 4 x x1's straight distance from the eye: merge_grid.h radius()), and coef
 // falls with the pass as pass^(-1/6) (the paper's alpha = 2/3, its appendix B), so the blur goes
 // to nothing. Each pass has its own lamp paths; their hits are thrown away after it.
 //

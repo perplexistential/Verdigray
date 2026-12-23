@@ -10,8 +10,10 @@
 // the eye: level l holds d in [ref 2^(l - LEVEL_ONE), twice that), in cells of 2 coef ref
 // 2^(l - LEVEL_ONE): between one and two radii of a path that came straight. A look goes through
 // the levels that hits within rad of it can have (mostly one, at a boundary two) and, in each,
-// through the cells its ball meets: 2 to 4 a side, however far away. Only a path much longer than
-// its straight distance (a near surface seen in a far mirror) meets more.
+// through the cells its ball meets: 2 to 4 a side, however far away. A path longer than its straight
+// distance (a near surface seen in a far mirror, or after many turns inside glass) meets more, so
+// the radius stops growing at LONGEST times the straight distance (radius()): 9 cells a side at
+// most at its own level, 17 at the one below.
 //
 // A level is found by exact halvings and a cell by one product, so the lamp path that keeps a
 // hit and the camera path that looks for it get the same numbers.
@@ -27,6 +29,18 @@ namespace mrt {
 namespace merge {
 
 enum { LEVELS = 32, LEVEL_ONE = 16 };		// level LEVEL_ONE: from ref to twice ref from the eye
+enum { LONGEST = 4 };						// radius()
+
+// the radius a camera path looks within at a surface: coef x its length L to there, and no more than
+//  coef x LONGEST x the straight distance d from the eye. Without that limit a look went through
+//  (2 L / d + 1)^3 cells, and through every level below its own once the radius passed d: on the
+//  card a launch that does not end. LONGEST has no source. It bounds the work; the radius is free
+//  (any gives the same light in the mean, merge.h), and both sides of the weight take this one
+template<class R>
+MRT_LP R radius( R coef, R L, R d ){
+	const R most = R( LONGEST ) * d;
+	return coef * ( L < most ? L : most );
+}
 
 // floor( log2( d / ref ) ) + LEVEL_ONE, kept in 0 .. LEVELS - 1: never falls as d grows
 template<class R>

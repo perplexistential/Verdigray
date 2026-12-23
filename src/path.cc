@@ -2867,11 +2867,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  (farSeen), so no lookup is made for them. The hit must lie on this surface, lit from the
 		//  side seen, and the whole path be one the camera's bounces could make (vertices)
 		if( lampMerged ){
-			const double rad = merges.coef * ( eyeDist + tHit );
+			const double at[3] = { p[0], p[1], p[2] };
+			const double rad = mrt::merge::radius( merges.coef, eyeDist + tHit, merges.fromEye( at ) );
 			far.asked = true;
 			far.seen = rad > 0.0 ? 1.0 / ( M_PI * rad * rad ) : 0.0;
 			if( far.seen > 0.0 && lampOk && ( lampQ > 0.0 || lampGloss ) ){
-				const double at[3] = { p[0], p[1], p[2] }, norm = far.seen / merges.paths;
+				const double norm = far.seen / merges.paths;
 				uint64_t took = 0;
 				merges.each( at, rad, [&]( const merge::Hit& h ){
 					if( h.s != s || h.v + depth >= maxVertices ) return;
