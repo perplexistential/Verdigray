@@ -2726,8 +2726,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		P.merge.hits = dMergeHits.as<GpuMergeHit>();  P.merge.head = dMergeHead.as<int>();
 		P.merge.cap = (unsigned)cap;  P.merge.mask = size - 1;
+		CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );		// (no lists before the first pass: glare_aimed's camera pass)
 		return true;
 	};
+	if( merging && ( P.adaptive || P.noiseMode || ( joining && !B.joinNodes.empty() ) ) ){
+		// (mray.cc rules these out: a pilot pass would trace a pass's lamp paths twice, and the join's queue is not set up here)
+		cerr << "gpu: --merge: not with adaptive or noise-target sampling, nor with the join through glass meshes" << endl;
+		return false;
+	}
 	if( merging ){
 		const ::merge::Store& S = scene.merges;
 		// MRT_MERGE_ROOM: the store's first size in hits (a test of its growing); else a quarter of a hit a lamp path

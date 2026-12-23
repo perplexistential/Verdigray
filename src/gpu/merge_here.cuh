@@ -10,11 +10,11 @@
 		//  second time and added in whole steps of their largest term x 2^-40, so the order changes nothing
 		if( mergeHere && farAsk ){
 			const GpuMerge& MG = params.merge;
-			const float rad = MG.coef * ( eyeDist + tHit ), seen = merge::seen( rad );
+			const float eyeD = length( p - MG.eye ), rad = merge::radius( MG.coef, eyeDist + tHit, eyeD ), seen = merge::seen( rad );
 			farAsk = false;
 			if( seen > 0.0f ){
 				int lo, hi;
-				merge::levelsNear( length( p - MG.eye ), rad, MG.ref, lo, hi );
+				merge::levelsNear( eyeD, rad, MG.ref, lo, hi );
 				float3 sum[4] = { f3( 0 ), f3( 0 ), f3( 0 ), f3( 0 ) };		// lane 0, then the secondaries
 				long long whole[4][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
 				float top = 0.0f, steps = 0.0f;
@@ -54,6 +54,11 @@
 									}
 									else e[j + 1] = e[0];
 								}
+								// (a term that is no number is left out, as path.cc's addRadiance leaves it: here it would also
+								//  make the largest term, and with it the sum, depend on the order)
+								bool whole3 = true;
+								for( int j = 0; j <= nS; j++ ) if( !finite3( e[j] ) ) whole3 = false;
+								if( !whole3 ) continue;
 								if( round == 0 ){
 									taken++;
 									for( int j = 0; j <= nS; j++ ){ sum[j] += e[j];  top = fmaxf_( top, max3( e[j] ) ); }
