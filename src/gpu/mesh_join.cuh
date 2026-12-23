@@ -500,6 +500,13 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 	unsigned long long* clk = G.clocks ? G.clocks + (size_t)( ( (char*)lane - G.lanes ) / IMAGE_LANE_BYTES ) * IMAGE_CLOCKS : nullptr;
 	const long long cAll = clock64();
 	unsigned long long cTrace = 0, cLights = 0, cShade = 0, nActive = 0, nActiveT = 0, nPoints = 0;
+	// mrt-199 (GpuImages::smLanes, measuring only): this lane counted on its SM while it runs, and the SM's most at once
+	unsigned sm = 0;
+	if( G.smLanes ){
+		asm volatile( "mov.u32 %0, %%smid;" : "=r"( sm ) );
+		sm &= 127;
+		atomicMax( G.smLanes + 2 * sm + 1, atomicAdd( G.smLanes + 2 * sm, 1u ) + 1u );
+	}
 	auto pointEnds = [&](){
 		if( !clk ) return;
 		int b = 0;
@@ -598,6 +605,7 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 	}
 	if( L.job ) atomicAdd( G.state + 1, 1u );
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
+	if( G.smLanes ) atomicSub( G.smLanes + 2 * sm, 1u );
 	if constexpr( !DIRECT ) lane->h = L;
 }
 static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
