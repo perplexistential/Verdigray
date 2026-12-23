@@ -318,15 +318,18 @@ static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuIm
 //  primitive's number / 256 (the lathe meshes are numbered ring by ring, so near numbers lie near). A hint and no more
 static __device__ __noinline__ unsigned imageHint(){
 	if( !optixHitObjectIsHit() ) return 0u;
-	if( optixGetPrimitiveType( optixHitObjectGetHitKind() ) != OPTIX_PRIMITIVE_TYPE_TRIANGLE ) return 1u << 7;
+	const OptixPrimitiveType pt = optixGetPrimitiveType( optixHitObjectGetHitKind() );
+	if( pt != OPTIX_PRIMITIVE_TYPE_TRIANGLE && pt != OPTIX_PRIMITIVE_TYPE_CUSTOM ) return 1u << 7;		// (a strand)
 	const unsigned prim = optixHitObjectGetPrimitiveIndex() + (unsigned)params.instBase[optixHitObjectGetInstanceId()];
-	const unsigned bits = params.lamp.surf[params.triangles[prim].surface].bits;
+	const unsigned bits = params.lamp.surf[pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ? params.triangles[prim].surface : params.spheres[prim].surface].bits;		// (custom: a sphere, as in reorderHint)
 	return 1u << 7 | ( bits & ( LAMP_GLASS | LAMP_IMAGE_MIRROR ) ? 1u << 6 : 0u ) | ( prim >> 8 & 63u );
 }
 // traceClosest, with the threads put in order between the hit and its program (only from __raygen__images): the same ray,
 //  payloads and Hit as traceMask's. Not where traceClosest has steps of its own (strands, edge shells)
 template<bool SORT> static __forceinline__ __device__ Hit imageTrace( float3 o, float3 d, float time ){
-	if( !SORT || !params.lampSeen.reorder || params.curveInside || params.hasShells ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (strands, edge shells: as before)
+	if constexpr( !SORT ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (the callable: never optixReorder)
+	else{
+	if( !params.lampSeen.reorder || params.curveInside || params.hasShells ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (strands, edge shells: as before)
 	unsigned p0 = 0, p1 = (unsigned)-1, p2 = HIT_MISS, p3 = 0, p4 = 0;
 	optixTraverse( params.handle, o, d, 0.0f, INF, time, OptixVisibilityMask( 1 ), OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
 	optixReorder( imageHint(), 8 );
@@ -336,6 +339,7 @@ template<bool SORT> static __forceinline__ __device__ Hit imageTrace( float3 o, 
 	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
 	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
 	return h;
+	}
 }
 
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
