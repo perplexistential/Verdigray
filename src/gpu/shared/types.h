@@ -638,6 +638,12 @@ struct LaunchParams {
 	const float3*        deformVerts;
 	const float3*        deformNormals;
 	GpuLamps             lamp;			// mrt-160; on == 0: no lamp paths
+	// mrt-194 (hair.h): a `curves` file's colours, r g b per control point (x < 0: that
+	//  block has none; NULL: no block has); and the strands' shutter keys: curveKeys > 1:
+	//  curvePoints holds that many copies of curvePointCount points, key after key
+	const float3*        curveColors;
+	int                  curveKeys;
+	int                  curvePointCount;
 	// mrt-168: glass_split.h's waiting branches, MAX_WAITING of BRANCH_BYTES per pixel of the
 	//  launch. Only the MRT_GLASS_SPLIT IRs and the host have it: the other IRs stay as they
 	//  were, and get the struct up to here (gpu_host.cc paramsSize)

@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Test scenes for the film materials (mrt-194): strands that are given one by one, follow a
+bending mesh and blur with it (src/hair.h), skin (src/skin.h) and its maps.
+
+  python3 scenes/make_film_materials.py [FRAMES]
+
+writes scenes/film_*.ray and their meshes, strands and maps into scenes/film/. Render from
+scenes/ (paths are relative to it). The head is an ellipsoid, not a likeness: every size and
+colour here is a TEST VALUE chosen to show the feature, not a measurement, unless a line
+says where it is from.
+
+  film_curves.ray       `curves` alone: five thick strands through given points (a bead sits
+                        on every given point: the curve must pass through its middle), the
+                        radius tapering and a different colour at every point; text file
+  film_strands.ray      a head that nods and turns in the shutter (3 keys): groomed strands
+                        from a `curves` file (colour along and between strands), a short
+                        fuzz grown with on_previous, both tied to the mesh (rest_file)
+  film_strands_still.ray  the same at the shutter's opening only (no keys)
+
+The head's motion, t in frames: a turn about Y of TURN degrees a frame plus a nod about X
+that grows up the head (so the mesh bends: it is not one rigid motion). A frame's shutter is
+open for SHUTTER of the frame, centred on it; its keys are the mesh at KEYS evenly spaced
+times in that interval.
+"""
+import array
+import math
+import os
+import random
+import struct
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+out = os.path.join(here, "film")
+os.makedirs(out, exist_ok=True)
+
+# the ellipsoid's half axes in metres: x across, y up, z front to back
+AX, AY, AZ = 0.078, 0.110, 0.095
+NLON, NLAT = 128, 80
+TURN, NOD = 14.0, 5.0       # degrees a frame
+SHUTTER, KEYS = 0.5, 3
+
+
+def pose(p, t):
+    """the rest point p where it is at time t (frames)"""
+    x, y, z = p
+    # nod about X through the neck (y = -AY): none there, all of it at the crown
+    s = min(1.0, max(0.0, (y + AY) / (2 * AY)))
+    s = s * s * (3 - 2 * s)
+    a = math.radians(NOD * t) * s
+    yy, zz = y + AY, z
+    y, z = yy * math.cos(a) - zz * math.sin(a) - AY, yy * math.sin(a) + zz * math.cos(a)
+    b = math.radians(TURN * t)
+    return (x * math.cos(b) + z * math.sin(b), y, -x * math.sin(b) + z * math.cos(b))
+
+
+def head_mesh():
+    """rest vertices, UVs and triangles (1-based v/vt indices) of the ellipsoid"""
+    v, vt, f = [], [], []
+    for j in range(NLAT + 1):
+        th = math.pi * j / NLAT             # 0 at the crown
+        for i in range(NLON + 1):
+            ph = 2 * math.pi * i / NLON
+            v.append((AX * math.sin(th) * math.sin(ph), AY * math.cos(th), AZ * math.sin(th) * math.cos(ph)))
+            vt.append((i / NLON, 1 - j / NLAT))
+    row = NLON + 1
+    for j in range(NLAT):
+        for i in range(NLON):
+            a, b, c, d = j * row + i + 1, j * row + i + 2, (j + 1) * row + i + 1, (j + 1) * row + i + 2
+            if j > 0:
+                f.append((a, c, b))
+            if j < NLAT - 1:
+                f.append((b, c, d))
+    return v, vt, f
+
+
+def write_obj(path, v, vt, f):
+    with open(path, "w") as o:
+        o.write("# written by scenes/make_film_materials.py\n")
+        for p in v:
+            o.write("v %.7f %.7f %.7f\n" % p)
+        for t in vt:
+            o.write("vt %.6f %.6f\n" % t)
+        for a, b, c in f:
+            o.write("f %d/%d %d/%d %d/%d\n" % (a, a, b, b, c, c))
+
+
+def surface(th, ph):
+    p = (AX * math.sin(th) * math.sin(ph), AY * math.cos(th), AZ * math.sin(th) * math.cos(ph))
+    n = (p[0] / AX ** 2, p[1] / AY ** 2, p[2] / AZ ** 2)
+    L = math.sqrt(sum(c * c for c in n))
+    return p, tuple(c / L for c in n)
+
+
+def groom(rng, count):
+    """strands on the scalp (the upper back of the head), combed back and down: lists of
+    (x y z radius r g b)"""
+    strands = []
+    while len(strands) < count:
+        # uniform over the sphere's angles, kept on the scalp: above the ears, behind the face
+        cz = 1 - 2 * rng.random()
+        th, ph = math.acos(cz), 2 * math.pi * rng.random()
+        p, n = surface(th, ph)
+        if p[1] < 0.015 + 0.6 * max(0.0, p[2]) or p[2] > 0.062:
+            continue
+        length = 0.075 * (0.75 + 0.5 * rng.random())
+        npts = 9
+        h = length / (npts - 1)
+        # leave along the normal, then lean back (-z) and fall (-y)
+        d = [n[0] + 0.25 * (rng.random() - 0.5), n[1] + 0.25 * (rng.random() - 0.5), n[2] + 0.25 * (rng.random() - 0.5)]
+        grey = rng.random() < 0.06
+        tone = 0.75 + 0.5 * rng.random()
+        root = (0.75, 0.75, 0.72) if grey else (0.07 * tone, 0.035 * tone, 0.015 * tone)
+        tip = (0.85, 0.85, 0.82) if grey else (0.26 * tone, 0.14 * tone, 0.06 * tone)
+        pts = []
+        q = list(p)
+        for k in range(npts):
+            s = k / (npts - 1)
+            if k:
+                d = [d[0], d[1] - 0.55, d[2] - 0.22]
+                L = math.sqrt(sum(c * c for c in d))
+                d = [c / L for c in d]
+                q = [q[a] + d[a] * h for a in range(3)]
+                # keep it outside the head: push out to 1.5 mm above the surface
+                e = math.sqrt((q[0] / AX) ** 2 + (q[1] / AY) ** 2 + (q[2] / AZ) ** 2)
+                lim = 1 + 0.0015 / min(AX, AZ)
+                if e < lim:
+                    q = [c * lim / e for c in q]
+            radius = 0.00006 + (0.00002 - 0.00006) * s      # 120 um to 40 um across: thick, to read at test size
+            col = tuple(root[a] + (tip[a] - root[a]) * s for a in range(3))
+            pts.append((q[0], q[1], q[2], radius) + col)
+        strands.append(pts)
+    return strands
+
+
+def write_curves(path, strands, t=None):
+    """binary `curves` file (src/hair.h); t: move every point by pose(., t) (for motion_curves)"""
+    flat = array.array("f")
+    for s in strands:
+        for p in s:
+            xyz = pose(p[:3], t) if t is not None else p[:3]
+            flat.extend(xyz + p[3:])
+    counts = array.array("I", [len(s) for s in strands])
+    with open(path, "wb") as o:
+        o.write(b"VCRV" + struct.pack("<4I", 1, len(strands), sum(counts), 7))
+        o.write(counts.tobytes())
+        o.write(flat.tobytes())
+
+
+def write_curves_text(path, strands):
+    with open(path, "w") as o:
+        o.write("# written by scenes/make_film_materials.py\ncurves 1 color\n")
+        for s in strands:
+            o.write("strand %d\n" % len(s))
+            for p in s:
+                o.write("%.7f %.7f %.7f %.6f %.4f %.4f %.4f\n" % p)
+
+
+STUDIO = """  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+"""
+
+VIEW = """  begin_view
+    eye 0.26 0.07 0.40
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.62
+    focal 1
+    aspect 1.33333333
+    xres 800
+    n 8
+  end_view
+"""
+
+FLOOR = """    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+"""
+
+PLAIN_SKIN = """      begin_material
+        color 0.62 0.42 0.33
+        ambient .05 .05 .05
+        specular 0
+      end_material
+"""
+
+HAIR_MAT = """      begin_material
+        hair_color 0.3 0.18 0.08
+        hair_roughness 0.3
+        hair_azimuthal_roughness 0.3
+      end_material
+"""
+
+FUZZ_MAT = """      begin_material
+        hair_color 0.85 0.75 0.6
+        hair_roughness 0.4
+        hair_azimuthal_roughness 0.4
+      end_material
+"""
+
+
+def curves_scene():
+    """strands through zigzag points, a bead on every point: two thick single strands (the
+    shape and the taper), three locks of 500 thin ones (the colours: one fibre alone is
+    nearly clear, a lock shows the colour its points carry)"""
+    cols = [(0.7, 0.03, 0.03), (0.7, 0.5, 0.03), (0.05, 0.5, 0.05), (0.03, 0.45, 0.6), (0.05, 0.08, 0.7), (0.6, 0.05, 0.6), (0.85, 0.85, 0.85)]
+    rng = random.Random(7)
+    strands, beads = [], ""
+    for i in range(5):
+        npts = 3 + i                      # 3 .. 7 points
+        x0 = -0.08 + 0.04 * i
+        lock = i >= 2
+        centre = []
+        for k in range(npts):
+            s = k / (npts - 1)
+            centre.append((x0 + (0.012 if k % 2 else -0.012), 0.07 - 0.14 * s, 0.01 * math.sin(3.0 * s + i),
+                           0.004 + (0.0008 - 0.004) * s))
+        for x, y, z, r in centre:
+            beads += ("    begin_sphere\n      position %.5f %.5f %.5f\n      radius %.5f\n      begin_material\n"
+                      "        color 0.02 0.02 0.02\n        ambient 0 0 0\n        specular 0\n      end_material\n    end_sphere\n"
+                      % (x, y, z - (0.006 if lock else 0.0), r * (0.6 if lock else 1.35)))
+        if not lock:
+            strands.append([c + cols[k] for k, c in enumerate(centre)])
+            continue
+        for j in range(500):
+            # a fibre of the lock: the centre line moved by a point of a disc that narrows as the lock does
+            a, rr = 2 * math.pi * rng.random(), math.sqrt(rng.random())
+            strands.append([(x + r * rr * math.cos(a), y, z + r * rr * math.sin(a), 0.00012 + (0.00004 - 0.00012) * k / (npts - 1)) + cols[k]
+                            for k, (x, y, z, r) in enumerate(centre)])
+    write_curves_text(os.path.join(out, "five.txt"), strands)
+    view = VIEW.replace("eye 0.26 0.07 0.40", "eye 0 0 0.5").replace("vwidth 0.62", "vwidth 0.5")
+    return ("# scenes/film_curves.ray: strands given point by point (`curves`, text file). Left two: one thick strand each,\n"
+            "#  through the middle of its beads, tapering. Right three: locks of 500 thin strands, a new colour at every point\n"
+            "#  (red, yellow, green, cyan, blue, magenta, white from the top); their beads sit behind them\n"
+            "# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+            "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s\n%s"
+            "    begin_hair\n      curves film/five.txt\n%s    end_hair\n  end_scene\n\n%send_frame\n"
+            % (STUDIO, FLOOR.replace("-0.16", "-0.4"), beads, HAIR_MAT, view))
+
+
+def key_times(frame):
+    return [frame + SHUTTER * (k / (KEYS - 1) - 0.5) for k in range(KEYS)]
+
+
+def mesh_block(frame, moving, material):
+    names = ["film/head_%s.obj" % ("%.4f" % t) for t in (key_times(frame) if moving else [frame + 0.0 - SHUTTER / 2])]
+    s = "    begin_mesh\n      file %s\n" % names[0]
+    for n in names[1:]:
+        s += "      motion_file %s\n" % n
+    return s + "      smooth 1\n      deforming\n" + material + "    end_mesh\n"
+
+
+def strands_blocks():
+    return ("""    begin_hair
+      curves film/groom.vcrv
+      rest_file film/head_rest.obj
+""" + HAIR_MAT + """    end_hair
+""", """    begin_hair
+      on_previous
+      rest_file film/head_rest.obj
+      count 60000
+      length 0.0025
+      length_jitter 0.4
+      root_width 0.00006
+      tip_width 0.00002
+      spread 0.5
+      segments 4
+      seed 3
+""" + FUZZ_MAT + """    end_hair
+""")
+
+
+def scene(title, frame, moving, material=PLAIN_SKIN, extra=""):
+    groomed, fuzz = strands_blocks()
+    # both strand blocks follow the mesh: hair blocks in between do not count as "previous"
+    return ("# %s\n# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.\n"
+            "begin_frame\n\n%s\n  begin_scene\n    background .05 .05 .06\n    background2 .09 .09 .1\n\n%s\n%s%s%s  end_scene\n\n%send_frame\n"
+            % (title, STUDIO + extra, FLOOR, mesh_block(frame, moving, material), fuzz, groomed, VIEW))
+
+
+def main():
+    frames = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    v, vt, f = head_mesh()
+    write_obj(os.path.join(out, "head_rest.obj"), v, vt, f)
+    for fr in range(frames):
+        for t in key_times(fr):
+            write_obj(os.path.join(out, "head_%.4f.obj" % t), [pose(p, t) for p in v], vt, f)
+    rng = random.Random(194)
+    strands = groom(rng, 30000)
+    write_curves(os.path.join(out, "groom.vcrv"), strands)
+    write_curves_text(os.path.join(out, "groom_small.txt"), strands[:200])
+    for name, moving in (("film_strands", True), ("film_strands_still", False)):
+        with open(os.path.join(here, name + ".ray"), "w") as o:
+            o.write(scene("scenes/%s.ray: groomed strands and a fuzz tied to a head that nods and turns%s"
+                          % (name, " in the shutter (3 keys)" if moving else ", the shutter closed"), 0, moving))
+    with open(os.path.join(here, "film_curves.ray"), "w") as o:
+        o.write(curves_scene())
+    print("wrote scenes/film_strands*.ray and scenes/film/ (%d strands, %d triangles)" % (len(strands), len(f)))
+
+
+if __name__ == "__main__":
+    main()

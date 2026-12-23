@@ -40,6 +40,21 @@ Not exported: motion blur of the camera, lights and materials, animated world or
 maps (frame FIRST's), and objects that appear or vanish mid-shot (an error: hide them with a
 material instead).
 
+Hair Curves objects (the new Curves type, not particle hair) are written as begin_hair blocks
+with `curves meshes/NAME.vcrv` (src/hair.h): every curve's points with their radius and, if the
+object has a point attribute `hair_color` (or `color`; linear 0..1: the strand's reflectance
+at that point), their colour. A curve attribute `ior` splits the object into one block per
+value. The block's material is the first material's `verdigray` words (hair_bsdf.h: hair_color,
+hair_roughness, hair_azimuthal_roughness, hair_scale_angle, hair_ior, or eumelanin /
+pheomelanin), else its Principled Hair BSDF (by colour), else its viewport colour. The curve
+is drawn through the points (a cubic spline), as Blender draws Catmull-Rom curves through them;
+between the points the two splines differ slightly. In --animation the strands
+are written as Blender has them on each frame (and, with --shutter, at each shutter time): where
+they move (a surface deform, a parent, an armature), a file per time, `curves
+meshes/NAME_{frame:.4f}.vcrv`, which movie.py turns into the block's `motion_curves` keys; so
+the strands follow whatever Blender makes them follow. The curves must keep their count and
+their points' counts through the shot.
+
 A material with a custom property `verdigray` (a string) is written as those lines
 instead of being converted: one material word per line (or separated by `;`), e.g. the
 cel words `tone_bands 3; edge_pixels 2`, which no Blender shader expresses. The scene's
@@ -102,8 +117,50 @@ def safe_name(name):
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", name)
 
 
+def rows_text(head, a):
+    """`head x y ..` lines of an (n, k) array: what num() writes, many rows per format call (mrt-150)."""
+    a = np.array(a, dtype=np.float64)
+    a[np.abs(a) < 1e-12] = 0.0
+    line, out, step = head + " %.6g" * a.shape[1] + "\n", [], 4096
+    full = line * step
+    for i in range(0, len(a), step):
+        b = a[i:i + step]
+        out.append((full if len(b) == step else line * len(b)) % tuple(b.ravel().tolist()))
+    return "".join(out)
+
+
+def first_seen(x):
+    """The distinct values of x in order of first appearance, and each element's place among them."""
+    u, first, inv = np.unique(x, return_index=True, return_inverse=True)
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(len(u), np.int64)
+    rank[order] = np.arange(len(u))
+    return u[order], rank[inv.ravel()]
+
+
+def matvec(m, v):
+    """mathutils' Matrix @ Vector for the rows of v: float products summed as doubles, stored as float."""
+    m = np.array(m, np.float32)
+    out = np.zeros((len(v), 3), np.float64)
+    for r in range(3):
+        for c in range(3):
+            out[:, r] += (m[r, c] * v[:, c]).astype(np.float64)
+        if m.shape[1] == 4:
+            out[:, r] += np.float64(m[r, 3])
+    return out.astype(np.float32)
+
+
+def unit(v):
+    """mathutils' Vector.normalized() for the rows of v, to the last bit."""
+    size = np.sqrt((v.astype(np.float64) ** 2).sum(1)).astype(np.float32)
+    return v * (np.float32(1) / np.where(size > 0, size, np.float32(1)))[:, None]
+
+
 class Exporter:
+    means = {}                      # image name -> its mean linear colour
+
     def __init__(self, out_dir):
+        self.topology = {}          # mesh name -> (key, [per slot: (slot, point order, corner order, uv + face text)])
         self.out = out_dir
         self.images = {}
         self.names = set()
@@ -219,6 +276,8 @@ class Exporter:
         raw = mat.get("verdigray")
         if isinstance(raw, str) and raw.strip():
             # the material's own Verdigray words, as written (module docstring)
+            # `{image NAME}` in them becomes the exported copy of that Blender image (mrt-147)
+            raw = re.sub(r"\{image ([^}]+)\}", lambda m: self.save_image(bpy.data.images[m.group(1)]), raw)
             return self.block([w.strip() for w in re.split(r"[;\n]", raw) if w.strip()])
         tree = mat.node_tree
         if tree is None:
@@ -333,6 +392,13 @@ class Exporter:
 
     @staticmethod
     def mean_colour(img):
+        """_mean_colour, worked out once per picture: an image does not change during an export (mrt-150)."""
+        if img.name not in Exporter.means:
+            Exporter.means[img.name] = Exporter._mean_colour(img)
+        return list(Exporter.means[img.name])
+
+    @staticmethod
+    def _mean_colour(img):
         w, h = img.size
         if not w or not h:
             return GREY
@@ -345,27 +411,48 @@ class Exporter:
         return c
 
     # --------------------------------------------------------------- meshes
-    def write_obj(self, name, verts, uvs, normals, tris):
-        out = ["v %s\n" % num(*p) for p in verts]
-        if uvs is not None:
-            out += ["vt %s\n" % num(*t) for t in uvs]
-        if normals is not None:
-            out += ["vn %s\n" % num(*n) for n in normals]
-        for tri in tris:
-            parts = []
-            for vi, li in tri:
-                if normals is None:
-                    parts.append(str(vi + 1))
-                else:
-                    parts.append("%d/%s/%d" % (vi + 1, li + 1 if uvs is not None else "", li + 1))
-            out.append("f %s\n" % " ".join(parts))
-        text = "".join(out)
+    def write_obj(self, name, text):
         if self.anim:
             return self.anim.obj(name, text)
         rel = "meshes/%s.obj" % name
         with open(os.path.join(self.out, rel), "w") as f:
             f.write(text)
         return rel
+
+    def slots(self, key, me, flip):
+        """Per used material slot, what does not change while only the points move: which points and corners its OBJ lists, in
+        order of first use, and the texture-coordinate and face lines as text. Kept per object until any of it differs (mrt-150)."""
+        n = len(me.loop_triangles)
+        tv, tl, tm = np.empty(n * 3, np.int32), np.empty(n * 3, np.int32), np.empty(n, np.int32)
+        me.loop_triangles.foreach_get("vertices", tv)
+        me.loop_triangles.foreach_get("loops", tl)
+        me.loop_triangles.foreach_get("material_index", tm)
+        layer = me.uv_layers.active
+        uv = None
+        if layer:
+            uv = np.empty(len(layer.uv) * 2, np.float32)
+            layer.uv.foreach_get("vector", uv)
+        h = hashlib.sha1()
+        for x in (tv, tl, tm) + (() if uv is None else (uv,)):
+            h.update(x.tobytes())
+        sig = (h.hexdigest(), n, uv is None, flip)
+        got = self.topology.get(key)
+        if got is not None and got[0] == sig:
+            return got[1]
+        out = []
+        for slot in np.unique(tm):
+            pick = tm == slot
+            v, vi = first_seen(tv.reshape(-1, 3)[pick].ravel())
+            l, li = first_seen(tl.reshape(-1, 3)[pick].ravel())
+            vi, li = vi.reshape(-1, 3) + 1, li.reshape(-1, 3) + 1
+            if flip:
+                vi, li = vi[:, ::-1], li[:, ::-1]
+            nine = np.stack([vi, li, li], 2) if uv is not None else np.stack([vi, li], 2)
+            line = "f" + (" %d/%d/%d" if uv is not None else " %d//%d") * 3 + "\n"
+            faces = (line * len(nine)) % tuple(nine.ravel().tolist())
+            out.append((int(slot), v, l, "" if uv is None else rows_text("vt", uv.reshape(-1, 2)[l]), faces, len(nine)))
+        self.topology[key] = (sig, out)
+        return out
 
     def mesh_block(self, rel, material, smooth=1):
         self.blocks.append(["    begin_mesh", "      file " + rel, "      smooth %d" % smooth]
@@ -425,35 +512,21 @@ class Exporter:
                 return 0
             flip = linear.determinant() < 0          # mirrored: reverse the winding
             nmat = linear.inverted().transposed()
-            verts = [world @ v.co for v in me.vertices]
-            normals = [(nmat @ Vector(c.vector)).normalized() for c in me.corner_normals]
-            layer = me.uv_layers.active
-            uvs = [tuple(d.vector) for d in layer.uv] if layer else None
-            groups = {}
-            for t in me.loop_triangles:
-                groups.setdefault(t.material_index, []).append(t)
-            dims = [max(p[i] for p in verts) - min(p[i] for p in verts) for i in range(3)]
+            co, cn = np.empty(len(me.vertices) * 3, np.float32), np.empty(len(me.loops) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            me.corner_normals.foreach_get("vector", cn)
+            verts = matvec(world, co.reshape(-1, 3))
+            normals = unit(matvec(nmat, cn.reshape(-1, 3)))
+            dims = (verts.max(0).astype(np.float64) - verts.min(0)).tolist()
             thickness = max(min(dims), 1e-3)
-            for slot, tris in sorted(groups.items()):
+            key_ = (obj.name, tuple(inst.persistent_id) if inst.is_instance else ())
+            groups = self.slots(key_, me, flip)
+            for slot, v_at, l_at, uv_text, face_text, count in groups:
                 mat = obj.material_slots[slot].material if slot < len(obj.material_slots) else None
-                vmap, lmap, v_out, t_out, n_out, f_out = {}, {}, [], [], [], []
-                for t in tris:
-                    corners = []
-                    for vi, li in zip(t.vertices, t.loops):
-                        if vi not in vmap:
-                            vmap[vi] = len(v_out)
-                            v_out.append(verts[vi])
-                        if li not in lmap:
-                            lmap[li] = len(n_out)
-                            n_out.append(normals[li])
-                            if uvs is not None:
-                                t_out.append(uvs[li])
-                        corners.append((vmap[vi], lmap[li]))
-                    f_out.append(corners[::-1] if flip else corners)
                 name = self.unique("%s_%d" % (obj.name, slot) if len(groups) > 1 else obj.name)
-                rel = self.write_obj(name, v_out, t_out if uvs is not None else None, n_out, f_out)
+                rel = self.write_obj(name, rows_text("v", verts[v_at]) + uv_text + rows_text("vn", normals[l_at]) + face_text)
                 self.mesh_block(rel, self.material(mat, thickness))
-                total += len(f_out)
+                total += count
                 if self.anim:
                     parts.append((rel, mat, thickness))
             if self.anim:
@@ -461,6 +534,111 @@ class Exporter:
         finally:
             obj.to_mesh_clear()
         return total
+
+    # --------------------------------------------------------------- strands
+    def hair_material(self, mat, where):
+        """The begin_material lines of a strand block (src/hair_bsdf.h): the material's own
+        `verdigray` words, else its Principled Hair BSDF, else its viewport colour."""
+        raw = mat.get("verdigray") if mat is not None else None
+        if isinstance(raw, str) and raw.strip():
+            return self.block([w.strip() for w in re.split(r"[;\n]", raw) if w.strip()])
+        node = None
+        if mat is not None and mat.node_tree is not None:
+            out = mat.node_tree.get_output_node("CYCLES") or mat.node_tree.get_output_node("ALL")
+            node = self.source(out.inputs["Surface"])[0] if out else None
+        if node is not None and node.type == "BSDF_HAIR_PRINCIPLED":
+            # Cycles' Chiang model: the same parameters as hair_bsdf.h (colour as reflectance,
+            #  longitudinal and azimuthal roughness, the scales' tilt in degrees, the index)
+            name = lambda *names: next((n for n in names if n in node.inputs), names[0])
+            lines = []
+            if getattr(node, "parametrization", "COLOR") == "MELANIN":
+                # pbrt's eumelanin/pheomelanin concentrations are not Cycles' melanin 0..1
+                warn(where + ": Principled Hair by melanin: exported by its Color input instead")
+            lines.append("hair_color " + num(*self.value(node, "Color", (0.017513, 0.005763, 0.002059), where)[:3]))
+            lines.append("hair_roughness " + num(self.value(node, "Roughness", 0.3, where)))
+            lines.append("hair_azimuthal_roughness " + num(self.value(node, name("Radial Roughness"), 0.3, where)))
+            lines.append("hair_scale_angle " + num(math.degrees(self.value(node, "Offset", math.radians(2.0), where))))
+            lines.append("hair_ior " + num(self.value(node, "IOR", 1.55, where)))
+            return self.block(lines)
+        if mat is not None:
+            # no hair shader: the viewport colour, linear, as the strands' reflectance
+            return self.block(["hair_color " + num(*mat.diffuse_color[:3])])
+        warn(where + ": no material: Verdigray's default hair")
+        return self.block([])
+
+    def curves(self, inst):
+        """A hair Curves object as begin_hair blocks with `curves FILE` (src/hair.h): every
+        curve's points with their radius and, with a point attribute `hair_color` (or
+        `color`), their colour (linear 0..1, the strand's reflectance there). A curve
+        attribute `ior` splits the object into one block per value (hair_ior)."""
+        obj = inst.object
+        me = obj.data
+        where = "curves '%s'" % obj.name
+        n_curves, n_points = len(me.curves), len(me.points)
+        if n_curves == 0 or n_points == 0:
+            return
+        world = AXIS @ inst.matrix_world
+        scale = abs(world.to_3x3().determinant()) ** (1.0 / 3.0)       # radii: the mean scale
+        co = np.empty(n_points * 3, np.float32)
+        me.attributes["position"].data.foreach_get("vector", co)
+        pos = matvec(world, co.reshape(-1, 3)).astype(np.float32)
+        rad = np.full(n_points, 0.00004, np.float32)
+        if "radius" in me.attributes:
+            me.attributes["radius"].data.foreach_get("value", rad)
+        else:
+            warn(where + ": no radius attribute: 0.04 mm")
+        rad = rad * scale
+        first, count = np.empty(n_curves, np.int32), np.empty(n_curves, np.int32)
+        me.curves.foreach_get("first_point_index", first)
+        me.curves.foreach_get("points_length", count)
+        col = None
+        for attr in ("hair_color", "color"):
+            a = me.attributes.get(attr)
+            if a is not None and a.domain == "POINT" and a.data_type in ("FLOAT_VECTOR", "FLOAT_COLOR"):
+                k = 3 if a.data_type == "FLOAT_VECTOR" else 4
+                raw = np.empty(n_points * k, np.float32)
+                a.data.foreach_get("vector" if k == 3 else "color", raw)
+                col = np.clip(raw.reshape(-1, k)[:, :3], 0.0, 1.0)
+                break
+        ior = None
+        a = me.attributes.get("ior")
+        if a is not None and a.domain == "CURVE" and a.data_type == "FLOAT":
+            ior = np.empty(n_curves, np.float32)
+            a.data.foreach_get("value", ior)
+            ior = np.round(ior, 3)
+        mat = obj.material_slots[0].material if obj.material_slots else None
+        material = self.hair_material(mat, where)
+        groups = [(None, np.arange(n_curves))] if ior is None else [(float(v), np.nonzero(ior == v)[0]) for v in np.unique(ior)]
+        if len(groups) > 16:
+            warn("%s: %d different `ior` values: a block for each" % (where, len(groups)))
+        pts = np.concatenate([pos, rad[:, None]] + ([col] if col is not None else []), axis=1).astype("<f4")
+        for value, which in groups:
+            keep = which[count[which] >= 2]
+            if len(keep) == 0:
+                continue
+            # the points of the kept curves, in order
+            if len(keep) == n_curves and np.array_equal(first, np.concatenate([[0], np.cumsum(count)[:-1]])):
+                idx = np.arange(n_points)
+            else:
+                idx = np.concatenate([np.arange(first[c], first[c] + count[c]) for c in keep])
+            name = self.unique(obj.name if value is None else "%s_ior%g" % (obj.name, value))
+            data = (b"VCRV" + np.array([1, len(keep), len(idx), pts.shape[1]], "<u4").tobytes()
+                    + count[keep].astype("<u4").tobytes() + pts[idx].tobytes())
+            os.makedirs(os.path.join(self.out, "meshes"), exist_ok=True)
+            if self.anim:
+                # --animation: the file per frame (and per shutter time) once the strands move
+                rel = self.anim.obj(name, data, "vcrv")
+            else:
+                rel = "meshes/%s.vcrv" % name
+                with open(os.path.join(self.out, rel), "wb") as f:
+                    f.write(data)
+            lines = list(material)
+            if value is not None:
+                # the curve's own index replaces the material's
+                lines = [ln for ln in lines if not ln.strip().startswith("hair_ior")]
+                lines.insert(len(lines) - 1, "        hair_ior " + num(value))
+            self.blocks.append(["    begin_hair", "      curves " + rel] + lines + ["    end_hair"])
+        self.strands = getattr(self, "strands", 0) + int((count >= 2).sum())
 
     # --------------------------------------------------------------- lights
     def light(self, inst, scene, camera):
@@ -658,7 +836,7 @@ class Exporter:
             warn("view look '%s' ignored" % vs.look)
         lines = ["  integrator path",
                  "  max_bounces %d" % bounces,
-                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 0),
+                 "  clamp_indirect " + num(cycles.sample_clamp_indirect if cycles else 10),
                  "  tonemap agx",
                  "  exposure " + num(vs.exposure),
                  "  denoise on"]
@@ -681,7 +859,9 @@ class Exporter:
                 triangles += self.mesh(inst)
             elif obj.type == "LIGHT":
                 self.light(inst, scene, cam)
-            elif obj.type in ("VOLUME", "CURVES", "POINTCLOUD"):
+            elif obj.type == "CURVES":
+                self.curves(inst)
+            elif obj.type in ("VOLUME", "POINTCLOUD"):
                 warn("object '%s': %s objects are not supported" % (obj.name, obj.type))
             if obj.type == "MESH" and obj.particle_systems:
                 warn("object '%s': particle systems are not exported" % obj.name)
@@ -747,6 +927,8 @@ class Exporter:
             frames.append(self.frame_lines(settings, world_lines, self.camera(scene, cam, width, n), bg))
             blocks = len(self.blocks)
             for j, o in enumerate(offsets):        # the meshes at the sub-frame times
+                if o == 0.0:                       # the frame itself, just evaluated: its files serve (keyed, mesh_files) (mrt-150)
+                    continue
                 at = f + o
                 scene.frame_set(math.floor(at), subframe=at - math.floor(at))
                 deps = bpy.context.evaluated_depsgraph_get()
@@ -790,6 +972,7 @@ class Animation:
         self.out = out
         self.frame = 0
         self.files = {}         # mesh name -> [content hash per frame]
+        self.ext = {}           # mesh name -> its files' ending: obj, or vcrv (a hair Curves object's strands)
         self.sub = None         # (frame, key) while a sub-frame time is evaluated (--shutter)
         self.subs = {}          # mesh name -> {(frame, key): content hash}
         self.offsets = []       # the sub-frame times, in frames after the frame's
@@ -818,13 +1001,16 @@ class Animation:
         if key not in self.shapes and self.sub is None:
             self.shapes[key] = (sig, set(names), list(parts), triangles)
 
-    def obj(self, name, text):
-        """Store one frame's OBJ text for mesh `name`; the placeholder the scene names it by."""
-        h = hashlib.sha1(text.encode()).hexdigest()[:16]
-        path = os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+    def obj(self, name, text, ext="obj"):
+        """Store one frame's OBJ text (or a curves file's bytes, ext vcrv) for mesh `name`; the
+        placeholder the scene names it by."""
+        data = text if isinstance(text, bytes) else text.encode()
+        h = hashlib.sha1(data).hexdigest()[:16]
+        self.ext[name] = ext
+        path = os.path.join(self.out, "meshes", "%s.%s.%s" % (name, h, ext))
         if not os.path.exists(path):
-            with open(path, "w") as f:
-                f.write(text)
+            with open(path, "wb") as f:
+                f.write(data)
         if self.sub is not None:
             self.subs.setdefault(name, {})[self.sub] = h
             return "@MESH:%s@" % name
@@ -854,7 +1040,9 @@ class Animation:
             if len(hashes) != frames:
                 raise SystemExit("mesh '%s' is not in every frame; objects that appear or vanish mid-shot "
                                  "are not supported" % name)
-            src = lambda h: os.path.join(self.out, "meshes", "%s.%s.obj" % (name, h))
+            ext = self.ext.get(name, "obj")
+            word, tail = ("curves", []) if ext == "vcrv" else ("file", ["deforming"])
+            src = lambda h: os.path.join(self.out, "meshes", "%s.%s.%s" % (name, h, ext))
             sub = self.subs.get(name, {})
             if self.keyed(name) or (self.offsets and len(set(hashes)) > 1):
                 # --shutter: a file per frame and per sub-frame time, named by the frame number
@@ -865,7 +1053,7 @@ class Animation:
                     for j, o in enumerate(self.offsets):
                         named[format(k + o, ".4f")] = sub.get((k, j), h)
                 for tag, h in named.items():
-                    dst = os.path.join(self.out, "meshes", "%s_%s.obj" % (name, tag))
+                    dst = os.path.join(self.out, "meshes", "%s_%s.%s" % (name, tag, ext))
                     if os.path.exists(dst):
                         os.remove(dst)
                     try:
@@ -875,17 +1063,17 @@ class Animation:
                 for h in set(named.values()) | set(sub.values()):
                     if os.path.exists(src(h)):
                         os.remove(src(h))
-                lines[name] = ["file meshes/%s_{frame:.4f}.obj" % name, "deforming"]
+                lines[name] = ["%s meshes/%s_{frame:.4f}.%s" % (word, name, ext)] + tail
                 continue
             for h in set(sub.values()) - set(hashes):     # sub-frame contents of a mesh not kept keyed
                 if os.path.exists(src(h)):
                     os.remove(src(h))
             if len(set(hashes)) == 1:
-                os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + ".obj"))
-                lines[name] = ["file meshes/%s.obj" % name]
+                os.replace(src(hashes[0]), os.path.join(self.out, "meshes", name + "." + ext))
+                lines[name] = ["%s meshes/%s.%s" % (word, name, ext)]
                 continue
             for k, h in enumerate(hashes):
-                dst = os.path.join(self.out, "meshes", "%s_%04d.obj" % (name, k))
+                dst = os.path.join(self.out, "meshes", "%s_%04d.%s" % (name, k, ext))
                 if os.path.exists(dst):
                     os.remove(dst)
                 try:
@@ -894,7 +1082,7 @@ class Animation:
                     shutil.copyfile(src(h), dst)
             for h in set(hashes):
                 os.remove(src(h))
-            lines[name] = ["file meshes/%s_{frame:04d}.obj" % name, "deforming"]
+            lines[name] = ["%s meshes/%s_{frame:04d}.%s" % (word, name, ext)] + tail
         return lines
 
     def merge(self, frames, fps):
@@ -905,7 +1093,7 @@ class Animation:
         files = self.mesh_files(len(frames))
         body, tracks, used = [], [], set()
         for i, line in enumerate(frames[0]):
-            m = re.match(r"(\s*)file @MESH:(.+)@$", line)
+            m = re.match(r"(\s*)(?:file|curves) @MESH:(.+)@$", line)
             if m:
                 body += [m.group(1) + x for x in files[m.group(2)]]
                 continue

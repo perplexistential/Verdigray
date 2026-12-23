@@ -1,0 +1,282 @@
+# scenes/film_curves.ray: strands given point by point (`curves`, text file). Left two: one thick strand each,
+#  through the middle of its beads, tapering. Right three: locks of 500 thin strands, a new colour at every point
+#  (red, yellow, green, cyan, blue, magenta, white from the top); their beads sit behind them
+# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    begin_poly
+      vertex -3 -0.4 -3
+      vertex  3 -0.4 -3
+      vertex  3 -0.4  3
+      vertex -3 -0.4  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    begin_sphere
+      position -0.09200 0.07000 0.00000
+      radius 0.00540
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.06800 0.00000 0.00997
+      radius 0.00324
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.09200 -0.07000 0.00141
+      radius 0.00108
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.05200 0.07000 0.00841
+      radius 0.00540
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.02800 0.02333 0.00909
+      radius 0.00396
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.05200 -0.02333 0.00141
+      radius 0.00252
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.02800 -0.07000 -0.00757
+      radius 0.00108
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.01200 0.07000 0.00309
+      radius 0.00240
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.01200 0.03500 -0.00218
+      radius 0.00192
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.01200 0.00000 -0.00951
+      radius 0.00144
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.01200 -0.03500 -0.01495
+      radius 0.00096
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position -0.01200 -0.07000 -0.01559
+      radius 0.00048
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.02800 0.07000 -0.00459
+      radius 0.00240
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.05200 0.04200 -0.01043
+      radius 0.00202
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.02800 0.01400 -0.01472
+      radius 0.00163
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.05200 -0.01400 -0.01596
+      radius 0.00125
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.02800 -0.04200 -0.01373
+      radius 0.00086
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.05200 -0.07000 -0.00879
+      radius 0.00048
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.06800 0.07000 -0.01357
+      radius 0.00240
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.09200 0.04667 -0.01578
+      radius 0.00208
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.06800 0.02333 -0.01559
+      radius 0.00176
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.09200 0.00000 -0.01306
+      radius 0.00144
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.06800 -0.02333 -0.00879
+      radius 0.00112
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.09200 -0.04667 -0.00385
+      radius 0.00080
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_sphere
+      position 0.06800 -0.07000 0.00057
+      radius 0.00048
+      begin_material
+        color 0.02 0.02 0.02
+        ambient 0 0 0
+        specular 0
+      end_material
+    end_sphere
+    begin_hair
+      curves film/five.txt
+      begin_material
+        hair_color 0.3 0.18 0.08
+        hair_roughness 0.3
+        hair_azimuthal_roughness 0.3
+      end_material
+    end_hair
+  end_scene
+
+  begin_view
+    eye 0 0 0.5
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.5
+    focal 1
+    aspect 1.33333333
+    xres 800
+    n 8
+  end_view
+end_frame

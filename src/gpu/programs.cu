@@ -57,6 +57,25 @@ static __forceinline__ __device__ unsigned primIndex( void ){
 // skip: the hair segment the ray leaves (hair.h's hairSkip; -1: none). It goes in
 //  payload 1, where __anyhit__curve reads it; closest-hit then overwrites it with the prim.
 //  Only the curves run any-hit (triangles and spheres are built without it)
+#ifdef MRT_MESH_KEYS
+// mrt-194: a moving strand's segment (hair.h, shutter keys): its 4 control points where
+//  they are at the ray's time, blended between the two keys around it, as Embree and
+//  OptiX blend a curve's vertices between motion keys. Q: room for them
+static __forceinline__ __device__ const float4* curveAt( unsigned first, float time, float4* Q ){
+	const float4* A = params.curvePoints + first;
+	if( params.curveKeys < 2 || !( time > 0.0f ) ) return A;
+	const float x = fminf_( time, 1.0f ) * ( params.curveKeys - 1 );
+	const int i = min( params.curveKeys - 2, (int)x );
+	const float f = x - i;
+	A += (size_t)i * params.curvePointCount;
+	const float4* B = A + params.curvePointCount;
+	for( int k = 0; k < 4; k++ )
+		Q[k] = make_float4( A[k].x + ( B[k].x - A[k].x ) * f, A[k].y + ( B[k].y - A[k].y ) * f,
+		                    A[k].z + ( B[k].z - A[k].z ) * f, A[k].w );
+	return Q;
+}
+#endif
+
 // a strand the ray starts inside (OptiX's curves never report it; hair.cc's Embree
 //  curves report its far wall): a point query at o on mask 2, the segment boxes, whose
 //  __intersection__curveInside leaves the nearest far wall in payloads 0, 3, 4
@@ -319,7 +338,12 @@ extern "C" __global__ void __intersection__curveInside(){
 	const float dl = length( dRaw );
 	if( !( dl > 0.0f ) ) return;
 	const float3 d = dRaw / dl;
+#ifdef MRT_MESH_KEYS
+	float4 Qk[4];
+	const float4* P = curveAt( params.curveSegs[prim].first, optixGetRayTime(), Qk );
+#else
 	const float4* P = params.curvePoints + params.curveSegs[prim].first;
+#endif
 	float u;
 	float g = hair::tubeDistance( P, o, u );
 	if( !( g < 0.0f ) ) return;
@@ -358,6 +382,20 @@ extern "C" __global__ void __anyhit__curve(){
 }
 
 extern "C" __global__ void __miss__radiance(){ optixSetPayload_2( HIT_MISS ); }
+
+// hairSurface::colorAt (hair.cc): the absorption at this hit of a strand: its `curves`
+//  file's colour there (the control points' colours by the B-spline's weights), else the
+//  material's hair_color
+static __forceinline__ __device__ float3 strandSigma( const GpuMaterial& m, const Hit& h ){
+	if( !params.curveColors || h.kind != HIT_CURVE ) return m.hairSigmaA;
+	const float3* C = params.curveColors + params.curveSegs[h.prim].first;
+	if( C[0].x < 0.0f ) return m.hairSigmaA;
+	const float u = h.b1, t = 1 - u;
+	const float b0 = t * t * t / 6, b1 = ( 3 * u * u * u - 6 * u * u + 4 ) / 6,
+	            b2 = ( -3 * u * u * u + 3 * u * u + 3 * u + 1 ) / 6, b3 = u * u * u / 6;
+	const float3 c = C[0] * b0 + C[1] * b1 + C[2] * b2 + C[3] * b3;
+	return hair::sigmaFromColor( f3( fmaxf_( c.x, 0.0f ), fmaxf_( c.y, 0.0f ), fmaxf_( c.z, 0.0f ) ), m.hairBetaN );
+}
 extern "C" __global__ void __miss__shadow(){ optixSetPayload_0( 0 ); }
 
 // path.cc addRadiance: NaN dropped; past the first vertex, clamped to clampIndirect
@@ -451,7 +489,12 @@ static __forceinline__ __device__ int hitGeometry( const Hit& h, float3 p, float
 	if( h.kind == HIT_CURVE ){
 		// the tube's normal from the centre line at u; x along the strand (hair.cc)
 		const GpuCurveSeg& S = params.curveSegs[h.prim];
+#ifdef MRT_MESH_KEYS
+		float4 Qk[4];
+		const float4* P = curveAt( S.first, h.time, Qk );
+#else
 		const float4* P = params.curvePoints + S.first;
+#endif
 		const float u = h.b1;
 		hairT = hair::bsplineTangent( P[0], P[1], P[2], P[3], u );
 		n = p - hair::bsplineCentre( P[0], P[1], P[2], P[3], u );
@@ -2948,7 +2991,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		}
 		Bsdf bs;
 		if( walkExit )                bs.initWalkExit( ns, wo );
-		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo );
+		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo, strandSigma( m, h ) );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
 		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
 #ifdef MRT_GLOSS_LIGHTS
