@@ -50,6 +50,8 @@
 #include <deque>
 
 #include <algorithm>
+#include <cmath>
+#include <functional>
 #include <chrono>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -2681,12 +2683,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder;
+	DevBuf dImageCounts, dImageOut, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder, dImageJobRays;
 	// mrt-199: the jobs dealt to the lanes from a list (GpuImages::order): pixels in Z order, so that the jobs at work at a time
 	//  lie in a compact patch of the picture and not along two rows; the counting points' with the marked cells' jobs first (the
 	//  longest first: the last ones dealt are short). Each lane takes the next as it comes. MRT_IMAGE_ORDER (to time them): 0 by
 	//  number, as before; 2 the list in rounds (lane i takes i, i + width, ...). The picture is the same: a job's points are traced
-	//  by one lane, in their order, with its own random numbers, whatever lane and whenever
+	//  by one lane, in their order, with its own random numbers, whatever lane and whenever. 3: the counting jobs the costliest
+	//  first (by their points and the rays a marking point of their pixel took: buckets of 2x, each in the order of 1), so that the
+	//  last jobs dealt are short and the card does not run with a few long jobs alone at the end (the tail: imageTail)
 	const int imageOrderMode = getenv( "MRT_IMAGE_ORDER" ) ? atoi( getenv( "MRT_IMAGE_ORDER" ) ) : 1;
 	const bool imageOrder = imageOrderMode != 0;
 	// the open pixels' numbers (lampimage::Table::pixels) in Z order of their place
@@ -2726,6 +2730,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
 			CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
 			P.lampSeen.clocks = dImageClocks.as<unsigned long long>();
+		}
+		// mrt-199: each job's rays (ORDER 3 reads the marking jobs'; with the clocks, both phases' are reported)
+		if( imageOrderMode == 3 || P.lampSeen.clocks ){
+			if( !dImageJobRays.alloc( jobs * sizeof( unsigned ) ) ){ cerr << "gpu: out of device memory (lamp images' job rays)" << endl;  return false; }
+			CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
+			P.lampSeen.jobRays = dImageJobRays.as<unsigned>();
 		}
 	}
 	// mrt-181: the lamps seen through the lens
@@ -3037,6 +3047,23 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	int imageMarkLaunches = 0;
 	double imageMarkMs = 0.0;		// (in tCamera below; taken out where the camera's time is reported)
 	std::vector<unsigned char> imageMarksHost;		// mrt-199: the marks as the counting points read them, for their order
+	std::vector<float> imageRaysAPoint;			// mrt-199 (ORDER 3): by open pixel (T.pixels), the rays a marking point of it took
+	// mrt-199 (measuring): a phase's jobs by their rays (GpuImages::jobRays): the longest, and the share of all rays in the longest 1%, 0.1%
+	auto imageJobRays = [&]( const char* phase, unsigned count, std::vector<unsigned>* keep ) -> bool {
+		if( !dImageJobRays.p ) return true;
+		std::vector<unsigned> r( count );
+		CUDA_CHECK( cudaMemcpy( r.data(), dImageJobRays.p, count * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
+		CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
+		if( keep ) *keep = r;
+		if( !P.lampSeen.clocks ) return true;
+		std::sort( r.begin(), r.end(), std::greater<unsigned>() );
+		double all = 0.0, top1 = 0.0, top01 = 0.0;
+		for( size_t i = 0; i < r.size(); i++ ){ all += r[i];  if( i < r.size() / 100 ) top1 += r[i];  if( i < r.size() / 1000 ) top01 += r[i]; }
+		cerr << "image job rays, " << phase << ": " << count << " jobs, the longest " << ( count ? r[0] : 0 ) << ", the 10th " << ( count > 10 ? r[9] : 0 )
+			<< ", the 1000th " << ( count > 1000 ? r[999] : 0 ) << ", median " << ( count ? r[count / 2] : 0 ) << "; the longest 1% " << top1 / std::max( all, 1.0 )
+			<< " of their rays, 0.1% " << top01 / std::max( all, 1.0 ) << endl;
+		return true;
+	};
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
 		const size_t w = (size_t)P.lamp.cam.w, h = T.open.size() / w;
@@ -3064,6 +3091,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "lamp images: " << lampimage::markedCells( T, marks, w ) << " of " << T.pixels.size() * T.cells * T.cells << " cells marked (in " << found
 				<< " a marking point found a lamp, the others touch one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( imageMarkMs = ms( tRender ) - tMark ) << " ms" << endl;
 			if( !imageClocks( "marking", imageMarkMs ) ) return false;
+			std::vector<unsigned> jr;
+			if( !imageJobRays( "marking", L.lampSeen.jobs, imageOrderMode == 3 ? &jr : nullptr ) ) return false;
+			if( !jr.empty() ){
+				imageRaysAPoint.assign( T.pixels.size(), 0.0f );
+				for( size_t q = 0; q < T.pixels.size(); q++ ){
+					double sum = 0.0;
+					for( int r = 0; r < L.lampSeen.jobsEach; r++ ) sum += jr[q * L.lampSeen.jobsEach + r];
+					imageRaysAPoint[q] = (float)( sum / T.markEach );
+				}
+			}
 		}
 		CUDA_CHECK( cudaMemcpy( dImageMarks.p, marks.data(), marks.size(), cudaMemcpyHostToDevice ) );
 		imageCellsMarked = lampimage::markedCells( T, marks, w );
@@ -3090,11 +3127,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "gpu: lamp images: " << order.size() << " jobs of marked cells, then " << rest.size() << " others, of " << L.lampSeen.jobs << ", pixels in Z order, "
 				<< ( imageOrderMode == 2 ? "in rounds" : "each lane the next" ) << endl;
 			order.insert( order.end(), rest.begin(), rest.end() );
+			if( imageOrderMode == 3 && !imageRaysAPoint.empty() ){		// the costliest first, in buckets of 2x, each in the order above
+				std::vector<std::pair<int, unsigned>> key( order.size() );
+				int most = 0;
+				for( size_t i = 0; i < order.size(); i++ ){
+					const unsigned jb = order[i], q = jb / each;
+					const int c = (int)( jb % each ) / parts, r = (int)( jb % each ) % parts;
+					const size_t pixel = (size_t)T.pixels[q];
+					const int count = imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )] ? T.full : T.few;
+					const double cost = (double)std::min( IMAGE_JOB, count - r * IMAGE_JOB ) * imageRaysAPoint[q];
+					const int b = cost < 1.0 ? 0 : 1 + (int)std::log2( cost );
+					key[i] = { -b, jb };
+					most = std::max( most, b );
+				}
+				std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
+				for( size_t i = 0; i < order.size(); i++ ) order[i] = key[i].second;
+				cerr << "gpu: lamp images: the counting jobs the costliest first (MRT_IMAGE_ORDER=3: their points x the rays of their pixel's marking points; the first about 2^"
+					<< most - 1 << " rays)" << endl;
+			}
 			CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
 			CUDA_CHECK( cudaMemset( dImageOut.p, 0, dImageOut.bytes ) );
 			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();  L.lampSeen.rounds = imageOrderMode == 2;
 		}
 		if( !launchImages( L ) ) return false;
+		if( !imageJobRays( "counting", L.lampSeen.jobs, nullptr ) ) return false;
 		std::vector<float3> brought( P.lampSeen.jobs );
 		CUDA_CHECK( cudaMemcpy( brought.data(), dImageOut.p, dImageOut.bytes, cudaMemcpyDeviceToHost ) );
 		imagePic.assign( numPix, gmVector3() );
