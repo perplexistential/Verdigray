@@ -316,84 +316,12 @@ struct ImageLane {
 };
 static_assert( sizeof( ImageLane ) <= IMAGE_LANE_BYTES, "gpu_host.cc sizes GpuImages::lanes by it" );
 
-// mrt-199: the hint the points' threads are put in order by (OptiX 9.1 guide 8: optixReorder, from a ray generation program
-//  only): bit 7 a hit, bit 6 a surface the way goes on at (glass, or a sharp mirror share the points take), bits 5-0 the
-//  primitive's number / 256 (the lathe meshes are numbered ring by ring, so near numbers lie near). A hint and no more
-static __device__ __noinline__ unsigned imageHint(){
-	if( !optixHitObjectIsHit() ) return 0u;
-	const OptixPrimitiveType pt = optixGetPrimitiveType( optixHitObjectGetHitKind() );
-	if( pt != OPTIX_PRIMITIVE_TYPE_TRIANGLE && pt != OPTIX_PRIMITIVE_TYPE_CUSTOM ) return 1u << 7;		// (a strand)
-	const unsigned prim = optixHitObjectGetPrimitiveIndex() + (unsigned)params.instBase[optixHitObjectGetInstanceId()];
-	const unsigned bits = params.lamp.surf[pt == OPTIX_PRIMITIVE_TYPE_TRIANGLE ? params.triangles[prim].surface : params.spheres[prim].surface].bits;		// (custom: a sphere, as in reorderHint)
-	return 1u << 7 | ( bits & ( LAMP_GLASS | LAMP_IMAGE_MIRROR ) ? 1u << 6 : 0u ) | ( prim >> 8 & 63u );
-}
-// traceClosest, with the threads put in order between the hit and its program (only from __raygen__images): the same ray,
-//  payloads and Hit as traceMask's. Not where traceClosest has steps of its own (strands, edge shells)
-template<bool SORT> static __forceinline__ __device__ Hit imageTrace( float3 o, float3 d, float time ){
-	if constexpr( !SORT ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (the callable: never optixReorder)
-	else{
-	if( !params.lampSeen.reorder || params.curveInside || params.hasShells ) return traceClosest( o, d, 0.0f, INF, -1, time );		// (strands, edge shells: as before)
-	unsigned p0 = 0, p1 = (unsigned)-1, p2 = HIT_MISS, p3 = 0, p4 = 0;
-	optixTraverse( params.handle, o, d, 0.0f, INF, time, OptixVisibilityMask( 1 ), OPTIX_RAY_FLAG_NONE, 0, 1, 0, p0, p1, p2, p3, p4 );
-	optixReorder( imageHint(), 8 );
-	optixInvoke( p0, p1, p2, p3, p4 );
-	Hit h;
-	h.time = time;
-	h.t = __uint_as_float( p0 );  h.prim = p1;  h.kind = p2;
-	h.b1 = __uint_as_float( p3 );  h.b2 = __uint_as_float( p4 );
-	return h;
-	}
-}
-
-// mrt-199: lights.h's nearestTracedLight with lightIntersect inlined, for the points alone (GpuImages::inlineLights): there it
-//  is one called copy (MRT_HD_CALL), so each lamp's test is a call, around which the lane's live registers are kept and
-//  read back. The same arithmetic, line for line (what is changed there is to be changed here); the same bytes is checked
-//  by the picture's md5, as inlining may join a multiply and an add another way
-static __forceinline__ __device__ bool imageLightIntersect( const GpuLight& L, float3 o, float3 d, float t0, float t1, float& t, bool& front ){
-	if( !L.traced ) return false;
-	if( L.shape == LIGHT_RECT ){
-		const float denom = dot( d, L.normal );
-		if( fabsf( denom ) < 1e-6f ) return false;		// in the panel's plane (scene.cc)
-		t = dot( L.position - o, L.normal ) / denom;
-		if( !( t > t0 && t < t1 ) ) return false;
-		const float3 q = o + d * t - L.position;
-		if( fabsf( dot( q, L.rectU ) ) > 0.5f * L.width || fabsf( dot( q, L.rectV ) ) > 0.5f * L.height )
-			return false;
-		front = denom < 0.0f;
-		return true;
-	}
-	const float3 oc = o - L.position;
-	const float b = dot( oc, d ), c = dot( oc, oc ) - L.radius * L.radius;
-	const float3 perp = oc - d * b;
-	const float disc = L.radius * L.radius - dot( perp, perp );
-	if( disc < 0.0f ) return false;
-	const float sq = sqrtf( disc );
-	const float q = b > 0.0f ? -( b + sq ) : -( b - sq );
-	float tn = q, tf = c / q;
-	if( q == 0.0f ){ tn = -sq;  tf = sq; }
-	if( tn > tf ){ const float x = tn;  tn = tf;  tf = x; }
-	if( tn > t0 && tn < t1 ) t = tn;
-	else if( tf > t0 && tf < t1 ) t = tf;
-	else return false;
-	front = c > 0.0f;
-	return true;
-}
-static __forceinline__ __device__ int imageNearestLight( float3 o, float3 d, float t0, float t1, float& t, bool& front ){
-	int hit = -1;
-	for( int i = 0; i < params.numLights; i++ ){
-		float tl;
-		bool fl;
-		if( imageLightIntersect( params.lights[i], o, d, t0, t1, tl, fl ) ){ t1 = tl;  t = tl;  front = fl;  hit = i; }
-	}
-	return hit;
-}
-
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
 //  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
 //  wait: the lane's waiting branches, in the lanes' buffer (ImageHot)
 // mrt-199: a film point's own random numbers: xoshiro256**'s state filled by SplitMix64 (sampling.h splitmix64), chained over all
 //  that makes the point unique, each mixed in before the next: the render's seed (a frame of a --sequence has its own), the phase
-//  (counting, marking, a probe), its pixel, its cell and its number in the cell. prng.di.unimi.it: "We suggest to use SplitMix to
+//  (counting or marking), its pixel, its cell and its number in the cell. prng.di.unimi.it: "We suggest to use SplitMix to
 //  initialize the state of a generator starting from a 64-bit seed"; splitmix64.c: "an excellent choice to fill the state of other
 //  generators starting from a seed". No point's numbers depend on another's, so the jobs may cut the points anywhere
 static __forceinline__ __device__ void imagePointSeed( Rng& r, unsigned long long phase, int pixel, int cell, int point ){
@@ -408,18 +336,17 @@ static __forceinline__ __device__ void imagePointSeed( Rng& r, unsigned long lon
 static __forceinline__ __device__ unsigned long long imageFixed( float v ){
 	return !( v > 0.0f ) ? 0ull : v >= 2147483648.0f ? 0x7FFFFFFFFFFFFFFFull : (unsigned long long)llrint( (double)v * 4294967296.0 );
 }
-template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
+static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
 	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	L.going = false;
 	const float3 dir = mnF( a.d ), o = a.len ? leave( mnF( a.from ), a.gn, dir ) : C.eye;
-	const Hit h = imageTrace<SORT>( o, dir, L.time );
+	const Hit h = traceClosest( o, dir, 0.0f, INF, -1, L.time );
 	tTrace = tLights = clock64();
 	active = __popc( __activemask() );
 	float t = h.kind == HIT_MISS ? INF : h.t, tl;
 	bool front = false;
-	const int hl = params.numTraced <= 0 ? -1 : params.lampSeen.inlineLights ? imageNearestLight( o, dir, 0.0f, t, tl, front )
-		: nearestTracedLight( params, o, dir, 0.0f, t, tl, front );
+	const int hl = params.numTraced <= 0 ? -1 : nearestTracedLight( params, o, dir, 0.0f, t, tl, front );
 	if( hl >= 0 ) t = tl;
 	for( int k = 0; a.len && k < params.numLights; k++ ){
 		const GpuLight& Lt = params.lights[k];
@@ -429,7 +356,7 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 	if( hl >= 0 ){
 		if( !front || !a.len ) return;
 		if( params.lampSeen.marking ){		// mrt-193: a marking point's find is its cell's mark, and no light (many lanes may write the same 1)
-			if( max3( a.T ) > 0.0f && !params.lampSeen.probe ) params.lampSeen.marks[L.markAt] = 1;		// (mrt-199: a probe's points mark nothing)
+			if( max3( a.T ) > 0.0f ) params.lampSeen.marks[L.markAt] = 1;
 			return;
 		}
 		const GpuLight& Lt = params.lights[hl];
@@ -507,16 +434,10 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 
 // a lane's share of a launch: run by the points' own ray generation program (__raygen__images), or with MRT_IMAGE_CC=1
 //  as SBT callable 4, as before mrt-199 (gpu_host.cc launchImages)
-//  mrt-199, DIRECT (GpuImages::direct, MRT_IMAGE_DIRECT=1, to time it): the lane's state worked on where it lies, in the lanes'
-//  buffer, not in a copy held in registers. The copy is live across each trace, so it is kept and read back there (the
-//  points' raygen's continuation stack: 352 B a thread, MEASURED, o/comp.g4.log); in place, only the lane's address is.
-//  The same arithmetic, the same order: the same picture
-template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void imageRun( ImageLane* lane ){
+static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
-	ImageHot copy;
-	if constexpr( !DIRECT ) copy = lane->h;
-	ImageHot& L = DIRECT ? lane->h : copy;
+	ImageHot L = lane->h;
 	int rays = 0;
 	// mrt-199 (GpuImages::clocks, measuring only): this lane's counts
 	unsigned long long* clk = G.clocks ? G.clocks + (size_t)( ( (char*)lane - G.lanes ) / IMAGE_LANE_BYTES ) * IMAGE_CLOCKS : nullptr;
@@ -563,9 +484,8 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 			L.waiting = 0;  L.going = false;
 			const int pixel = G.pixels[j / G.jobsEach], r = (int)( j % G.jobsEach );
 			// mrt-193: the marking points have random numbers of their own, as Scene::markLampImages'
-			//  mrt-199: and a probe's points (GpuImages::probe) their own again: the marking points' are as they were
-			const unsigned long long stream = params.seed ^ ( G.probe ? 0x2545F4914F6CDD1DULL : G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
-			int count = G.probe ? G.probe : G.markEach, cell = 0;
+			const unsigned long long stream = params.seed ^ ( G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
+			int count = G.markEach, cell = 0;
 			L.point = r * G.jobPoints;
 			L.own = 0.0f;  L.markAt = 0;
 			if( !G.marking ){
@@ -598,7 +518,7 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 				u = ( px * G.cells + cell % G.cells + u - floor( u ) ) / G.cells;
 				v = ( py * G.cells + cell / G.cells + v - floor( v ) ) / G.cells;
 			}
-			if( G.pointSeed ) imagePointSeed( L.rng, G.probe ? 3 : G.marking ? 2 : 1, pixel, G.marking ? 0 : j % G.jobsEach / G.parts, L.point );
+			if( G.pointSeed ) imagePointSeed( L.rng, G.marking ? 2 : 1, pixel, G.marking ? 0 : j % G.jobsEach / G.parts, L.point );
 			L.point++;
 			L.time = L.rng.uniform();
 			ImageAt& a = L.at;
@@ -610,7 +530,7 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 		long long tTrace = 0, tLights = 0;
 		unsigned active = 0;
 		const long long c0 = clk ? clock64() : 0;
-		imageRay<SORT>( L, lane->wait, tTrace, tLights, active );
+		imageRay( L, lane->wait, tTrace, tLights, active );
 		if( clk ){
 			const long long c1 = clock64();
 			cTrace += tTrace - c0;  cLights += tLights - tTrace;  cShade += c1 - tLights;
@@ -629,15 +549,14 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 	if( L.job ) atomicAdd( G.state + 1, 1u );
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
 	if( G.smLanes ) atomicSub( G.smLanes + 2 * sm, 1u );
-	if constexpr( !DIRECT ) lane->h = L;
+	lane->h = L;
 }
 static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
-extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun<false>( lane ); }
+extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun( lane ); }
 static __forceinline__ __device__ void imageLane(){ optixContinuationCall<void, ImageLane*>( 4, imageLaneAt() ); }
 // mrt-199: the points' launches by a ray generation program of their own. OptiX 9.1 guide, 15.2: continuation callables
 //  "need to be executed by the scheduler to support recursive rays with optixTrace. This support of recursion may result in
 //  additional overhead"; a ray generation program traces with no callable between
 extern "C" __global__ void __raygen__images(){
-	if( params.lampSeen.direct ) imageRun<true, true>( imageLaneAt() );
-	else imageRun<true>( imageLaneAt() );
+	imageRun( imageLaneAt() );
 }
