@@ -391,6 +391,23 @@ static __forceinline__ __device__ int imageNearestLight( float3 o, float3 d, flo
 // one ray of a lane's walk, and the ways on from where it lands: Scene::glassWays
 //  mrt-199: tTrace, tLights: clock64() after the trace and after the lamps' tests (GpuImages::clocks); active: the warp's lanes after the trace
 //  wait: the lane's waiting branches, in the lanes' buffer (ImageHot)
+// mrt-199: a film point's own random numbers: xoshiro256**'s state filled by SplitMix64 (sampling.h splitmix64), chained over all
+//  that makes the point unique, each mixed in before the next: the render's seed (a frame of a --sequence has its own), the phase
+//  (counting, marking, a probe), its pixel, its cell and its number in the cell. prng.di.unimi.it: "We suggest to use SplitMix to
+//  initialize the state of a generator starting from a 64-bit seed"; splitmix64.c: "an excellent choice to fill the state of other
+//  generators starting from a seed". No point's numbers depend on another's, so the jobs may cut the points anywhere
+static __forceinline__ __device__ void imagePointSeed( Rng& r, unsigned long long phase, int pixel, int cell, int point ){
+	uint64_t x = params.seed;
+	x = splitmix64( x ) ^ phase;
+	x = splitmix64( x ) ^ (uint64_t)(unsigned)pixel;
+	x = splitmix64( x ) ^ (uint64_t)(unsigned)cell;
+	x = splitmix64( x ) ^ (uint64_t)(unsigned)point;
+	for( int i = 0; i < 4; i++ ) r.s[i] = splitmix64( x );
+}
+// mrt-199: a share of light in fixed point, 2^-32 units (GpuImages::pixelSum): whole numbers add up the same in any order
+static __forceinline__ __device__ unsigned long long imageFixed( float v ){
+	return !( v > 0.0f ) ? 0ull : v >= 2147483648.0f ? 0x7FFFFFFFFFFFFFFFull : (unsigned long long)llrint( (double)v * 4294967296.0 );
+}
 template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, long long& tTrace, long long& tLights, unsigned& active ){
 	ImageAt& a = L.at;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
@@ -418,7 +435,12 @@ template<bool SORT> static __forceinline__ __device__ void imageRay( ImageHot& L
 		const GpuLight& Lt = params.lights[hl];
 		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
 		const float own = L.own * imageShare( max3( a.T ) );
-		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
+		const float3 add = E / ( params.lampSeen.n * a.k + own );
+		if( unsigned long long* ps = params.lampSeen.pixelSum ){		// (mrt-199: by pixel, whole numbers)
+			ps += 3 * (size_t)( ( L.job - 1 ) / params.lampSeen.jobsEach );
+			atomicAdd( ps, imageFixed( add.x ) );  atomicAdd( ps + 1, imageFixed( add.y ) );  atomicAdd( ps + 2, imageFixed( add.z ) );
+		}
+		else L.sum = L.sum + add;
 		imageCount( a.mirror ? IMAGE_BY_POINTS_M : IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
 		imageCount( IMAGE_POINTS_WEIGHED, mean3( E ) / ( params.lampSeen.n * a.k + own ) * 1024.0f );
 		imageCount( a.mirror ? IMAGE_HITS_M : IMAGE_HITS );
@@ -544,26 +566,26 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 			//  mrt-199: and a probe's points (GpuImages::probe) their own again: the marking points' are as they were
 			const unsigned long long stream = params.seed ^ ( G.probe ? 0x2545F4914F6CDD1DULL : G.marking ? 0xB7E151628AED2A6BULL : 0x5D8E3A1B7C4F2069ULL );
 			int count = G.probe ? G.probe : G.markEach, cell = 0;
-			L.point = r * IMAGE_JOB;
+			L.point = r * G.jobPoints;
 			L.own = 0.0f;  L.markAt = 0;
 			if( !G.marking ){
 				cell = r / G.parts;
 				const size_t at = (size_t)( pixel % C.w * G.cells + cell % G.cells ) + (size_t)( pixel / C.w * G.cells + cell / G.cells ) * ( (size_t)C.w * G.cells );
 				count = G.marks[at] ? G.full : G.few;
-				L.point = r % G.parts * IMAGE_JOB;
+				L.point = r % G.parts * G.jobPoints;
 				L.own = (float)( count * G.cells * G.cells );
 			}
-			L.end = L.point + IMAGE_JOB < count ? L.point + IMAGE_JOB : count;
+			L.end = L.point + G.jobPoints < count ? L.point + G.jobPoints : count;
 			// (one shift for all the points of a cell; of a pixel: the marking ones, and with 1 cell, where it is the shift of before the cells)
 			L.rng.seed( stream, (unsigned long long)pixel + ( (unsigned long long)cell << 32 ), 2 );
 			L.u0 = L.rng.uniformD();  L.v0 = L.rng.uniformD();
-			L.rng.seed( stream, (unsigned long long)j, 3 );
+			if( !G.pointSeed ) L.rng.seed( stream, (unsigned long long)j, 3 );		// (mrt-199: else each point's own, below)
 		}
 		const int j = L.job - 1;
 		if( !L.going && L.waiting ){ L.at = lane->wait[--L.waiting];  L.going = true; }
 		if( !L.going ){
 			if( L.pointRays ) pointEnds();
-			if( L.point >= L.end ){ if( !G.marking ) G.out[j] = L.sum;  if( G.jobRays ) G.jobRays[j] = L.jobRays;  L.job = 0;  continue; }
+			if( L.point >= L.end ){ if( !G.marking && G.out ) G.out[j] = L.sum;  if( G.jobRays ) G.jobRays[j] = L.jobRays;  L.job = 0;  continue; }
 			const int pixel = G.pixels[j / G.jobsEach], px = pixel % C.w, py = pixel / C.w;
 			double u = L.u0 + L.point * 0.7548776662466927, v = L.v0 + L.point * 0.5698402909980532;		// the R2 sequence
 			if( G.marking ){		// mrt-193: over its pixel
@@ -576,6 +598,7 @@ template<bool SORT, bool DIRECT = false> static __forceinline__ __device__ void 
 				u = ( px * G.cells + cell % G.cells + u - floor( u ) ) / G.cells;
 				v = ( py * G.cells + cell / G.cells + v - floor( v ) ) / G.cells;
 			}
+			if( G.pointSeed ) imagePointSeed( L.rng, G.probe ? 3 : G.marking ? 2 : 1, pixel, G.marking ? 0 : j % G.jobsEach / G.parts, L.point );
 			L.point++;
 			L.time = L.rng.uniform();
 			ImageAt& a = L.at;
