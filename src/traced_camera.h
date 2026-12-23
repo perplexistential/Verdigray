@@ -39,6 +39,19 @@
 //                      pupil's diameter (the thin lens: 2 x aperture x lens_units).
 //                      Stars around bright lights and the halo come from the light.
 //                      Needs `lens` or an `aperture`.
+//   film_diffraction on|off  mrt-198 (film_psf.h): the lens's diffraction pattern
+//                      spread over the finished linear picture, each pixel's light
+//                      to its neighbours (the glow a real lens gives a reflection far
+//                      over white, in place of a clipped stair-step edge), at the
+//                      view's f-number: a `lens` (or the traced stand-in for the thin
+//                      lens) its own; `lens_model thin` with an `aperture` f / D; a
+//                      pinhole `lens_fstop`, else f/8 on a `lens_film` (else 36 mm)
+//                      wide film. Default: on for the path tracer; off for Whitted
+//                      and for a scene any of whose materials is drawn (ink lines,
+//                      edges, hatching, stipple, tone bands): drawings, not
+//                      photographs. Never with `diffraction on` or traced `glare`,
+//                      which trace the same pattern. CLI: --film-diffraction on|off.
+//                      Off: the picture is the same, byte for byte, as without it.
 // *****************************************************************************
 
 #ifndef TRACED_CAMERA_H
@@ -55,6 +68,7 @@ struct TracedCameraSettings {
 	double filmWidth = 0.0;		// mm; 0 = from the view
 	double mmPerUnit = 1000.0;
 	bool   diffraction = false;
+	int    filmDiffraction = -1;	// film_diffraction: 1 on, 0 off, -1 as the scene's kind says (mray.cc)
 	int    model = 0;			// lens_model: 0 traced (default), 1 thin; the CLI's wins
 	// set by mray.cc, not by words:
 	double fitTanX = 0.0;		// tan of the view's horizontal half-angle: the film's fit (filmWidth 0)
