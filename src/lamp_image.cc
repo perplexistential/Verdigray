@@ -118,13 +118,6 @@ void Scene::markLampImages( uint64_t seed, int threads ){
 	const LampCam& c = lamp.cam;
 	const size_t cw = (size_t)c.w * T.cells, ch = (size_t)c.h * T.cells;
 	counts.points = counts.rays = counts.markPoints = counts.markRays = 0;		// (this picture's)
-	if( lampimage::hashedMarks() ){		// (lamp_image.h: for a check)
-		T.marked.assign( cw * ch, 0 );
-		lampimage::hashMarks( T.marked );
-		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
-		cerr << "lamp images: MRT_POINT_HASH: no marking points, " << counts.cellsMarked << " cells marked by their number" << endl;
-		return;
-	}
 	if( T.few == T.full ){		// every cell is full whatever its mark (MRT_POINT_SHARE=1): the points as before the cells, and no marking points
 		T.marked.assign( cw * ch, 1 );
 		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
