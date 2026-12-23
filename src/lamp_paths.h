@@ -92,13 +92,14 @@ struct LampTracer {
 	LampGlare glare = {};				// cam.turn: mrt-189
 	std::vector<LampTarget> targets;
 	std::vector<surface_t*> objects;	// targets' surfaces
+	int glassTargets = 0;				// the first ones, glass; then (mrt-193) surfaces with a sharp mirror share
 	std::vector<Light*> lights;
 	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
 	double emitPower = 0.0, total = 0.0;	// a point on a lamp: density mean radiance / total
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	bool wax = false;					// mrt-173: lampWax() surfaces let them through
 	bool gloss = false;					// mrt-176: they go on from glossy and waxy surfaces
-	bool everywhere = false;			// mrt-180: towards everything; aimShare: of them at the glass
+	bool everywhere = false;			// mrt-180: towards everything; aimShare: of them at a target
 	double aimShare = 1.0;
 	int each = 1;						// mrt-180: lamp paths a camera sample (lamp::EACH)
 	// mrt-170: clear glass balls the camera may see a lamp path's vertex in (glass_join.h);

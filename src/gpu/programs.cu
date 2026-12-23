@@ -5201,9 +5201,9 @@ extern "C" __global__ void __raygen__lamps(){
 	}
 #ifdef MRT_LAMP_ALL
 	const bool aimed = params.lampAll.aimShare > 0.0f && rng.uniform() < params.lampAll.aimShare;
-	const int j = aimed ? min( P.numTargets - 1, (int)( rng.uniform() * P.numTargets ) ) : 0;
+	const int j = aimed ? lamp::pickTarget( P.targets, P.numTargets, rng.uniform() ) : 0;
 #else
-	const int j = min( P.numTargets - 1, (int)( rng.uniform() * P.numTargets ) );
+	const int j = lamp::pickTarget( P.targets, P.numTargets, rng.uniform() );
 #endif
 	const float ua = rng.uniform(), ph = 2.0f * PI * rng.uniform();
 	const float time = rng.uniform();		// in the shutter: what moves can stand in the light's way

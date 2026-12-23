@@ -32,7 +32,7 @@
 namespace mrt {
 namespace lamp {
 
-enum { MAX_TARGETS = 64 };		// glass objects aimed at: the largest ones (the rest stay the path tracer's)
+enum { MAX_TARGETS = 64 };		// objects aimed at: the largest glass ones, then (mrt-193) the largest with a sharp mirror share (the rest stay the path tracer's)
 
 // mrt-171, a camera with a lens. A path to it has one more vertex, the point q where its ray
 //  crosses the plane through the eye (the thin lens itself; a traced lens's entrance pupil,
@@ -90,8 +90,18 @@ MRT_LP void lensRays( const LensCam<V, R>& c, R fx, R fy, const V& a, const V& w
 		dy = w + dy * ( R( 1 ) / (R)sqrt( dot( dy, dy ) ) ) - p0;
 	}
 }
-// a glass object's bounding sphere
-template<class V, class R> struct Target { V c;  R r; };
+// an object's bounding sphere, aimed at (glass; with `lamp_paths_everywhere` also a sharp mirror share,
+//  mrt-193); p: its chance among the targets when a lamp path is aimed (they sum to 1)
+template<class V, class R> struct Target { V c;  R r;  R p; };
+
+// the target an aimed lamp path takes for u in [0, 1): each by its p
+template<class V, class R>
+MRT_LP int pickTarget( const Target<V, R>* t, int k, R u ){
+	int j = 0;
+	R c = t[0].p;
+	while( j < k - 1 && !( u < c ) ){ j++;  c = c + t[j].p; }
+	return j;
+}
 
 template<class R> MRT_LP R root( R x ){ return x > R( 0 ) ? (R)sqrt( x ) : R( 0 ); }
 
@@ -191,7 +201,7 @@ MRT_LP V aim( const Target<V, R>& t, const V& y, R a, R sinPhi, R cosPhi ){
 	return e * ( st * cosPhi ) + f * ( st * sinPhi ) + w * ( R( 1 ) - m );
 }
 
-// the density of unit direction w from y: one of the k targets picked evenly, then aim()
+// the density of unit direction w from y: one of the k targets picked by its p, then aim()
 template<class V, class R>
 MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
 	R f = R( 0 );
@@ -203,13 +213,13 @@ MRT_LP R aimPdf( const Target<V, R>* t, int k, const V& y, const V& w ){
 			a = a * ( R( 1 ) / root( dot( a, a ) ) ) - w;
 			if( !( R( 0.5 ) * dot( a, a ) <= m ) ) continue;
 		}
-		f = f + R( 1 ) / m;
+		f = f + t[i].p / m;
 	}
-	return f / ( R( 6.283185307179586 ) * R( k ) );
+	return f / R( 6.283185307179586 );
 }
 
 // mrt-180, `lamp_paths_everywhere`: a lamp path leaves y towards everything: by the cosine, or
-//  (share g, where there is glass) at a target as above. pAim: aimPdf's
+//  (share g, where there are targets: glass and, mrt-193, sharp mirror shares) at a target as above. pAim: aimPdf's
 template<class R>
 MRT_LP R startPdf( R g, R pAim, R cosL ){
 	return g * pAim + ( R( 1 ) - g ) * cosL * R( 0.3183098861837907 );

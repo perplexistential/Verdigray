@@ -345,7 +345,7 @@ struct RenderSettings {
 	bool       waxLampPaths = true;
 	// ... and on from glossy and waxy surfaces (mrt-176)
 	bool       glossLampPaths = true;
-	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH
+	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH (12 aimed at glass and mirror shares both, mrt-193)
 	bool       lampPathsEverywhere = false;
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = false;
