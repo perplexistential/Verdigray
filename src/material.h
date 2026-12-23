@@ -16,6 +16,7 @@
 #include "stipple_set.h"
 #include "microfacet.h"
 #include "principled.h"
+#include "skin.h"
 #include "hair_bsdf.h"
 #include "thin_film.h"
 #include "procedural_texture.h"
@@ -179,10 +180,31 @@ class material{
 		double getNormalStrength( void ){ return normalStrength; }
 		double getUScale( void ){ return uvScaleU; }
 		double getVScale( void ){ return uvScaleV; }
-		bool usesUVs( void ){ return colorMap || normalMap; }
+		bool usesUVs( void ){ return colorMap || normalMap || roughMap || specMap; }
+		// mrt-194: the highlight's maps (single channel: the image's first; linear, as
+		//  Blender's Non-Color data), for the plain, skin, plastic and metal highlights:
+		//  roughness_map FILE     the roughness (alpha = R^2) at each point, in place
+		//                         of `roughness` / the Phong exponent's / skin_lobes'
+		//                         first lobe (skin's second keeps its ratio to the first)
+		//  specular_map FILE      a 0..1 factor on the highlight's strength (`specular`;
+		//                         a plastic's or a metal's is not scaled: ignored there)
+		//  bump_roughness on|off  (default off) the normal map's detail that a pixel
+		//                         averages away widens the highlight instead of
+		//                         vanishing (skin.h; needs normal_map and texture
+		//                         filtering, so camera rays and their mirror images)
+		image_texture* getRoughMap( void ){ return roughMap.get(); }
+		image_texture* getSpecMap( void ){ return specMap.get(); }
+		image_texture* getSlopeMap( void ){ return slopeMap.get(); }
+		// skin (skin.h), and the table its lobes' albedo comes from: also a plain
+		//  material's whose roughness changes over the surface (NULL otherwise)
+		bool isSkin( void ){ return skin.on; }
+		const skin_params* getSkin( void ){ return &skin; }
+		const skin::Table* getLobeTable( void ){ return lobeTable; }
+		bool hasLobes( void ){ return lobeTable != nullptr; }
+		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
 
 		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
-		bool isLayered( void ){ return layers.on(); }
+		bool isLayered( void ){ return layers.on() && !skin.on; }	// (skin takes the sheen itself)
 		layer_params* getLayers( void ){ return &layers; }
 
 		// hair fibre BSDF for path mode (begin_hair turns it on; hair_bsdf.h)
@@ -254,6 +276,10 @@ class material{
 		std::vector<gmVector3> paintRGB;
 		void setReflectance( std::shared_ptr<spectral::Curve> c );
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
+		std::shared_ptr<image_texture> roughMap, specMap, slopeMap;	// mrt-194 (slopeMap: bump_roughness, from normalMap)
+		bool bumpRough = false;
+		skin_params skin;
+		const skin::Table* lobeTable = nullptr;	// finish(); kept for the run
 		double normalStrength;
 		double uvScaleU, uvScaleV;
 		

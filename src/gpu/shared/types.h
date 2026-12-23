@@ -84,11 +84,15 @@ struct GpuProcTex {
 	float3 stopC[PROC_STOPS];
 };
 
+// mrt-194: skin::Table's rows (skin.h), one of LOBE_ROW floats per roughness j / (LOBE_NR - 1)
+enum { LOBE_NR = 16, LOBE_ROW = SPEC_E_N + 1 };
+
 // a surface's textures (Scene::surfaceAlbedo); image and proc indices, -1 none
 struct GpuSurfTex {
 	int   legacy;				// `texture FILE`: sphere or quad mapping, material::getColor(u, v)
 	int   colorMap, normalMap;	// UV images (meshes with OBJ vt)
 	float normalStrength, uScale, vScale;
+	int   roughMap, specMap, slopeMap;	// mrt-194 (material.h): roughness_map, specular_map, bump_roughness's slopes
 	int   proc;					// begin_texture
 	float objFrame[12];			// world -> object, 3 rows of 4 (surface_t::objectPoint at t = 0)
 };
@@ -191,6 +195,11 @@ struct GpuMaterial {
 	// mrt-97: the highlight's GGX lobe (microfacet.h): alpha, E(mu) of GGX(F0 0.04), Eavg
 	float  specAlpha, specEavg;
 	float  specE[SPEC_E_N];
+	// mrt-194 (skin.h): the highlight by the lobes' table (LaunchParams::lobeTables + lobeTable;
+	//  -1: none): skin's two lobes (the second's alpha = skinA2 x the first's, skinW1 of the
+	//  first) with the sheen below as its fuzz, or one lobe whose roughness the maps give
+	int    lobeTable, skin;
+	float  lobeF0, skinA2, skinW1;
 	// emission (any kind)
 	int    emits;
 	float3 emission;
@@ -644,6 +653,9 @@ struct LaunchParams {
 	const float3*        curveColors;
 	int                  curveKeys;
 	int                  curvePointCount;
+	// mrt-194 (skin.h): skin::Table after skin::Table, each LOBE_NR rows of SPEC_E_N E(mu)
+	//  and the row's Eavg
+	const float*         lobeTables;
 	// mrt-168: glass_split.h's waiting branches, MAX_WAITING of BRANCH_BYTES per pixel of the
 	//  launch. Only the MRT_GLASS_SPLIT IRs and the host have it: the other IRs stay as they
 	//  were, and get the struct up to here (gpu_host.cc paramsSize)

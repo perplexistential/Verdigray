@@ -1086,7 +1086,8 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 	return s;
 }
 static __forceinline__ __device__ bool hasTexture( const GpuMaterial& m ){
-	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0;
+	return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.normalMap >= 0 || m.tex.proc >= 0
+		|| m.tex.roughMap >= 0 || m.tex.specMap >= 0;
 }
 
 #define PI_D 3.14159265358979323846
@@ -2514,7 +2515,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// texture filtering (texfilter.h): this ray's footprint here
 		TexHit th = sh.th;
 		if( params.texFilter ) tfFootprint( th, rd, p );
-		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n ) : m.color;
+		MapOut maps = { -1.0f, 1.0f, 0.0f };		// mrt-194: the highlight's maps here
+		const float3 color = hasTexture( m ) ? surfaceAlbedo( m, params.images, params.procTex, th, n, &maps ) : m.color;
 
 		// the camera ray's first hit: the denoiser's guides
 		if( depth == 0 ){
@@ -2993,7 +2995,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		if( walkExit )                bs.initWalkExit( ns, wo );
 		else if( m.kind == MAT_HAIR ) bs.initHair( m, hairT, n, wo, strandSigma( m, h ) );
 		else                          bs.init( m, albedo, f0Lin, p, ns, wo, hasFilm ? &film : nullptr, params.glossCone != 0,
-		                                       params.layersWeighted != 0, params.shadingPhong != 0 );
+		                                       params.layersWeighted != 0, params.shadingPhong != 0,
+		                                       params.lobeTables, maps.rough, maps.spec, maps.bumpVar );
 #ifdef MRT_GLOSS_LIGHTS
 		// not where no bounce follows: the samples would bring light that the bounces never do
 		bs.setMirrorLights( MRT_ROUGH_ON && !( bounces >= maxBounces || depth + 1 >= maxVertices ) );
@@ -3144,11 +3147,11 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			causticLooked = causticHere = true;
 			const float3 E = causticIrradiance( params.caustics, p, ns );
 			if( sum3( E ) > 0.0f && nS == 0 )
-				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
+				addRadiance( L, mul( beta, mul( bs.kd, E ) ) * ( dShare * INV_PI * ( bs.ggxSpec ? ( 1.0f - bs.Eo ) * bs.shK : 1.0f ) ), 0 );		// path.cc: ( 1 - sss ) / pi
 			else if( sum3( E ) > 0.0f ){		// mrt-102: each lane's kd (path.cc kdK)
 				float3 c = mul( beta, mul( bs.kd, E ) ) * cw0;
 				for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], mul( kdX[j], E ) ) * cwX[j];
-				addRadiance( L, c * ( dShare * INV_PI * ( bs.ggxSpec ? 1.0f - bs.Eo : 1.0f ) ), 0 );
+				addRadiance( L, c * ( dShare * INV_PI * ( bs.ggxSpec ? ( 1.0f - bs.Eo ) * bs.shK : 1.0f ) ), 0 );
 			}
 		}
 
@@ -3281,7 +3284,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			if( fl ) kR = kR * ( 1.0f - fluorAbsorb( S, *fl, lambda ) );
 			beta = mul( mul( beta, T ), kR ) / ( 1.0f - bs.pMirror );
 			if( bs.ggxSpec )		// the diffuse's albedo under the GGX lobe, over its pick
-				beta = beta * ( ( 1.0f - bs.Eo ) / ( 1.0f - bs.pS ) );
+				beta = beta * ( ( 1.0f - bs.Eo ) * bs.shK / ( 1.0f - bs.pS ) );
 			if( max3( beta ) <= 0.0f ) break;
 			p = pi;
 			gn = gi;

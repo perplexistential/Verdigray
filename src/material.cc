@@ -565,6 +565,9 @@ void material::read( std::istream& ins ){
 		// Principled layers: plastic, clearcoat, sheen (principled.h) ////
 		else if( layers.read( cmd, ins ) ){}
 
+		// Skin: two highlight lobes and fuzz over the subsurface walk (skin.h) ////
+		else if( skin.read( cmd, ins ) ){}
+
 		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
 		else if( hair.read( cmd, ins ) ){}
 
@@ -575,7 +578,14 @@ void material::read( std::istream& ins ){
 
 		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
 		//  The rest of the line holds the arguments, so `strength` can be left out.
-		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale" ){
+		else if( cmd == "bump_roughness" ){
+			std::string w;
+			ins >> w;
+			if( w == "on" || w == "off" ) bumpRough = w == "on";
+			else std::cerr << "material: 'bump_roughness on|off'; ignored" << std::endl;
+		}
+		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale"
+				|| cmd == "roughness_map" || cmd == "specular_map" ){
 			std::string rest;
 			std::getline( ins, rest );
 			std::istringstream ls( rest );
@@ -601,6 +611,10 @@ void material::read( std::istream& ins ){
 					std::cerr << "material: '" << cmd << " FILE' needs a file; ignored" << std::endl;
 				else if( cmd == "texture_map" )
 					colorMap = image_texture::load( path );
+				else if( cmd == "roughness_map" )
+					roughMap = image_texture::load( path );
+				else if( cmd == "specular_map" )
+					specMap = image_texture::load( path );
 				else{
 					normalMap = image_texture::load( path );
 					normalStrength = strength;
@@ -749,9 +763,23 @@ void material::read( std::istream& ins ){
 	else layers.finish();
 	// the Phong highlight's GGX lobe (mrt-97, microfacet.h)
 	specAlpha = ggx::phongAlpha( phongExp );
+	// mrt-194 (skin.h): skin's words win over the layers', metal's, glass's, a mirror's
+	if( skin.on ){
+		if( metal.on || layers.plastic || layers.coat > 0.0 || bIsDielectric || bIsReflective || hair.on )
+			std::cerr << "material: `skin` with metal / plastic / clearcoat / refraction / reflect / hair words: those are ignored" << std::endl;
+		metal.on = false;  layers.plastic = false;  layers.coat = 0.0;
+		bIsDielectric = false;  bIsReflective = false;  hair.on = false;
+		bShadingOn = true;
+		specAlpha = skin.a1;
+	}
+	if( bumpRough && !normalMap ){
+		std::cerr << "material: bump_roughness needs a normal_map; ignored" << std::endl;
+		bumpRough = false;
+	}
+	slopeMap = bumpRough ? image_texture::slopeMoments( normalMap ) : nullptr;
 	if( specStrength > 0.0 ){
 		static TableCache<HighlightTable> highlights;
-		const double f0 = 0.04;
+		const double f0 = lobeF0();
 		const HighlightTable& t = highlights.get( f0, specAlpha, [&]{
 			HighlightTable n;
 			ggx::tabulateAlbedo( f0, specAlpha, n.E, n.Eavg );
@@ -759,6 +787,12 @@ void material::read( std::istream& ins ){
 		} );
 		std::copy( t.E, t.E + ggx::SPEC_E_N, specE );
 		specEavg = t.Eavg;
+	}
+	// the lobes' table by roughness (skin.h): skin, or a highlight that changes over the surface
+	if( !metal.on && !isLayered() && ( skin.on || ( specStrength > 0.0 && ( roughMap || slopeMap ) ) ) ){
+		static TableCache<skin::Table> lobeTables;
+		const double f0 = lobeF0();
+		lobeTable = &lobeTables.get( f0, 0.0, [&]{ skin::Table n;  n.fill( f0 );  return n; } );
 	}
 }
 

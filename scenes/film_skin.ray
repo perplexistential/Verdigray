@@ -1,0 +1,85 @@
+# scenes/film_skin.ray: skin (src/skin.h). Left: the plain material, one highlight lobe (phong 31: alpha 0.126,
+#  F0 0.04) over the subsurface walk. Middle: `skin`, its two lobes (alpha 0.25 and 0.125, 85 : 15, index 1.4).
+#  Right: `skin` with the fuzz (sheen 1). Colour and mean free path: Jensen et al. 2001, Skin2.
+# Written by scenes/make_film_materials.py (edit that, not this). Needs make fetch-hdri.
+begin_frame
+
+  integrator path
+  max_bounces 12
+  tonemap agx
+  exposure 0.6
+  environment ../models/hdri/studio_small_09_2k.hdr
+  environment_rotate -100
+  environment_intensity 1
+  environment_visible off
+
+  begin_scene
+    background .05 .05 .06
+    background2 .09 .09 .1
+
+    begin_poly
+      vertex -3 -0.16 -3
+      vertex  3 -0.16 -3
+      vertex  3 -0.16  3
+      vertex -3 -0.16  3
+      poly 3 2 1 0
+      transform 1 0 0 0
+                0 1 0 0
+                0 0 1 0
+                0 0 0 1
+      begin_material
+        color 0.35 0.35 0.35
+        ambient .1 .1 .1
+        specular 0
+      end_material
+    end_poly
+
+    begin_mesh
+      file film/head_rest.obj
+      translate -0.190 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        specular 1
+        phong 31
+        subsurface 0.907 0.602 0.517 0.001 1
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.000 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        subsurface 0.907 0.602 0.517 0.001 1
+      end_material
+    end_mesh
+    begin_mesh
+      file film/head_rest.obj
+      translate 0.190 0 0
+      smooth 1
+      begin_material
+        color 0.8153 0.6944 0.6180
+        ambient 0 0 0
+        skin
+        sheen 1
+        sheen_roughness 0.5
+        subsurface 0.907 0.602 0.517 0.001 1
+      end_material
+    end_mesh
+  end_scene
+
+  begin_view
+    eye 0 0.05 0.7
+    coi 0 0.0 0
+    up 0 1 0
+    vwidth 0.95
+    focal 1
+    aspect 2
+    xres 1200
+    n 8
+  end_view
+end_frame

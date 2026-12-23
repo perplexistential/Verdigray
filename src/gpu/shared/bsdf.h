@@ -245,6 +245,15 @@ struct Bsdf {
 	float ksG, sA, Eo, cplN, pS;	// ks, alpha, ks E(wo), 1 / (1 - ks Eavg), the lobe's pick
 	float3 kS;
 	const float* specE;		// GpuMaterial::specE
+	// mrt-194 (skin.h, path.cc's `gen`): the highlight by the lobes' table: two GGX lobes
+	//  of one F0 (lw1 of the first; 1: one lobe), and skin's fuzz: its strength, alpha,
+	//  colour, albedo at wo, what it leaves (1 - Es) and its pick within the lobe's
+	bool gen;
+	const float* lobeT;
+	float la1, la2, lw1, lf0, lt1, lt2;
+	int lj1, lj2;
+	float shW, shA, shEs, shK, pSh;
+	float3 cSheen;
 	LwFilm lwFilm;			// tl's view of the film (bs is built in place and not copied)
 	// one material's state at a time (kind says which), so the megakernel keeps one
 	union {
@@ -261,7 +270,50 @@ struct Bsdf {
 		int i = (int)floorf( x );
 		i = i < 0 ? 0 : i > SPEC_E_N - 2 ? SPEC_E_N - 2 : i;
 		const float t = clampf( x - i, 0, 1 );
+		if( gen ){		// skin::Lobes::E
+			const float* r1 = lobeT + lj1 * LOBE_ROW;
+			const float e1 = ( r1[i] * ( 1.0f - t ) + r1[i + 1] * t ) * ( 1.0f - lt1 )
+				+ ( r1[LOBE_ROW + i] * ( 1.0f - t ) + r1[LOBE_ROW + i + 1] * t ) * lt1;
+			if( lw1 >= 1.0f ) return e1;
+			const float* r2 = lobeT + lj2 * LOBE_ROW;
+			const float e2 = ( r2[i] * ( 1.0f - t ) + r2[i + 1] * t ) * ( 1.0f - lt2 )
+				+ ( r2[LOBE_ROW + i] * ( 1.0f - t ) + r2[LOBE_ROW + i + 1] * t ) * lt2;
+			return lw1 * e1 + ( 1.0f - lw1 ) * e2;
+		}
 		return specE[i] * ( 1.0f - t ) + specE[i + 1] * t;
+	}
+	// skin::Lobes (skin.h): the mean albedo, f cos, the density, a direction
+	MRT_HD float lobeEavg() const {
+		const float* r1 = lobeT + lj1 * LOBE_ROW;
+		const float e1 = r1[SPEC_E_N] * ( 1.0f - lt1 ) + r1[LOBE_ROW + SPEC_E_N] * lt1;
+		if( lw1 >= 1.0f ) return e1;
+		const float* r2 = lobeT + lj2 * LOBE_ROW;
+		return lw1 * e1 + ( 1.0f - lw1 ) * ( r2[SPEC_E_N] * ( 1.0f - lt2 ) + r2[LOBE_ROW + SPEC_E_N] * lt2 );
+	}
+	MRT_HD static void lobePlace( float alpha, int& j, float& t ){
+		const float x = sqrtf( clampf( alpha, 0.0f, 1.0f ) ) * ( LOBE_NR - 1 );
+		j = (int)x;
+		j = j < 0 ? 0 : j > LOBE_NR - 2 ? LOBE_NR - 2 : j;
+		t = clampf( x - j, 0.0f, 1.0f );
+	}
+	MRT_HD float3 lobeEval( float3 wiL ) const {
+		float3 f = ggx::evalCos( f3( lf0 ), woL, wiL, la1, la1 ) * lw1;
+		if( lw1 < 1.0f ) f = f + ggx::evalCos( f3( lf0 ), woL, wiL, la2, la2 ) * ( 1.0f - lw1 );
+		return f;
+	}
+	MRT_HD float lobePdf( float3 wiL ) const {
+		float p = lw1 * ggx::pdfVNDF( woL, wiL, la1, la1 );
+		if( lw1 < 1.0f ) p += ( 1.0f - lw1 ) * ggx::pdfVNDF( woL, wiL, la2, la2 );
+		return p;
+	}
+	MRT_HD float3 lobeSample( float u, float v ) const {
+		float a = la1;
+		if( lw1 < 1.0f ){
+			if( u < lw1 ) u = u / lw1;
+			else{ u = ( u - lw1 ) / ( 1.0f - lw1 );  a = la2; }
+		}
+		const float3 wm = ggx::sampleVNDF( woL, a, a, fminf_( u, 0.999999f ), v );
+		return wm * ( 2.0f * dot( woL, wm ) ) - woL;
 	}
 	// the diffuse's share toward wi: (1 - ks E(wo)) (1 - ks E(wi)) / (1 - ks Eavg)
 	MRT_HD float coupling( float3 wi ) const {
@@ -271,6 +323,11 @@ struct Bsdf {
 	MRT_HD void setSpecPick(){
 		const float wS = mean3( kS ) * specAlbedo( woL.z ), wD = aD * ( 1.0f - Eo );
 		pS = wD <= 0.0f ? 1.0f : clampf( wS / ( wS + wD ), 0.15f, 0.85f );
+		if( shW > 0.0f ){		// skin's fuzz is picked with the lobes (path.cc)
+			const float wF = shEs, wSk = shK * wS, wDk = shK * wD;
+			pS = wDk <= 0.0f ? 1.0f : clampf( ( wSk + wF ) / ( wSk + wF + wDk ), 0.15f, 0.85f );
+			pSh = wF > 0.0f ? clampf( wF / ( wF + wSk ), 0.1f, 0.9f ) : 0.0f;
+		}
 	}
 	// c (the lobe choice) picks the GGX lobe
 	MRT_HD bool specPicked( float c ) const {
@@ -303,6 +360,7 @@ struct Bsdf {
 	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_, float3 sigmaA ){
 		kind = MAT_HAIR;  wo = wo_;  ns = n;
 		hasFilm = false;  ggxSpec = false;
+		gen = false;  shW = 0.0f;  shK = 1.0f;  pSh = 0.0f;
 		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
 		hX = length( T ) > 0.0f ? T : cross( n, wo );
 		hX = normalize( hX );
@@ -322,6 +380,7 @@ struct Bsdf {
 	MRT_HD void initWalkExit( float3 ns_, float3 wo_ ){
 		kind = MAT_PHONG;  ns = ns_;  wo = wo_;
 		glossCone = false;  hasFilm = false;  ggxSpec = false;
+		gen = false;  shW = 0.0f;  shK = 1.0f;  pSh = 0.0f;
 		f0 = f3( 0 );  ax = ay = 0.0f;
 		R = f3( 0 );  kd = f3( 1 );
 		aD = 1.0f;  pMirror = 0.0f;
@@ -333,8 +392,11 @@ struct Bsdf {
 	// cone: LaunchParams::glossCone; weighted: LaunchParams::layersWeighted; phongHl:
 	//  LaunchParams::shadingPhong
 	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
-			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false, bool phongHl = false ){
+			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false, bool phongHl = false,
+			const float* lobeTables = nullptr, float mapRough = -1.0f, float mapSpec = 1.0f, float bumpVar = 0.0f ){
 		kind = m.kind;  ns = ns_;  wo = wo_;
+		gen = kind == MAT_PHONG && lobeTables && m.lobeTable >= 0 && !phongHl;
+		shW = 0.0f;  shK = 1.0f;  pSh = 0.0f;
 		glossCone = cone;
 		traced = false;
 		hasFilm = film_ != nullptr && kind == MAT_METAL;
@@ -345,8 +407,8 @@ struct Bsdf {
 		const float aR = mean3( R );
 		aD = mean3( kd );
 		pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
-		ks = kind == MAT_PHONG ? m.ks : 0.0f;
-		ggxSpec = ks > 0.0f && !phongHl;
+		ks = kind == MAT_PHONG ? m.ks * mapSpec : 0.0f;
+		ggxSpec = ( ks > 0.0f || gen ) && !phongHl;
 		if( ggxSpec ){
 			ksG = fminf_( 1.0f, ks );
 			ks = 0.0f;
@@ -356,8 +418,33 @@ struct Bsdf {
 			frameAround( ns, tX, tY );
 			woL = toLocal( wo );
 			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
+			if( gen ){
+				// path.cc: the lobes here, by the maps (roughness_map, bump_roughness)
+				float a1 = mapRough >= 0.0f ? fmaxf_( 1e-3f, mapRough * mapRough ) : m.specAlpha;
+				float a2 = m.skin ? a1 * m.skinA2 : a1;
+				if( bumpVar > 0.0f ){
+					a1 = fminf_( 1.0f, sqrtf( a1 * a1 + 2.0f * bumpVar ) );
+					a2 = fminf_( 1.0f, sqrtf( a2 * a2 + 2.0f * bumpVar ) );
+				}
+				lobeT = lobeTables + (size_t)m.lobeTable * LOBE_NR * LOBE_ROW;
+				lf0 = m.lobeF0;
+				la1 = clampf( a1, 1e-3f, 1.0f );  la2 = clampf( a2, 1e-3f, 1.0f );
+				lw1 = m.skin ? m.skinW1 : 1.0f;
+				lobePlace( la1, lj1, lt1 );
+				lobePlace( la2, lj2, lt2 );
+			}
 			Eo = ksG * specAlbedo( woL.z );
-			cplN = 1.0f / ( 1.0f - ksG * m.specEavg );
+			cplN = 1.0f / ( 1.0f - ksG * ( gen ? lobeEavg() : m.specEavg ) );
+			if( gen && m.skin && m.sheen > 0.0f ){
+				// the fuzz: white to the skin colour's hue (Burley 2012, as principled.h)
+				shW = m.sheen;  shA = m.sheenAlpha;
+				const float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
+				const float3 tint = lum > 0.0f ? albedo / lum : f3( 1 );
+				cSheen = f3( 1.0f - m.sheenTint ) + tint * m.sheenTint;
+				cSheen = f3( fmaxf_( 0.0f, cSheen.x ), fmaxf_( 0.0f, cSheen.y ), fmaxf_( 0.0f, cSheen.z ) );
+				shEs = shW * fminf_( 1.0f, max3( cSheen ) ) * principled::sheenAlbedo( m, woL.z );
+				shK = 1.0f - shEs;
+			}
 			setSpecPick();
 		}
 		phongExp = m.phongExp;
@@ -392,6 +479,14 @@ struct Bsdf {
 		}
 		default:{
 			float c = dot( ns, wi );
+			if( gen ){
+				// skin.h: fuzz + (1 - Es) (the lobes + what goes under)
+				if( !( c > 0.0f ) ) return f3( 0 );
+				const float3 wiL = toLocal( wi );
+				float3 f = kd * ( diffuseShare * c * INV_PI * coupling( wi ) ) + mul( kS, lobeEval( wiL ) );
+				if( shW > 0.0f ) f = f * shK + cSheen * ( shW * principled::sheenCos( woL, wiL, shA ) );
+				return f;
+			}
 			if( ggxSpec )
 				return c > 0.0f ? kd * ( diffuseShare * c * INV_PI * coupling( wi ) )
 					+ mul( kS, ggx::evalCos( f3( 0.04f ), woL, toLocal( wi ), sA, sA ) ) : f3( 0 );
@@ -406,6 +501,11 @@ struct Bsdf {
 		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
 		default:{
 			float c = dot( ns, wi );
+			if( gen ){
+				if( !( c > 0.0f ) ) return 0.0f;
+				return ( 1.0f - pMirror ) * ( ( 1.0f - pS ) * c * INV_PI
+					+ pS * ( pSh * c * INV_PI + ( 1.0f - pSh ) * lobePdf( toLocal( wi ) ) ) );
+			}
 			if( ggxSpec )
 				return c > 0.0f ? ( 1.0f - pMirror ) * ( ( 1.0f - pS ) * c * INV_PI
 					+ pS * ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 0.0f;
@@ -507,6 +607,28 @@ struct Bsdf {
 			b.ok = true;
 			return b;
 		}
+		if( gen && specPicked( c ) ){
+			// mrt-194 (skin.h, path.cc): the lobes and the fuzz, one picked, weighted by all
+			//  of them over the density of the pick
+			float3 wiL;
+			if( pSh > 0.0f && u < pSh ){
+				float x, y;
+				concentricDisc( u / pSh, v, x, y );
+				wiL = f3( x, y, sqrtf( fmaxf_( 0.0f, 1.0f - x * x - y * y ) ) );
+			}
+			else
+				wiL = lobeSample( pSh > 0.0f ? ( u - pSh ) / ( 1.0f - pSh ) : u, v );
+			if( wiL.z <= 0.0f ) return b;		// scattered below the surface: lost
+			const float pl = pSh * wiL.z * INV_PI + ( 1.0f - pSh ) * lobePdf( wiL );
+			if( !( pl > 0.0f ) ) return b;
+			float3 f = mul( kS, lobeEval( wiL ) ) * shK;
+			if( shW > 0.0f ) f = f + cSheen * ( shW * principled::sheenCos( woL, wiL, shA ) );
+			b.weight = f * ( 1.0f / ( pl * pS * ( 1.0f - pMirror ) ) );
+			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
+			b.pdf = pdf( b.wi );
+			b.ok = true;
+			return b;
+		}
 		if( specPicked( c ) ){
 			// the GGX lobe (mrt-97): weight kS F G2/G1 over its pick; MIS takes the whole pdf
 			const float3 wm = ggx::sampleVNDF( woL, sA, sA, u, v );
@@ -530,7 +652,7 @@ struct Bsdf {
 		b.weight = kd / ( 1.0f - pMirror );
 		b.pdf = ( 1.0f - pMirror ) * z * INV_PI;
 		if( ggxSpec ){		// the coupled diffuse over its pick
-			b.dScale = coupling( b.wi ) / ( 1.0f - pS );
+			b.dScale = coupling( b.wi ) * shK / ( 1.0f - pS );
 			b.weight = b.weight * b.dScale;
 			b.pdf = pdf( b.wi );
 		}

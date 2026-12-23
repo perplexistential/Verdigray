@@ -505,7 +505,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		bool front;
 		if( !tracedLights.empty() && nearestLight( ray.get_origin(), d, gmEPSILON, tHit, tl, front ) ) return;
 		material* m = s->getMaterial();
-		if( whittedShades( m ) || ( m->isHair() && !strcmp( s->name(), "hair" ) ) ) return;
+		if( whittedShades( m ) || ( m->isHair() && !strcmp( s->name(), "hair" ) ) || m->hasLobes() ) return;		// (mrt-194: skin.h's lobes are the camera's paths' alone)
 		const gmVector3 p = ray.get_p();
 		// a `geometry off` light stops a bounce (not a shadow ray): tracePath, going the other way
 		for( Light* l : lightsInScene )
