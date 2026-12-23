@@ -265,7 +265,8 @@ static __forceinline__ __device__ void imageCount( int what, float light = -1.0f
 static __forceinline__ __device__ float imageShare( float T ){ return T < IMAGE_FAINT ? T / IMAGE_FAINT : 1.0f; }
 
 // Scene::lampImageWeight
-static __device__ __noinline__ float imageWeight( float3 camD, float k, float T, float brings ){
+//  mirror: by a sharp mirror share on the way (mrt-193: counted apart)
+static __device__ __noinline__ float imageWeight( float3 camD, float k, float T, float brings, bool mirror ){
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	const mn::D3 d = mnD( camD );
 	const double t = C.wr / mn::dot( d, mnD( C.W ) );
@@ -276,8 +277,8 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 		if( brings > params.lampSeen.n * params.lampSeen.limit ) imageCount( IMAGE_STRONG );
 		return 1.0f;
 	}
-	imageCount( IMAGE_BY_CAMERA, brings );
-	imageCount( IMAGE_FINDS );
+	imageCount( mirror ? IMAGE_BY_CAMERA_M : IMAGE_BY_CAMERA, brings );
+	imageCount( mirror ? IMAGE_FINDS_M : IMAGE_FINDS );
 	const float cam = params.lampSeen.n * k;
 	// mrt-193: against the points of the cell the sample fell into
 	const GpuImages& G = params.lampSeen;
@@ -288,7 +289,7 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 }
 
 // a branch of a point's way through the glass, and all a lane keeps between launches
-struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len; };
+struct ImageAt { mn::D3 from, d;  float3 gn, T;  float k, p;  int len;  bool glass, mirror; };		// glass, mirror: it has met one (mrt-193)
 struct ImageLane {
 	Rng    rng;
 	double u0, v0;
@@ -328,14 +329,34 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		const float3 E = mul( Lt.color * ( PI / lightSolidAngle( Lt, C.eye ) ), a.T );
 		const float own = L.own * imageShare( max3( a.T ) );
 		L.sum = L.sum + E / ( params.lampSeen.n * a.k + own );
-		imageCount( IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
+		imageCount( a.mirror ? IMAGE_BY_POINTS_M : IMAGE_BY_POINTS, mean3( E ) / own * 1024.0f );
 		imageCount( IMAGE_POINTS_WEIGHED, mean3( E ) / ( params.lampSeen.n * a.k + own ) * 1024.0f );
-		imageCount( IMAGE_HITS );
+		imageCount( a.mirror ? IMAGE_HITS_M : IMAGE_HITS );
 		return;
 	}
 	const int s = h.kind == HIT_TRIANGLE || h.kind == HIT_SPHERE ? hitSurface( h ) : -1;
 	mn::D3 p, nn, g;
 	mn::Shape sh;
+	// mrt-193 (Scene::glassWays): on by a sharp mirror share, one way: R and the chance of the share from the material's
+	//  own colour, as the camera's bounce has them (bsdf.h init: pMirror), the reflection off the normal turned to the ray
+	if( s >= 0 && params.lampSeen.mirror && ( params.lamp.surf[s].bits & LAMP_IMAGE_MIRROR ) ){
+		if( a.len >= IMAGE_FAR || params.maxBounces <= 0 || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
+		if( mn::dot( nn, a.d ) > 0.0 ) nn = nn * -1.0;
+		const GpuMaterial& m = params.materials[s];
+		const float3 R = clamp01( m.reflect );
+		const float aR = mean3( R ), aD = mean3( mul( toLinear( m.color ), f3( 1 ) - R ) );
+		const float pick = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
+		const float3 T = mul( a.T, R );
+		const float p2 = imageShare( max3( T ) );
+		// (the camera's throughput after the share, T R / ( k pick ), is what its end rule reads; split: it has met glass)
+		const float k = split::alongMirror( a.k, pick, max3( T ) / ( a.k * pick ), a.len, a.glass );
+		const mn::D3 wi = a.d - nn * ( 2.0 * mn::dot( a.d, nn ) );
+		const double l = mn::len( wi );
+		if( !( L.rng.uniform() < p2 / a.p ) || !( k > 0.0f ) || !( l > 1e-10 ) || !( mn::dot( wi, nn ) > 0.0 ) ) return;
+		a.from = p;  a.d = wi * ( 1.0 / l );  a.gn = mnF( g );  a.T = T;  a.k = k;  a.p = p2;  a.len++;  a.mirror = true;
+		L.going = true;
+		return;
+	}
 	if( s < 0 || !( params.lamp.surf[s].bits & LAMP_GLASS ) || a.len >= IMAGE_FAR || !mneeHitD( h, a.from, a.d, p, nn, g, sh ) ) return;
 	const GpuMaterial& m = params.materials[s];
 	const bool entering = mn::dot( a.d, nn ) < 0.0;
@@ -365,6 +386,7 @@ static __forceinline__ __device__ void imageRay( ImageLane& L ){
 		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
 		ImageAt& to = q ? L.wait[L.waiting++] : a;
 		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.T = T;  to.k = k;  to.p = p2;  to.len = was.len + 1;
+		to.glass = true;  to.mirror = was.mirror;
 		if( !q ) L.going = true;
 	}
 }
@@ -423,7 +445,7 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 			a.from = mnD( C.eye );
 			a.d = mnD( C.U ) * ( C.llu + u * C.ru ) + mnD( C.Vv ) * ( C.llv + v * C.rv ) + mnD( C.W ) * (double)C.wr;
 			a.d = a.d * ( 1.0 / mn::len( a.d ) );
-			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;
+			a.gn = f3( 0 );  a.T = f3( 1 );  a.k = a.p = 1.0f;  a.len = 0;  a.glass = a.mirror = false;
 		}
 		imageRay( L );
 		rays++;

@@ -959,6 +959,8 @@ void GpuSceneBuilder::build( Scene& scene ){
 				o.bits = LAMP_GLOSSY;		// mrt-169 (Scene::lampLayered)
 			if( scene.meshJoin.on && ( o.bits & ( LAMP_MATT | LAMP_GLOSSY ) ) && scene.meshJoinable( s ) ) o.bits |= LAMP_JOIN;
 			if( T.gloss && ( o.bits & LAMP_BASE ) && ( o.bits & LAMP_GLOSSY ) ) onFromGloss = true;
+			// mrt-193: the lamp images' points go by its sharp mirror share (the CPU's own question; the card's bounce there is MAT_PHONG's mirror lobe)
+			if( scene.lampImages.on && scene.lampImages.mirror && g.kind == MAT_PHONG && lampImageMirror( s ) ) o.bits |= LAMP_IMAGE_MIRROR;
 		}
 		if( scene.meshJoin.on ) buildJoin( scene );
 		if( scene.lampAim ) scene.lampAim->flat( aimPlaces, aimNodes, aimRoots, aimLo, aimExt );
@@ -2654,7 +2656,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemset( dImageMarks.p, 0, dImageMarks.bytes ) );
 		P.lampSeen = { 1, 0, (float)T.n, (float)T.limit, T.points, 0, (unsigned)jobs, each, dImageOpen.as<char>(), dImagePixels.as<int>(),
 			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImageOut.as<float3>(),
-			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>() };
+			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), T.mirror ? 1 : 0 };
 		cerr << "gpu: lamp images: " << ( dImageOut.bytes + dImageLanes.bytes + dImageMarks.bytes ) / 1048576.0 << " MiB on the device" << endl;
 	}
 	// mrt-181: the lamps seen through the lens
@@ -3113,8 +3115,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< c[IMAGE_BY_POINTS] / 1048576.0 << " (" << c[IMAGE_HITS] << "); in pixels without points " << c[IMAGE_MISSED] / n << " (" << c[IMAGE_MISSES] << " finds, " << c[IMAGE_STRONG] << " of them over the limit)" << endl;
 		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] - imageMarkRays << " rays in " << imageLaunches - imageMarkLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps )
 			<< " ms; the marking points before the camera's samples: " << imageMarkRays << " rays in " << imageMarkLaunches << " launches, " << (int)imageMarkMs << " ms" << endl;
+		// mrt-193: the ways that hold a sharp mirror share (not in the line above), then both kinds as they are in the picture
+		if( P.lampSeen.mirror )
+			cerr << "lamp images: the lamps' light by a sharp mirror share, with glass or without, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA_M] / n << " (" << c[IMAGE_FINDS_M]
+				<< " finds), by the points " << c[IMAGE_BY_POINTS_M] / 1048576.0 << " (" << c[IMAGE_HITS_M] << ")" << endl;
+		else cerr << "lamp images: no points by a sharp mirror share (MRT_POINT_MIRROR=0): the camera's alone, as before" << endl;
 		cerr << "lamp images: the same with their weights: the camera's " << c[IMAGE_CAM_WEIGHED] / ( n * 1024.0 ) << " + the points' " << c[IMAGE_POINTS_WEIGHED] / 1048576.0 << " = "
-			<< c[IMAGE_CAM_WEIGHED] / ( n * 1024.0 ) + c[IMAGE_POINTS_WEIGHED] / 1048576.0 << endl;
+			<< c[IMAGE_CAM_WEIGHED] / ( n * 1024.0 ) + c[IMAGE_POINTS_WEIGHED] / 1048576.0 << ", against " << ( c[IMAGE_BY_POINTS] + c[IMAGE_BY_POINTS_M] ) / 1048576.0 << endl;
 		// mrt-193: the cells, as Scene::lampImageReport
 		const lampimage::Table& T = B.lampImages;
 		const double cellsAll = (double)T.pixels.size() * T.cells * T.cells, all = (double)T.pixels.size() * T.points, part = (double)T.few / T.full;

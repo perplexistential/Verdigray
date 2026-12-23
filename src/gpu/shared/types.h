@@ -326,6 +326,7 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_MATT = 8,			// and nothing more (no highlight, no subsurface): its matt share may be shared
 	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
 	LAMP_MIRROR = 128,		// mrt-180: lampMirror(): with `lamp_paths_everywhere` they are reflected by it
+	LAMP_IMAGE_MIRROR = 256,	// (64 is LAMP_JOIN, below) mrt-193: lampImageMirror(): the lamp images' points go by its sharp mirror share (lamp_image.h)
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
@@ -449,7 +450,8 @@ struct GpuJoinQueue {
 //  mrt-193 (lamp_image.h, the cells): a job is up to IMAGE_JOB points of one cell of one pixel, `parts` jobs a cell, as many
 //  points as the cell's mark gives it. In the marking points' launch (marking) a job is IMAGE_JOB of a pixel's
 //  markEach, and a find writes its cell's mark and adds no light
-enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_CAM_WEIGHED, IMAGE_POINTS_WEIGHED, IMAGE_COUNTS };	// lampimage::Counts
+enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_CAM_WEIGHED, IMAGE_POINTS_WEIGHED,
+	IMAGE_BY_CAMERA_M, IMAGE_BY_POINTS_M, IMAGE_FINDS_M, IMAGE_HITS_M, IMAGE_COUNTS };	// (_M: by a sharp mirror share, mrt-193)	// lampimage::Counts
 enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
 #define IMAGE_FAINT 0.1f		// lampimage::FAINT
 struct GpuImages {
@@ -467,6 +469,7 @@ struct GpuImages {
 	int                 cells, full, few;	// lampimage::Table's: cells a pixel's side, the points of a marked cell and of any other
 	int                 parts, markEach, marking;
 	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
+	int                 mirror;		// mrt-193: the points go by sharp mirror shares too (lampimage::Table::mirror)
 };
 // meshjoin::nextKey, with the surface's number
 MRT_HD unsigned long long joinKey( unsigned long long key, int surf, bool reflected ){

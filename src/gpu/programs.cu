@@ -2616,8 +2616,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #endif
 			}
 #ifdef MRT_MESH_JOIN
-			if( params.lampSeen.on && eyeLen > 0 && eyeLen < EYE_MIRROR && Lt.traced )		// mrt-182 (path.cc): seen by glass alone
-				w = imageWeight( camD, eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), Le ) ) );
+			// mrt-182 (path.cc): seen by glass alone; mrt-193: or by sharp mirror shares that the points go by too (eyeK, below; 0: the camera's alone)
+			if( params.lampSeen.on && eyeLen > 0 && ( eyeLen < EYE_MIRROR || eyeK > 0.0f ) && Lt.traced )
+				w = imageWeight( camD, eyeK, max3( meanBeta() ) * eyeK, mean3( mul( betaSum(), Le ) ), eyeLen >= EYE_MIRROR );
 #endif
 			const int cdepth = chain ? mneeFrom.rdepth : rdepth;		// clamped as the solver's would be
 			if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, cdepth );
@@ -3613,8 +3614,14 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #if defined( MRT_MESH_JOIN ) && defined( MRT_LAMP_ALL )
 		// mrt-193 (path.cc eyeMirror): a sharp mirror share is glass to the look: the next surface that is neither
 		//  merges the lamp paths' hits. The path's length goes on through it
-		if( b.specular && !b.countsBounce && m.kind == MAT_PHONG && params.merge.hits && eyeWas >= 0 && ( eyeWas & ( EYE_MIRROR - 1 ) ) < IMAGE_FAR ){
-			eyeLen = ( eyeWas + 1 ) | EYE_MIRROR;  eyeDist += tHit;
+		//  The lamp images' points go by it as well (lamp_image.h), where its chance is the material's own: pointsGo, and k as theirs
+		//  (mesh_join.cuh imageRay): the chance of this share and that of going on with this throughput. 0: no point goes this way
+		if( b.specular && !b.countsBounce && m.kind == MAT_PHONG && eyeWas >= 0 && ( eyeWas & ( EYE_MIRROR - 1 ) ) < IMAGE_FAR ){
+			const bool pointsGo = params.lampSeen.on && params.lampSeen.mirror && ( params.lamp.surf[surf].bits & LAMP_IMAGE_MIRROR );
+			if( params.merge.hits || pointsGo ){
+				eyeLen = ( eyeWas + 1 ) | EYE_MIRROR;  eyeDist += tHit;
+				eyeK = pointsGo ? split::alongMirror( eyeK, bs.pMirror, max3( meanBeta() ), depth, splitting ) : 0.0f;
+			}
 		}
 #endif
 		if( b.specular ){		// the mirror lobe: a chain's R vertex, or not a chain
