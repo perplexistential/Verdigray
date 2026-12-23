@@ -953,6 +953,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
 					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
+					| ( reliefFree( m ) ? LAMP_EVEN : 0 )		// mrt-193 (path.cc waxLook: the CPU's own question)
 					| ( T.everywhere && lampMirror( s, scene.settings.glossCone ) ? LAMP_MIRROR : 0 );
 			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) ) && !m->hasThinFilm()
 					&& !g.glass.on && !g.w.pathWhitted && !s->movesWithTime() )
@@ -2782,6 +2783,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.merge.count = dMergeCount.as<unsigned>();  P.merge.counts = dMergeCounts.as<unsigned long long>();
 		P.merge.ref = (float)S.ref;  P.merge.eye = make_float3( (float)S.eye[0], (float)S.eye[1], (float)S.eye[2] );
 		P.merge.paths = (float)mergeEach;  P.merge.again = 0;
+		P.merge.wax = S.wax ? 1 : 0;
 	}
 	// lamp paths from .. to - 1 of the picture's (again: a second time, for the store only: programs.cu lampAdd)
 	auto mergeLamps = [&]( unsigned long long from, unsigned long long to, int again ) -> bool {
@@ -3101,6 +3103,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< (double)mergeKept / P.sampleCount << " lamp hits kept a pass, " << asked / n << " of the camera's samples looked, "
 			<< ( asked > 0.0 ? (double)c[MERGE_TAKEN] / asked : 0.0 ) << " hits taken a look, of " << ( asked > 0.0 ? (double)c[MERGE_TRIED] / asked : 0.0 )
 			<< " in " << ( asked > 0.0 ? (double)c[MERGE_CELLS] / asked : 0.0 ) << " cells" << endl;
+		cerr << "gpu merge: where a walk through wax comes out" << ( P.merge.wax ? "" : " (MRT_MERGE_WAX=0: not looked for)" ) << ": " << (double)c[MERGE_WAX_ASKED] / n
+			<< " of the camera's samples looked, " << ( c[MERGE_WAX_ASKED] ? (double)c[MERGE_WAX_TAKEN] / (double)c[MERGE_WAX_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
 			<< " times; the passes' lamp paths " << (long long)mergeMs << " ms" << endl;
 	}

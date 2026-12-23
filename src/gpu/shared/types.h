@@ -327,6 +327,8 @@ enum { LAMP_GLASS = 1,		// lampGlass()
 	LAMP_WAX = 32,			// mrt-173: lampWax(), with `wax_lamp_paths on`: they walk through it (and LAMP_GLOSSY)
 	LAMP_MIRROR = 128,		// mrt-180: lampMirror(): with `lamp_paths_everywhere` they are reflected by it
 	LAMP_IMAGE_MIRROR = 256,	// (64 is LAMP_JOIN, below) mrt-193: lampImageMirror(): the lamp images' points go by its sharp mirror share (lamp_image.h)
+	LAMP_EVEN = 512,		// mrt-193: reliefFree(): no texture tilts its normal, so a lamp path keeps its hit wherever it lands on it:
+							//  a walk's exit there may be looked at (path.cc walkLook)
 	LAMP_GLOSSY = 16 };		// mrt-169: joined to the camera with its whole f, seen directly only: a highlight
 							//  or a random walk's surface (and LAMP_BASE), a bare metal or traced layers
 struct GpuLampSurf { int bits;  float pA;  int ball; };		// pA: Scene::lampDensity( surface ); ball: LampTracer::ballOf
@@ -367,10 +369,13 @@ struct GpuMergeHit {			// merge::Hit
 	float  kF;					// pA pw pi / (cosL F): lamp::ratio() without the paths' number and `seen`
 	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror)
 	int    surf;
-	unsigned bits;				// its number on the lamp path (16 bits), then its level (merge_grid.h)
+	unsigned bits;				// its number on the lamp path (16 bits), then its level (merge_grid.h, 15 bits), then MERGE_MORE
 	int    next;				// the next hit of its bucket (-1: none)
 };
-enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED, MERGE_COUNTS };		// merge::Store's, for the report
+static const unsigned MERGE_MORE = 0x80000000u;		// GpuMergeHit::bits: merge::Hit::more (two bounces of the camera's before it: a walk's and its exit's)
+enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, for the report
+	MERGE_WAX_ASKED, MERGE_WAX_TAKEN,		// of the first two, the looks where a walk through wax came out (MergeAt::walked)
+	MERGE_COUNTS };
 struct GpuMerge {
 	GpuMergeHit* hits;			// null: nothing is merged
 	unsigned* count;			// kept so far this pass. Over cap: those are lost, and the host traces the pass's
@@ -384,6 +389,7 @@ struct GpuMerge {
 	float3 eye;
 	float  paths;				// lamp paths whose hits are kept this pass
 	int    again;
+	int    wax;					// merge::Store::wax: the look where a walk through wax comes out (0: MRT_MERGE_WAX=0)
 };
 // mrt-179, `lamp_aim` (aim.cuh): guiding.h's SNode, QNode, by leaf the root of its tree (-1: no light learnt)
 enum { AIM_RAYS = 16,			// path.cc's
