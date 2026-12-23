@@ -61,13 +61,14 @@ double airy( double r, double s ){
 	return M_PI / ( 4.0 * s * s ) * v * v;
 }
 
-// the smallest n' >= n with no prime factor but 2 and 3 (a size with 5s in it, though
-//  a little smaller, measured slower: 4000 x 2250 0.53 s a transform, 4096 x 2304 0.28 s)
+// the smallest n' >= n of the form 2^a, 3 x 2^a or 9 x 2^a: the generic radix-3 and -5
+//  stages are slow (measured, one transform: 4096 x 2304 0.28 s, 4000 x 2250 0.53 s,
+//  3888 x 2187 about 1 s)
 int smooth23( int n ){
 	for( ;; n++ ){
 		int m = n;
-		for( int p : { 2, 3 } ) while( m % p == 0 ) m /= p;
-		if( m == 1 ) return n;
+		while( m % 2 == 0 ) m /= 2;
+		if( m == 1 || m == 3 || m == 9 ) return n;
 	}
 }
 
@@ -240,7 +241,7 @@ void nearKernel( const std::vector<double>& s, const std::vector<double> wt[3], 
 	} );
 }
 
-bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numThreads, Report& rep ){
+bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numThreads, Report& rep, bool normalise ){
 	auto t0 = std::chrono::steady_clock::now();
 	const int T = std::max( 1, numThreads );
 
@@ -267,7 +268,7 @@ bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numTh
 	for( double l : lam ) smax = std::max( smax, l * pxPerNm );
 
 	// the near kernel, offsets dx >= dy >= 0 within R0
-	const int R0 = std::max( 12, (int)ceil( 16.0 * smax ) );
+	const int R0 = std::max( 12, std::min( 256, (int)ceil( 16.0 * smax ) ) );
 	std::vector<double> sv, wv[3], nearK[3];
 	for( size_t i = 0; i < lam.size(); i++ )
 		if( wt[0][i] + wt[1][i] + wt[2][i] >= 1e-6 ){
@@ -277,11 +278,20 @@ bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numTh
 	nearKernel( sv, wv, R0, nearK, T );
 	for( int k = 0; k < 3; k++ ) rep.centreDirect[k] = nearK[k][0];
 
-	// the planes: the frame with MARGIN repeated pixels round it, at [0, A) x [0, B);
-	//  every pair of those to frame pixels is an offset within Rx, Ry, and the size
-	//  2R + 1 keeps the circular convolution from wrapping onto the frame
-	const int M = MARGIN, A = w + 2 * M, Bh = h + 2 * M;
-	const int Rx = w + M - 1, Ry = h + M - 1;
+	// a pixel that is not a number would spread over the whole frame through the FFT:
+	//  out of the convolution, and back in its own pixel afterwards (counted)
+	std::vector<std::pair<size_t, gmVector3>> bad;
+	for( size_t i = 0; i < img.size(); i++ )
+		if( !std::isfinite( img[i][0] ) || !std::isfinite( img[i][1] ) || !std::isfinite( img[i][2] ) ){
+			bad.emplace_back( i, img[i] );
+			img[i] = gmVector3( 0, 0, 0 );
+		}
+	rep.nonFinite = bad.size();
+
+	// the planes: the frame at [0, w) x [0, h), zero beyond; every pair of frame pixels
+	//  is an offset within Rx, Ry, and the size 2R + 1 keeps the circular convolution
+	//  from wrapping onto the frame
+	const int Rx = w - 1, Ry = h - 1;
 	const int nx = smooth23( 2 * Rx + 1 ), ny = smooth23( 2 * Ry + 1 );
 	rep.nx = nx;  rep.ny = ny;
 	std::vector<cd> plane;
@@ -291,7 +301,10 @@ bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numTh
 		kA.resize( (size_t)nx * ny );
 		kB.resize( (size_t)nx * ny );
 	}
-	catch( const std::bad_alloc& ){ return false; }
+	catch( const std::bad_alloc& ){
+		for( auto& b : bad ) img[b.first] = b.second;
+		return false;
+	}
 	const double sc = 1.0 / ( (double)nx * ny );		// the inverse's 1 / (nx ny), folded into the kernels
 
 	// channel k's kernel into the plane's real or imaginary part, the centre last: 1
@@ -325,25 +338,14 @@ bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numTh
 		rep.centre[k] = 1.0 - others;
 		if( im ) plane[0].imag( rep.centre[k] );  else plane[0].real( rep.centre[k] );
 	};
-	// the picture's channel k into the real or imaginary part, edges repeated MARGIN
-	//  pixels out, zero beyond
+	// the picture's channel k (k 3: the frame itself, 1 on every pixel) into the real or
+	//  imaginary part, zero off the frame
 	auto fillImage = [&]( int k, bool im ){
 		parallel( ny, T, [&]( int iy, int ){
 			cd* row = &plane[(size_t)iy * nx];
-			const int y = std::min( h - 1, std::max( 0, iy - M ) );
 			for( int ix = 0; ix < nx; ix++ ){
-				const double v = iy >= Bh || ix >= A ? 0.0 : img[(size_t)y * w + std::min( w - 1, std::max( 0, ix - M ) )][k];
+				const double v = iy >= h || ix >= w ? 0.0 : k == 3 ? 1.0 : img[(size_t)iy * w + ix][k];
 				if( im ) row[ix].imag( v );  else row[ix] = v;
-			}
-		} );
-	};
-	// the frame back from the real or imaginary part; a sum of light can't be negative:
-	//  below 0 is round-off
-	auto takeImage = [&]( int k, bool im ){
-		parallel( h, T, [&]( int y, int ){
-			for( int x = 0; x < w; x++ ){
-				const cd& c = plane[(size_t)( y + M ) * nx + x + M];
-				img[(size_t)y * w + x][k] = std::max( 0.0, im ? c.imag() : c.real() );
 			}
 		} );
 	};
@@ -358,40 +360,72 @@ bool apply( std::vector<gmVector3>& img, int w, int h, double pxPerNm, int numTh
 			}
 		} );
 	};
+	// Z = X + iY through red's kernel (X) and green's (Y): X's transform is
+	//  (Z[f] + conj Z[-f]) / 2 and Y's (Z[f] - conj Z[-f]) / 2i; each times its kernel,
+	//  recombined as X' + iY' in place, f and -f at once
+	auto redGreen = [&]( void ){
+		fft2( plane, nx, ny, false, T );
+		parallel( ny / 2 + 1, T, [&]( int iy, int ){
+			const int jy = ( ny - iy ) % ny;
+			for( int ix = 0; ix < nx; ix++ ){
+				const int jx = ( nx - ix ) % nx;
+				if( iy == jy && ix > jx ) continue;			// done as the other of the pair
+				const size_t i = (size_t)iy * nx + ix, j = (size_t)jy * nx + jx;
+				const double p = 0.5 * ( kA[i] + kB[i] ), m = 0.5 * ( kA[i] - kB[i] );	// the same at -f
+				const cd a = plane[i], b = plane[j];
+				plane[i] = a * p + std::conj( b ) * m;
+				plane[j] = b * p + std::conj( a ) * m;
+			}
+		} );
+		fft2( plane, nx, ny, true, T );
+	};
+	// Outside the frame nothing is known. A pixel's light is the light it gets from the
+	//  frame over the share of its kernel the frame covers (normalised convolution): a
+	//  uniform picture stays uniform to its edges, and nothing is made up out there (a
+	//  copied edge would multiply a highlight on the border by the copies). Below 0 is
+	//  round-off.
+	auto put = [&]( size_t i, int k, double light, double cover ){
+		img[i][k] = std::max( 0.0, normalise ? light / std::max( cover, 1e-12 ) : light );
+	};
 
-	// red and green together: Z = R + iG. R's transform is (Z[f] + conj Z[-f]) / 2 and
-	//  G's (Z[f] - conj Z[-f]) / 2i; each times its kernel, then recombined as R' + iG'
-	//  in place, f and -f at once
+	// red and green: the light, kept in the picture, then the frame's cover
 	fillKernel( 0, false );  fillKernel( 1, true );
 	fft2( plane, nx, ny, false, T );
 	takeKernels( true );
 	fillImage( 0, false );  fillImage( 1, true );
-	fft2( plane, nx, ny, false, T );
-	parallel( ny / 2 + 1, T, [&]( int iy, int ){
-		const int jy = ( ny - iy ) % ny;
-		for( int ix = 0; ix < nx; ix++ ){
-			const int jx = ( nx - ix ) % nx;
-			if( iy == jy && ix > jx ) continue;			// done as the other of the pair
-			const size_t i = (size_t)iy * nx + ix, j = (size_t)jy * nx + jx;
-			const double p = 0.5 * ( kA[i] + kB[i] ), m = 0.5 * ( kA[i] - kB[i] );	// the same at -f
-			const cd a = plane[i], b = plane[j];
-			plane[i] = a * p + std::conj( b ) * m;
-			plane[j] = b * p + std::conj( a ) * m;
+	redGreen();
+	parallel( h, T, [&]( int y, int ){
+		for( int x = 0; x < w; x++ ){
+			const cd& c = plane[(size_t)y * nx + x];
+			img[(size_t)y * w + x][0] = c.real();  img[(size_t)y * w + x][1] = c.imag();
 		}
 	} );
-	fft2( plane, nx, ny, true, T );
-	takeImage( 0, false );  takeImage( 1, true );
-	// blue alone
+	fillImage( 3, false );  fillImage( 3, true );
+	redGreen();
+	parallel( h, T, [&]( int y, int ){
+		for( int x = 0; x < w; x++ ){
+			const cd& c = plane[(size_t)y * nx + x];
+			const size_t i = (size_t)y * w + x;
+			put( i, 0, img[i][0], c.real() );  put( i, 1, img[i][1], c.imag() );
+		}
+	} );
+	// blue and its cover together (one kernel for both)
 	fillKernel( 2, false );
 	fft2( plane, nx, ny, false, T );
 	takeKernels( false );
-	fillImage( 2, false );
+	fillImage( 2, false );  fillImage( 3, true );
 	fft2( plane, nx, ny, false, T );
 	parallel( ny, T, [&]( int iy, int ){
 		for( int ix = 0; ix < nx; ix++ ) plane[(size_t)iy * nx + ix] *= kA[(size_t)iy * nx + ix];
 	} );
 	fft2( plane, nx, ny, true, T );
-	takeImage( 2, false );
+	parallel( h, T, [&]( int y, int ){
+		for( int x = 0; x < w; x++ ){
+			const cd& c = plane[(size_t)y * nx + x];
+			put( (size_t)y * w + x, 2, c.real(), c.imag() );
+		}
+	} );
+	for( auto& b : bad ) img[b.first] = b.second;
 	rep.ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
 	return true;
 }

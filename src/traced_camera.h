@@ -46,11 +46,12 @@
 //                      view's f-number: a `lens` (or the traced stand-in for the thin
 //                      lens) its own; `lens_model thin` with an `aperture` f / D; a
 //                      pinhole `lens_fstop`, else f/8 on a `lens_film` (else 36 mm)
-//                      wide film. Default: on for the path tracer; off for Whitted
+//                      wide film (a pinhole with image-space lens words gets the
+//                      traced stand-in lens, autoTracedLens: f/16 unless lens_fstop). Default: on for the path tracer; off for Whitted
 //                      and for a scene any of whose materials is drawn (ink lines,
 //                      edges, hatching, stipple, tone bands): drawings, not
 //                      photographs. Never with `diffraction on` or traced `glare`,
-//                      which trace the same pattern. CLI: --film-diffraction on|off.
+//                      which trace the same pattern, nor with `glare_image`. CLI: --film-diffraction on|off.
 //                      Off: the picture is the same, byte for byte, as without it.
 // *****************************************************************************
 
