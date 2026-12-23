@@ -185,7 +185,6 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( settings.integrator != INTEGRATOR_PATH || !settings.lampPaths ) return;
 	std::list<surface_t*> glass;
 	for( surface_t* s : surfacesInScene ) if( lampGlass( s ) ) glass.push_back( s );
-	if( glass.empty() && !settings.lampPathsEverywhere ) return;
 	double top = 0.0;
 	for( const Emitter& e : emitters ) if( starSampled( e.surface ) ){
 		lamp.emitPower = emitterPower;
@@ -249,8 +248,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	};
 	std::vector<std::pair<LampTarget, surface_t*> > all = spheresOf( glass );
 	if( all.size() > mrt::lamp::MAX_TARGETS ) all.resize( mrt::lamp::MAX_TARGETS );
-	if( all.empty() && !settings.lampPathsEverywhere ) return;
-	lamp.everywhere = settings.lampPathsEverywhere;
+	lamp.everywhere = true;		// mrt-193: always (`lamp_paths_everywhere`, mrt-180, is gone; the code of `off` is still here)
 	// mrt-193: going everywhere, they aim at the surfaces with a sharp mirror share too. The lamp's
 	//  light off such a share onto a matt surface the camera sees (lamp, mirror share, matt, eye) is
 	//  the lamp paths' to find: the camera's bounce reaches it only by hitting the lamp's small image
@@ -317,9 +315,9 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	}
 	lamp.top = top;
 	lamp.on = true;
-	const size_t wax = settings.waxLampPaths ? std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax ) : 0;
+	const size_t wax = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax );		// (mrt-193: `wax_lamp_paths` is gone: always)
 	lamp.wax = wax > 0;
-	lamp.gloss = settings.glossLampPaths;
+	lamp.gloss = true;		// (mrt-193: `gloss_lamp_paths` is gone: always)
 	if( lamp.gloss ) cerr << "lamp paths: and on from glossy and waxy surfaces" << endl;
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )

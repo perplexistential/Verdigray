@@ -224,12 +224,9 @@ typedef list<surface_t*> surfaceList;
 //   lens_lamps on|off   (path only; mrt-181, gpu/shared/lens_lamps.h) on (the default): with a
 //     thin or traced lens, a lamp seen through it, sharp or blurred, is also joined to its
 //     pixels from the lamp; off: only the camera rays that happen to hit it show it
-//   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
-//     through `subsurface` wax of one colour; off: that light is the camera paths' alone
-//   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
-//     a glossy or waxy surface to the next one; off: they end there
-//   lamp_paths_everywhere on|off   (path only; mrt-180) on (the default since mrt-193): those paths are
-//     aimed at everything, with or without glass in the scene, and off sharp mirrors; off: at glass alone
+//   (mrt-193: lamp paths always walk through `subsurface` wax of one colour, go on from glossy and waxy
+//     surfaces, and leave the lamp towards everything, with or without glass, and off sharp mirrors:
+//     `wax_lamp_paths`, `gloss_lamp_paths` and `lamp_paths_everywhere` are gone; `on` is taken, `off` warned of)
 //   glow_along_ray on|off   (path only; mrt-187, volume.h) off (the default): a glowing volume's light
 //     is found where a ray happens to stop in the gas; on: every ray through it adds it up
 //   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
@@ -334,12 +331,7 @@ struct RenderSettings {
 	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
 	bool       lampLens = true;
 	bool       glareLampPaths = false;	// ... and with traced `bloom`, `glare`, `diffraction` (mrt-189, gpu/shared/lamp_glare.h)
-	// ... and through wax to the camera (mrt-173)
-	bool       waxLampPaths = true;
-	// ... and on from glossy and waxy surfaces (mrt-176)
-	bool       glossLampPaths = true;
 	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH (12 aimed at glass and mirror shares both, mrt-193)
-	bool       lampPathsEverywhere = true;		// mrt-193: the light method's default (topics/verdigray-light-method)
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = false;
 	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)
@@ -557,7 +549,6 @@ class Scene{
 		void lensLampShift( uint64_t seed, unsigned long long* shift ) const;	// the picture's: one a coordinate
 		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
-		bool lampPathsEverywhere( void ) const { return lamp.everywhere; }		// mrt-180, 193
 		// after buildLampPaths; samples: the camera's a pixel
 		void buildLampImages( double samples, int threads, bool mirror = true );		// mirror: mrt-193, the points go by sharp mirror shares too
 		void markLampImages( uint64_t seed, int threads );		// mrt-193: the CPU's, after it and before any camera sample

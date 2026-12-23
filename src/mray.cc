@@ -1796,7 +1796,7 @@ int main( int argc, char* argv[] )
 	// command-line overrides of the scene's RenderSettings (-1 / NAN: as the scene says)
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliWaxLampPaths = -1, cliGlossLampPaths = -1, cliLampEverywhere = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliLampImages = -1;
+	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlassSplit = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliLampImages = -1;
 	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
 	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
 	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
@@ -1943,12 +1943,6 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliEvenLightSamples = 0;
 			else { cerr << "--even-light-samples: on or off" << endl; return 1; }
 		}
-		else if( a == "--wax-lamp-paths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliWaxLampPaths = 1;
-			else if( m == "off" )	cliWaxLampPaths = 0;
-			else { cerr << "--wax-lamp-paths: on or off" << endl; return 1; }
-		}
 		else if( a == "--glow-along-ray" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliGlowAlongRay = 1;
@@ -1961,12 +1955,6 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	cliAimAtGlow = 0;
 			else { cerr << "--aim-at-glow: on or off" << endl; return 1; }
 		}
-		else if( a == "--lamp-paths-everywhere" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliLampEverywhere = 1;
-			else if( m == "off" )	cliLampEverywhere = 0;
-			else { cerr << "--lamp-paths-everywhere: on or off" << endl; return 1; }
-		}
 		else if( a == "--lamp-wavelengths" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliLampWavelengths = 1;
@@ -1975,12 +1963,6 @@ int main( int argc, char* argv[] )
 		}
 		else if( a == "--lamp-paths-each" && i+1 < argc ) cliLampEach = std::max( 0, atoi( argv[++i] ) );		// lamp paths a camera sample
 		else if( a == "--lamp-check" ) lampCheck.on = true;		// (CPU) the shared light by each of its makers alone
-		else if( a == "--gloss-lamp-paths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlossLampPaths = 1;
-			else if( m == "off" )	cliGlossLampPaths = 0;
-			else { cerr << "--gloss-lamp-paths: on or off" << endl; return 1; }
-		}
 		else if( a == "--guiding" && i+1 < argc ){
 			string m = argv[++i];
 			if( m == "on" )			cliGuiding = 1;
@@ -2040,7 +2022,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--wax-lamp-paths on|off] [--gloss-lamp-paths on|off] [--lamp-paths-everywhere on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--glass-split on|off] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
@@ -2164,9 +2146,6 @@ int main( int argc, char* argv[] )
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
 		if( cliLampLens >= 0 )		rs.lampLens = cliLampLens == 1;
 		if( cliLensLamps >= 0 )		rs.lensLamps = cliLensLamps == 1;
-		if( cliWaxLampPaths >= 0 )	rs.waxLampPaths = cliWaxLampPaths == 1;
-		if( cliGlossLampPaths >= 0 )	rs.glossLampPaths = cliGlossLampPaths == 1;
-		if( cliLampEverywhere >= 0 )	rs.lampPathsEverywhere = cliLampEverywhere == 1;
 		if( cliGlowAlongRay >= 0 )	rs.glowAlongRay = cliGlowAlongRay == 1;
 		if( cliAimAtGlow >= 0 )		rs.aimAtGlow = cliAimAtGlow == 1;
 		if( cliLampEach > 0 )	rs.lampPathsEach = cliLampEach;
@@ -2398,8 +2377,6 @@ int main( int argc, char* argv[] )
 		if( turnCam.turn && !turnCam.lens ){ turnCam.lens = mrt::lamp::LENS_THIN;  turnCam.focus = 1.0; }
 		// (light turned so far may come from behind the rim of the front glass, where no lamp path arrives)
 		if( turnCam.turn & mrt::lamp::TURN_GLARE && cam.traced ) turnCam.least = 0.4;
-		// (gpu_host.cc: the lens's programs go on from glossy surfaces)
-		if( turnCam.lens && !lensWhyNot && gpuImage && !rs.glossLampPaths && !rs.lampPathsEverywhere ) lensWhyNot = "a lens, --gpu and `gloss_lamp_paths off` together";
 		scene.buildLampPaths( turnCam, cam.traced ? &tracedLens.L : nullptr, lampGlare, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target" : lensWhyNot ? lensWhyNot
 			: !( turnCam.turn & mrt::lamp::TURN_DIFFRACT ) && ( cam.diffract || ( cam.pickLambda && !cam.traced ) ) ? "diffraction" : cam.lens.distortion != 0.0 ? "lens distortion"
 			: cam.glareF > 0.0 && !turnCam.turn ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() ? "film grains" : nullptr );
@@ -2419,8 +2396,7 @@ int main( int argc, char* argv[] )
 		// mrt-193: merging (on by default) makes the picture a pass at a time, which adaptive sampling's pilot
 		//  pass does not fit: where it would run, sampling is fixed. A scene's `sampling adaptive` is a speed
 		//  setting; the light method is not
-		if( adaptive && !mergeAsked && mergeStart > 0.0 && !noiseMode && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH
-				&& !( gpuImage && !scene.lampPathsEverywhere() ) ){
+		if( adaptive && !mergeAsked && mergeStart > 0.0 && !noiseMode && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH ){
 			cerr << "sampling: fixed (merging needs it; --merge off for adaptive sampling)" << endl;
 			adaptive = false;
 		}
@@ -2466,14 +2442,10 @@ int main( int argc, char* argv[] )
 
 		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
 		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
-		if( merged && gpuImage && !scene.lampPathsEverywhere() ){
-			if( mergeAsked ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
-			merged = false;
-		}
 		if( mergeStart > 0.0 && !merged ){
 			if( mergeAsked ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
 			// (the default: said, not refused. Light seen through glass is then the camera paths' and the lamp images' alone)
-			if( scene.lampPathsOn() ) cerr << "merge: off (" << ( adaptive ? "adaptive sampling" : "--gpu with `lamp_paths_everywhere off`" ) << ")" << endl;
+			if( scene.lampPathsOn() ) cerr << "merge: off (" << ( adaptive ? "adaptive sampling" : "a noise target" ) << ")" << endl;
 		}
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
