@@ -579,6 +579,7 @@ class Scene{
 		void lensLampShift( uint64_t seed, unsigned long long* shift ) const;	// the picture's: one a coordinate
 		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
+		bool lampPathsEverywhere( void ) const { return lamp.everywhere; }		// mrt-180, 193
 		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
 		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// after buildLampPaths; samples: the camera's a pixel

@@ -193,6 +193,7 @@ static __forceinline__ __device__ int joinSolve( const JoinIn& in, JoinOut& out 
 
 // what is counted for the report (gpu_host.cc): light in 1/1024ths
 static __forceinline__ __device__ void joinCount( int what, float light = -1.0f ){
+	if( !params.join.counts ) return;		// (mrt-193: merged pictures have no join through glass to report)
 	atomicAdd( params.join.counts + what, light < 0.0f ? 1ull : (unsigned long long)( fminf_( light, 1e12f ) * 1024.0f + 0.5f ) );
 }
 
