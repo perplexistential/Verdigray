@@ -396,8 +396,9 @@ static __forceinline__ __device__ void imageRay( ImageLane& L, long long& tTrace
 	}
 }
 
-// a lane's share of a launch (SBT callable 4)
-extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
+// a lane's share of a launch: run by the points' own ray generation program (__raygen__images), or with MRT_IMAGE_CC=1
+//  as SBT callable 4, as before mrt-199 (gpu_host.cc launchImages)
+static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 	const GpuImages& G = params.lampSeen;
 	const lamp::Cam<float3, float>& C = params.lamp.cam;
 	ImageLane L = *lane;
@@ -488,6 +489,10 @@ extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){
 	atomicAdd( G.counts + IMAGE_RAYS, (unsigned long long)rays );
 	*lane = L;
 }
-static __forceinline__ __device__ void imageLane(){
-	optixContinuationCall<void, ImageLane*>( 4, (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ) );
-}
+static __forceinline__ __device__ ImageLane* imageLaneAt(){ return (ImageLane*)( params.lampSeen.lanes + (size_t)optixGetLaunchIndex().x * IMAGE_LANE_BYTES ); }
+extern "C" __device__ void __continuation_callable__image( ImageLane* lane ){ imageRun( lane ); }
+static __forceinline__ __device__ void imageLane(){ optixContinuationCall<void, ImageLane*>( 4, imageLaneAt() ); }
+// mrt-199: the points' launches by a ray generation program of their own. OptiX 9.1 guide, 15.2: continuation callables
+//  "need to be executed by the scheduler to support recursive rays with optixTrace. This support of recursion may result in
+//  additional overhead"; a ray generation program traces with no callable between
+extern "C" __global__ void __raygen__images(){ imageRun( imageLaneAt() ); }
