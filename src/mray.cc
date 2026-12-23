@@ -1466,7 +1466,7 @@ static void renderMerged( int numThreads, int numTiles ){
 	lampUnit = scene.lampUnit( (double)lampCount );
 	const int chunks = (int)( ( mergeEach + LAMP_CHUNK - 1 ) / LAMP_CHUNK );
 	finalImage.assign( size, gmVector3() );
-	scene.merges.kept = scene.merges.asked = scene.merges.taken = 0;
+	scene.merges.kept = scene.merges.asked = scene.merges.taken = scene.merges.cells = scene.merges.tried = 0;
 	scene.merges.byBounce = scene.merges.byBounceW = scene.merges.byMerge = 0.0;
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
@@ -1492,7 +1492,8 @@ static void renderMerged( int numThreads, int numTiles ){
 	const double all = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count(), n = (double)size * nSqrd;
 	cerr << "merge: rad " << mergeStart << " pixel widths at the first pass, " << mergeStart * std::pow( (double)nSqrd, -1.0 / 6.0 ) << " at the last; "
 		<< (double)m.kept / nSqrd << " lamp hits kept a pass, " << (double)m.asked / n << " of the camera's samples looked, "
-		<< ( m.asked ? (double)m.taken / (double)m.asked : 0.0 ) << " hits taken a look" << endl;
+		<< ( m.asked ? (double)m.taken / (double)m.asked : 0.0 ) << " hits taken a look, of "
+		<< ( m.asked ? (double)m.tried / (double)m.asked : 0.0 ) << " in " << ( m.asked ? (double)m.cells / (double)m.asked : 0.0 ) << " cells" << endl;
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
 	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
 	scene.merges.on = false;
@@ -2121,7 +2122,6 @@ int main( int argc, char* argv[] )
 		// --gpu renders the image on the GPU, which builds its own accelerator
 		const bool gpuImage = useGpu && ir.path.empty();
 		bool merged = false;		// mrt-193: this picture is made a pass at a time (renderMerged)
-		if( mergeStart > 0.0 && gpuImage ){ cerr << "--merge: not with --gpu yet" << endl;  return 1; }
 
 		// build the ray-query accelerator over the scene's surfaces
 		Accel* accel = NULL;
@@ -2323,6 +2323,21 @@ int main( int argc, char* argv[] )
 		else
 			filmSamples = FilmSamples();
 
+		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
+		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
+		// (--merge has turned the joins through glass off: a picture without either would be neither's)
+		if( mergeStart > 0.0 && !merged ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
+		if( merged && gpuImage && !scene.lamp.everywhere ){ cerr << "--merge: with --gpu it needs `lamp_paths_everywhere on`" << endl;  return 1; }
+		if( merged ){
+			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
+			scene.merges.c0 = mergeStart;
+			scene.merges.pix = sqrt( cam.ru * cam.rv ) / fabs( cam.wr );
+			scene.merges.ref = ( view.getCoi() - view.getEye() ).length();
+			if( !( scene.merges.ref > 0.0 ) ) scene.merges.ref = 1.0;
+			for( int k = 0; k < 3; k++ ) scene.merges.eye[k] = cam.eye[k];
+			scene.merges.on = true;
+		}
+
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
 			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
@@ -2345,7 +2360,9 @@ int main( int argc, char* argv[] )
 			go.adaptive = adaptive;  go.pilotSeed = pilotSeed();  go.threshold = thrSample;  go.warm = seqList.is_open();
 			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
-			if( !gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk ) ){
+			const bool drawn = gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk );
+			scene.merges.on = false;
+			if( !drawn ){
 				cerr << "gpu: no image (see above)" << endl;
 				return 2;
 			}
@@ -2375,19 +2392,7 @@ int main( int argc, char* argv[] )
 			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
 		}
 
-		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
-		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
-		// (--merge has turned the joins through glass off: a picture without either would be neither's)
-		if( mergeStart > 0.0 && !merged ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
-		if( merged ){
-			// a pixel's width at distance 1 (the film's middle); the grid's cells: rad at the distance looked at
-			scene.merges.c0 = mergeStart;
-			scene.merges.pix = sqrt( cam.ru * cam.rv ) / fabs( cam.wr );
-			scene.merges.ref = ( view.getCoi() - view.getEye() ).length();
-			if( !( scene.merges.ref > 0.0 ) ) scene.merges.ref = 1.0;
-			scene.merges.on = true;
-			renderMerged( numThreads, numTiles );
-		}
+		if( merged ) renderMerged( numThreads, numTiles );
 		else
 		if( noiseMode )
 			renderNoiseTarget( numThreads, numTiles );
