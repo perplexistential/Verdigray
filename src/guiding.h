@@ -86,12 +86,6 @@ public:
 	//  distribution, the S-tree splits, the D-trees refine; recording starts afresh
 	void refine( void );
 
-	// mrt-179: as they are, for the GPU (roots: -1 where usable() says no)
-	void flat( std::vector<SNode>& places, std::vector<QNode>& nodes, std::vector<int32_t>& roots, double l[3], double e[3] ) const {
-		places = snodes;  nodes = qs;  roots = sampleRoot;
-		for( size_t i = 0; i < roots.size(); i++ ) if( !usable( (int)i ) ) roots[i] = -1;
-		for( int a = 0; a < 3; a++ ){ l[a] = lo[a];  e[a] = ext[a]; }
-	}
 
 	size_t leaves( void ) const { return sampleRoot.size(); }
 	size_t sampleNodes( void ) const { return qs.size(); }
