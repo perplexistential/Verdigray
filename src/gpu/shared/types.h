@@ -461,11 +461,11 @@ struct GpuJoinQueue {
 	int               run;
 };
 // mrt-182: lamps seen through glass alone (lamp_image.h), in the same IRs. The points of all the open pixels are
-//  one list, cut into jobs of IMAGE_JOB points of one pixel. A launch index (a lane) takes the next job when it is
+//  one list, cut into jobs of points of one pixel. A launch index (a lane) takes the next job when it is
 //  done with one, and stops after `rays` rays, wherever it is: its walk is kept in `lanes`
 //  for the next launch. So no launch waits for a point that goes through hundreds of surfaces.
-//  mrt-193 (lamp_image.h, the cells): a job is up to IMAGE_JOB points of one cell of one pixel, `parts` jobs a cell, as many
-//  points as the cell's mark gives it. In the marking points' launch (marking) a job is IMAGE_JOB of a pixel's
+//  mrt-193 (lamp_image.h, the cells): a job is up to jobPoints points (mrt-199; at most IMAGE_JOB) of one cell of one pixel,
+//  `parts` jobs a cell, as many points as the cell's mark gives it. In the marking points' launch (marking) a job is jobPoints of a pixel's
 //  markEach, and a find writes its cell's mark and adds no light
 enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES, IMAGE_STRONG, IMAGE_HITS, IMAGE_RAYS, IMAGE_CAM_WEIGHED, IMAGE_POINTS_WEIGHED,
 	IMAGE_BY_CAMERA_M, IMAGE_BY_POINTS_M, IMAGE_FINDS_M, IMAGE_HITS_M, IMAGE_COUNTS };	// (_M: by a sharp mirror share, mrt-193)	// lampimage::Counts
