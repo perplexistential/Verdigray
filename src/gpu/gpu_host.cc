@@ -2825,7 +2825,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		//  the picture is the same for every size)
 		const int cc = T.cells * T.cells;
 		int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : 64;
-		while( jobPoints < (int)IMAGE_JOB && T.pixels.size() * cc * (size_t)( ( T.full + jobPoints - 1 ) / jobPoints ) > (size_t)1 << 28 ) jobPoints *= 2;
+		while( jobPoints < (int)IMAGE_JOB && T.pixels.size() * cc * (size_t)( ( T.full + jobPoints - 1 ) / jobPoints ) > (size_t)1 << 28 ) jobPoints = std::min( 2 * jobPoints, (int)IMAGE_JOB );
 		const int parts = ( T.full + jobPoints - 1 ) / jobPoints, each = cc * parts;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
