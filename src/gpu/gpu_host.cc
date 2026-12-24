@@ -2791,7 +2791,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImageOut, dImagePixSum, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder, dImageJobRays, dImageSm;
+	DevBuf dImageCounts, dImagePixSum, dImageState, dImageLanes, dImageMarks, dImageClocks, dImageOrder, dImageJobRays, dImageSm;
 	// mrt-199: the jobs dealt to the lanes from a list (GpuImages::order): pixels in Z order, so that the jobs at work at a time
 	//  lie in a compact patch of the picture and not along two rows; the counting points' with the marked cells' jobs first (the
 	//  longest first: the last ones dealt are short). Each lane takes the next as it comes. MRT_IMAGE_ORDER (to time them): 0 by
@@ -2818,18 +2818,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
 		// mrt-193 (types.h): a job is up to IMAGE_JOB points of one cell; with 1 cell, the jobs of before the cells.
-		//  mrt-199: each point its own random numbers (MRT_IMAGE_POINTSEED=0: the jobs', as before), and then jobPoints points a job
-		//  (MRT_IMAGE_JOB, at most IMAGE_JOB): the long jobs no longer hold the card at the end of the phase
-		const char* seedEnv = getenv( "MRT_IMAGE_POINTSEED" );
-		const bool pointSeed = !( seedEnv && !strcmp( seedEnv, "0" ) );
-		const int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : (int)IMAGE_JOB;
+		//  mrt-199: each point its own random numbers, and then jobPoints points a job (MRT_IMAGE_JOB, at most IMAGE_JOB, to time
+		//  it): the long jobs no longer hold the card at the end of the phase
+		const int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : 64;		// (480 wine: 64 a job 10.19 s, 256 12.36, 2048 27.38)
 		const int cc = T.cells * T.cells, parts = ( T.full + jobPoints - 1 ) / jobPoints, each = cc * parts;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
 		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
 		if( !put( dImageOpen, "ImageOpen", T.open ) || !put( dImagePixels, "ImagePixels", T.pixels ) || !dImageCounts.alloc( IMAGE_COUNTS * sizeof( unsigned long long ) )
 				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * IMAGE_LANE_BYTES )
-				|| ( pointSeed ? !dImagePixSum.alloc( T.pixels.size() * 3 * sizeof( unsigned long long ) ) : !dImageOut.alloc( jobs * sizeof( float3 ) ) )
+				|| !dImagePixSum.alloc( T.pixels.size() * 3 * sizeof( unsigned long long ) )
 				|| !dImageMarks.alloc( T.open.size() * cc ) || ( imageOrder && !dImageOrder.alloc( jobs * sizeof( unsigned ) ) ) ){
 			cerr << "gpu: out of device memory (lamp images)" << endl;
 			return false;
@@ -2837,14 +2835,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemset( dImageCounts.p, 0, dImageCounts.bytes ) );
 		CUDA_CHECK( cudaMemset( dImageMarks.p, 0, dImageMarks.bytes ) );
 		P.lampSeen = { 1, 0, (float)T.n, (float)T.limit, T.points, 0, (unsigned)jobs, each, dImageOpen.as<char>(), dImagePixels.as<int>(),
-			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImageOut.as<float3>(),
+			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImagePixSum.as<unsigned long long>(),
 			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), T.mirror ? 1 : 0 };
-		P.lampSeen.jobPoints = jobPoints;  P.lampSeen.pointSeed = pointSeed ? 1 : 0;
-		P.lampSeen.pixelSum = pointSeed ? dImagePixSum.as<unsigned long long>() : nullptr;
-		if( pointSeed ) P.lampSeen.out = nullptr;
-		cerr << "gpu: lamp images: " << jobPoints << " points a job, " << ( pointSeed ? "each point its own random numbers, the light summed by pixel in fixed point"
-			: "the jobs' random numbers and float sums (MRT_IMAGE_POINTSEED=0)" ) << endl;
-		cerr << "gpu: lamp images: " << ( dImageOut.bytes + dImagePixSum.bytes + dImageLanes.bytes + dImageMarks.bytes ) / 1048576.0 << " MiB on the device" << endl;
+		P.lampSeen.jobPoints = jobPoints;
+		cerr << "gpu: lamp images: " << jobPoints << " points a job, each point its own random numbers, the light summed by pixel in fixed point" << endl;
+		cerr << "gpu: lamp images: " << ( dImagePixSum.bytes + dImageLanes.bytes + dImageMarks.bytes ) / 1048576.0 << " MiB on the device" << endl;
 		// mrt-199 (measuring only): each lane's clock counts (types.h IMAGE_CLOCKS), reported by phase (imageClocks below)
 		if( getenv( "MRT_IMAGE_CLOCKS" ) && !strcmp( getenv( "MRT_IMAGE_CLOCKS" ), "1" ) ){
 			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
@@ -3181,7 +3176,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	std::vector<float> imageRaysAPoint;			// mrt-199 (ORDER 3): by open pixel (T.pixels), the rays a marking point of it took
 	// mrt-199 (measuring): a phase's jobs by their rays (GpuImages::jobRays): the longest, and the share of all rays in the longest 1%, 0.1%
 	auto imageJobRays = [&]( const char* phase, unsigned count, std::vector<unsigned>* keep ) -> bool {
-		if( !dImageJobRays.p ) return true;
+		if( !dImageJobRays.p || ( !keep && !P.lampSeen.clocks ) ) return true;		// (mrt-199: with small jobs, many: only when read)
 		std::vector<unsigned> r( count );
 		CUDA_CHECK( cudaMemcpy( r.data(), dImageJobRays.p, count * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
 		CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
@@ -3246,7 +3241,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			const size_t w = (size_t)P.lamp.cam.w;
 			const int cc = T.cells * T.cells, parts = L.lampSeen.parts, each = L.lampSeen.jobsEach;
 			std::vector<unsigned> order, rest;
-			order.reserve( L.lampSeen.jobs );
+			order.reserve( T.pixels.size() * cc );		// (mrt-199: the slots are many more than the jobs listed)
 			for( unsigned q : imageZ( T, w ) ){
 				const size_t pixel = (size_t)T.pixels[q];
 				for( int c = 0; c < cc; c++ ){
@@ -3277,23 +3272,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 					<< most - 1 << " rays)" << endl;
 			}
 			CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
-			if( dImageOut.p ) CUDA_CHECK( cudaMemset( dImageOut.p, 0, dImageOut.bytes ) );
 			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();  L.lampSeen.rounds = imageOrderMode == 2;
 		}
-		if( dImagePixSum.p ) CUDA_CHECK( cudaMemset( dImagePixSum.p, 0, dImagePixSum.bytes ) );
+		CUDA_CHECK( cudaMemset( dImagePixSum.p, 0, dImagePixSum.bytes ) );
 		if( !launchImages( L ) ) return false;
 		if( !imageJobRays( "counting", L.lampSeen.jobs, nullptr ) ) return false;
 		imagePic.assign( numPix, gmVector3() );
-		if( dImagePixSum.p ){		// mrt-199: the pixels' sums in fixed point (2^-32): the same whatever the jobs and their order
-			std::vector<unsigned long long> sum( B.lampImages.pixels.size() * 3 );
-			CUDA_CHECK( cudaMemcpy( sum.data(), dImagePixSum.p, dImagePixSum.bytes, cudaMemcpyDeviceToHost ) );
-			for( size_t q = 0; q < B.lampImages.pixels.size(); q++ )
-				imagePic[B.lampImages.pixels[q]] = gmVector3( sum[3 * q] * 0x1p-32, sum[3 * q + 1] * 0x1p-32, sum[3 * q + 2] * 0x1p-32 );
-			return true;
-		}
-		std::vector<float3> brought( P.lampSeen.jobs );
-		CUDA_CHECK( cudaMemcpy( brought.data(), dImageOut.p, dImageOut.bytes, cudaMemcpyDeviceToHost ) );
-		for( size_t i = 0; i < brought.size(); i++ ) imagePic[B.lampImages.pixels[i / P.lampSeen.jobsEach]] += gmVector3( brought[i].x, brought[i].y, brought[i].z );
+		// mrt-199: the pixels' sums in fixed point (2^-32): the same whatever the jobs and their order
+		std::vector<unsigned long long> sum( B.lampImages.pixels.size() * 3 );
+		CUDA_CHECK( cudaMemcpy( sum.data(), dImagePixSum.p, dImagePixSum.bytes, cudaMemcpyDeviceToHost ) );
+		for( size_t q = 0; q < B.lampImages.pixels.size(); q++ )
+			imagePic[B.lampImages.pixels[q]] = gmVector3( sum[3 * q] * 0x1p-32, sum[3 * q + 1] * 0x1p-32, sum[3 * q + 2] * 0x1p-32 );
 		return true;
 	};
 	unsigned long long camLaunches = 0;
