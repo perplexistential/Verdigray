@@ -1750,6 +1750,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	//  (__raygen__images), the misses and the hits they trace into, no callable. Tracing from the raygen alone, depth 1
 	if( P.join ){
 		std::vector<OptixProgramGroup> few{ P.groups[18], P.groups[1], P.groups[2], P.groups[3], P.groups[4] };
+		if( P.curves ){ few.push_back( P.groups[6] );  few.push_back( P.groups[7] ); }
 		OptixPipelineLinkOptions fewOpt = {};
 		fewOpt.maxTraceDepth = 1;
 		logSize = sizeof( log );
@@ -2817,11 +2818,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	size_t imageLanes = 0;
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
-		// mrt-193 (types.h): a job is up to IMAGE_JOB points of one cell; with 1 cell, the jobs of before the cells.
-		//  mrt-199: each point its own random numbers, and then jobPoints points a job (MRT_IMAGE_JOB, at most IMAGE_JOB, to time
-		//  it): the long jobs no longer hold the card at the end of the phase
-		const int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : 64;		// (480 wine: 64 a job 10.19 s, 256 12.36, 2048 27.38)
-		const int cc = T.cells * T.cells, parts = ( T.full + jobPoints - 1 ) / jobPoints, each = cc * parts;
+		// mrt-193 (types.h): a job is points of one cell; with 1 cell, the jobs of before the cells. mrt-199: each point has its own
+		//  random numbers, so a job may hold any number of them: jobPoints (MRT_IMAGE_JOB, at most IMAGE_JOB, to time it; 64: 480
+		//  wine, 10.19 s against 12.36 at 256 and 27.38 at 2048), so that the long jobs no longer hold the card at the end of the
+		//  phase. With very many points it doubles until the jobs are at most 2^28 (the order and the jobs' rays, 4 B a job each;
+		//  the picture is the same for every size)
+		const int cc = T.cells * T.cells;
+		int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : 64;
+		while( jobPoints < (int)IMAGE_JOB && T.pixels.size() * cc * (size_t)( ( T.full + jobPoints - 1 ) / jobPoints ) > (size_t)1 << 28 ) jobPoints *= 2;
+		const int parts = ( T.full + jobPoints - 1 ) / jobPoints, each = cc * parts;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
 		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
@@ -2839,7 +2844,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), T.mirror ? 1 : 0 };
 		P.lampSeen.jobPoints = jobPoints;
 		cerr << "gpu: lamp images: " << jobPoints << " points a job, each point its own random numbers, the light summed by pixel in fixed point" << endl;
-		cerr << "gpu: lamp images: " << ( dImagePixSum.bytes + dImageLanes.bytes + dImageMarks.bytes ) / 1048576.0 << " MiB on the device" << endl;
+		cerr << "gpu: lamp images: " << ( dImagePixSum.bytes + dImageLanes.bytes + dImageMarks.bytes + dImageOrder.bytes ) / 1048576.0 << " MiB on the device" << endl;
 		// mrt-199 (measuring only): each lane's clock counts (types.h IMAGE_CLOCKS), reported by phase (imageClocks below)
 		if( getenv( "MRT_IMAGE_CLOCKS" ) && !strcmp( getenv( "MRT_IMAGE_CLOCKS" ), "1" ) ){
 			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
@@ -3275,6 +3280,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();  L.lampSeen.rounds = imageOrderMode == 2;
 		}
 		CUDA_CHECK( cudaMemset( dImagePixSum.p, 0, dImagePixSum.bytes ) );
+		if( !L.lampSeen.clocks ) L.lampSeen.jobRays = nullptr;		// (mrt-199: the counting jobs' rays are read only with the clocks)
 		if( !launchImages( L ) ) return false;
 		if( !imageJobRays( "counting", L.lampSeen.jobs, nullptr ) ) return false;
 		imagePic.assign( numPix, gmVector3() );
