@@ -419,7 +419,7 @@ enum { IMAGE_BY_CAMERA, IMAGE_BY_POINTS, IMAGE_MISSED, IMAGE_FINDS, IMAGE_MISSES
 enum { IMAGE_FAR = 1000, IMAGE_JOB = 2048, IMAGE_WAITING = 5, IMAGE_LANE_BYTES = 640 };	// IMAGE_FAR: lampimage::FAR
 #define IMAGE_FAINT 0.1f		// lampimage::FAINT
 struct GpuImages {
-	int                 on, run;	// run: this launch is over the points (__raygen__lamps)
+	int                 on, run;	// run: set by the host for the points' launches; read by nothing since mrt-199 (their own raygen)
 	float               n, limit;	// lampimage::Table's
 	int                 points, rays;
 	unsigned            jobs;		// pixels x jobsEach
@@ -445,10 +445,10 @@ struct GpuImages {
 	int                 jobPoints;		// mrt-199: points a job (at most IMAGE_JOB): each point has its own random numbers (mesh_join.cuh
 										//  imagePointSeed), so the jobs may cut them anywhere
 };
-// mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
+// mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole of imageRun, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
-//  its warp that run with it (__activemask) at the top of the loop and after the trace, summed over its rays; CALLS the callable's
-//  runs; POINTS the points it ended; HIST + b: points that took 2^b to 2^(b+1) - 1 rays
+//  its warp that run with it (__activemask) at the top of the loop and after the trace, summed over its rays; CALLS the times imageRun
+//  ran (once a launch); POINTS the points it ended; HIST + b: points that took 2^b to 2^(b+1) - 1 rays
 enum { IMAGE_CLK_ALL, IMAGE_CLK_TRACE, IMAGE_CLK_LIGHTS, IMAGE_CLK_SHADE, IMAGE_CLK_RAYS, IMAGE_CLK_ACTIVE, IMAGE_CLK_ACTIVE_TRACE,
 	IMAGE_CLK_CALLS, IMAGE_CLK_POINTS, IMAGE_CLK_HIST, IMAGE_CLOCKS = IMAGE_CLK_HIST + 16 };
 #endif
