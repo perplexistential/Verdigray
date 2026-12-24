@@ -297,8 +297,9 @@ inline bool evenByEnv( Table& t, int W, int H, int passes, const char* who ){
 // MRT_BLOCK_BREAK=1, to see the light's check fail (CPU): the camera's side leaves the pixel's count out of its
 //  weights and the lamp paths' side keeps it, so that the two no longer add up to 1
 inline bool brokenByEnv( void ){ const char* e = getenv( "MRT_BLOCK_BREAK" );  return e && e[0] == '1'; }
-// MRT_BLOCKS=0, for the checks: the part off, every pixel the picture's count as before mrt-197
-inline bool offByEnv( void ){ const char* e = getenv( "MRT_BLOCKS" );  return e && e[0] == '0'; }
+// Off by default (the lead's decision of 2026-12-23: at the wine's grain and dots no count saved time, topics/verdigray-samples-
+//  by-block): every pixel the picture's count as before mrt-197. MRT_BLOCKS=1 turns the part on (the pilot and the counts by block)
+inline bool offByEnv( void ){ const char* e = getenv( "MRT_BLOCKS" );  return !( e && e[0] == '1' ); }
 
 }	// namespace blocks
 

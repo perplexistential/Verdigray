@@ -1568,11 +1568,11 @@ static gmVector3 lampPixel( size_t i ){
 // mrt-197 (blocks.h): before a picture made by passes, the pilot: two pictures of a few passes each, of seeds of their
 //  own, lamp paths and all (not the points of lamp_image.h and not the lens joins: their number does not go by the
 //  camera's samples). They are thrown away; what is kept is scene.byBlock, every block's count for the picture.
-//  Environment, for the checks: MRT_BLOCKS=0: no pilot, every pixel the picture's count, as before mrt-197; the others
+//  Environment: off unless MRT_BLOCKS=1 (blocks.h offByEnv): no pilot, every pixel the picture's count, as before mrt-197; the others
 //  at blocks.h fromPilot and evenByEnv
 static void blockPilot( int numThreads, int numTiles ){
 	scene.byBlock.on = false;
-	if( blocks::offByEnv() ){ cerr << "blocks: off (MRT_BLOCKS=0): every pixel takes " << nSqrd << " samples" << endl;  return; }
+	if( blocks::offByEnv() ){ if( getenv( "MRT_BLOCKS" ) ) cerr << "blocks: off (MRT_BLOCKS=1 for them): every pixel takes " << nSqrd << " samples" << endl;  return; }
 	const int half = blocks::halfOf( nSqrd ), W = (int)cam.numX, H = (int)cam.numY;
 	if( blocks::evenByEnv( scene.byBlock, W, H, nSqrd, "blocks" ) ) return;
 	if( half < 1 ) return;
