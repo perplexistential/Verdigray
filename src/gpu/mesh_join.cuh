@@ -459,6 +459,9 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 		if( clk ) nActive += __popc( __activemask() );
 		if( !L.job ){
 			unsigned j;
+			// mrt-199 (review): once the list is dealt a lane stops before it counts, so that tail launches do not walk the 32-bit
+			//  counter round to the first jobs again (it passes the end by at most the lanes that raced for the last job)
+			if( !G.rounds && *(volatile unsigned*)G.state >= ( G.order ? G.orderCount : G.jobs ) ) break;
 			if( G.order && !G.rounds ){		// mrt-199: the next of the list
 				const unsigned k = atomicAdd( G.state, 1u );
 				if( k >= G.orderCount ) break;
@@ -507,7 +510,7 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 				L.markAt = (unsigned)( px * G.cells + (int)( u * G.cells ) ) + (unsigned)( py * G.cells + (int)( v * G.cells ) ) * (unsigned)( C.w * G.cells );
 				u += px;  v += py;
 			}
-			else{		// over its cell (with 1 cell: px + u - floor( u ), the film point of before the cells to the bit)
+			else{		// over its cell (with 1 cell: px + u - floor( u ), the film point of before the cells; u, v the point's own numbers since mrt-199)
 				const int cell = j % G.jobsEach / G.parts;
 				u = ( px * G.cells + cell % G.cells + u - floor( u ) ) / G.cells;
 				v = ( py * G.cells + cell / G.cells + v - floor( v ) ) / G.cells;
