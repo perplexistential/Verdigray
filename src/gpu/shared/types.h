@@ -482,7 +482,8 @@ struct GpuImages {
 	unsigned long long* counts;
 	unsigned*           state;		// the next job; the lanes still at work after this launch
 	char*               lanes;		// IMAGE_LANE_BYTES each; all 0: no job
-	float3*             out;		// what each job brings its pixel
+	unsigned long long* pixelSum;	// mrt-199: the light each pixel (of `pixels`) is brought, 3 a pixel, in fixed point (2^-32 units): whole
+									//  numbers add up the same in any order, so the picture is the same for every job size and every order
 	int                 cells, full, few;	// lampimage::Table's: cells a pixel's side, the points of a marked cell and of any other
 	int                 parts, markEach, marking;
 	unsigned char*      marks;		// by cell, cells x the picture's width in a row; whole before the first camera sample
@@ -494,12 +495,8 @@ struct GpuImages {
 	unsigned*           jobRays;	// mrt-199 (null: not kept): each job's rays, by its number, written as it ends (gpu_host.cc: the counting jobs' order)
 	unsigned*           smLanes;	// mrt-199 (with clocks, measuring only): by SM (%smid & 127), 2 counts: the lanes at work on it now, and the
 									//  most at once (the occupancy the card gives the points' raygen); null: not counted
-	// mrt-199: each point its own random numbers (mesh_join.cuh imagePointSeed), so a job may hold any number of them: jobPoints
-	//  points a job (at most IMAGE_JOB), and the light summed by pixel in fixed point (pixelSum, 3 a pixel of `pixels`, units of
-	//  2^-32), whole numbers whose sum is the same in any order: the picture is the same for every job size and every order
-	int                 jobPoints;
-	int                 pointSeed;		// 0: the jobs' random numbers and float sums by job (out), as before (to time one against the other)
-	unsigned long long* pixelSum;
+	int                 jobPoints;		// mrt-199: points a job (at most IMAGE_JOB): each point has its own random numbers (mesh_join.cuh
+										//  imagePointSeed), so the jobs may cut them anywhere
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole callable, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
