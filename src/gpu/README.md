@@ -239,9 +239,25 @@ Group D (task mrt-64): the Whitted integrator, the camera, adaptive sampling, mo
   pass runs through the same raygen (`GpuCameraAim::hits`: one ray a pixel into a buffer), the host makes the map
   (`AimMap`), and each pixel works out its share of far rays once. A scene with glass needs `glass_split`.
 - **Lamps seen through glass alone** (`lamp_images`, lamp_image.h; in gpu/mesh_join.cuh): the host picks the pixels; the
-  card weighs the camera's finds and, after the lamp paths, traces the pixels' own points, in doubles through SBT callable 3. A
-  launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
+  card weighs the camera's finds and traces the pixels' own points, in doubles, by a ray generation program of their own
+  (`__raygen__images`) in a pipeline of their own (its raygen, the misses and hits of ray type 0, the hair's when there is
+  hair). A launch does a fixed number of rays a lane and keeps the walks for the next one, so that points that go through
   hundreds of surfaces hold nothing up. Its code is `MRT_MESH_JOIN` (named for mrt-174's join through glass meshes, gone with mrt-193), in the programs of `everywhere`; it needs `glass_split`.
+  - **Jobs (mrt-199).** A job is up to 64 points of one cell of one pixel (doubling only when there would be more than 2^28
+    jobs). Each point has its own random numbers: xoshiro256**'s state filled by SplitMix64, chained over the render's seed,
+    the phase (1 counting, 2 marking), the pixel, the cell and the point's number (a cell's shift: number 0xFFFFFFFF). The
+    light is summed by pixel in 64-bit whole numbers of 2^-32, so the picture is the same bytes for any job size, lane
+    count, launch length or order. Lanes take the next job of a list: marked cells first, pixels in Z order, the counting
+    jobs the costliest first (by the rays of their pixel's marking points). Once the list is dealt a lane stops.
+  - Why: with 2048 points a job traced by one lane, most of the phase ran after the last job was dealt, on the last long
+    jobs alone. 1080 wine, 576 samples, RTX 4070: points and their marking 263 s before, 122 s after; the whole trace
+    715 s before, 541 to 546 s after; the light within 0.03% in every area and the same dots.
+  - Measuring switches (environment; none changes the picture): `MRT_IMAGE_JOB=N` points a job (at most 2048);
+    `MRT_IMAGE_ORDER=0..3` how jobs are dealt (0 by number, 1 the list, 2 the list in rounds, 3 the default);
+    `MRT_IMAGE_LANES=N` the lanes; `MRT_IMAGE_CLOCKS=1` each lane's clock cycles by part (trace, lamps' tests, the rest),
+    the most lanes an SM at once and the phase's longest jobs, in the log. `MRT_GPU_COMPILE_ONLY=1` stops after the first
+    compile, the programs saved, before anything is traced; `MRT_GPU_LOCK=FILE` takes an exclusive flock on FILE after
+    the compile and before the first trace (one card job at a time without holding the card through a compile).
 - **Movies:** `mray --sequence LIST` renders many frames in one process (each line:
   `scene.ray image.ppm [grain-frame] [seed=N] [linear=F.pfm]`); with `--gpu` the CUDA/OptiX context and every compiled
   pipeline (per motion / hair / trace depth) stay warm. `movie.py --gpu` uses it. 24 frames
