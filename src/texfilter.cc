@@ -46,7 +46,7 @@ static bool baryGradients( const plane* f, gmVector3& g1, gmVector3& g2 ){
 	const double d11 = dot( e1, e1 ), d12 = dot( e1, e2 ), d22 = dot( e2, e2 ),
 				 den = d11 * d22 - d12 * d12;
 	// den = (2 x the triangle's area)^2 = d11 d22 sin^2 of the corner's angle. A triangle
-	//  with no area has no gradients; the test is against its own edges (as mesh_join.cc's
+	//  with no area has no gradients; the test is against its own edges (as mrt-174's mesh join did
 	//  inPlane), so it does not depend on the scene's units. (It was den > 1e-300, and then
 	//  a division that gmVector3 refused for den < 1e-10: every triangle under 5 mm^2 in a
 	//  scene in metres stopped the render. libgm/gmVec3.h)

@@ -185,7 +185,6 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( settings.integrator != INTEGRATOR_PATH || !settings.lampPaths ) return;
 	std::list<surface_t*> glass;
 	for( surface_t* s : surfacesInScene ) if( lampGlass( s ) ) glass.push_back( s );
-	if( glass.empty() && !settings.lampPathsEverywhere ) return;
 	double top = 0.0;
 	for( const Emitter& e : emitters ) if( starSampled( e.surface ) ){
 		lamp.emitPower = emitterPower;
@@ -249,8 +248,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	};
 	std::vector<std::pair<LampTarget, surface_t*> > all = spheresOf( glass );
 	if( all.size() > mrt::lamp::MAX_TARGETS ) all.resize( mrt::lamp::MAX_TARGETS );
-	if( all.empty() && !settings.lampPathsEverywhere ) return;
-	lamp.everywhere = settings.lampPathsEverywhere;
+	lamp.everywhere = true;		// mrt-193: always (`lamp_paths_everywhere`, mrt-180, is gone; the code of `off` is still here)
 	// mrt-193: going everywhere, they aim at the surfaces with a sharp mirror share too. The lamp's
 	//  light off such a share onto a matt surface the camera sees (lamp, mirror share, matt, eye) is
 	//  the lamp paths' to find: the camera's bounce reaches it only by hitting the lamp's small image
@@ -315,53 +313,17 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		}
 		lamp.cam.radius = r / lens->mmPerUnit;
 	}
-	// mrt-170, the glass balls to join through. Not with a lens: the join solves for the ray from
-	//  the eye, and the camera's rays start all over the lens (mrt-178). The path tracer keeps that light
-	int ballsLeft = 0;
-	double covered = 0.0;
-	std::vector<double> covers;
-	if( settings.glassJoin ) for( surface_t* s : lamp.objects ){
-		if( strcmp( s->name(), "sphere" ) || !lampGlass( s ) ) continue;
-		sphere* b = (sphere*)s;
-		const JoinBall q = { toD( b->getCenter() ), b->getRadius(), s->getMaterial()->getRefractIndex() };
-		const double seen = q.r > 0.0 && q.n > 1.000001 ? mrt::glassjoin::covers( cam, q ) : 0.0;
-		if( seen > 0.0 && cam.lens ){ ballsLeft++;  continue; }
-		if( seen > 0.0 ){ lamp.balls.push_back( q );  lamp.ballObjs.push_back( s );  covers.push_back( std::min( 1.0, seen ) );  covered += covers.back(); }
-	}
-	uint64_t upTo = 0;
-	for( double c : covers ){		// each at least 1 in 2^32, all together no more than 2^32
-		const uint64_t share = 1 + (uint64_t)( c / std::max( 1.0, covered ) * ( 4294967296.0 - covers.size() ) );
-		lamp.ballUpTo.push_back( upTo += share );
-		lamp.ballOneIn.push_back( 4294967296.0 / share );
-	}
-	if( !lamp.balls.empty() ){
-		std::vector<AccelPrim> all, edges;
-		gatherAccelPrims( surfacesInScene, all, edges );
-		all.insert( all.end(), edges.begin(), edges.end() );
-		lamp.ballEmpty.assign( lamp.balls.size(), 1 );
-		for( size_t i = 0; i < lamp.balls.size(); i++ ) for( const AccelPrim& p : all ){
-			if( p.owner == lamp.ballObjs[i] ) continue;
-			const JoinBall& q = lamp.balls[i];
-			const double c[3] = { q.c.x, q.c.y, q.c.z };
-			double d2 = 0.0;		// from the centre to the box
-			for( int a = 0; a < 3; a++ ){ const double d = std::max( { p.lo[a] - c[a], c[a] - p.hi[a], 0.0 } );  d2 += d * d; }
-			if( d2 <= q.r * q.r ){ lamp.ballEmpty[i] = 0;  break; }
-		}
-	}
 	lamp.top = top;
 	lamp.on = true;
-	const size_t wax = settings.waxLampPaths ? std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax ) : 0;
+	const size_t wax = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax );		// (mrt-193: `wax_lamp_paths` is gone: always)
 	lamp.wax = wax > 0;
-	lamp.gloss = settings.glossLampPaths;
+	lamp.gloss = true;		// (mrt-193: `gloss_lamp_paths` is gone: always)
 	if( lamp.gloss ) cerr << "lamp paths: and on from glossy and waxy surfaces" << endl;
 	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" )
 		<< ( lamp.everywhere ? " towards everything, and" : "" ) << " through " << lamp.glassTargets << " glass object(s)"
 		<< ( cam.lens == mrt::lamp::LENS_THIN ? cam.radius > 0.0 ? ", joined to the thin lens" : ", joined to the eye" : cam.lens ? ", joined through the traced lens" : "" )
 		<< ( cam.turn & mrt::lamp::TURN_GLARE ? ", spread by the glare" : "" ) << ( cam.turn & mrt::lamp::TURN_DIFFRACT ? ", spread by the diffraction" : "" ) << endl;
-	if( ballsLeft ) cerr << "glass join: off (not with a lens or glare): " << ballsLeft << " glass ball(s) left to the path tracer" << endl;
-	if( !lamp.balls.empty() )
-		cerr << "glass join: to the camera through " << lamp.balls.size() << " glass ball(s) too, " << 100.0 * lamp.ballUpTo.back() / 4294967296.0 << "% of the time" << endl;
 }
 
 // mrt-171: the film points that see p by way of the lens point q, w the unit direction to it,
@@ -424,93 +386,6 @@ void Scene::lampSees( const LampCam& cam, const optics::LensSystem* lens, const 
 	at.ux = at.fx[0];  at.uy = at.fy[0];
 }
 
-// mrt-170 (gpu/shared/glass_join.h): the camera's specular paths to p, vertex v of a lamp path,
-//  by way of ball b: each one that nothing blocks, given to add() with the direction c it leaves
-//  p by, its density, Beer's law along it, its camera ray where textures are filtered, its pixel.
-//  N, G: p's shading and true normal on its lit side
-void Scene::joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
-		const std::function<void( const gmVector3&, double, const gmVector3&, ray_t*, size_t )>& add ){
-	namespace gj = mrt::glassjoin;
-	const JoinBall& q = lamp.balls[b];
-	gj::Pair<mrt::mnee::D3, double> P;
-	if( !gj::pairOf( q, lamp.cam.eye, toD( p ), P ) ) return;
-	const gmVector3 eye = toG( lamp.cam.eye ), ext = lamp.ballObjs[b]->getMaterial()->getRefractExtinction();
-	const double hair = 1e-6 * q.r;		// a segment stops this short of the ball
-	const int maxVertices = settings.vertexLimit();
-	for( int in = 0; in <= gj::MAX_IN; in++ ){
-		if( v + in + 1 >= maxVertices ) break;		// the camera's path has these too
-		double t[gj::MAX_WAYS];
-		int way[gj::MAX_WAYS];
-		const int k = gj::ways( P, q.n, in, t, way );
-		for( int i = 0; i < k; i++ ){
-			const double s = sin( t[i] );
-			gmVector3 x[gj::MAX_IN + 3];		// the eye, the ball's points, p
-			x[0] = eye;
-			for( int j = 0; j <= in; j++ ) x[j + 1] = toG( gj::vertex( q, P, way[i], t[i], s, j ) );
-			x[in + 2] = p;
-			gmVector3 c = x[in + 1] - p, w = x[1] - eye;
-			c.normalize();
-			w.normalize();
-			if( !( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 ) ) continue;
-			double fx, fy;
-			if( !( mrt::lamp::pixelDensity( lamp.cam, toD( x[1] ), toD( w ), fx, fy ) > 0.0 )
-				|| !( fx >= 0.0 && fy >= 0.0 && fx < lamp.cam.w && fy < lamp.cam.h ) ) continue;
-			const double Pc = gj::density( lamp.cam, q, lamp.ballOneIn[b], toD( p ), toD( w ), in, dot( c, G ) );
-			if( !( Pc > 0.0 ) ) continue;
-			bool clear = true;
-			for( int j = 0; j <= in + 1 && clear; j++ ){
-				gmVector3 e = x[j + 1] - x[j];
-				const double l = e.length();
-				if( !( l > 2.0 * hair ) ){ clear = false;  break; }
-				e = e / l;
-				ray_t sr;
-				sr.set_origin( x[j] );
-				sr.set_dir( e );
-				const double t0 = j ? hair : 0.0, t1 = l - ( j <= in ? hair : gmEPSILON );
-				clear = j > 0 && j <= in && lamp.ballEmpty[b] ? !( hasTracedLights() && lightBlocks( sr, t0, t1 ) )
-					: !occluded( sr, t0, t1, time );
-				// a `geometry off` light stops a bounce (tracePath; not the camera's own ray)
-				double tl;
-				if( j && clear ) for( Light* L : lightsInScene )
-					if( !L->isTraced() && L->hitBy( x[j], e, tl ) && tl < l && L->emitsToward( x[j] ) ) clear = false;
-			}
-			if( !clear ) continue;
-			const double L = gj::inside( q.n, q.r, in, s );
-			const gmVector3 through( exp( -ext[0] * L ), exp( -ext[1] * L ), exp( -ext[2] * L ) );
-			ray_t cr;
-			if( texfilter::enabled ){		// the camera ray's differentials, carried through the ball as tracePath does
-				mrt::mnee::D3 dx, dy;
-				mrt::lamp::pixelRays( lamp.cam, fx, fy, dx, dy );
-				RayDiff rd;
-				rd.ox = rd.oy = eye;
-				rd.dx = toG( dx );
-				rd.dy = toG( dy );
-				rd.valid = true;
-				for( int j = 1; j <= in + 1; j++ ){
-					const gmVector3 n = ( x[j] - toG( q.c ) ) / q.r;
-					const double sgn = j == 1 ? 1.0 : -1.0;		// turned against the ray
-					const double eta = in == 0 || ( j > 1 && j <= in ) ? 0.0 : j == 1 ? 1.0 / q.n : q.n;		// 0: reflected
-					const texfilter::Footprint fp = texfilter::footprint( rd, x[j], n );
-					rd = texfilter::transfer( rd, x[j], fp, n * sgn, fp.dpdx * ( sgn / q.r ), fp.dpdy * ( sgn / q.r ),
-						[eta]( const gmVector3& dd, const gmVector3& nv, gmVector3& o ){
-							const double ci = std::min( 1.0, -dot( dd, nv ) );
-							if( eta <= 0.0 ){ o = dd + nv * ( 2.0 * ci );  return true; }
-							const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
-							if( s2 >= 1.0 ) return false;
-							o = dd * eta + nv * ( eta * ci - sqrt( 1.0 - s2 ) );
-							return true;
-						} );
-				}
-				cr.set_origin( x[in + 1] );
-				cr.set_dir( -c );
-				cr.set_p( ( p - x[in + 1] ).length() );
-				cr.diff = rd;
-			}
-			add( c, Pc, through, texfilter::enabled ? &cr : nullptr, (size_t)fx + (size_t)fy * lamp.cam.w );
-		}
-	}
-}
-
 // Lamp path number `index` of the seed's picture, its light added to `out`
 void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	rngSeed( seed ^ 0x1A3B5C7D9E0F2143ULL, index );
@@ -561,8 +436,6 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 	ray_t ray;
 	ray.set_origin( y );
 	ray.set_dir( d );
-	const bool learns = lampAimLearns;		// mrt-179
-	bool shiny = false;		// the last vertex was glass or a mirror
 	// mrt-180: lamp::sampledRatio at the path's first surface x, 0 where that is glass or a mirror;
 	//  xI, xPl: |cos| there against its shading normal, the light samples' density at x
 	double sX = 0.0, xI = 0.0, xPl = 0.0;
@@ -639,7 +512,6 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			if( lamp.everywhere ) F = Fx * lamp.tilt( dot( d, face ), so ) * through;
 			ray.set_origin( p );
 			ray.set_dir( d );
-			shiny = true;
 			continue;
 		}
 		if( v == 1 && !lamp.everywhere ) return;
@@ -680,12 +552,6 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 		const gmVector3 N = dot( d, n ) < 0.0 ? n : -n, G = dot( d, face ) < 0.0 ? face : -face;
 		if( dot( N, G ) <= 0.0 ) return;		// lit on one side by the face, on the other by its smooth normal
 
-		if( learns ){		// (in steps of a power of two of the lamps' power: a sum in any order is the same)
-			const double unit = ldexp( lamp.total, -28 );
-			if( shiny ) lampAim->record( p, -d, unit * floor( mean3( beta ) / unit + 0.5 ) );
-			shiny = false;
-		}
-
 		// joined to the camera
 		// its light toward c there, seen with density Pc; kdS: the albedo as the camera sees it; false: not shared
 		auto shared = [&]( const gmVector3& c, double Pc, const gmVector3& kdS, gmVector3& e ) -> bool {
@@ -708,7 +574,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			check( e, r );
 			return true;
 		};
-		if( !learns && !straight && ( matte || gloss || layer ) && matt < most ){
+		if( !straight && ( matte || gloss || layer ) && matt < most ){
 			const LampCam& cam = lamp.cam;
 			gmVector3 q = toG( cam.eye );		// mrt-171: or a point on the lens
 			if( cam.lens ){
@@ -764,52 +630,10 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			}
 		}
 
-		// mrt-170: joined to the camera through a glass ball, or not (LampTracer::pickBall)
-		const int ball = !learns && !straight && ( matte || gloss || layer ) && matt < most && !lamp.balls.empty() ? lamp.pickBall( randDouble() ) : -1;
-		if( ball >= 0 ){
-			joinBall( ball, p, v, N, G, time, [&]( const gmVector3& c, double Pc, const gmVector3& through, ray_t* cr, size_t pixel ){
-				gmVector3 kdSeen = kd;
-				bool flat = even;
-				if( cr ){		// the colour filtered over the camera's pixel, as above
-					hit_t at = hit;
-					gmVector3 al;
-					flat = look( *cr, at, al );
-					kdSeen = mul( al, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
-				}
-				gmVector3 e;
-				if( !flat || !( matte || layer || mean3( kdSeen ) > 0.0 ) || !shared( c, Pc, kdSeen, e ) ) return;
-				const double rgb[3] = { e[0] * through[0], e[1] * through[1], e[2] * through[2] };
-				out.add( pixel, rgb, lamp.unit );
-			} );
-		}
-		// mrt-174: joined to the camera through glass (mesh_join.h)
-		if( !learns && !straight && meshJoin.on && ( matte || gloss || layer ) && even && matt < most && ( layer || aD > 0.0 ) && meshJoinable( s ) )
-			meshFind( p, s, time, [&]( const meshjoin::Land& f, double often, double seenBy ){
-				const gmVector3 c = f.back;
-				if( v + f.chain.len >= maxVertices || !( dot( c, G ) > 0.0 && dot( c, N ) > 0.0 )
-					|| !( f.fx >= 0.0 && f.fy >= 0.0 && f.fx < lamp.cam.w && f.fy < lamp.cam.h ) ) return;
-				// f cos toward the lamp, and the camera's bounce there over cos / pi
-				gmVector3 fc = kd * ( si / M_PI );
-				double dens = 1.0;
-				if( layer ){
-					double pdf;
-					if( !lampLayered( m, kd, p, N, c, -d, fc, pdf ) ) return;
-					dens = mrt::lamp::glossySeen( 1.0, 1.0, dot( N, -d ), pdf );
-				}
-				else if( gloss ) fc = glossyF( m, kd, R, N, c, -d, linear, settings.shadingPhong, dens );
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, seenBy * dens * Fx );
-				const gmVector3 e = mul( mul( beta, fc ), f.T ) * ( part( r ) / ( gi * f.area * often ) );
-				if( r > 0.0 ) meshjoin::addTo( meshjoin::counts.byLamp, mean3( e ) * ( 1.0 + sX + r ) / r );
-				check( e, r );
-				const double rgb[3] = { e[0], e[1], e[2] };
-				merges.tag( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, merge::TAG_MESH, mean3( e ) );
-				out.add( (size_t)f.fx + (size_t)f.fy * lamp.cam.w, rgb, lamp.unit );
-			} );
-
 		// mrt-193: kept for the camera's paths that see this point through glass (merge.h): what the
-		//  joins above cannot reach. The same hits the camera is joined to, with what their weight needs.
+		//  joins to the camera above cannot reach. The same hits the camera is joined to, with what their weight needs.
 		//  (Not their `aD > 0`: the camera takes the surface's colour at its own point, not at the hit)
-		if( merge::sink && !learns && !straight && ( matte || gloss || layer ) && even && matt < most && Fx > 0.0 ){
+		if( merge::sink && !straight && ( matte || gloss || layer ) && even && matt < most && Fx > 0.0 ){
 			merge::Hit h;
 			for( int c = 0; c < 3; c++ ){ h.p[c] = p[c];  h.wi[c] = (float)-d[c];  h.power[c] = (float)( beta[c] / gi ); }
 			h.kF = (float)( pA * pw * M_PI / ( cosL * Fx ) );
@@ -829,7 +653,6 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 			if( matt == 0 ) most = settings.bounceLimit() - 1;
 			d = d - N * ( 2.0 * dot( d, N ) );
 			d.normalize();
-			shiny = true;
 			if( dot( d, G ) <= 0.0 ) return;
 			beta = mul( beta, R ) * ( fabs( dot( d, face ) ) / ( gi * pMirror ) );		// |d.n| is the same after it
 			F = Fx * lamp.tilt( dot( d, face ), si );
@@ -894,7 +717,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 					out.add( (size_t)at.fx[j] + (size_t)at.fy[j] * cam.w, rgb, lamp.unit );
 				}
 				};
-				if( !learns ) join();
+				join();
 				if( !lamp.gloss ) return;
 				// mrt-176: and on from there, evenly about the true face as from a matt surface
 				matt += 2;

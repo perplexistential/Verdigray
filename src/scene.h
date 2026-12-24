@@ -15,7 +15,6 @@
 #include <gm.h>
 #include "lamp_paths.h"
 #include "merge.h"
-#include "mesh_join.h"
 #include "lamp_image.h"
 #include "surfaces.h"
 #include "accel.h"
@@ -225,12 +224,9 @@ typedef list<surface_t*> surfaceList;
 //   lens_lamps on|off   (path only; mrt-181, gpu/shared/lens_lamps.h) on (the default): with a
 //     thin or traced lens, a lamp seen through it, sharp or blurred, is also joined to its
 //     pixels from the lamp; off: only the camera rays that happen to hit it show it
-//   wax_lamp_paths on|off   (path only; mrt-173) on (the default): those paths also walk
-//     through `subsurface` wax of one colour; off: that light is the camera paths' alone
-//   gloss_lamp_paths on|off   (path only; mrt-176) on (the default): those paths also go on from
-//     a glossy or waxy surface to the next one; off: they end there
-//   lamp_paths_everywhere on|off   (path only; mrt-180) off (the default): those paths are aimed at
-//     glass alone; on: at everything, with or without glass in the scene, and off sharp mirrors
+//   (mrt-193: lamp paths always walk through `subsurface` wax of one colour, go on from glossy and waxy
+//     surfaces, and leave the lamp towards everything, with or without glass, and off sharp mirrors:
+//     `wax_lamp_paths`, `gloss_lamp_paths` and `lamp_paths_everywhere` are gone; `on` is taken, `off` warned of)
 //   glow_along_ray on|off   (path only; mrt-187, volume.h) off (the default): a glowing volume's light
 //     is found where a ray happens to stop in the gas; on: every ray through it adds it up
 //   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
@@ -238,9 +234,6 @@ typedef list<surface_t*> surfaceList;
 //   lamp_wavelengths on|off   (path only, scenes with spectra; mrt-185, spectral.h LampDraw) off (the
 //     default): a path's wavelengths are drawn from the eye's curves; on: from those times what the
 //     scene's lamps send, so that a sodium lamp's lines are always met
-//   mesh_join on|off   (path only; mrt-174, mesh_join.h) on (the default): the lamp paths also
-//     reach surfaces the camera sees through glass or mirrored in it; off: not. What is seen in
-//     one clear ball alone is glass_join's, where that is on
 //   lamp_images on|off   (path only; mrt-182, lamp_image.h) on (the default): a lamp seen through
 //     glass alone is found on purpose, by film points of its own in every pixel that shows glass,
 //     where lamp_paths are on; off: the camera's paths find it by chance
@@ -259,8 +252,6 @@ typedef list<surface_t*> surfaceList;
 //   glare_aimed on|off   (path only, with traced `bloom`; mrt-186, glare_aim.h) off (the default); on:
 //     the camera rays the optics scatter are aimed at the bright places, found by a first pass, and
 //     weighted against the scatter pattern's own draw, so those are not left to rare hits
-//   glass_join on|off   (path only; mrt-170, gpu/shared/glass_join.h) on (the default): the
-//     lamp paths also reach surfaces the camera sees in a clear glass ball, mirrored or through it
 //   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
 //     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
 //     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
@@ -340,12 +331,7 @@ struct RenderSettings {
 	// ... and join them to a camera with a lens (mrt-171); off: no lamp paths with a lens
 	bool       lampLens = true;
 	bool       glareLampPaths = false;	// ... and with traced `bloom`, `glare`, `diffraction` (mrt-189, gpu/shared/lamp_glare.h)
-	// ... and through wax to the camera (mrt-173)
-	bool       waxLampPaths = true;
-	// ... and on from glossy and waxy surfaces (mrt-176)
-	bool       glossLampPaths = true;
 	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH (12 aimed at glass and mirror shares both, mrt-193)
-	bool       lampPathsEverywhere = false;
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = false;
 	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)
@@ -359,16 +345,6 @@ struct RenderSettings {
 	bool       glareWavelengths = false;	// a camera ray's wavelengths compared by the pixel's averaged pattern (mrt-186)
 	bool       glareAimed = false;	// the veiling glare's rays aimed at the bright places (mrt-186, glare_aim.h)
 	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
-	// path: join them to the camera through clear glass balls too (mrt-170, gpu/shared/glass_join.h)
-	bool       glassJoin = true;
-	// path: join the lamp paths to the camera through glass meshes too (mrt-174, mesh_join.h).
-	//  meshJoinOften: how often against the default (buildMeshJoin)
-	bool       meshJoin = true;
-	double     meshJoinOften = 1.0;
-	// path: aim the bounces whose light no lamp path shares by the lamp paths (mrt-179, lamp_paths.h)
-	bool       lampAim = false;
-	//  meshJoinFill: as many starts a grid cell as it needs (mrt-179)
-	bool       meshJoinFill = false;
 	// path: film points of their own for the lamps seen through glass alone (mrt-182, lamp_image.h)
 	bool       lampImages = true;
 	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
@@ -546,14 +522,8 @@ class Scene{
 		//  tracePath's roulette at a guided vertex compares the path's expected
 		//  contribution (throughput x the guide's radiance) with it (ADRRS)
 		const float* guidePixel = nullptr;
-		// mrt-179: the tree of where lamp paths come from (null: off); lampAimLearns: they only teach it
-		guiding::SDTree* lampAim = nullptr;
-		bool lampAimLearns = false;
 		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
 		merge::Store merges;
-		// builds the accelerator if there is none yet (--gpu); true: it did, and dropAccel is due
-		bool ownAccel( void );
-		void dropAccel( void );
 		size_t guidePixels = 0;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
@@ -579,9 +549,6 @@ class Scene{
 		void lensLampShift( uint64_t seed, unsigned long long* shift ) const;	// the picture's: one a coordinate
 		void lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out );
 		bool lampPathsOn( void ) const { return lamp.on; }
-		bool lampPathsEverywhere( void ) const { return lamp.everywhere; }		// mrt-180, 193
-		void buildMeshJoin( int threads = 1 );		// after buildLampPaths
-		void meshJoinReport( void );	// after the render: how often the lookups found chains
 		// after buildLampPaths; samples: the camera's a pixel
 		void buildLampImages( double samples, int threads, bool mirror = true );		// mirror: mrt-193, the points go by sharp mirror shares too
 		void markLampImages( uint64_t seed, int threads );		// mrt-193: the CPU's, after it and before any camera sample
@@ -592,8 +559,6 @@ class Scene{
 		int lampPathsEach( void ) const { return lamp.each; }
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
-		void joinBall( int b, const gmVector3& p, int v, const gmVector3& N, const gmVector3& G, double time,
-			const std::function<void( const gmVector3&, double, const gmVector3&, ray_t*, size_t )>& add );
 		// mrt-169: a metal or layered surface seen from wo (ns: its shading normal on wo's side):
 		//  f cos toward wi and the bounce's pdf of wi, as tracePath's evalF and pdfB (path.cc);
 		//  false: not shared (a thin film, `layers weighted`). albedo: linear, as the camera sees it
@@ -746,7 +711,7 @@ class Scene{
 		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
 		//  of a vertex such a path can come from; zero: none
 		//  lampMirror (mrt-180): chains off a sharp mirror too
-		//  shared: asks whether they do share it, where only a lookup tells (mesh_join.h); null: they do
+		//  shared: asks whether they do share it (merged there: far.seen > 0, path.cc); null: they do
 		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; bool lampMirror = false; const std::function<bool()>* shared = nullptr; };
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
@@ -761,20 +726,10 @@ class Scene{
 		double lensLampShare( int i, const gmVector3& o, const gmVector3& w, const gmVector3& y, const gmVector3& ny ) const;
 		double lampDensity( Light* l );
 		double lampDensity( surface_t* s );
-		// joined to the camera through glass (mesh_join.cc)
-		meshjoin::Table meshJoin;
-		bool meshStarts( double fx, double fy, std::vector<meshjoin::Start>& out, double* plain = nullptr );
-		void fillCell( int i, int j, double one, std::vector<meshjoin::Start>& all );
-		bool meshOwns( int i, const gmVector3& D, surface_t* s, double time, const meshjoin::Land& f );
-		bool meshJoinable( surface_t* s );
-		bool meshChain( double fx, double fy, uint32_t bits, int len, double time, meshjoin::Land& o );
 		// a lamp seen through glass alone (lamp_image.cc)
 		lampimage::Table lampImages;
 		double lampImageWeight( const gmVector3& camDir, double k, double T, double light, bool mirror );
 		int glassWays( double fx, double fy, double time, const std::function<void( const lampimage::Way& )>& found );
-		bool meshSolve( const meshjoin::Start& w, const gmVector3& D, surface_t* s, double time, meshjoin::Land& o );
-		void meshFind( const gmVector3& D, surface_t* s, double time, const std::function<void( const meshjoin::Land&, double, double )>& add );
-		double meshSeen( const gmVector3& D, surface_t* s, const gmVector3& camDir, uint64_t key, int len, double time );
 		// caustic photon map (photon.cc); NULL = off
 		CausticMap* caustics = NULL;
 		bool causticFallback = false;

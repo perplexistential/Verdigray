@@ -72,14 +72,10 @@ ifeq ($(GPU),1)
   SRCS     += src/gpu/gpu_host.cc
   $(info mray: GPU=1: building mray --gpu (CUDA $(CUDA_DIR), OptiX $(OPTIX_DIR)))
 endif
-SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_wax programs_split_wax programs_motion_split_wax \
-	programs_wax_gloss programs_motion_wax_gloss programs_split_wax_gloss programs_motion_split_wax_gloss \
-	programs_split_join programs_motion_split_join programs_split_wax_join programs_motion_split_wax_join \
-	programs_split_wax_gloss_join programs_motion_split_wax_gloss_join \
+SWITCH_IR := programs_split programs_motion_split \
 	programs_split_wax_gloss_join_all programs_motion_split_wax_gloss_join_all \
 	programs_split_wax_gloss_join_all_lens programs_motion_split_wax_gloss_join_all_lens \
-	programs_split_rough programs_motion_split_rough programs_split_wax_gloss_rough programs_motion_split_wax_gloss_rough \
-	programs_split_join_rough programs_motion_split_join_rough programs_split_wax_gloss_join_rough programs_motion_split_wax_gloss_join_rough \
+	programs_split_rough programs_motion_split_rough \
 	programs_split_aim programs_motion_split_aim programs_split_rough_aim programs_motion_split_rough_aim \
 	programs_split_wax_gloss_eye programs_motion_split_wax_gloss_eye programs_split_wax_gloss_eye_lens programs_motion_split_wax_gloss_eye_lens
 OBJS := $(SRCS:%.cc=build/%.o)
@@ -127,16 +123,15 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 	$(CC) -c -o $@ $<
 # programs.cu with a switch's code, for the pictures that use it; all others keep the IRs above,
 #  without that code (gpu_host.cc makePipeline; topics/gpu-byte-identity-merged-branch-codegen).
-#  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _wax: lamp paths that walk through wax
-#  (MRT_LAMP_WAX, mrt-173). _gloss: and go on from glossy and waxy surfaces (MRT_LAMP_GLOSS, mrt-176; only
-#  with _wax). _join: lamp paths joined through glass (MRT_MESH_JOIN, mrt-174; only with _split).
-#  _all: lamp paths towards everything (MRT_LAMP_ALL, mrt-180; only with all the others), without the
-#  cameras with stars or glare; _lens: those (MRT_CAMERA_LENS, mrt-179; only with _all or _eye).
-#  _rough: light samples for rough mirrors (MRT_GLOSS_LIGHTS, mrt-184; only with _split).
-#  _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM, mrt-186; only with _split). The words of a
-#  name are its defines. _eye: lamp paths joined to a camera with a lens (MRT_LAMP_LENS, mrt-171, 181; only
-#  with _split_wax_gloss). _all has _eye's and _rough's too, _eye _rough's, and _lens _aim's (LaunchParams
-#  says which are on)
+#  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _rough: light samples for rough mirrors
+#  (MRT_GLOSS_LIGHTS, mrt-184; only with _split). _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM,
+#  mrt-186; only with _split). _split_wax_gloss_join_all: every picture with lamp paths (MRT_LAMP_ALL, mrt-180,
+#  with the lamp paths' wax, glossy surfaces, lamp images, lens and rough mirrors: MRT_LAMP_WAX, MRT_LAMP_GLOSS,
+#  MRT_MESH_JOIN, MRT_LAMP_LENS, MRT_GLOSS_LIGHTS; LaunchParams says which are on); _lens: the same for
+#  cameras with stars or glare (MRT_CAMERA_LENS, mrt-179, with _aim's). _split_wax_gloss_eye: the lamps seen
+#  through a lens joined to it (MRT_LAMP_LENS, mrt-181's lens_lamps) in a picture without lamp paths; _lens likewise.
+#  The words of a name are its defines. (mrt-193: lamp paths always go everywhere; the programs with some of
+#  their code alone, _wax, _gloss and _join without _all, are gone)
 $(SWITCH_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
 	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _all,$*),#define MRT_LAMP_ALL 1\n)$(if $(findstring _lens,$*),#define MRT_CAMERA_LENS 1\n)$(if $(findstring _eye,$*)$(findstring _all,$*),#define MRT_LAMP_LENS 1\n)$(if $(findstring _rough,$*)$(findstring _eye,$*)$(findstring _all,$*),#define MRT_GLOSS_LIGHTS 1\n)$(if $(findstring _aim,$*)$(findstring _lens,$*),#define MRT_CAMERA_AIM 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
