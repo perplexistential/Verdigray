@@ -14,8 +14,7 @@ scenes of docs/notes/fire.png.
                              flickers; tools/fire_gif.sh
                              blends its two halves into a seamless 2 s loop (docs/notes/fire.gif)
 
-Each flame is an emitting volume plus sphere lights at its core (`falloff D`) that light the scene
-for it (`light_proxy`). The campfire's glow is a `temperature` field (a blackbody, hot at the bottom,
+Each flame is an emitting volume, and its own glow is the only firelight. The campfire's glow is a `temperature` field (a blackbody, hot at the bottom,
 cooling as it rises); the candle's (mrt-56) is two smooth `teardrop` volumes with painted colour
 ramps (the body with its dim inner cone, and the blue cup). The campfire (mrt-54) has two `flame_sheet` volumes (thin glowing ribbons and a
 dimmer body), a bed of glowing coals, a second weak light in front of the logs, rough stones
@@ -205,9 +204,6 @@ def campfire(anim):
     fire_off = "0 {-2.1*t} {0.45*t}" if anim else "0 0 0"
     inner_off = "3.1 {7.7-3.0*t} {1.9-0.4*t}" if anim else "3.1 7.7 1.9"
     smoke_off = "0 {-0.9*t} {0.15*t}" if anim else "0 0 0"
-    # flicker: a few incommensurate sines (only in the movie; a still uses the mean)
-    S = 9
-    flick = "{%g*(1 + 0.10*sin(2*pi*3*t) + 0.06*sin(2*pi*5*t + 1.3) + 0.04*sin(2*pi*7*t + 0.4))}" % S if anim else "%g" % S
 
     def log(az, tilt, x, y, z, scale, i):
         body = "      scale %.3f\n      rotate %.2f %.2f 0\n      translate %.4f %.4f %.4f" % (scale, tilt, az, x, y, z)
@@ -305,26 +301,6 @@ def campfire(anim):
       color .14 .22 .42
     end_light
 
-    # the fire's light: a ball in the flames' hot core, blackbody 2000 K, falling off
-    #  as 1 / d^2 (`color` S at 1 m), and next-event estimated from every surface and the smoke
-    begin_light
-      position 0 0.46 0
-      radius 0.17
-      blackbody 2050 %s
-      falloff 1
-      shadow_samples 2
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-    # the flames in front of the logs: a weaker light low on the camera's side
-    begin_light
-      position 0.04 0.30 0.40
-      radius 0.12
-      blackbody 1950 %g
-      falloff 1
-      shadow_samples 1
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-
     # the ground: bare earth
 %s
 %s
@@ -349,7 +325,6 @@ def campfire(anim):
       temperature 2400 1000
       temperature_noise 0.4
       emission 13 13 13
-      light_proxy
     end_volume
 
     # the dimmer body of the fire behind the ribbons, low among the logs
@@ -367,7 +342,6 @@ def campfire(anim):
       temperature 2100 1100
       temperature_noise 0.2
       emission 6 6 6
-      light_proxy
     end_volume
 
     # the smoke: thin, grey, drifting up from above the flames, lit by the fire
@@ -384,7 +358,7 @@ def campfire(anim):
       height_falloff 0.9
       taper 0.7
     end_volume
-""" % (flick, S * 0.13, ground(0, 40, """      begin_material
+""" % (ground(0, 40, """      begin_material
         color .34 .25 .17
         ambient .1 .1 .1
         phong 5
@@ -418,7 +392,6 @@ def candle(anim):
     import math
     tall = "{%g*(1 + 0.025*sin(2*pi*t) + 0.012*sin(2*pi*2*t + 1.1))}" if anim else "%g"
     lean = "{0.035*sin(2*pi*0.5*t*2 + 0.7) + 0.015*sin(2*pi*1.5*t)} 0" if anim else "0.02 0"
-    flick = (lambda c: "{%g*(1 + 0.035*sin(2*pi*t) + 0.015*sin(2*pi*3*t + 0.5))}" % c) if anim else (lambda c: "%g" % c)
     base = CH + 0.14                    # the flame's foot, a little over the pool
 
     parts = []
@@ -489,25 +462,12 @@ def candle(anim):
     end_poly
 """ % (z0 + 0.09, z0 + 0.09, z0 + width, z0 + width, mat))
 
-    # the flame's light: three small balls up the flame, so shadows get a soft edge
-    lights = "".join("""    begin_light
-      position 0 %g 0
-      radius %g
-      color %s %s %s
-      falloff 10
-      shadow_samples 2
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-""" % (base + dy, r, flick(s), flick(round(s * .62, 4)), flick(round(s * .28, 4)))
-                     for dy, r, s in ((0.80, 0.45, 0.50), (1.50, 0.60, 0.85), (2.50, 0.60, 0.55)))
-
     def drop(y, r, h, body):
         return """    begin_volume
       teardrop 0 %g 0  %g %s
       sway %s
       albedo 0 0 0
 %s
-      light_proxy
     end_volume
 """ % (y, r, tall % h, lean, body)
 
@@ -547,8 +507,6 @@ def candle(anim):
     background .008 .006 .006
     background2 .004 .003 .004
 
-    # the flame's light
-%s
     # what the room gives back: a faint warm fill from high in front, softening the shadows
     begin_light
       position 0 13.5 1.5
@@ -585,7 +543,7 @@ def candle(anim):
     end_mesh
 
     # the flame
-%s""" % (lights, "".join(table), "".join(parts), flame), """    coi -0.75 4.75 0
+%s""" % ("".join(table), "".join(parts), flame), """    coi -0.75 4.75 0
     eye 0.6 10.3 17.5
     focal 1.38""", n=10 if anim else 16, anim="""
   begin_animation
