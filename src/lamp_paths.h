@@ -298,6 +298,7 @@ bool lampGlass( surface_t* s );
 // mrt-203: do they go through dispersive glass? Each at one wavelength, from its first such glass on (Scene::disperse).
 //  buildLampPaths sets it for the picture: in a spectral scene with `--rainbow-lanes` (one of the path's own wavelengths), and not where the camera's own rays have wavelengths (a traced lens, diffraction)
 extern bool lampDisperses;
+extern bool glareSky;			// `--glare-sky`: the glare's lamps (mray.cc glareDirect) with the environment the camera sees, so with a sun in it.
 // mrt-207: that, or with a thin film on it or relief (bump, normal_map): glass that lamp paths go through and that the look goes on behind. lampGlass() alone
 //  is what the lamp images' points go through and what the caustics solver shares (it takes neither)
 bool lampThrough( surface_t* s );

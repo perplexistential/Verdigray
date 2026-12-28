@@ -612,6 +612,20 @@ static gmVector3 glareDirect( const gmVector3& o, const gmVector3& w0, double la
 				sum += Le * ( cam.glareF * g / ( M * g + pNee ) );
 		}
 	}
+	// ... and one of the environment, a sun in it above all
+	if( scene.glareSkyOn() ){
+		double u, v;
+		if( pixSamp.stratify ) stratified2D( DIM_GLARE_SKY, 0, 1, u, v );
+		else{ u = randDouble();  v = randDouble(); }
+		gmVector3 wi;
+		if( scene.glareSkyPoint( u, v, wi, pNee, Le ) ){
+			const double g = optics::glarePdf<double>( G, optics::glareHav<double>( w0d, v3d( wi ) ) );
+			ray_t sr;
+			sr.set_origin( o );   sr.set_dir( wi );
+			if( g > 0.0 && !scene.occluded( sr, 0.0, std::numeric_limits<double>::infinity(), time ) )
+				sum += Le * ( cam.glareF * g / ( M * g + pNee ) );
+		}
+	}
 	// the lamp rays
 	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
 		double u, v, g;
@@ -2686,6 +2700,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	eyeFog = false;
 			else { cerr << "--eye-fog: on or off" << endl; return 1; }
 		}
+		else if( a == "--glare-sky" && i+1 < argc ){		// lamp_paths.h glareSky
+			string m = argv[++i];
+			if( m == "on" )			glareSky = true;
+			else if( m == "off" )	glareSky = false;
+			else { cerr << "--glare-sky: on or off" << endl; return 1; }
+		}
 		else if( a == "--rainbow-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h rainbowLanes
 			string m = argv[++i];
 			if( m == "on" )			rainbowLanes = true;
@@ -2867,7 +2887,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--film-lanes on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--even-sets on|off] [--top-lane on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"

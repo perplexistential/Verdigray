@@ -675,7 +675,7 @@ struct GpuCamera {
 	//  the PSF's wings (0: off; the glare raygens only), the lamps sampled through the
 	//  wings (glareNee), and the wings' table (camera_optics.h GlareView)
 	float    glareF;
-	int      glareNee;
+	int      glareNee;		// (bit 2: the environment too, Scene::glareSkyOn)
 	const float* glCdf;
 	const float* glH;
 	const float* glDens;

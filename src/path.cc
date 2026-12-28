@@ -1543,7 +1543,7 @@ double Scene::glareSelEmit( void ) const {
 }
 bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, double u2,
 		gmVector3& y, double& pdfW, gmVector3& Le, double time ){
-	if( !glareSampled() ) return false;
+	if( mediaOn || !glareLamps() ) return false;
 	const double pe = glareSelEmit();
 	if( u0 < pe ){
 		gmVector3 ny;
@@ -1576,6 +1576,14 @@ bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, 
 	return true;
 }
 
+bool glareSky = false;
+// a sun in the environment is a lamp like the others: a direction drawn by the map's light
+bool Scene::glareSkyPoint( double u0, double u1, gmVector3& wi, double& pdfW, gmVector3& Le ) const {
+	if( mediaOn || !glareSkyOn() ) return false;
+	Le = env->sample( u0, u1, wi, pdfW );
+	return pdfW > 0.0;
+}
+
 bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda, double time,
 		gmVector3& Le, double& pdfW ){
 	if( !glareSampled() ) return false;
@@ -1599,6 +1607,11 @@ bool Scene::glareLampSeen( const gmVector3& o, const gmVector3& w, double lambda
 			pdfW = ( 1.0 - glareSelEmit() ) / tracedLights.size() * l->pdfToward( o, w, t );
 			return pdfW > 0.0;
 		}
+	}
+	if( !s && glareSkyOn() ){
+		Le = env->Le( w );
+		pdfW = env->pdf( w );
+		return true;
 	}
 	if( !s || !starSampled( s ) ) return false;
 	gmVector3 ng = hit.getNormal();
@@ -3347,6 +3360,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					pixSamp.albedo = a;
 				}
 				addRadiance( L, mul( betaSum(), Le ) * w, rdepth, clampMax );
+				if( camDirectPdf && depth == 0 && !( tShell > 0.0 ) && glareSkyOn() ){		// (nothing before it, as glareLampSeen)
+					*camDirect = mul( betaSum(), Le ) * w;
+					*camDirectPdf = env->pdf( d );
+				}
 				break;
 			}
 			gmVector3 bg = toLinear( backgroundToward( d ) );

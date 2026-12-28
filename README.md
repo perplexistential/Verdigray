@@ -69,6 +69,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--tonemap none\|aces\|agx` | tone curve (default `none`). Overrides the scene |
 | `--exposure EV` | exposure in stops. Overrides the scene |
 | `--bloom S\|eye` | veiling glare, traced: the share of the camera's light that scatters, 0 to 1 (default 0 = off; `eye`: a human eye's share). Overrides the scene |
+| `--glare-sky on\|off` | with `--bloom`: look for the bright places of the sky picture too, a sun above all, not for the lamps alone (default off) |
 | `--bloom-image` | instead: bloom laid over the finished picture; the next two flags belong to it |
 | `--bloom-radius R` | with `--bloom-image`: its widest blur, as a fraction of the image width (default 0.08). Overrides the scene |
 | `--bloom-threshold T` | with `--bloom-image`: luminance above which pixels glow (default 1). Overrides the scene |
@@ -110,7 +111,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 --lamp-lanes on --even-sets on --top-lane on --rainbow-lanes on --film-lanes on --cloth-dye on --glare-lanes on --lens-lanes on --diffract-lanes on
 ```
 
-In plain words: the lamps' paths learn where they are needed and also work at bumpy surfaces, in fog, from moving lamps and in scenes with spectra (the last line); rough and coated surfaces keep the light that bounces between their tiny facets; paths that still carry light are not ended by chance; hair is closed at its tips. Some pictures have a flag of their own beside these.
+In plain words: the lamps' paths learn where they are needed and also work at bumpy surfaces, in fog, from moving lamps and in scenes with spectra (the last line); rough and coated surfaces keep the light that bounces between their tiny facets; paths that still carry light are not ended by chance; hair is closed at its tips. Some pictures have a flag of their own beside these. The soap bubbles have `--glare-sky on`, or the sun in the sky picture leaves bright dots beside it.
 
 ## Features
 

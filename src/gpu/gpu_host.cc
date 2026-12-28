@@ -2792,7 +2792,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "gpu: out of device memory (glare table)" << endl;
 			return false;
 		}
-		C.glareF = (float)camIn.glareF;  C.glareNee = camIn.glareNee;
+		C.glareF = (float)camIn.glareF;  C.glareNee = camIn.glareNee ? 1 | ( scene.glareSkyOn() ? 2 : 0 ) : 0;
 		C.glCdf = dGlCdf.as<float>();  C.glH = dGlH.as<float>();  C.glDens = dGlDens.as<float>();
 		C.glN = camIn.glare->n;  C.glA = camIn.glare->a;  C.glDs = camIn.glare->ds;
 	}

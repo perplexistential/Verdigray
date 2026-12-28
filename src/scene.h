@@ -568,8 +568,11 @@ class Scene{
 		//  traced lights), its radiance toward o at the path's wavelength (0: RGB), and
 		//  pdfW its density per steradian from o. glareSelEmit: the emitters' share.
 		//  tracePath's camDirect / camDirectPdf give the same for a lamp the camera ray hits.
-		bool glareSampled( void ) const {
-			return !mediaOn && ( stillEmitters() || ( !tracedLights.empty() && settings.lightSampling ) ); }
+		//  With glareSky (`--glare-sky`) also the environment the camera sees, by its own draw (glareSkyPoint)
+		bool glareLamps( void ) const { return stillEmitters() || ( !tracedLights.empty() && settings.lightSampling ); }
+		bool glareSkyOn( void ) const { return glareSky && env && settings.envVisible; }
+		bool glareSampled( void ) const { return !mediaOn && ( glareLamps() || glareSkyOn() ); }
+		bool glareSkyPoint( double u0, double u1, gmVector3& wi, double& pdfW, gmVector3& Le ) const;
 		double glareSelEmit( void ) const;
 		bool glareLamp( const gmVector3& o, double lambda, double u0, double u1, double u2,
 				gmVector3& y, double& pdfW, gmVector3& Le, double time );

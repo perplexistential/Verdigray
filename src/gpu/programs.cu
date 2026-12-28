@@ -2252,7 +2252,7 @@ static __device__ bool glareLamp( float3 o, float lambda, float u0, float u1, fl
 		return true;
 	}
 	// the traced lights uniformly, in the scene's order (Scene::tracedLights)
-	const int nT = params.numTraced;
+	const int nT = params.lightSampling ? params.numTraced : 0;
 	if( nT <= 0 ) return false;
 	int k = (int)( ( u0 - pe ) / ( 1.0f - pe ) * nT );
 	if( k > nT - 1 ) k = nT - 1;
@@ -2299,6 +2299,11 @@ static __device__ bool glareLampSeen( float3 o, float3 w, float lambda, float ti
 			return pdfW > 0.0f;
 		}
 	}
+	if( h.kind == HIT_MISS && ( params.cam.glareNee & 2 ) ){		// the environment
+		Le = envLe( params.env, w );
+		pdfW = envPdf( params.env, w );
+		return true;
+	}
 	if( h.kind == HIT_MISS || params.numEmitters <= 0 ) return false;
 	const Shade sh = decodeHit( h, o, w );
 	const GpuMaterial& m = params.materials[sh.surf];
@@ -2334,6 +2339,17 @@ static __device__ float3 glareDirect( float3 o, float3 w0, float lambda, PixelSa
 		// nothing in between (Scene::occluded), as starNee tests it
 		if( g > 0.0f && traceClosest( o, wi, 0.0f, dist * ( 1.0f - 1e-4f ), -1, ps.time ).kind == HIT_MISS
 				&& !( params.numTraced > 0 && tracedLightBlocks( o, wi, dist * ( 1.0f - 1e-4f ) ) ) )
+			sum = sum + Le * ( F * g / ( M * g + pNee ) );
+	}
+	// ... and one of the environment, a sun in it above all (as mray.cc)
+	if( params.cam.glareNee & 2 ){
+		float u, v;
+		if( ps.stratify ) ps.stratified2D( DIM_GLARE_SKY, 0, 1, u, v );
+		else{ u = (float)ps.rng.uniformD();  v = (float)ps.rng.uniformD(); }
+		float3 wi;
+		Le = envSample( params.env, u, v, wi, pNee );
+		const float g = pNee > 0.0f ? optics::glarePdf<float>( G, optics::glareHav<float>( w0v, V( wi ) ) ) : 0.0f;
+		if( g > 0.0f && traceClosest( o, wi, 0.0f, INF, -1, ps.time ).kind == HIT_MISS && !( params.numTraced > 0 && tracedLightBlocks( o, wi, INF ) ) )
 			sum = sum + Le * ( F * g / ( M * g + pNee ) );
 	}
 	// the lamp rays
@@ -5507,6 +5523,10 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( rdepth == 0 ) aov.albedo = clamp01( Le );
 				if( nS == 0 ) addRadiance( L, mul( beta, Le ) * w, rdepth );
 				else addRadiance( L, mul( betaSum(), Le ) * w, rdepth );		// lambda-free
+				if constexpr( GLARE ) if( camDirect && camDirect->pdfOn && depth == 0 && !( tShell > 0.0f ) && ( params.cam.glareNee & 2 ) ){		// (path.cc)
+					camDirect->c = mul( nS == 0 ? beta : betaSum(), Le ) * w;
+					camDirect->pdf = envPdf( params.env, d );
+				}
 				break;
 			}
 			const float3 bg = toLinear( background( d ) );
