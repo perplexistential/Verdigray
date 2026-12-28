@@ -95,6 +95,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--linear-out F.pfm`, `--develop F.pfm` | save the picture before the tone curve; make a finished picture from such a file without rendering |
 | `--pack-mesh` | turn OBJ files into raw numbers, which load faster ([below](#many-pictures-of-one-scene)) |
 | `--merge-limit X` | how much one gathered lamp path may count (default 25) |
+| `--second-look on\|off` | gather lamp paths one surface further on as well: for things seen in glass or a mirror that are lit by a wall or a ceiling, which has its light from a lamp behind glass (default off). Not with fog, volumes or spectra |
 | `--impulse-response OUT.wav` | trace the scene's **sound** instead of its light: write the room's impulse response, no image |
 | `--ir-rays N` | impulse response: rays per sound source (default 40000) |
 | `--ir-seconds S` | impulse response: longest response (default 0 = up to 8 s, trimmed at -70 dB) |

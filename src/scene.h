@@ -725,6 +725,8 @@ class Scene{
 		void lampPathsEach( int n ){ lamp.each = n; }		// (learnAims: before the picture's first path; every weight reads it)
 		double eyeFogReach( void ) const;	// mrt-212 (gpu/shared/eye_fog.h), for LampTracer::eyeFog; 0 but with `--eye-fog on`
 		double eyeFogGain( const LampCam& cam, const gmVector3& x, const gmVector3& d ) const;		// the lamp paths' extra point at x of the fog, over their own
+		bool looksTwice( void ) const;		// the second look (merge.h): where it is right. Fog, volumes and spectra it does not know, nor a rough mirror share
+											//  without light samples (Hit::deep takes them for granted)
 		double nearAsk( void ) const;		// mrt-212 (gpu/shared/near_join.h); 0: no such join
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		// mrt-203 (lamp_learn.h): how many of a pass's lamp paths come from the sky, from the suns; learned places in the lists' place; what they start from

@@ -1198,6 +1198,7 @@ double Scene::gasRatio( const gmVector3& p, const gmVector3& w, double seen ){
 }
 
 // mrt-212 (gpu/shared/near_join.h)
+bool Scene::looksTwice( void ) const { return secondLook && lamp.on && lamp.everywhere && merges.classes() && !spectralOn && !( settings.fogDensity > 0.0 ) && volumes.empty() && settings.glossLightSamples; }
 double Scene::nearAsk( void ) const {
 	return lamp.on && lamp.everywhere && ( !spectralOn || lampLanes ) ? mrt::nearjoin::askOf( lamp.sends, lamp.paths(), lampimage::LIMIT * pow( 2.0, -settings.exposure ) ) : 0.0; }
 double Scene::nearAt( const gmVector3& x1, const gmVector3& x2, double cosFace ){
@@ -2564,6 +2565,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return fogOn ? seen * lampTr( pPrev, ray.get_dir_norm(), ( p - pPrev ).length() ) : seen;		// mrt-203
 	};
 	lt.first = lamp.on;
+	// the second look (merge.h). on: the path left x1 wide, len ago, and looks at a matt x2 at least `least` away; done: it
+	//  has, and what no light sample can bring has its weight from there: times ratio, the density at x2 over the one at x1
+	struct Second { bool on = false, done = false;  double len = 0.0, least = 0.0, ratio = 1.0; } x2;
 	// or was its first vertex D seen through glass? eyeLen: the glass surfaces from the camera on,
 	//  nothing else yet (-1: something else); for merging (merge.h) and lamp_image.h (the lamp itself,
 	//  seen so). far: D was merged at, and lt.q lacks the density of the camera's paths there: far.seen,
@@ -2651,7 +2655,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const double cosL = -dot( ny, ray.get_dir_norm() );
 		nearOwn = 0.0;
 		if( !( pA > 0.0 && cosL > 0.0 ) ) return 1.0;
-		const double w = 1.0 / ( 1.0 + lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, far.on ? lt.q * farSeen() : lt.q, l ) );
+		const double w = 1.0 / ( 1.0 + lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, ( far.on ? lt.q * farSeen() : lt.q ) * ( x2.done ? x2.ratio : 1.0 ), l ) );
 		if( learn::here ) nearOwn = 1.0 - w, nearBase = lamp.freePdf( toD( -ray.get_dir_norm() ), cosL, l );
 		return w;
 	};
@@ -2857,6 +2861,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
+		if( x2.on && s ) x2.len += tHit;
 		const bool onHair = s && s->getMaterial()->isHair() && !strcmp( s->name(), "hair" );
 		if( onHair )
 			hairSkip::set( s, hit.getHitFaceIndex() );
@@ -3522,6 +3527,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool frostJoin = lamp.everywhere && lt.first && entering && lampFrostWide( s, settings.glossCone ) && lampFace( s, hit, ng, frostFace );
 			const double frostQ = frostJoin ? lampSeenAt( p, dot( d, frostFace ) < 0.0 ? frostFace : -frostFace ) : 0.0;
 			if( frostJoin ) eyeLen = -1;
+			if( m->getBlur() > 0.0 && !sheet ) x2.on = false;		// (a sheet has no blur here)
 			// seen through glass first: no lamp path gets to the camera. But through a pane, straight on (mrt-211: goOn, below)
 			if( !pane ) lt.first = false;
 			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !( lamp.passes( s ) || pane ) ) ){ eyeLen = -1;  behind = behindM = false; }	// (but by mrt-174)
@@ -4179,6 +4185,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		auto hairWay = [&]( const gmVector3& wi ) -> double {
 			return mrt::strand::onFactor( hb->pdf( wi ), dot( hairN, wo ), dot( hairN, wi ), mrt::strand::pick( toLw( hb->along() ), toLw( hairN ), toLw( wi ), toLw( wo ) ) * hb->seenFrom( wi ).pdf( wo ) ); };
 
+		double leastX2 = inf, seenX2 = 0.0;		// (x1: how far an x2 is at least; x2: 1 / ( pi rad^2 ) of its look)
+		if( merges.second && lampFar ){ const double at[3] = { p[0], p[1], p[2] };  leastX2 = merge::FAR_LOOK * merges.fromEye( at ); }
 		if( lampFar ){
 			far.on = true;  far.mirror = eyeMirror;  far.seen = 0.0;
 		}
@@ -4252,7 +4260,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					};
 					const int cls = classes && bodyToo ? surf.narrow( toLw( wi ) ) : 0;
 					// (fogged: the fog behind collects it, if the surfaces before let it too: not past a walk through wax)
-					if( bodyToo && cls <= h.past && !( h.fogged && ( lampSeen || lt.foggy ) && surf.fogTakes( toLw( wi ) ) ) && ( !later || cls < lt.cls ) && !( h.pts >= 0 && ptsOwn( wi, h.v - 1, h.pts ) )
+					if( bodyToo && cls <= h.past && !( !later && cls == 0 && h.back > 0.0f && h.back >= leastX2 ) && !( h.fogged && ( lampSeen || lt.foggy ) && surf.fogTakes( toLw( wi ) ) ) && ( !later || cls < lt.cls ) && !( h.pts >= 0 && ptsOwn( wi, h.v - 1, h.pts ) )
 							&& !( h.chained && surf.narrow( toLw( wi ) ) == 0 ) ) look( surf.dens( toLw( wi ) ), [&]( int k ){
 								return h.dye ? gmVector3( 1, 1, 1 ) * ( surf.dyed( toLw( wi ), 1.0 - sss ) * surf.through( toLw( wi ) ) ) : evalF( wi, 1.0 - sss, k ); } );
 					if( roughJoin && !h.dye && !( classes && glossy.narrow( toLw( wi ) ) > h.past ) && !( h.fogged && glossy.fogTakes( toLw( wi ) ) ) ){
@@ -4265,6 +4273,35 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				if( later ){ merges.looksN.fetch_add( 1, std::memory_order_relaxed );  if( tookN > 0.0 ) merge::Store::add( merges.byMergeN, tookN ); }
 				if( eyeDist + tHit > mrt::merge::LONGEST * merges.fromEye( at ) ) merges.limited.fetch_add( 1, std::memory_order_relaxed );
 				merges.taken.fetch_add( took, std::memory_order_relaxed );
+			}
+		}
+		if( x2.on && !lampSeen && !walkExit && lampQ > 0.0 && x2.len >= x2.least ){		// the second look (merge.h)
+			const double at[3] = { p[0], p[1], p[2] }, eye = merges.fromEye( at );
+			const double rad = mrt::merge::radius( merges.coef, merge::WIDE_LOOK * ( eye + x2.len ), eye );
+			seenX2 = rad > 0.0 ? 1.0 / ( M_PI * rad * rad ) : 0.0;
+			if( seenX2 > 0.0 ){
+				const double norm = seenX2 / merges.paths;
+				uint64_t took = 0;
+				merges.each( at, rad, [&]( const merge::Hit& h ){
+					if( h.s != s || !h.deep || h.chained || h.more <= bounces || h.v + depth >= maxVertices ) return;
+					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
+					const double ci = dot( wi, ns );
+					if( !( ci > 0.0 && dot( wi, lampG ) > 0.0 ) ) return;
+					double r = lamp.paths() * h.kF / seenX2;
+					if( carved ){
+						const double t = lamp.tilt( ci, dot( wi, lampG ) );
+						r = t > 0.0 ? r / t : 0.0;
+					}
+					if( !( r > 0.0 ) ) return;
+					const double w = mrt::lamp::share( r, 1.0 );
+					const gmVector3 P = lightOf( h ), f = evalF( wi, 1.0 - sss, 0 );
+					took++;
+					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( mul( heroBeta(), mul( f, P ) ) ) * norm * w * sampleIs, w );
+					if( finds::on ) finds::mark( ways.with( finds::Way::D ).to( h.tell ), finds::MERGED, true );
+					addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm ); }, rdepth );
+				} );
+				merges.looks2.fetch_add( 1, std::memory_order_relaxed );
+				merges.took2.fetch_add( took, std::memory_order_relaxed );
 			}
 		}
 		// mrt-212: seen first, and close: joined to a place that a lamp path lit (near_join.h). With the body's f and with a wide rough
@@ -5100,6 +5137,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0 && !( rough && lampSeen );		// (seen first: the lamp straight onto it is no lamp path's)
 			else if( lamp.everywhere ){ lt.deep = !lampSeen && !takes;  lt.cosI = cosTo( wi, ns );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
 		}
+		if( merges.second && !x2.done && ( !specular || glossA > 0.0 ) ){		// (a sharp mirror passes the path on)
+			if( specular || walkExit || walkQ > 0.0 || onHair || !( lt.q > 0.0 ) ) x2.on = false;
+			else if( lampSeen ){ x2.on = lampFar && surf.narrow( toLw( wi ) ) == 0;  x2.len = 0.0;  x2.least = leastX2; }
+			else if( x2.on && seenX2 > 0.0 ){ x2.done = true;  x2.on = false;  x2.ratio = seenX2 / ( lampQ * ( far.on ? far.seen : 1.0 ) ); }
+			else x2.on = false;
+		}
 		//  (a surface that only passes them on leaves lt.cls as it is. specular with a q: seen first, a wide rough mirror share)
 		if( walkExit ? !( walkQ > 0.0 ) : lampSeen || takes || !( lt.q > 0.0 ) )
 			lt.cls = !( classes && lt.q > 0.0 ) || onHair ? 0 : specular ? glossy.narrow( toLw( wi ) ) : surf.narrow( toLw( wi ) );
@@ -5177,6 +5220,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	mneeTrack = mneeR = false;
 	mneeLen = 0;
 	far.on = false;		// (lt: take)
+	x2 = Second();
 	waxBounce = false;
 	pixSamp.primary = false;
 	hairSkip::clear();

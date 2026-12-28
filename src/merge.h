@@ -38,6 +38,21 @@
 // falls with the pass as pass^(-1/6) (the paper's alpha = 2/3, its appendix B), so the blur goes
 // to nothing. Each pass has its own lamp paths; their hits are thrown away after it.
 //
+// The second look (`--second-look`, off by default). A lamp in glass lights a ceiling, the ceiling a page, and the
+// page is seen in a ring. No lamp path is joined to the camera by way of a mirror, and of the hits, aimed as far as the ceiling,
+// hardly one lies on the page beside the ring; the one that does is a bright dot. So the camera's path goes on from the page, x1, to
+// the ceiling, x2, and looks for the hits there, where they lie close. Who brings a path is a rule on the path alone, as with the
+// narrow surfaces above. It is the second look's if
+//   - x1, seen through glass or by a mirror, sends it on wide (class 0), and x2, the next surface that is no glass or mirror, is matt;
+//   - the light got to its first surface after the lamp through glass or by a sharp mirror, so that no light sample can bring it
+//     (Hit::deep), and it left a surface of a size, no sun, sky or glowing gas;
+//   - the way from x1 to x2, mirrors and glass between them counted in, is at least FAR_LOOK times x1's distance from the eye
+//     (the short ways stay the look's at x1, which is good there).
+// Of such a path x1 merges no hit any more. Left are the hits about x2 and the bounce that meets the lamp by luck, which share it by
+// the balance heuristic with 1 / (pi rad^2) of the look at x2. Every other path keeps its makers and their weights. The blur at x2 is
+// out of sight behind a matt bounce, so rad is WIDE_LOOK times as wide there, within radius()'s limit. An x1 that the camera sees
+// straight keeps its joined lamp paths. Not with fog, volumes or spectra. The card takes it by the same rule (programs.cu MRT_SECOND).
+//
 // The hits are found in a hashed grid whose cells grow with the distance from the eye, as the
 // radius does (gpu/shared/merge_grid.h, the card's too).
 // *****************************************************************************
@@ -62,6 +77,9 @@ class surface_t;
 
 namespace merge {
 
+const double FAR_LOOK = 2.0, WIDE_LOOK = 4.0;		// the second look; both tried out, any value gives the same light. FAR_LOOK .5 made dots in a mirror
+												//  ball beside a lampshade: a near x2 may be a small bright patch, which the bounce meets seldom
+
 // a lamp path's hit
 struct Hit {
 	enum { NONE = 255 };
@@ -85,6 +103,8 @@ struct Hit {
 	bool fogged;			// mrt-212: it scattered in the fog or a volume, and every surface since lets that collect (surface.h fogTakes)
 	bool dye;				// mrt-202: what the dye here gives out: `lane` has it at each of the pass's wavelengths, x the body alone, without a colour
 	bool chained;			// from a lamp by one flat mirror: not the hits' where the surface is wide (lamp_paths.h lampChainAt)
+	bool deep;				// the second look: it may be an x2's, as far as the light's way to it says
+	float back;				// ... and how far behind this one its last matt surface lies, if that was such an x2 (else 0)
 	uint32_t tell;			// --heavy-check: its surfaces from the lamp to here (finds.h Way)
 	bool coloured;			// mrt-203: it came through dispersive glass, at the pass's wavelength; `power` is without that one's
 							//  colour weight (merge_grid.h owesColour)
@@ -223,6 +243,8 @@ struct Store {
 	std::atomic<uint64_t> joined{ 0 }, joinedLit{ 0 };	// joins tried over the picture; and those that brought light
 	uint64_t placesKept[mrt::nearjoin::LISTS] = {};
 	bool nearAll = false;		// at every surface, not from matt to matt alone (`--near-all`)
+	bool second = false;		// the second look is taken
+	std::atomic<uint64_t> looks2{ 0 }, took2{ 0 };
 	bool nearMirror = false;	// ... and by its rough mirror share where a lamp path left a place (`--near-mirror`, with nearAll)
 	double nearChance( double seen ) const { return on && ( K[0] > 0.0 || K[1] > 0.0 ) ? mrt::nearjoin::chance( seen, ask ) : 0.0; }
 	bool nearList( int l ) const { return K[l] > 0.0 && !lit[l].empty(); }		// (else no draw from it, and no shadow ray)

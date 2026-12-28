@@ -42,7 +42,7 @@ static bool whittedShades( material* m ){
 		|| !( m->isMetal() || m->hasShadingOn() || m->isLayered() );
 }
 
-bool lampDisperses = false, rainbowLanes = false, filmLanes = false, clothDye = false, glareLanes = false, lensLanes = false, diffractLanes = false, fogRays = false, nearAll = false, nearMirror = false, eyeFog = false;
+bool lampDisperses = false, rainbowLanes = false, filmLanes = false, clothDye = false, glareLanes = false, lensLanes = false, diffractLanes = false, fogRays = false, nearAll = false, nearMirror = false, secondLook = false, eyeFog = false;
 
 void Scene::setPassU( double u ){
 	passU = u;
@@ -1109,7 +1109,8 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 		h.fogged = false;
 		h.pts = -1;
 		h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
-		h.chained = false;
+		h.chained = h.deep = false;
+		h.back = 0.0f;
 		h.kind = w.kind() < 0 ? (uint8_t)merge::Hit::NONE : (uint8_t)w.kind();
 		merge::sink->push_back( h );
 	}
@@ -1594,6 +1595,10 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 	//  stops neither: so it stops no path from one either, until the path has scattered (smooth glass, panes and sharp mirrors do not count)
 	bool free = fromBare;
 	bool flat = false;		// from a lamp by one flat mirror to here (lampChainAt)
+	// the second look (merge.h). bare: the lamp shone straight onto its first surface, and that was no glass or sharp mirror
+	//  behind: its last matt surface may be an x2, and how far back that is
+	bool bare = fromBare || fromFar || fromGas, onX2 = false;
+	double behind = 0.0;
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
 	if( finds::on ) finds::lampWay = finds::Way();
 	int leaves = finds::Way::END;		// (finds.h) the kind of the surface that the path has just left
@@ -1665,6 +1670,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		first = false;  since = 0.0;  panes = 0;
 		const NearPlace nearWas = near;		// mrt-212
 		near.on = false;
+		if( onX2 ) behind += way;
+		if( hair ){ onX2 = false;  bare = bare || firstHere; }
 		if( walk.owed ) walk.arrive( *this, p );
 		if( fromGas && firstHere ) gasLeft( walk, p, d );
 		if( firstHere ) walk.teach( p, d );
@@ -1940,6 +1947,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			}();
 			// rough: a visible microfacet normal, seen from where the light comes, in the place of nn, as tracePath draws its own
 			const double roughA = m->getBlur() > 0.0 ? ggx::blurAlpha( m->getBlur(), ior ) : 0.0;
+			if( roughA > 0.0 ){ onX2 = false;  bare = bare || firstHere; }
 			gmVector3 nm = nn;
 			if( roughA > 0.0 ){
 				const double u = randDouble(), w = randDouble();
@@ -2436,6 +2444,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			h.kF = (float)( ( fromBare ? -pA : pA ) * pw * M_PI / ( cosL * ( carved ? F : Fx ) ) );		// (carved: without this surface's own lamp::tilt, whose normal is the look's: path.cc)
 			h.sX = (float)sX;
 			h.s = s;
+			h.deep = !bare && !( sX > 0.0 );
+			h.back = onX2 ? (float)behind : 0.0f;
 			h.v = (uint16_t)std::min( v, 65535 );
 			h.glass = onlyGlass;
 			h.more = (uint8_t)std::min( 255, most - matt );
@@ -2488,6 +2498,9 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		// on
 		onlyGlass = false;
 		const int ptsWas = pts;
+		const bool x2Was = onX2, bareWas = bare;
+		onX2 = false;
+		bare = bare || straight;
 		pts = -1;
 		leaves = layer ? finds::Way::G : finds::Way::D;
 		if( layer ){
@@ -2581,6 +2594,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				if( matt == 0 ) most = settings.bounceLimit() - 1;
 				d = d - M * ( 2.0 * dot( d, M ) );
 				flat = firstHere && fromLight && !fromLight->far() && flatMirror( s );		// (the chains take no sun)
+				onX2 = x2Was;  bare = bareWas;
 			}
 			d.normalize();
 			const double so = roughA > 0.0 ? dot( d, M ) : sM;		// |d.n| is the same after a sharp one
@@ -2826,6 +2840,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if constexpr( SPEC ) if( !fl ) for( int k = 0; k < every; k++ ) lane[k] *= rho[k] / albedo[0];		// (> 0: aD is; their mean stays in beta)
 			beta = mul( beta, kdOn ) * ( ( even ? si : -dot( B, d ) ) / ( gi * live * ( 1.0 - pMirror ) ) );
 			if( !even ) beta = beta * softened( No );
+			onX2 = merges.second && !bare && !( sX > 0.0 );  behind = 0.0;
 			d = o;
 			F = Fx;
 			past = 0;

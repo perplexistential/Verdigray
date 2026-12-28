@@ -1868,6 +1868,7 @@ static void learnAims( int numThreads ){
 	const double pixWas = scene.merges.pix;
 	scene.merges.pix *= learnBlock;
 	scene.merges.ask = scene.nearAsk();
+	scene.merges.second = false;		// (the table is the same with it and without)
 	{
 		const uint64_t every = (uint64_t)scene.lampPathsEach() * mrt::nearjoin::THIN;
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
@@ -1984,6 +1985,8 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	{		// mrt-212 (near_join.h)
 		const uint64_t every = (uint64_t)scene.lampPathsEach() * mrt::nearjoin::THIN;
 		scene.merges.ask = lamps ? scene.nearAsk() : 0.0;
+		scene.merges.second = lamps && !lampCheck.on && scene.looksTwice();
+		scene.merges.looks2 = scene.merges.took2 = 0;
 		scene.merges.nearAll = nearAll;  scene.merges.nearMirror = nearAll && nearMirror;
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
 		scene.merges.joined = scene.merges.joinedLit = 0;
@@ -2057,6 +2060,8 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	cerr << "merge: eye, glass or mirror, wax, its walk's exit, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounceX / n << " (" << m.byBounceWX / n << " of it with a weight under 1), merged at the exit " << m.byMergeX / n << endl;
 	if( scene.isSpectralOn() ) cerr << "lamp paths: with spectra, met a pass: metal or layers " << lampLaneCounts.layer.exchange( 0 ) / nSqrd << ", wax or skin " << lampLaneCounts.body.exchange( 0 ) / nSqrd
 		<< ", dyes that gave out light " << lampLaneCounts.dye.exchange( 0 ) / nSqrd << ", fog or volumes " << lampLaneCounts.fog.exchange( 0 ) / nSqrd << ", dispersive glass " << lampLaneCounts.rainbow.exchange( 0 ) / nSqrd << endl;		// (mrt-202)
+	if( secondLook ) cerr << "merge: the second look: " << ( m.second ? "" : "OFF (spectra, fog, a volume, --gloss-light-samples off, --lamp-check, or no lamp paths everywhere); " ) << (double)m.looks2 / n
+		<< " looks a camera sample, " << ( m.looks2 ? (double)m.took2 / (double)m.looks2 : 0.0 ) << " hits taken a look" << endl;
 	cerr << "merge: past narrow surfaces, at the path's widest" << ": " << (double)m.looksN / n
 		<< " looks a camera sample; unweighted, mean of a pixel: by the camera's bounce " << m.byBounceN / n << ", merged " << m.byMergeN / n << endl;
 	if( m.rays ) cerr << "merge: in the fog and the volumes, along whole rays behind highlights" << ": " << (double)m.raysN / n << " looks a camera sample, "
@@ -2646,6 +2651,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	imageLanes = false;
 			else { cerr << "--image-lanes: on or off" << endl; return 1; }
 		}
+		else if( a == "--second-look" && i+1 < argc ){		// merge.h
+			string m = argv[++i];
+			if( m == "on" )			secondLook = true;
+			else if( m == "off" )	secondLook = false;
+			else { cerr << "--second-look: on or off" << endl; return 1; }
+		}
 		else if( a == "--film-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h filmLanes
 			string m = argv[++i];
 			if( m == "on" )			filmLanes = true;
@@ -2887,7 +2898,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--second-look on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--even-sets on|off] [--top-lane on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"

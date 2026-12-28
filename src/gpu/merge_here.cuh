@@ -13,7 +13,7 @@
 			a.rad = merge::radius( params.merge.coef, eyeDist + tHit, a.eyeD );
 			a.seen = merge::seen( a.rad );
 			a.dShare = dShare;  a.surf = surf;  a.room = maxVertices - depth;  a.nS = nS;  a.coloured = lambda > 0.0f;
-			a.matt = lampOn > 0.0f && !later;  a.below = !params.merge.widest ? 0 : later ? lampCls : surf::NOWHERE + 1;  a.later = later;  a.foggy = !later || lampFoggy;  a.laneSurf = laneSurf;  a.walked = false;  a.bounces = bounces;  a.own = !( params.lamp.surf[surf].bits & LAMP_EVEN );
+			a.matt = lampOn > 0.0f && !later;  a.below = !params.merge.widest ? 0 : later ? lampCls : surf::NOWHERE + 1;  a.later = later;  MERGE_AT_X1( farHere && !later )  a.foggy = !later || lampFoggy;  a.laneSurf = laneSurf;  a.walked = false;  a.bounces = bounces;  a.own = !( params.lamp.surf[surf].bits & LAMP_EVEN );
 #ifdef MRT_LAMP_SPECTRAL
 			a.hero0 = hero0;
 #endif
@@ -47,7 +47,7 @@
 			a.eyeD = length( p - params.merge.eye );
 			a.rad = lookRad;  a.seen = lookSeen;
 			a.dShare = dShare;  a.surf = surf;  a.room = maxVertices - depth;  a.nS = nS;  a.coloured = lambda > 0.0f;
-			a.matt = true;  a.laneSurf = laneSurf;  a.walked = true;  a.bounces = bounces;  a.rough = false;  a.own = !( params.lamp.surf[surf].bits & LAMP_EVEN );  a.below = 0;  a.later = a.foggy = false;
+			a.matt = true;  a.laneSurf = laneSurf;  a.walked = true;  a.bounces = bounces;  a.rough = false;  a.own = !( params.lamp.surf[surf].bits & LAMP_EVEN );  a.below = 0;  a.later = a.foggy = false;  MERGE_AT_X1( false )
 #ifdef MRT_LAMP_SPECTRAL
 			a.hero0 = hero0;
 #endif
@@ -61,3 +61,27 @@
 				addRadiance( L, c * ( a.seen / params.merge.paths ), rdepth );
 			}
 		}
+#ifdef MRT_SECOND
+		// (path.cc, merge.h) the second look: the path left an x1 wide, and this matt surface lies far enough behind it: the hits
+		//  that no light sample can bring, weighed as a matt surface's with this look's 1 / (pi rad^2)
+		float seenX2 = 0.0f;
+		if( x2On && !lampSeenHere && !walkExit && lampOn > 0.0f && ( params.lamp.surf[surf].bits & LAMP_MATT ) && x2Len >= x2Least ){
+			MergeAt a;
+			a.p = p;  a.ns = ns;  a.lampG = lampG;
+			a.eyeD = length( p - params.merge.eye );
+			a.rad = merge::radius( params.merge.coef, params.merge.secondWide * ( a.eyeD + x2Len ), a.eyeD );
+			a.seen = seenX2 = merge::seen( a.rad );
+			a.dShare = dShare;  a.surf = surf;  a.room = maxVertices - depth;  a.nS = nS;  a.coloured = lambda > 0.0f;
+			a.matt = true;  a.laneSurf = laneSurf;  a.walked = false;  a.bounces = bounces;  a.rough = false;  a.own = !( params.lamp.surf[surf].bits & LAMP_EVEN );  a.below = 0;  a.later = a.foggy = false;
+			a.leastX2 = INF;  a.x2 = true;
+#ifdef MRT_IMAGE_BODIES
+			a.pts = nullptr;
+#endif
+			float3 sum[4];
+			if( seenX2 > 0.0f && mergeLook( bs, a, colX, sum ) ){
+				float3 c = nS == 0 ? mul( beta, sum[0] ) : mul( beta, sum[0] ) * cw0;
+				for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], sum[j + 1] ) * cwX[j];
+				addRadiance( L, c * ( a.seen / params.merge.paths ), rdepth );
+			}
+		}
+#endif

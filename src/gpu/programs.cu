@@ -2399,6 +2399,9 @@ static __forceinline__ __device__ float3 wavelengthColour( float lambda ){
 #include "mesh_join.cuh"	// mrt-182: lamps seen through glass alone (mrt-199: their own raygen, __raygen__images)
 #ifdef MRT_LAMP_ALL
 #define MRT_NEAR 1			// mrt-212: the camera's first point joined to places that lamp paths lit
+#ifndef MRT_LAMP_SPECTRAL
+#define MRT_SECOND 1			// the second look (merge.h); with GpuMerge::second
+#endif
 #include "shared/near_join.h"
 #include "shared/eye_fog.h"
 #ifdef MRT_LAMP_SPECTRAL
@@ -4256,6 +4259,13 @@ struct MergeAt {
 	bool later;					// ... at a later surface than x1
 	bool foggy;					// ... and all before it, if any, let the fog and the volumes behind collect: so may this one (merge::Hit::fogged)
 	bool coloured;				// mrt-203: the camera's path has met dispersive glass (merge_grid.h owesColour)
+#ifdef MRT_SECOND
+	float leastX2;				// (merge.h, the second look) at x1: how far behind it an x2 lies at least (INF: this is no x1)
+	bool x2;					// ... at x2: only the hits that are its own (merge::Hit::deep)
+#define MERGE_AT_X1( is ) a.leastX2 = ( is ) && params.merge.second > 0.0f ? params.merge.second * a.eyeD : INF;  a.x2 = false;
+#else
+#define MERGE_AT_X1( is )
+#endif
 #ifdef MRT_IMAGE_BODIES
 	const PtsFrom* pts;			// the points' ways from here are none of the look's; null: there are none
 #endif
@@ -4303,6 +4313,12 @@ static __device__ __noinline__ unsigned mergeLook( const Bsdf& bs, const MergeAt
 #endif
 					if( ( h.pts & 2 ) && ( a.rough ? glossFog( bs.glossy, h.wi ) : a.foggy && surfFog( bs.sf, h.wi ) ) ) continue;		// (the fog's)
 					if( ( h.pts & 1 ) && !a.rough && surfNarrow( bs.sf, h.wi ) == 0 ) continue;		// (the chain's)
+#ifdef MRT_SECOND
+					if( a.x2 ? !( h.sX < 0.0f ) : -h.sX >= a.leastX2 && !a.rough && surfNarrow( bs.sf, h.wi ) == 0 ) continue;		// (the second look's, not x1's)
+					const float hsX = fmaxf_( h.sX, 0.0f );
+#else
+					const float hsX = h.sX;
+#endif
 					const float dens = a.rough ? glossDens( bs.glossy, h.wi ) : a.matt ? 1.0f : surfDens( bs.sf, h.wi );
 					if( !( dens > 0.0f ) ) continue;
 #ifdef MRT_LAMP_SPECTRAL
@@ -4315,7 +4331,7 @@ static __device__ __noinline__ unsigned mergeLook( const Bsdf& bs, const MergeAt
 						r = t > 0.0f ? r / t : 0.0f;
 					}
 					if( !( r > 0.0f ) ) continue;
-					const float w = lamp::share( r, h.kF < 0.0f ? h.sX : 1.0f + h.sX );
+					const float w = lamp::share( r, h.kF < 0.0f ? hsX : 1.0f + hsX );
 					// (mrt-102: a lambda-free surface takes lane 0's f)
 					float3 e[4];
 					bool whole3 = true;
@@ -4374,6 +4390,12 @@ static __device__ __noinline__ unsigned mergeLook( const Bsdf& bs, const MergeAt
 			atomicAdd( MG.counts + MERGE_LATER_ASKED, 1ull );
 			atomicAdd( MG.counts + MERGE_LATER_TAKEN, (unsigned long long)taken );
 		}
+#ifdef MRT_SECOND
+		if( a.x2 ){
+			atomicAdd( MG.counts + MERGE_SECOND_ASKED, 1ull );
+			atomicAdd( MG.counts + MERGE_SECOND_TAKEN, (unsigned long long)taken );
+		}
+#endif
 	}
 	return taken;
 }
@@ -4691,6 +4713,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 	// mrt-212 (LampTrack::cls): the class of the surface that collects this path's lamp paths so far; 0: it is wide, or there is none
 	int lampCls = 0;
 	bool lampFoggy = false;		// mrt-212 (path.cc lt.foggy): the fog and the volumes behind collect the lamp paths where this path scatters next
+#ifdef MRT_SECOND
+	// (path.cc Second) the second look (merge.h). x2On: the path left x1 wide, x2Len ago, and looks at a matt x2 at least x2Least
+	//  away; x2Done: it has, and what no light sample can bring has its weight from there: times x2Ratio, the density at x2 over the one at x1
+	bool x2On = false, x2Done = false;
+	float x2Len = 0.0f, x2Least = 0.0f, x2Ratio = 1.0f;
+#define LAMP_Q_X2 ( x2Done ? lampQ * x2Ratio : lampQ )
+#else
+#define LAMP_Q_X2 lampQ
+#endif
 #ifdef MRT_NEAR
 	// mrt-212 (path.cc NearFrom): x1, the path's first point, was joined to a lit place; nearK: nearjoin::from()
 	float nearK = 0.0f;
@@ -4702,6 +4733,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #define LAMP_PART( r ) ( r > 0.0f ? lamp::share( r, one + sX ) : 0.0f )
 #else
 #define LAMP_MET ( lampGl && lampQ > 0.0f )
+#define LAMP_Q_X2 lampQ
 #endif
 #ifdef MRT_RUN_SWITCHES
 #define LAMP_ALL_GLOSS && params.lampAll.gloss
@@ -5035,6 +5067,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		skip = h.kind == HIT_CURVE ? (int)h.prim : -1;
 		const bool miss = h.kind == HIT_MISS;
 		const float tHit = miss ? INF : h.t;
+#ifdef MRT_SECOND
+		if( x2On && !miss ) x2Len += tHit;
+#endif
 
 		// a light on the way (path.cc): an untraced one is invisible to the camera ray
 		//  itself and its back lets the ray past; a traced one (mrt-86) is seen by
@@ -5284,7 +5319,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				}
 				else
 #endif
-				w = lampWeight( y, ny, d, lampPA, lampQ LAMP_ARG( met ) );
+				w = lampWeight( y, ny, d, lampPA, LAMP_Q_X2 LAMP_ARG( met ) );
 			}
 #ifdef MRT_MESH_JOIN
 			// mrt-182 (path.cc): seen by glass alone; mrt-193: or by sharp mirror shares that the points go by too (eyeK, below).
@@ -5613,7 +5648,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 					/ fmaxf_( fabsf( dot( gn, d ) ), 1e-9f ), lampCos, params.media.fog ? lampDens * lampFogTr( lampO, d, tShell + tHit ) : lampDens ), w, -1 );
 			else
 #endif
-			if( LAMP_MET ) w = lampWeight( p, gn, d, SURF_PA, lampQ LAMP_ARG( -1 ) );
+			if( LAMP_MET ) w = lampWeight( p, gn, d, SURF_PA, LAMP_Q_X2 LAMP_ARG( -1 ) );
 #ifdef MRT_LAMP_LENS
 			if( depth == 0 && params.lensLamps.on && dot( ng, wo ) > 0.0f && dot( gn, wo ) * dot( gn, ng ) > 0.0f )		// mrt-181, as above
 				w = lensLampShare( params.lensLamps.ofSurf[surf], o, d, p, gn TIME_ARG( ps.time ) );
@@ -5872,6 +5907,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 			// blur: a rough GGX dielectric (mrt-95), unless `gloss_cone on`
 			const bool roughGlass = m.glass.blur > 0.0f && !params.glossCone;
+#ifdef MRT_SECOND
+			if( m.glass.blur > 0.0f ) x2On = false;
+#endif
 			if( roughGlass ){		// mrt-212
 				FrostAt at;
 				at.ps = &ps;
@@ -6715,6 +6753,16 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			}
 #endif
 		}
+#ifdef MRT_SECOND
+		// (path.cc) the second look: from an x1 on, or this was its x2 (a sharp mirror passes the path on)
+		if( params.merge.second > 0.0f && !x2Done && ( !b.specular || bs.glossA > 0.0f ) ){
+			const bool wasOn = x2On;
+			x2On = false;
+			if( b.specular || walkExit || walkQ > 0.0f || hairQ > 0.0f || !( lampQ > 0.0f ) );
+			else if( lampSeenHere ){ x2On = farHere && surfNarrow( bs.sf, b.wi ) == 0;  x2Len = 0.0f;  x2Least = params.merge.second * length( p - params.merge.eye ); }
+			else if( wasOn && seenX2 > 0.0f ){ x2Done = true;  x2Ratio = seenX2 / lampOn; }		// (lampOn has x1's density in it)
+		}
+#endif
 #ifdef MRT_LAMP_ALL
 		// mrt-212 (path.cc lt.cls): a surface that only passes the lamp paths on leaves it as it is
 		if( walkExit ? !( walkQ > 0.0f ) : lampSeenHere || takes || !( lampQ > 0.0f ) )
@@ -6862,6 +6910,9 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		// the next branch, from the glass where it was left (path.cc)
 		const Branch& next = waiting[--numWaiting];
 		take( next );
+#ifdef MRT_SECOND
+		x2On = x2Done = false;		// (branches are left before any bounce)
+#endif
 		for( int j = 0; j < 3; j++ ) lamX[j] = lamCam[j];
 		plainNow();
 		if( nS == 0 && lone != 1.0f ) plain0 = plain0 / lone;		// (left when alone: its beta has it)
@@ -9284,6 +9335,12 @@ extern "C" __global__ void __raygen__lamps(){
 	int most = maxBounces;	// and may have: tracePath stops at a mirror once they are used up
 	bool free = fromBare;	// LampWalk::free
 	bool flat = false;		// from a lamp by one flat mirror to here (lampChainAt)
+#ifdef MRT_SECOND
+	// (Scene::lampPathAs) the second look (merge.h). bare: the lamp shone straight onto its first surface, and that was no glass or
+	//  sharp mirror; onX2: its last matt surface may be an x2, and that is `behind` back
+	bool bare = fromBare || fromFar || fromGas, onX2 = false;
+	float behind = 0.0f;
+#endif
 	// (Scene::lampPathAs) all from the lamp to here are surfaces that the lamp images' points go on by: so many bounces of theirs; under 0: not so
 	int pts = -1;
 #ifdef MRT_IMAGE_BODIES
@@ -9416,6 +9473,10 @@ extern "C" __global__ void __raygen__lamps(){
 		walk.near.on = false;
 #endif
 		first = false;  since = 0.0f;  panes = 0;
+#ifdef MRT_SECOND
+		if( onX2 ) behind += way;
+		if( ( bits & LAMP_HAIR ) || ( ( bits & LAMP_GLASS ) && m.glass.blur > 0.0f ) ){ onX2 = false;  bare = bare || firstHere; }
+#endif
 		const float gi = fabsf( dot( d, face ) ), si = fabsf( dot( d, n ) );
 		if( !( gi > 1e-6f && si > 1e-6f ) && !( bits & LAMP_HAIR ) ) return;
 		const float Fs = F * lampTilt( si, gi );		// (by the smooth normal)
@@ -9800,7 +9861,11 @@ extern "C" __global__ void __raygen__lamps(){
 		for( int own = 0; own < ( A.glows > 0.0f ? 2 : 1 ); own++ ) if( own || !srcs || eyeLit() )
 #endif
 		if( params.merge.hits && !straight && ( bodyJoins || roughJoins ) && matt < most && ( carved ? F : Fx ) > 0.0f )
-			mergeKeep( p, -d, beta / gi, ( fromBare ? -pA : pA ) * pw * PI / ( cosL * ( carved ? F : Fx ) ), sX, surf, v, most - matt, past
+			mergeKeep( p, -d, beta / gi, ( fromBare ? -pA : pA ) * pw * PI / ( cosL * ( carved ? F : Fx ) ),
+#ifdef MRT_SECOND
+				params.merge.second > 0.0f && !bare && !( sX > 0.0f ) ? -fmaxf_( onX2 ? behind : 0.0f, MERGE_NO_X2 ) :		// (GpuMergeHit::sX)
+#endif
+				sX, surf, v, most - matt, past
 #ifdef MRT_LAMP_SPECTRAL
 					, false
 #else
@@ -9879,6 +9944,10 @@ extern "C" __global__ void __raygen__lamps(){
 		// on
 		const int ptsWas = pts;
 		pts = -1;
+#ifdef MRT_SECOND
+		const bool x2Was = onX2, bareWas = bare;		// (a sharp mirror leaves both as they were)
+		onX2 = false;  bare = bare || straight;
+#endif
 		LampStep on;
 		on.pts = ptsWas >= 0 && ( bits & LAMP_IMAGE_BODY );
 		on.chained = chained;
@@ -9974,6 +10043,9 @@ extern "C" __global__ void __raygen__lamps(){
 				if( matt == 0 ) most = maxBounces - 1;
 				d = normalize( d - M * ( 2.0f * dot( d, M ) ) );
 				flat = firstHere && from >= 0 && !params.lights[from].directional && ( m.mneeChain & CHAIN_FLAT );		// (the chains take no sun)
+#ifdef MRT_SECOND
+				onX2 = x2Was;  bare = bareWas;
+#endif
 			}
 			if( !( so > 1e-6f ) || dot( d, G ) <= 0.0f ) return;
 			if( !A.even ){
@@ -10140,6 +10212,9 @@ extern "C" __global__ void __raygen__lamps(){
 #endif
 		beta = mul( beta, kdOn ) * ( ( A.even ? si : -dot( B, A.d ) ) / ( gi * live * ( 1.0f - pMirror ) ) );
 		if( !A.even ) beta = beta * lampSoftened( A, Nc );
+#ifdef MRT_SECOND
+		onX2 = params.merge.second > 0.0f && !bare && !( sX > 0.0f );  behind = 0.0f;
+#endif
 		F = Fx;
 		past = 0;
 		fogged = false;

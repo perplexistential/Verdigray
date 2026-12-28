@@ -437,7 +437,8 @@ struct GpuMergeHit {			// merge::Hit
 	float3 wi;					// unit, towards where its light came from
 	float3 power;				// its light over |wi . the true face's normal|
 	float  kF;					// pA pw pi / (cosL F): lamp::ratio() without the paths' number and `seen`; under 0: merge::Hit's
-	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror)
+	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror); under 0, with GpuMerge::second alone:
+								//  0 and merge::Hit::deep, and -sX is merge::Hit::back (MERGE_NO_X2: that is 0)
 	int    surf;				// (mrt-203: -1: in the fog, -2 - i: in volume i)
 	unsigned bits;				// its number on the lamp path (11 bits: paths have at most RenderSettings::PATH_SAFETY vertices, 2048), then merge::Hit::past (5 bits,
 								//  mrt-212), then its level (merge_grid.h, 7 bits), merge::Hit::coloured (1 bit), then merge::Hit::more
@@ -446,6 +447,7 @@ struct GpuMergeHit {			// merge::Hit
 	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained; MERGE_DYE for pts: merge::Hit::dye
 };
 enum { MERGE_DYE = -2 };
+#define MERGE_NO_X2 1e-30f		// GpuMergeHit::sX
 enum { MERGE_V = 2047, MERGE_PAST_AT = 11, MERGE_LEVEL_AT = 16, MERGE_LEVEL = 127, MERGE_COLOURED = 1 << 23, MERGE_MORE_AT = 24 };		// GpuMergeHit::bits
 static_assert( MERGE_V + ( 31u << MERGE_PAST_AT ) + ( (unsigned)MERGE_LEVEL << MERGE_LEVEL_AT ) + MERGE_COLOURED + ( 255u << MERGE_MORE_AT ) == 0xffffffffu, "each bit has one owner" );
 enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, for the report
@@ -453,6 +455,7 @@ enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, f
 	MERGE_LATER_ASKED, MERGE_LATER_TAKEN,	// mrt-212: ... and those past narrow surfaces (merge::Store::looksN)
 	MERGE_NEAR_ASKED, MERGE_NEAR_LIT,		// mrt-212: merge::Store::joined, joinedLit
 	MERGE_RAYS_ASKED, MERGE_RAYS_TAKEN,		// mrt-212: merge::Store::raysN, raysTook
+	MERGE_SECOND_ASKED, MERGE_SECOND_TAKEN,	// merge::Store::looks2, took2
 	MERGE_LANES_LAYER, MERGE_LANES_BODY, MERGE_LANES_DYE, MERGE_LANES_FOG, MERGE_LANES_RAINBOW,		// mrt-202: LampLaneCounts
 	MERGE_COUNTS };
 // mrt-212 (near_join.h): merge::Place, a place that a lamp path lit, for the camera's first point to be joined to
@@ -506,6 +509,7 @@ struct GpuMerge {
 	float  paths;				// lamp paths whose hits are kept this pass
 	int    again;
 	int    widest;				// mrt-212: merge::Store::classes()
+	float  second, secondWide;	// the second look (merge.h): FAR_LOOK and WIDE_LOOK; second 0: it is not taken
 	float  passTime;			// mrt-206 (Scene's): this pass's time in the shutter, the camera's samples' and the lamp paths'; < 0:
 								//  every path draws its own (nothing moves)
 	float  passLambda;			// mrt-203 (Scene's): this pass's wavelength for the paths through dispersive glass, nm, and its colour

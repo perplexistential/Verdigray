@@ -378,6 +378,7 @@ extern bool clothDye;			// ... `--cloth-dye`: thin cloth keeps its dye (material
 //  first point is joined to lit places of every surface, not of matt ones alone; `--near-mirror`: and by a rough mirror share
 //  there; `--eye-fog`: gpu/shared/eye_fog.h
 extern bool fogRays, nearAll, nearMirror, eyeFog;
+extern bool secondLook;			// `--second-look`: merge.h
 extern bool diffractLanes;		// ... `--diffract-lanes`: with spectra and diffraction, as behind a traced lens
 extern bool lensLanes;			// ... `--lens-lanes`: with spectra behind a traced lens, each wavelength at the film point it lands at (LampSeen::eye)
 extern bool glareLanes;			// ... `--glare-lanes`: lamp paths with spectra where the camera has glare or bloom, whose pattern is the same at every wavelength

@@ -3461,6 +3461,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.merge.ref = (float)S.ref;  P.merge.eye = make_float3( (float)S.eye[0], (float)S.eye[1], (float)S.eye[2] );
 		P.merge.paths = (float)mergeEach;  P.merge.again = 0;
 		P.merge.widest = S.classes() ? 1 : 0;
+		P.merge.second = scene.looksTwice() ? (float)::merge::FAR_LOOK : 0.0f;  P.merge.secondWide = (float)::merge::WIDE_LOOK;
 		P.merge.passTime = -1.0f;
 		P.merge.passLambda = 0.0f;
 		P.fogRays.on = S.rays && S.classes() && everywhere ? 1 : 0;
@@ -4074,6 +4075,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< " of the camera's samples looked, " << ( c[MERGE_WAX_ASKED] ? (double)c[MERGE_WAX_TAKEN] / (double)c[MERGE_WAX_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		cerr << "gpu merge: past narrow surfaces, at the path's widest" << ": "
 			<< (double)c[MERGE_LATER_ASKED] / n << " looks a camera sample, " << ( c[MERGE_LATER_ASKED] ? (double)c[MERGE_LATER_TAKEN] / (double)c[MERGE_LATER_ASKED] : 0.0 ) << " hits taken a look" << endl;
+		if( secondLook ) cerr << "gpu merge: the second look: " << ( P.merge.second > 0.0f ? "" : "OFF (spectra, fog, a volume, --gloss-light-samples off, or no lamp paths everywhere); " ) << (double)c[MERGE_SECOND_ASKED] / n
+			<< " looks a camera sample, " << ( c[MERGE_SECOND_ASKED] ? (double)c[MERGE_SECOND_TAKEN] / (double)c[MERGE_SECOND_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		if( scene.isSpectralOn() ) cerr << "gpu lamp paths: with spectra, met a pass: metal or layers " << (double)c[MERGE_LANES_LAYER] / passesMade << ", wax or skin " << (double)c[MERGE_LANES_BODY] / passesMade
 			<< ", dyes that gave out light " << (double)c[MERGE_LANES_DYE] / passesMade << ", fog or volumes " << (double)c[MERGE_LANES_FOG] / passesMade << ", dispersive glass " << (double)c[MERGE_LANES_RAINBOW] / passesMade << endl;		// (mrt-202, LampLaneCounts)
 		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
