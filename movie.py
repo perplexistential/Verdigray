@@ -3,9 +3,9 @@
 
     ./movie.py scenes/movie_copper_orbit.ray [--frames N] [--fps F] [--seed S]
                [--threads T] [--out renders/movies/NAME.mp4] [--still SECONDS]
-               [--noise-target T] [--max-samples M] [--denoise]
+               [--n N] [--noise-target T] [--max-samples M] [--denoise]
                [--shutter S] [--shutter-steps K] [--shutter-position start|center|end]
-               [--resume] [--gpu] [--texture-filter on|off] [--cwd DIR]
+               [--same-seed] [--resume] [--gpu] [--pieces N] [--linear] [--texture-filter on|off] [--cwd DIR]
 
 The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray's
 `clock` and glTF's keyframe channels):
@@ -15,7 +15,7 @@ The scene is an ordinary .ray file with two additions (ideas copied from POV-Ray
        begin_animation
          duration 5            # seconds (frames = duration * fps unless --frames)
          fps 24
-         seed 7                # fixed per movie, so sampling noise does not flicker
+         seed 7                # the movie's; frame N renders with seed + N, so its noise is its own (see --same-seed)
          track angle           # a named value; keys are "key <seconds> <value(s)> [ease]"
            key 0   0   ease_in_out     # ease = how to get from THIS key to the next:
            key 5   360                 # linear (default), ease_in, ease_out, ease_in_out, step
@@ -47,20 +47,31 @@ and every sphere whose position or radius moves, every polygon whose transform m
 mesh whose file or placement moves gets those later states as motion lines: `motion_sphere x y z
 r`, `motion_transform <4x4>`, and for a mesh `motion_file PATH` (its file changes: a deforming
 mesh, mesh.h) or `motion_transform <4x4>` (its translate / rotate / scale change; with `recenter`
-only a translate). mray moves them in straight lines between the states (so a turning blade
-follows its arc in K chords); every ray of a camera sample sees them at that sample's time. A
+only a translate); a begin_hair block whose `curves` file moves gets `motion_curves PATH`
+(hair.h). The camera too: a begin_view block whose eye, coi, up, focal, vwidth, focus_distance
+or aperture changes gets `motion_view` lines (view.h). mray moves them in straight lines between
+the states (so a turning blade follows its arc in K chords; a camera's axes, and a turning mesh's,
+turn evenly); every ray of a camera sample sees them at that sample's time. A
 mesh whose key files are missing (the export's shutter differs) is shown unblurred, with a
-warning. The moving blocks take their first state, everything else (the camera, lights) the
-frame's time. NOT blurred: the camera, lights, volumes, materials and vertex lists; the script
-names any of those that move.
-Frames are finals: not denoised. Each pixel is sampled until its noise is under a target
-(mray --noise-target, default 0.02, up to --max-samples 512 per pixel); --noise-target 0
-samples as the scene's n says instead. --denoise runs Open Image Denoise on the frames (a
-fast preview, not a final: the denoiser guesses at what the samples didn't reach).
+warning. The moving blocks take their first state, everything else (the lights) the
+frame's time. NOT blurred: lights, volumes, materials, vertex lists and the camera's other words;
+the script names any of those that move.
+Frames are finals: not denoised, a fixed n x n samples (passes) per pixel: the scene's n, or
+--n N. --noise-target T samples each pixel until its noise is under T instead (up to
+--max-samples); mray refuses it in a scene with lamp paths, so it is not the default (mrt-194:
+it was, and films lost their lamp paths by it). --denoise runs Open Image Denoise on the frames
+(a fast preview, not a final: the denoiser guesses at what the samples didn't reach).
+Frame N renders with the seed `seed` + N, a --still too: every frame has noise of its own, which moves
+like a film's grain. With one seed for all (--same-seed) part of it stands still on the picture while
+the scene moves behind it, like dirt on the lens.
+--pieces N (with --gpu) keeps the frame at work on disk N passes at a time (src/pieces.h): after a crash
+or a stop, the same command with --resume goes on inside the frame, with the first piece that is missing; finished
+frames stay. (Without --resume a movie starts over; where pieces lie it refuses.) A piece holds the seed in its name, and a key of the scene, its files, the options
+and the program, so pieces of another picture are never mixed in. What mray says goes to mray.log beside the frames.
 --gpu renders every frame on the GPU in ONE mray process (mray --gpu --sequence), so the
 CUDA/OptiX context and the compiled pipeline are made once, not once per frame.
 """
-import argparse, math, os, re, shutil, subprocess, sys, time
+import argparse, glob, math, os, re, shutil, subprocess, sys, time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 EASES = {
@@ -193,7 +204,7 @@ def numbers(code, keyword, count):
     return None
 
 
-BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly|mesh)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
+BLOCK = re.compile(r"^[ \t]*begin_(sphere|poly|mesh|hair|view)\b.*?^(?=[ \t]*end_\1\b)", re.S | re.M)
 
 
 def motion_lines(kind, code):
@@ -213,7 +224,7 @@ def mesh_state(code):
     if not f:
         return None
     scale = numbers(code, "scale", 1) or [1.0]
-    return {"file": f[-1].strip('"'), "scale": scale[0], "rotate": numbers(code, "rotate", 3) or [0.0] * 3,
+    return {"file": f[-1].strip('"'), "raw": re.search(r"^[ \t]*shape\b", plain, flags=re.M) is not None, "scale": scale[0], "rotate": numbers(code, "rotate", 3) or [0.0] * 3,
             "translate": numbers(code, "translate", 3) or [0.0] * 3,
             "recenter": re.search(r"^[ \t]*recenter\b", plain, flags=re.M) is not None}
 
@@ -244,6 +255,23 @@ def placement_inverse(st):
     return matmul(R, [[1, 0, 0, -t[0]], [0, 1, 0, -t[1]], [0, 0, 1, -t[2]], [0, 0, 0, 1]])
 
 
+def hair_motion(codes, cwd):
+    """A begin_hair block at the shutter's times -> (its `motion_curves` lines for keys 1..,
+    the words they cover, why not blurred): the block's `curves` file changes (hair.h)."""
+    files = []
+    for code in codes:
+        plain = re.sub(r"^[ \t]*#.*$|[ \t]#[ \t].*$", "", code, flags=re.M)
+        plain = re.sub(r"\bbegin_material\b.*?\bend_material\b", " ", plain, flags=re.S)
+        f = re.findall(r"^[ \t]*curves[ \t]+(\S+)", plain, flags=re.M)
+        files.append(f[-1].strip('"') if f else None)
+    if None in files or all(f == files[0] for f in files):
+        return [], set(), None
+    missing = [f for f in files if not os.path.exists(os.path.join(cwd, f))]
+    if missing:
+        return [], set(), f"its key file {missing[0]} is missing (exported with another shutter?)"
+    return [f"      motion_curves {f}\n" for f in files[1:]], {"curves"}, None
+
+
 def mesh_motion(states, cwd):
     """A mesh block's states -> (motion lines for keys 1.., the words they cover, why not blurred)."""
     if None in states:
@@ -253,6 +281,8 @@ def mesh_motion(states, cwd):
     lines, covered, why = [], set(), None
     if any(f != files[0] for f in files):
         missing = [f for f in files if not os.path.exists(os.path.join(cwd, f))]
+        if missing and states[0]["raw"]:        # (raw files belong together or are an error: src/raw_mesh.h)
+            die(f"the raw points file {missing[0]} is missing (exported with another shutter?); nothing is rendered")
         if missing:
             return [], set(), f"its key file {missing[0]} is missing (exported with another shutter?)"
         lines += [f"      motion_file {f}\n" for f in files[1:]]
@@ -269,6 +299,34 @@ def mesh_motion(states, cwd):
             lines.append("      motion_transform " + " ".join(f"{M[r][c]:.9g}" for r in range(4) for c in range(4)) + "\n")
         covered |= {"scale", "rotate", "translate"}
     return lines, covered, why
+
+
+VIEW_WORDS = (("eye", 3), ("coi", 3), ("up", 3), ("focal", 1), ("vwidth", 1), ("focus_distance", 1), ("aperture", 1))
+
+
+def view_motion(codes):
+    """A begin_view block's states -> (its `motion_view` lines for keys 1.., the words they cover,
+    why not blurred): the camera moves, turns, zooms or refocuses (view.h)."""
+    words = VIEW_WORDS
+    keys = [[numbers(c, w, n) for w, n in words] for c in codes]
+    for k, code in zip(keys, codes):
+        for i in (5, 6):                # a word that is not there: no lens, and no focus set
+            if k[i] is None and not re.search(r"^[ \t]*" + words[i][0] + r"\b", code, flags=re.M):
+                k[i] = [0.0]
+    if any(v is None for k in keys for v in k) or all(k == keys[0] for k in keys):
+        return [], set(), None
+    lens, why = [k[6][0] > 0 for k in keys], None
+    if any(lens) and (not all(lens) or any(k[5][0] <= 0 for k in keys)):    # (mray keeps the first state's two)
+        why = "its aperture goes to or from 0, or has no focus_distance (that is not blurred)"
+    return ["      motion_view " + "  ".join(" ".join(f"{x:.12g}" for x in v) for v in k) + "\n" for k in keys[1:]], \
+        {w for w, n in words}, why
+
+
+def view_first(base, first):
+    """The view block at the frame's time with the words `motion_view` moves as they are in its first state."""
+    a, b = base.splitlines(True), first.splitlines(True)
+    moved = {w for w, n in VIEW_WORDS}
+    return "".join(y if x.split() and x.split()[0] in moved else x for x, y in zip(a, b)) if len(a) == len(b) else first
 
 
 def add_motion(states, base=None, cwd="."):
@@ -288,6 +346,18 @@ def add_motion(states, base=None, cwd="."):
                 notes.append(f"mesh {mesh_state(m.group(0))['file'] if mesh_state(m.group(0)) else '?'}: {why}")
             if not add:
                 continue
+        elif kind == "hair":
+            add, words, why = hair_motion([b[n].group(0) for b in blocks], cwd)
+            if why:
+                notes.append(f"hair: {why}")
+            if not add:
+                continue
+        elif kind == "view":
+            add, words, why = view_motion([b[n].group(0) for b in blocks])
+            if why:
+                notes.append(f"the camera: {why}")
+            if not add:
+                continue
         else:
             keys = [motion_lines(kind, b[n].group(0)) for b in blocks]
             if None in keys or all(k == keys[0] for k in keys):
@@ -296,7 +366,7 @@ def add_motion(states, base=None, cwd="."):
             add = [f"      {word} " + " ".join(f"{x:.9g}" for x in k) + "\n" for k in keys[1:]]
             words = {"position", "radius"} if kind == "sphere" else {"transform"}
         out.append(base[last:m.start()])
-        out.append(blocks[0][n].group(0))
+        out.append(view_first(m.group(0), blocks[0][n].group(0)) if kind == "view" else blocks[0][n].group(0))
         out.extend(add)
         last = m.end()
         cover[base.count("\n", 0, m.start())] = words
@@ -309,7 +379,7 @@ def add_motion(states, base=None, cwd="."):
         w = line.split()
         if w and w[0].startswith("begin_"):
             stack.append(w[0][6:])
-            if len(stack) == 1 or stack[-1] in ("sphere", "poly", "mesh"):
+            if len(stack) == 1 or stack[-1] in ("sphere", "poly", "mesh", "hair", "view"):
                 words = cover.get(i, set())
         if w and not w[0].startswith("#"):
             if w[0][0].isalpha():
@@ -319,9 +389,25 @@ def add_motion(states, base=None, cwd="."):
                 if word not in words:
                     still.add(f"{top} {word}")
         if w and w[0].startswith("end_") and stack:
-            if stack.pop() in ("sphere", "poly", "mesh") or not stack:
+            if stack.pop() in ("sphere", "poly", "mesh", "hair", "view") or not stack:
                 words = set()               # past the block: its motion lines cover nothing
     return "".join(out), sorted(still | set(notes))
+
+
+def view_n(scene, n=None):
+    """(the scene, with its view's `n` set to n if given; the view's `n` as text: "1" if it has none, as mray)"""
+    m = re.search(r"(?ms)^[ \t]*begin_view\b.*?^[ \t]*end_view\b", scene)
+    if not m:
+        return scene, "1"
+    line = re.search(r"(?m)^[ \t]*n[ \t]+([^#\n]*?)[ \t]*(?=#|$)", m[0])
+    if n is None:
+        return scene, line[1] if line else "1"
+    if line:
+        at, end = m.start() + line.start(1), m.start() + line.end(1)
+        return scene[:at] + str(n) + scene[end:], str(n)
+    at = m.start() + m[0].index("begin_view") + len("begin_view")
+    at = scene.index("\n", at) + 1
+    return scene[:at] + f"  n {n}\n" + scene[at:], str(n)
 
 
 def main():
@@ -329,7 +415,8 @@ def main():
     ap.add_argument("scene")
     ap.add_argument("--frames", type=int, help="frame count (default: duration * fps)")
     ap.add_argument("--fps", type=float)
-    ap.add_argument("--seed", type=int)
+    ap.add_argument("--seed", type=int, help="the movie's seed (default: the scene's, or 1); frame N takes seed + N")
+    ap.add_argument("--same-seed", action="store_true", help="every frame takes the movie's seed itself: noise that stands still")
     ap.add_argument("--threads", type=int)
     ap.add_argument("--out", help="mp4 path (default renders/movies/<scene>.mp4)")
     ap.add_argument("--still", type=float, metavar="SECONDS", help="render only the frame at this time, to <out>.png")
@@ -341,11 +428,20 @@ def main():
     ap.add_argument("--denoise", action="store_true",
                     help="preview: denoise the frames with Open Image Denoise (finals are not denoised)")
     ap.add_argument("--no-denoise", action="store_true", help="(the default now; kept so old commands still run)")
-    ap.add_argument("--noise-target", type=float, default=0.02,
-                    help="sample each pixel until its noise estimate is under this (default 0.02; 0 = the scene's n)")
+    ap.add_argument("--n", type=int, help="n x n samples (passes) per pixel (default: the scene's n)")
+    ap.add_argument("--noise-target", type=float, default=0.0,
+                    help="sample each pixel until its noise estimate is under this, not n x n times "
+                         "(default 0 = off; mray refuses it with lamp paths)")
     ap.add_argument("--max-samples", type=int, default=512, help="noise target: at most this many samples per pixel (default 512)")
     ap.add_argument("--gpu", action="store_true",
                     help="render on the GPU (mray --gpu), all frames in one warm process")
+    ap.add_argument("--linear", action="store_true",
+                    help="also keep each frame's linear light, before the tone map: frame_NNNN.pfm (--gpu)")
+    ap.add_argument("--pieces", type=int, metavar="N",
+                    help="keep a frame on disk N passes at a time, as linear files with its seed in their names "
+                         "(src/pieces.h): a stopped run loses at most one (--gpu; implies --linear, needs --noise-samples off)")
+    ap.add_argument("--keep-pieces", action="store_true", help="keep a frame's pieces once the frame is finished")
+    ap.add_argument("--noise-samples", metavar="V", help="mray --noise-samples: on, off or M[,GRAIN] (default: the scene's)")
     ap.add_argument("--texture-filter", choices=["on", "off"],
                     help="mray --texture-filter: off renders the textures point sampled, as before (default: the scene's)")
     ap.add_argument("--cwd", metavar="DIR",
@@ -356,6 +452,17 @@ def main():
 
     name = os.path.splitext(os.path.basename(a.scene))[0]
     scene, st, tracks = parse_animation(open(a.scene).read())
+    if a.n is not None and a.n < 1:
+        ap.error("--n: at least 1")
+    if a.pieces is not None and a.pieces < 1:
+        ap.error("--pieces: at least 1")
+    if (a.pieces or a.linear) and (not a.gpu or a.still is not None):
+        ap.error("--pieces and --linear are for a movie with --gpu")
+    a.linear = a.linear or bool(a.pieces)
+    scene, n = view_n(scene, a.n)
+    if a.noise_target <= 0:
+        print(f"movie: {int(n) ** 2 if n.isdigit() else n + ' squared'} samples per pixel "
+              f"({'--n' if a.n else 'the scene' + chr(39) + 's n'} {n})", file=sys.stderr)
     fps = a.fps or st.get("fps", 24)
     frames = a.frames or max(1, round(st.get("duration", 4) * fps))
     seed = a.seed if a.seed is not None else int(st.get("seed", 1))
@@ -398,14 +505,19 @@ def main():
                       + ", ".join(still), file=sys.stderr)
         return ray
 
-    mray_flags = ["--seed", str(seed), "--denoise" if a.denoise else "--no-denoise"] + \
+    def frame_seed(i):
+        return seed if a.same_seed else seed + i
+
+    mray_flags = ["--denoise" if a.denoise else "--no-denoise"] + \
         (["--noise-target", str(a.noise_target), "--max-samples", str(a.max_samples)] if a.noise_target > 0 else []) + \
         (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else []) + \
-        (["--texture-filter", a.texture_filter] if a.texture_filter else [])
+        (["--texture-filter", a.texture_filter] if a.texture_filter else []) + \
+        (["--noise-samples", a.noise_samples] if a.noise_samples else []) + \
+        (["--pieces", str(a.pieces)] if a.pieces else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
     noise = re.compile(r"\s*(pass \d|render: |Rendering |samples \d+-\d+ |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
                        r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: "
-                       r"|gpu: warm: )")
+                       r"|gpu: warm: |clock: |pieces: )")
 
     def say_once(i, err):
         msgs = [l for l in err.replace("\r", "\n").splitlines() if l.strip() and not noise.match(l)]
@@ -417,13 +529,16 @@ def main():
         ray = frame_ray(i, t)
         if a.keep_ray:
             open(png[:-4] + ".ray", "w").write(ray)
-        cmd = [mray] + mray_flags + ["--grain-frame", str(i)]
+        cmd = [mray] + mray_flags + ["--seed", str(frame_seed(i)), "--grain-frame", str(i)]
         r = subprocess.run(cmd, input=ray.encode(), cwd=cwd,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if r.returncode or not r.stdout:
             die(f"mray failed on frame {i} (t={t:.3f}s), exit {r.returncode}:\n{r.stderr.decode()[-2000:]}")
         say_once(i, r.stderr.decode())
         subprocess.run(["magick", "-", "-flip", png], input=r.stdout, check=True)
+
+    def linear_of(i):
+        return os.path.join(fdir, f"frame_{i:04d}.pfm")
 
     def render_sequence(todo, progress):
         """--gpu: the frames (i, png) in one mray --sequence process; each frame's .ray and
@@ -433,7 +548,8 @@ def main():
             for i, png in todo:
                 ray = frame_ray(i, i / fps)
                 open(png[:-4] + ".ray", "w").write(ray)
-                f.write(f"{png[:-4]}.ray {png[:-4]}.ppm {i}\n")
+                f.write(f"{png[:-4]}.ray {png[:-4]}.ppm {i} seed={frame_seed(i)}"
+                        + (f" linear={linear_of(i)}" if a.linear else "") + "\n")
         p = subprocess.Popen([mray] + mray_flags + ["--sequence", lst], cwd=cwd,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         err, current, finished = [], None, 0
@@ -442,15 +558,24 @@ def main():
             i, png = todo[k]
             subprocess.run(["magick", png[:-4] + ".ppm", "-flip", png], check=True)
             os.remove(png[:-4] + ".ppm")
+            if a.linear and not os.path.exists(linear_of(i)):
+                die(f"mray wrote no linear picture for frame {i}: {linear_of(i)}")
             if a.keep_ray:
                 os.replace(png[:-4] + ".ray", os.path.join(fdir, f"frame_{i:04d}.ray"))
             else:
                 os.remove(png[:-4] + ".ray")
             say_once(i, "".join(err))
             progress(k, png)
+            if a.pieces and not a.keep_pieces:    # the frame is whole and has its name: its pieces have done their work
+                for old in glob.glob(glob.escape(linear_of(i)[:-4]) + ".s*.of*.pfm"):
+                    os.remove(old)
 
+        # all that mray says, a run after the other: its clock lines tell where the time went
+        log = open(os.path.join(fdir, "mray.log"), "a", buffering=1)
+        log.write(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}: {len(todo)} frame(s) to make\n")
         try:
             for line in p.stderr:
+                log.write(line)
                 if line.startswith("sequence: frame "):
                     if current is not None:
                         finish(current)
@@ -468,6 +593,7 @@ def main():
             if p.poll() is None:
                 p.kill()
                 p.wait()
+            log.close()
         os.remove(lst)
 
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -479,15 +605,33 @@ def main():
 
     os.makedirs(fdir, exist_ok=True)
     if not a.resume:
+        if glob.glob(glob.escape(fdir) + "/frame_*.s*.of*.pfm"):    # hours of light may be in them
+            die(f"there are pieces of a frame in {fdir}: --resume goes on with them (or remove them to start over)")
         for old in os.listdir(fdir):
             if old.startswith("frame_"):
                 os.remove(os.path.join(fdir, old))
     t0 = time.time()
     done = [0]                                # frames rendered by this run
+
+    def whole(png):                           # its last 12 bytes are the end chunk: a power cut may leave a name without content
+        with open(png, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 12))
+            return f.read()[4:8] == b"IEND"
+
+    for old in glob.glob(glob.escape(fdir) + "/frame_*.png"):
+        if not whole(old):
+            print(f"movie: {old} is not whole: made again", file=sys.stderr)
+            os.remove(old)
     todo = [i for i in range(frames) if not os.path.exists(os.path.join(fdir, f"frame_{i:04d}.png"))]
 
     def progress(i, part):
-        os.replace(part, os.path.join(fdir, f"frame_{i:04d}.png"))  # a frame on disk is always a whole one
+        for path in (part, fdir):             # on the disk, then named, then its pieces may go (render_sequence)
+            if path == fdir:
+                os.replace(part, os.path.join(fdir, f"frame_{i:04d}.png"))  # a frame on disk is always a whole one
+            fd = os.open(path, os.O_RDONLY)
+            os.fsync(fd)
+            os.close(fd)
         done[0] += 1
         el = time.time() - t0
         print(f"\rframe {i + 1}/{frames}  {el:5.1f}s elapsed, ~{el / done[0] * (len(todo) - done[0]):4.0f}s left",

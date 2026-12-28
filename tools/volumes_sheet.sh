@@ -20,9 +20,9 @@ threads=$1
 args=""
 panel volumes_steam "(1) steam from a cup (studio HDRI)"
 panel volumes_cloud "(2) a cloud lit by the sun: self-shadowed"
-# dark haze: adaptive sampling stops early there and the denoiser turns the rest into scribbles
+# dark haze: adaptive sampling stops early there and leaves noise
 panel volumes_shafts "(3a) sun shafts through slats, hazy room" "--sampling fixed"
 panel volumes_spot "(3b) a spotlight cone in haze" "--sampling fixed"
 eval magick montage $args -tile 2x2 -geometry +6+6 -pointsize 18 -background white docs/notes/volumes.png
-echo "wrote docs/notes/volumes.png ($(nproc) threads, ${1:-all}; 480 x 480 each, denoised; 64 samples a pixel, the haze scenes 256, fixed)"
+echo "wrote docs/notes/volumes.png ($(nproc) threads, ${1:-all}; 480 x 480 each; 64 samples a pixel, the haze scenes 256, fixed)"
 rm -rf "$tmp"

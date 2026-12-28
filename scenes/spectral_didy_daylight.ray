@@ -2,9 +2,7 @@
 # lamp, a large soft light. Didymium absorbs a narrow yellow band: lavender in daylight, pinker under tungsten, nearly black under sodium.
 begin_frame
   integrator path
-  max_bounces 8
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

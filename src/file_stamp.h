@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
+#include <vector>
 
 namespace filestamp {
 
@@ -39,17 +40,30 @@ inline Stamp look( const std::string& path ){
 inline bool on = false;				// mray --sequence
 inline Stamps seen;					// this picture's files so far
 inline std::mutex seenLock;
+inline Stamps* block = nullptr;		// the files of the one surface being read, too (surface_pool.h)
 
 inline Stamp of( const std::string& path ){
 	if( !on ) return Stamp();
 	std::lock_guard<std::mutex> g( seenLock );
 	auto it = seen.find( path );
 	if( it == seen.end() ) it = seen.emplace( path, look( path ) ).first;
+	if( block ) ( *block )[path] = it->second;
 	return it->second;
 }
 inline bool unchanged( const Stamps& files ){
 	for( const auto& f : files ) if( !( look( f.first ) == f.second ) ) return false;
 	return true;
+}
+
+// the files the scene names that could not be read, each once, with the reason (mrt-207): mray names
+//  them all, then stops; never a picture with a piece missing
+struct Unread { std::string path, why; };
+inline std::vector<Unread> unread;
+inline void miss( const std::string& path, std::string why ){
+	std::lock_guard<std::mutex> g( seenLock );
+	for( const Unread& u : unread ) if( u.path == path ) return;
+	while( !why.empty() && ( why.back() == '\n' || why.back() == ' ' ) ) why.pop_back();
+	unread.push_back( Unread{ path, why } );
 }
 
 }

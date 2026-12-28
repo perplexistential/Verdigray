@@ -2,9 +2,7 @@
 # (tools/metamer_pair) that are the same 50% grey under daylight. Lit here by daylight: identical, one grey panel.
 begin_frame
   integrator path
-  max_bounces 6
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

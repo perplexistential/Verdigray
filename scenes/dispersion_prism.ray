@@ -4,16 +4,13 @@
 # small hard lamp, low on the left, shines through a vertical slit in a black card; the beam runs along the table into
 # the prism, which bends it about 65 degrees and spreads it by wavelength (violet most) into a fan of colour. The fan
 # is the caustic photon map (caustic_photons): photons through a dispersive glass each take one wavelength (src/spectrum.h).
-# Path traced, AgX, denoised. Units: 1 = 10 cm, y up.
-# Render (from scenes/):  ../mray --denoise < dispersion_prism.ray | magick - -flip out.png
+# Path traced, AgX. Units: 1 = 10 cm, y up.
+# Render (from scenes/):  ../mray < dispersion_prism.ray | magick - -flip out.png
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure 0
-  denoise on
 
   caustic_photons 6000000
   caustic_k 60
@@ -29,6 +26,7 @@ begin_frame
       radius 0.02
       shadow_samples 4
       color 1.0 0.97 0.92
+      power 7651.16
     end_light
 
     # pale matte table

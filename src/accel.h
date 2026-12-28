@@ -15,6 +15,11 @@
 //    hit if strictly nearer, a sphere also at equal t. So the winner is the
 //    last sphere in file order if a sphere is among them, else the first face
 //    in (object, face) order. See tieBreakWins().
+//    But a face of clear glass (or of a thin-walled sheet) gives way to an
+//    opaque face in the same place, whichever is listed first: a glass
+//    standing exactly on a table. The same place: closer along the ray than
+//    1e-10, which the next ray skips; taken the other way round it would start
+//    past the table. See considerPrim(), SAME_PLACE. On the card: gpu/tie_faces.h
 //  - Edge lines: a polygon with edges owns an "edge shell"
 //    (polygon::getEdgePoly(), its faces pushed out by the edge width). The
 //    brute loop returns the shell surface (it carries the edge colour) when
@@ -29,6 +34,9 @@
 #ifndef ACCEL_H
 #define ACCEL_H
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <list>
 #include <string>
 #include <vector>
@@ -76,9 +84,20 @@ struct AccelPrim{
 	int face;			// face index into surf's faces; -1 for a sphere
 	int object;			// owner's position in the scene file
 	int order;			// position in (object, face) order
+	bool clear = false;	// a polygon's face that lets light through: glass, a thin-walled sheet
 	double lo[3], hi[3];	// bounds over the whole shutter interval [0,1]
 	std::vector<double> keyBox;	// moving prims: lo[3], hi[3] at each time key
 };
+
+// Two faces nearer than this along a ray are in one place: every ray that
+// leaves a surface starts to look this far from it (path.cc, scene.cc).
+const double SAME_PLACE = 1e-10;
+
+// Does the surface let light through (the card's glass.on, MAT_SHEET)?
+inline bool isClear( surface_t* s ){
+	material* m = s->getMaterial();
+	return m->isDielectric() && m->getRefractIndex() > 0.0;
+}
 
 // Splits the scene into prims: main (spheres + polygon faces) and shell
 // (edge-shell faces). Bounds are computed and padded.
@@ -128,7 +147,18 @@ struct PrimHit{
 	surface_t* surf = NULL;
 	hit_t hit;
 	double t( void ){ return hit.getT(); }
+	// how far the face p may be to be taken in its place (none yet: t1)
+	double limitFor( const AccelPrim& p, double t1 );
 };
+
+inline double PrimHit::limitFor( const AccelPrim& p, double t1 ){
+	if( !prim )
+		return t1;
+	if( p.face >= 0 && prim->face >= 0 && p.clear != prim->clear )
+		return p.clear ? t() - SAME_PLACE : std::min( t1, t() + SAME_PLACE );
+	// let a hit at exactly the best t through, for the tie rule
+	return nextafter( t(), std::numeric_limits<double>::infinity() );
+}
 
 // Tries one prim against the best hit so far: exact intersection, the
 // filter, and the tie rule. Updates 'best' and returns true if it wins.

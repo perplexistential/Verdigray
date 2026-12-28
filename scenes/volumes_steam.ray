@@ -5,9 +5,7 @@ begin_frame
 
   integrator path
   tonemap agx
-  denoise on
 
-  max_bounces 6
   exposure 0.3
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100

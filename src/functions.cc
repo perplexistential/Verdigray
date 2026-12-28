@@ -47,7 +47,7 @@ gmVector3 castRay(ray_t& thisRay, double t0, double t1,
 		
 		// calculate the color at this hit location
 		finalColor = scene.calcPointColor(hitSurface, thisRay, hit, 
-				view.getEye(), recDepth, time);
+				scene.eyeAt( time ), recDepth, time);
 		
 		// clamp the color between 0 and 1
 		finalColor.clamp(0.0, 1.0);

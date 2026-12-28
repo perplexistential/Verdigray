@@ -11,7 +11,7 @@ procedural_texture.h): writes the two models and the six scenes of docs/notes/su
   scenes/relief_copper_hammered.ray (2b) the same copper with a procedural noise bump: hammered
   scenes/relief_bark.ray            (3)  bark on the cylinder: colour, normal map, displacement
 
-Every scene: path traced, AgX, denoised, the studio HDRI dimmed as fill (make fetch-hdri) and one
+Every scene: path traced, AgX, the studio HDRI dimmed as fill (make fetch-hdri) and one
 hard directional light raking across the surface from the left. Textures: make fetch-textures.
 Units: 1 = 1 m. Run from anywhere:  python3 scenes/make_surface_relief.py
 Render the sheet:  tools/surface_relief_sheet.sh
@@ -57,15 +57,12 @@ HEAD = """# scenes/%(name)s.ray: %(title)s
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure %(exposure)s
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100
   environment_intensity %(env)s
   environment_visible off
-  denoise on
 
   begin_scene
     background .05 .05 .055

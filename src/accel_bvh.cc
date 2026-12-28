@@ -80,8 +80,8 @@ class Bvh{
 				return false;
 			Slab s( ray );
 			int stack[STACK], sp = 0, n = 0;
-			// boxes are culled against the best hit so far (+1 ulp for ties)
-			auto limit = [&]{ return best.prim ? nextafter( best.t(), INF ) : t1; };
+			// boxes are culled against the best hit so far (+1 ulp for ties; past glass, an opaque face in its place)
+			auto limit = [&]{ return best.prim ? best.prim->clear ? best.t() + SAME_PLACE : nextafter( best.t(), INF ) : t1; };
 			if( s.enter( nodes[0], t0, t1 ) == INF )
 				return false;
 

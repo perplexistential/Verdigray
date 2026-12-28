@@ -14,6 +14,8 @@
 #include <gm.h>
 #include "../traced_camera.h"
 #include "../film_grains.h"
+#include "../pieces.h"
+#include "shared/noise_samples.h"
 
 class Scene;
 
@@ -39,6 +41,10 @@ struct GpuCameraIn {
 	double    glareF = 0;
 	bool      glareNee = false;
 	const GlareTable* glare = nullptr;
+	// mrt-186: `glare_aimed`; `glare_wavelengths`, its sums (NULL: off)
+	bool      glareAimed = false;
+	const std::vector<double>* psfSums = nullptr;
+	bool      lensWide = false;		// mrt-202 (mray.cc): a ray's wavelengths each in the pixel they land in
 };
 
 struct GpuRenderOptions {
@@ -51,7 +57,11 @@ struct GpuRenderOptions {
 	double   threshold = 0.06;	// thrSample = thrNeighbour
 	double   noiseTarget = 0.0;	// > 0: noise-target sampling (mray.cc renderNoiseTarget)
 	int      noiseMax = 1024;		//  up to this many samples (a power of 2)
+	mrt::noise::Rule noise = { 1 };	// mrt-209: more samples a pass where the picture is noisy; most 1: off
 	FilmSamples* filmSamples = nullptr;	// film_grains (mrt-96): filled with the samples by film position
+	const pieces::Set* pieces = nullptr;	// mrt-195 (pieces.h): each piece is saved as it is made, those on disk are not made
+							//  again, and `image` is read back from all of them. Not with adaptive or noise-target
+							//  sampling, noise_samples, film grains or AOVs; lamp paths only merged (mray.cc sees to it)
 	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
 							//  (mray --sequence: one process renders a movie's frames)
 };

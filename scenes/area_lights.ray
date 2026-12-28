@@ -7,8 +7,6 @@
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure 0
 
@@ -22,6 +20,7 @@ begin_frame
       normal .56 -.70 .44
       shadow_samples 16
       color 1.7 1.45 1.1
+      power 113.426
     end_light
 
     # cool sphere lamp, up on the right
@@ -30,6 +29,7 @@ begin_frame
       radius 0.4
       shadow_samples 16
       color .55 .7 1.0
+      power 361.622
     end_light
 
     # floor: matte grey

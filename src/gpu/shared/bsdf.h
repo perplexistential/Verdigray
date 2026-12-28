@@ -1,8 +1,9 @@
 // *****************************************************************************
 //    file: gpu/shared/bsdf.h
 // purpose: The GPU's materials, and its ONE material-dispatch point: Bsdf.
-//          path.cc's evalF / pdfB / highlight lambdas and its bounce branch,
-//          with microfacet.h (GGX) and principled.h (Layered) ported to floats.
+//          What a surface does with light is gpu/shared/surface.h's, one copy for
+//          both tracers (mrt-207); here are what the card's materials say to it (surfLook),
+//          hair, `layers weighted`, the 2007 highlight and the mirror share.
 //
 // Bsdf is built once per path vertex (programs.cu) and answers four questions:
 //   evalF(wi)       BSDF x cos(theta_i) toward wi (the light samples)
@@ -10,7 +11,8 @@
 //   highlight(wi)   the Phong highlight, a direct-light-only term (Phong only)
 //   sample(...)     the bounce: a direction, the throughput factor, its pdf
 // A new material (feature groups, gpu/README.md): a MatKind, its parameters in
-// types.h's GpuMaterial, and a case in each of the four, here and nowhere else.
+// types.h's GpuMaterial, a Kind of surface.h, and the two surfLook that fill in
+// its Look (surface_look.h for the CPU, below for the card).
 // *****************************************************************************
 
 #ifndef MRT_GPU_BSDF_H
@@ -23,6 +25,8 @@
 #include "thin_film.h"
 #include "ggx.h"
 #include "layered_walk.h"
+#include "surface.h"
+#include "spectral_gpu.h"		// a film's colour in the bands
 
 namespace mrt {
 
@@ -60,6 +64,15 @@ MRT_HD float sheenAlbedo( const GpuMaterial& m, float co ){
 	return m.sheenE[i] * ( 1.0f - t ) + m.sheenE[i + 1] * t;
 }
 
+// skin_lamp.h fuzzColour: the sheen's colour over an RGB albedo, white to the albedo's hue (Burley 2012). Its largest
+//  number is for the sheen's albedo and the picks, a lane's own colour comes after (specFuzz)
+MRT_HD float3 fuzzColour( float3 albedo, float tint ){
+	const float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
+	const float3 hue = lum > 0.0f ? albedo / lum : f3( 1 );
+	const float3 c = f3( 1.0f - tint ) + hue * tint;
+	return f3( fmaxf_( 0.0f, c.x ), fmaxf_( 0.0f, c.y ), fmaxf_( 0.0f, c.z ) );
+}
+
 struct Layered {
 	bool metal, plastic;
 	float3 f0;  float ax, ay;  float3 kd;
@@ -71,8 +84,9 @@ struct Layered {
 	bool filmCoat, filmBase;
 	float3 aboveV;			// filmCoat: `above` per channel
 
-	MRT_HD void init( const GpuMaterial& L, bool isMetal, float3 metalF0, float3 albedo, float3 woL,
-			const thinfilm::Film* film = nullptr ){
+	//  ax_, ay_: the base's alphas here (Bsdf::init: the material's, or the maps'); fuzz: fuzzColour
+	MRT_HD void init( const GpuMaterial& L, bool isMetal, float3 metalF0, float3 albedo, float3 fuzz, float fuzzTop, float3 woL,
+			const thinfilm::Film* film, float ax_, float ay_ ){
 		metal = isMetal;  plastic = !isMetal && L.plastic;
 		filmCoat = filmBase = false;
 		aboveV = f3( 0 );
@@ -81,16 +95,13 @@ struct Layered {
 			filmCoat = L.coat > 0.0f;
 			filmBase = !filmCoat && ( metal || plastic );
 		}
-		ax = L.ax;  ay = L.ay;
+		ax = ax_;  ay = ay_;
 		coat = L.coat;  coatA = L.coatAlpha;  sheen = L.sheen;  sheenA = L.sheenAlpha;
 		wo = woL;
 		float r = ( L.ior - 1.0f ) / ( L.ior + 1.0f ), F0p = r * r;
 		f0 = metal ? metalF0 : f3( F0p );
 		kd = metal ? f3( 0 ) : albedo;
-		float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
-		float3 tint = lum > 0.0f ? albedo / lum : f3( 1 );
-		csheen = f3( 1 ) * ( 1.0f - L.sheenTint ) + tint * L.sheenTint;
-		csheen = f3( fmaxf_( 0, csheen.x ), fmaxf_( 0, csheen.y ), fmaxf_( 0, csheen.z ) );
+		csheen = fuzz;
 		const float co = wo.z;
 		float Fc = coat * ggx::schlick1( 0.04f, co );
 		float3 FcV = f3( 0 );
@@ -98,7 +109,7 @@ struct Layered {
 			FcV = fl.R( co ) * coat;
 			Fc = mean3( FcV );
 		}
-		float Es = sheen > 0.0f ? sheen * fminf_( 1.0f, max3( csheen ) ) * sheenAlbedo( L, co ) : 0.0f;
+		float Es = sheen > 0.0f ? sheen * fminf_( 1.0f, fuzzTop ) * sheenAlbedo( L, co ) : 0.0f;		// (fuzzTop: the largest of its RGB, for all lanes)
 		above = ( 1.0f - Fc ) * ( 1.0f - Es );
 		if( filmCoat )
 			aboveV = ( f3( 1 ) - FcV ) * ( 1.0f - Es );
@@ -182,107 +193,247 @@ struct Layered {
 // a thin film (thin_film.h) as layered_walk.h reads it
 struct LwFilm {
 	const thinfilm::Film* f;
-	MRT_HD lw::V3<float> rgb( float c ) const { const float3 r = f->R( c ); return lw::v3( r.x, r.y, r.z ); }
+	const float* bands = nullptr;		// GpuSpectral::Minv: its colour in the bands' shares (surface_look.h)
+	MRT_HD lw::V3<float> rgb( float c ) const {
+		float3 r = f->R( c );
+		if( bands ) r = specShares( bands, r );
+		return lw::v3( r.x, r.y, r.z );
+	}
 };
 MRT_HD lw::V3<float> toLw( float3 v ){ return lw::v3( v.x, v.y, v.z ); }
 MRT_HD float3 fromLw( lw::V3<float> v ){ return f3( v.x, v.y, v.z ); }
 
-// traced layers (mrt-97, path.cc's tlay): the coat and the plastic's skin are dielectric
-//  interfaces the light refracts through (layered_walk.h); film: NULL or the film here
-MRT_HD void initTracedLayers( lw::Coated<float, LwFilm>& t, const GpuMaterial& L, bool isMetal,
-		float3 f0, float3 albedo, float3 woL, const LwFilm* film ){
-	const bool plastic = !isMetal && L.plastic, coat = L.coat > 0.0f;
-	t.wo = toLw( woL );
-	t.W = L.coat;
-	t.coat.top.eta = 1.5f;  t.coat.top.ax = t.coat.top.ay = L.coatAlpha;  t.coat.top.film = coat ? film : nullptr;
-	t.coat.bottom.conductor = isMetal;  t.coat.bottom.kd = toLw( albedo );  t.coat.bottom.f0 = toLw( f0 );
-	t.coat.bottom.ax = L.ax;  t.coat.bottom.ay = L.ay;
-	t.base = isMetal ? lw::BASE_METAL : plastic ? lw::BASE_PLASTIC : lw::BASE_LAMBERT;
-	t.plastic.top.eta = L.ior;  t.plastic.top.ax = L.ax;  t.plastic.top.ay = L.ay;  t.plastic.top.film = coat ? nullptr : film;
-	t.plastic.bottom.conductor = false;  t.plastic.bottom.kd = toLw( albedo );  t.plastic.bottom.f0 = toLw( f0 );
-	t.plastic.bottom.ax = L.ax;  t.plastic.bottom.ay = L.ay;
-	t.kd = toLw( albedo );  t.f0 = toLw( f0 );
-	t.ax = L.ax;  t.ay = L.ay;
-	t.metalFilm = coat ? nullptr : film;
-	// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
-	const float lum = 0.3f * albedo.x + 0.6f * albedo.y + 0.1f * albedo.z;
-	const float3 tint = lum > 0.0f ? albedo / lum : f3( 1 );
-	float3 cs = f3( 1 ) * ( 1.0f - L.sheenTint ) + tint * L.sheenTint;
-	cs = f3( fmaxf_( 0, cs.x ), fmaxf_( 0, cs.y ), fmaxf_( 0, cs.z ) );
-	t.sheen = L.sheen;  t.sheenA = L.sheenAlpha;  t.csheen = toLw( cs );
-	t.Es = L.sheen > 0.0f ? L.sheen * fminf_( 1.0f, max3( cs ) ) * principled::sheenAlbedo( L, woL.z ) : 0.0f;
-	t.finish();
+// skin.h's mapped(): a metal's or a plastic's two alphas where the maps speak: roughness_map's
+//  value (mapRough >= 0) becomes their geometric mean, their ratio kept; then the bump's lost
+//  slopes (bumpVar, per axis) widen each (Hery, Kass, Ling 2014 Eq. 3)
+MRT_HD void mappedAlpha( float& ax, float& ay, float mapRough, float bumpVar ){
+	if( mapRough >= 0.0f ){
+		const float a = fmaxf_( 1e-3f, mapRough * mapRough ), g = sqrtf( ax * ay );
+		if( g > 0.0f ){ ax = ax / g * a;  ay = ay / g * a; }
+		else ax = ay = a;
+		ax = clampf( ax, 1e-3f, 1.0f );
+		ay = clampf( ay, 1e-3f, 1.0f );
+	}
+	if( bumpVar > 0.0f ){
+		ax = fminf_( 1.0f, sqrtf( ax * ax + 2.0f * bumpVar ) );
+		ay = fminf_( 1.0f, sqrtf( ay * ay + 2.0f * bumpVar ) );
+	}
+}
+
+//////////// gpu/shared/surface.h in floats: what every surface but hair and `layers weighted` does with light ////////////
+typedef surf::Surface<float, 3, LwFilm> Surf;
+typedef surf::RoughMirror<float> SurfMirror;
+typedef surf::RoughGlass<float, LwFilm> SurfGlass;
+typedef Surf::CC                        SurfColours;	// (one lane's)
+typedef surf::Look<float>               SurfLook;
+typedef surf::Side<float>               SurfSide;
+typedef surf::Means<float>              SurfMeans;
+
+MRT_HD Surf::C toCols( float3 c ){ Surf::C r;  r.c[0] = c.x;  r.c[1] = c.y;  r.c[2] = c.z;  return r; }
+MRT_HD float3 fromCols( const Surf::C& c ){ return f3( c.c[0], c.c[1], c.c[2] ); }
+
+// surface_look.h, of the card's materials. What the maps say: mapRough (under 0: none), mapSpec, bumpVar (hit.h);
+//  phongHl: LaunchParams::shadingPhong; tables: LaunchParams::lobeTables
+MRT_HD_CALL void surfLook( SurfLook& k, const GpuMaterial& m, bool phongHl, const float* tables, float mapRough, float mapSpec, float bumpVar ){
+	k.kind = surf::MATT;
+	k.ks = k.alpha = k.Eavg = k.a1 = k.a2 = k.w1 = k.lobeF0 = 0.0f;
+	k.E = k.T = k.Tavg = k.sheenE = k.coatT = k.coatM = k.plasticT = k.plasticM = nullptr;
+	k.row = k.step = k.brush = 0;
+	k.sheen = k.sheenA = k.ax = k.ay = k.ior = k.coat = k.coatA = k.farShare = 0.0f;
+	k.brushV = lw::v3s( 0.0f );
+	k.conductor = k.plastic = k.seen = k.worked = false;
+	k.wide = ( m.cures & LOOK_WIDE ) != 0;
+	if( m.kind == MAT_CLOTH ){ k.kind = surf::SHEET;  k.farShare = m.clothF;  return; }
+	if( m.sheen > 0.0f && ( m.kind == MAT_LAYERED || ( m.kind == MAT_PHONG && m.skin ) ) ){
+		k.sheen = m.sheen;  k.sheenA = m.sheenAlpha;  k.sheenE = m.sheenE; }
+	if( m.kind == MAT_METAL || m.kind == MAT_LAYERED ){
+		k.kind = m.kind == MAT_METAL ? surf::METAL : surf::LAYERS;
+		k.ax = m.ax;  k.ay = m.ay;
+		mappedAlpha( k.ax, k.ay, mapRough, bumpVar );
+		k.brush = m.hasBrushCenter ? 2 : m.hasTangent ? 1 : 0;
+		k.brushV = toLw( m.hasBrushCenter ? m.brushCenter : m.tangent );
+		k.conductor = m.metal != 0;
+		k.plastic = m.plastic != 0;
+		k.seen = m.seen != 0;
+		k.worked = ( m.cures & CURE_MATT ) != 0;
+		k.ior = m.ior;
+		k.coat = m.coat;  k.coatA = m.coatAlpha;
+		k.row = k.step = LOBE_ROW;
+		if( m.coatThrough >= 0 ){ k.coatT = tables + (size_t)m.coatThrough * LOBE_NR * LOBE_ROW;  k.coatM = k.coatT + SPEC_E_N; }
+		if( m.plasticThrough >= 0 ){ k.plasticT = tables + (size_t)m.plasticThrough * LOBE_NR * LOBE_ROW;  k.plasticM = k.plasticT + SPEC_E_N; }
+		return;
+	}
+	const float ks = m.kind == MAT_PHONG ? m.ks * mapSpec : 0.0f;
+	const bool gen = m.kind == MAT_PHONG && tables && m.lobeTable >= 0;		// (skin.h: by the lobes' table)
+	if( phongHl || !( ks > 0.0f || gen ) ) return;
+	k.ks = fminf_( 1.0f, ks );
+	if( !gen ){
+		k.kind = surf::GLOSS;
+		k.alpha = m.specAlpha;
+		k.E = m.specE;
+		k.Eavg = m.specEavg;
+		return;
+	}
+	k.kind = surf::LOBES;
+	float a1 = mapRough >= 0.0f ? fmaxf_( 1e-3f, mapRough * mapRough ) : m.specAlpha, a2 = m.skin ? a1 * m.skinA2 : a1;
+	if( bumpVar > 0.0f ){
+		a1 = fminf_( 1.0f, sqrtf( a1 * a1 + 2.0f * bumpVar ) );
+		a2 = fminf_( 1.0f, sqrtf( a2 * a2 + 2.0f * bumpVar ) );
+	}
+	k.a1 = clampf( a1, 1e-3f, 1.0f );  k.a2 = clampf( a2, 1e-3f, 1.0f );
+	k.w1 = m.skin ? m.skinW1 : 1.0f;
+	k.lobeF0 = m.lobeF0;
+	k.T = tables + (size_t)m.lobeTable * LOBE_NR * LOBE_ROW;  k.row = LOBE_ROW;
+	k.Tavg = k.T + SPEC_E_N;  k.step = LOBE_ROW;
+}
+static_assert( (int)surf::E_N == (int)SPEC_E_N && (int)surf::E_N == (int)SHEEN_E_N && (int)surf::LOBE_ROWS == (int)LOBE_NR, "surface.h's tables" );
+
+// the fuzz's colour in RGB, of the RGB albedo (its lanes: specFuzz of it)
+MRT_HD float3 surfFuzz( const GpuMaterial& m, const SurfLook& k, float3 albedoRGB ){
+	return k.sheen > 0.0f ? principled::fuzzColour( albedoRGB, m.sheenTint ) : f3( 0 ); }
+// one lane's colours, where the mirror share leaves `left`: kd = albedo x left, each made at its wavelength
+MRT_HD void surfColours( SurfColours& c, const SurfLook& k, float3 kd, float3 left, float3 f0, float3 fuzz, const LwFilm* film ){
+	c.kd = toCols( kd );
+	c.ks = toCols( left * k.ks );
+	c.f0 = toCols( f0 );
+	c.fuzz = toCols( fuzz );
+	c.mirror = toCols( f3( 1 ) - left );
+	c.film = film;
+}
+MRT_HD SurfMeans surfMeans( float kd, float ks, float fuzz ){ SurfMeans a;  a.kd = kd;  a.ks = ks;  a.fuzz = fuzz;  return a; }
+// ... of the material's own colour, not its texture's, whose filter the camera's and the lamps' paths do not share: what the
+//  weights read (Surface::weighIn). base: decoded
+MRT_HD bool surfTextured( const GpuMaterial& m ){ return m.tex.legacy >= 0 || m.tex.colorMap >= 0 || m.tex.proc >= 0; }
+MRT_HD SurfMeans surfPlain( const GpuMaterial& m, const SurfLook& k, float3 left, float3 base ){
+	return surfMeans( mean3( k.kind == surf::LAYERS ? base : mul( base, left ) ), mean3( left ) * k.ks, max3( surfFuzz( m, k, base ) ) ); }		// (no mirror share beside layers)
+MRT_HD SurfSide surfSide( float3 p, float3 wo, float3 n, float3 bare, float3 face, bool relief, bool solid, bool light ){
+	SurfSide s;
+	s.p = toLw( p );  s.wo = toLw( wo );  s.n = toLw( n );  s.bare = toLw( bare );  s.face = toLw( face );
+	s.relief = relief;  s.solid = solid;  s.light = light;
+	return s;
+}
+
+// The questions, each its own function, not inlined: tracePath asks them at many places, and what is inlined there is paid
+//  once per copy by OptiX's first compile (topics/verdigray-light-method, the trap)
+MRT_HD_CALL void surfInit( Surf& x, const SurfLook& k, const SurfSide& s, float mirror, const SurfMeans& a, const SurfColours& c ){ x.init( k, s, mirror, a, c ); }
+MRT_HD_CALL float3 surfF( const Surf& x, float3 wi, const SurfColours& c, float share ){ return fromCols( x.f( toLw( wi ), c, share ) ); }
+MRT_HD_CALL float surfPdf( const Surf& x, float3 wi ){ return x.pdf( toLw( wi ) ); }
+MRT_HD_CALL float surfDens( const Surf& x, float3 wi ){ return x.dens( toLw( wi ) ); }
+MRT_HD_CALL int surfNarrow( const Surf& x, float3 wi ){ return x.narrow( toLw( wi ) ); }		// mrt-212
+MRT_HD_CALL bool surfFog( const Surf& x, float3 wi ){ return x.fogTakes( toLw( wi ) ); }			// (surface.h FOGGY)
+MRT_HD_CALL bool surfSample( const Surf& x, float u, float v, float c, Surf::Sampled& o ){ return x.sample( u, v, c, o ); }
+MRT_HD_CALL bool surfPasses( const Surf& x, float3 wi, Surf::Pass& o ){ return x.passes( toLw( wi ), o ); }		// (the lamp images' points)
+MRT_HD_CALL bool surfPassDraw( const Surf& x, float u, float v, float c, Surf::Sampled& o, Surf::Pass& to ){ return x.passDraw( u, v, c, o, to ); }
+// ... and of a rough mirror share
+MRT_HD_CALL void glossInit( SurfMirror& x, const GpuMaterial& m, float3 n, float3 to, float alpha ){ x.init( toLw( n ), toLw( to ), alpha, ( m.cures & CURE_GLOSS ) != 0 ); }
+MRT_HD_CALL float glossF( const SurfMirror& x, float3 wi, float& p ){ return x.f( toLw( wi ), p ); }
+MRT_HD_CALL float glossDens( const SurfMirror& x, float3 wi ){ return x.dens( toLw( wi ) ); }
+MRT_HD_CALL int glossNarrow( const SurfMirror& x, float3 wi ){ return x.narrow( toLw( wi ) ); }		// mrt-212
+MRT_HD_CALL bool glossFog( const SurfMirror& x, float3 wi ){ return x.fogTakes( toLw( wi ) ); }
+MRT_HD_CALL float glossWay( const SurfMirror& x, float3 wi ){ return x.way( toLw( wi ) ); }
+MRT_HD_CALL float glossSample( const SurfMirror& x, float u, float v, float3& wi ){
+	lw::V3<float> o = lw::v3s( 0.0f );
+	const float w = x.sample( u, v, o );
+	wi = fromLw( o );
+	return w;
 }
 
 // what the bounce did (path.cc's branch at "the bounce")
 struct BounceSample {
 	float3 wi;
-	float3 weight;			// the throughput's factor: f cos / pdf (and lobe-pick shares)
-	float  pdf;				// solid-angle pdf for MIS; 0 for a delta lobe
-	bool   specular;		// a mirror: the next light hit is not MIS-weighted
+	float  pdf;				// solid-angle pdf for MIS; 0 for a delta lobe, and a mirror without light samples (mirrorF)
+	bool   specular;		// a mirror: the next light hit is MIS-weighted only if pdf > 0
 	bool   countsBounce;	// counts toward max_bounces (diffuse, glossy, blurred mirror)
 	bool   ok;				// false: the path ends here
-	bool   diffuse;			// the (Phong) diffuse lobe: a fluorescent dye's bounce overrides it
-	float  dScale;			// the diffuse's coupling to the GGX lobe over its pick (1 without)
-	// mrt-102: the bare metal's Fresnel angle and G2 / G1, so another wavelength's F0 can
-	//  weight the same bounce (weight = schlick( f0, cosH ) x gRatio); set by MAT_METAL only
-	float  cosH, gRatio;
+	bool   diffuse;			// the body: a fluorescent dye's bounce takes `scale` and its own colour
+	float  scale;			// of the lane's colour (Bsdf::weight)
+	float3 own;				// hair's and `layers weighted`'s whole weight, the same for every lane
+	Surf::Sampled s;
 };
 
 // The material at one path vertex: the one dispatch point
 struct Bsdf {
 	int    kind;
 	float3 ns, wo;			// shading normal on the side wo is on; toward the viewer
-	float3 tX, tY, woL;		// metal / layered frame
-	float3 kd, R, f0;
-	float  pMirror, aD, ks, phongExp, gloss, ax, ay;
+	SurfLook look;
+	Surf   sf;				// (its frame serves `layers weighted`, its `through` hair)
+	SurfColours col;		// lane 0's
+	float3 Rp;				// the mirror share as the material has it, RGB: for the picks (col.mirror: at the lane's wavelength)
+	float  pMirror, aD, gloss;
 	bool glossCone;			// `gloss_cone on`: gloss jitters the mirror in the 2007 cone
-	bool hasFilm;			// MAT_METAL under a thin film: its Fresnel is the film's
-	bool traced;			// MAT_LAYERED: the traced layers (tl), not `layers weighted` (lay)
-	// mrt-97: a Phong highlight as a GGX lobe kS GGX(F0 0.04), the diffuse coupled to it
-	//  (Kelemen & Szirmay-Kalos 2001; path.cc, microfacet.h); ks is then 0 (no 2007 highlight)
-	bool ggxSpec;
-	float ksG, sA, Eo, cplN, pS;	// ks, alpha, ks E(wo), 1 / (1 - ks Eavg), the lobe's pick
-	float3 kS;
-	const float* specE;		// GpuMaterial::specE
-	LwFilm lwFilm;			// tl's view of the film (bs is built in place and not copied)
-	// one material's state at a time (kind says which), so the megakernel keeps one
+	SurfMirror glossy;		// the mirror share made rough by gloss, where glossA, its alpha, is over 0
+	float glossA;
+	bool weighted;			// `layers weighted`
+	float  ks, phongExp;	// the 2007 highlight (`shading phong`), 0: none
 	union {
-		principled::Layered lay;	// MAT_LAYERED, `layers weighted`
-		lw::Coated<float, LwFilm> tl;	// MAT_LAYERED, traced
+		principled::Layered lay;	// `layers weighted`
 		hair::Bsdf hb;				// MAT_HAIR
-		thinfilm::Film film;		// MAT_METAL with hasFilm
 	};
 	float3 hX, hY, hZ, hwo;	// the fibre's frame (x along it, z = wo across it)
 
-	MRT_HD float3 toLocal( float3 v ) const { return f3( dot( v, tX ), dot( v, tY ), dot( v, ns ) ); }
-	MRT_HD float specAlbedo( float mu ) const {
-		float x = clampf( mu, 0, 1 ) * SPEC_E_N - 0.5f;
-		int i = (int)floorf( x );
-		i = i < 0 ? 0 : i > SPEC_E_N - 2 ? SPEC_E_N - 2 : i;
-		const float t = clampf( x - i, 0, 1 );
-		return specE[i] * ( 1.0f - t ) + specE[i + 1] * t;
+	// First what the material and the maps say here; the lanes' colours are made of that, and then init().
+	//  walkExit: where a subsurface random walk leaves (path.cc): a white Lambertian boundary, no mirror and no
+	//  highlight (the walk's throughput holds the colour)
+	MRT_HD void begin( const GpuMaterial& m, bool walkExit, bool cone, bool weightedLayers, bool phongHl, const float* tables,
+			float mapRough, float mapSpec, float bumpVar ){
+		kind = walkExit ? (int)MAT_PHONG : m.kind;
+		surfLook( look, m, phongHl, tables, mapRough, mapSpec, bumpVar );
+		weighted = !walkExit && kind == MAT_LAYERED && weightedLayers;
+		if( walkExit ){ look.kind = surf::MATT;  look.sheen = 0.0f; }
+		if( weighted ) look.kind = surf::METAL;
+		glossCone = cone;
+		Rp = kind == MAT_PHONG && !walkExit ? clamp01( m.reflect ) : f3( 0 );
+		gloss = walkExit ? 0.0f : m.gloss;
+		ks = phongHl && kind == MAT_PHONG && !walkExit ? m.ks * mapSpec : 0.0f;
+		phongExp = m.phongExp;
 	}
-	// the diffuse's share toward wi: (1 - ks E(wo)) (1 - ks E(wi)) / (1 - ks Eavg)
-	MRT_HD float coupling( float3 wi ) const {
-		return ( 1.0f - Eo ) * ( 1.0f - ksG * specAlbedo( dot( ns, wi ) ) ) * cplN;
+	// col: set. aD_: the body's mean over the lanes, a dye's light in it: the picks'. fuzzTop: the largest of its RGB
+	//  mirrorMost: the most the mirror share is picked with (path.cc ptsBody)
+	MRT_HD void init( const GpuMaterial& m, const SurfSide& side, float aD_, float fuzzTop, float mirrorMost = 1.0f ){
+		ns = fromLw( side.n );  wo = fromLw( side.wo );
+		aD = aD_;
+		const float aR = mean3( Rp );
+		pMirror = fminf_( mirrorMost, aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f ) );
+		surfInit( sf, look, side, pMirror, surfMeans( aD, mean3( f3( 1 ) - Rp ) * look.ks, fuzzTop ), col );
+		glossA = pMirror > 0.0f && !glossCone && gloss > 0.0f ? ggx::glossAlpha( gloss ) : 0.0f;
+		if( glossA > 0.0f ) glossInit( glossy, m, ns, wo, glossA );
+		if( weighted )
+			lay.init( m, m.metal != 0, fromCols( col.f0 ), fromCols( col.kd ), fromCols( col.fuzz ), fuzzTop, fromLw( sf.woL ), col.film ? col.film->f : nullptr, look.ax, look.ay );
 	}
-	// the GGX lobe's pick by albedo (again after a dye changes aD)
-	MRT_HD void setSpecPick(){
-		const float wS = mean3( kS ) * specAlbedo( woL.z ), wD = aD * ( 1.0f - Eo );
-		pS = wD <= 0.0f ? 1.0f : clampf( wS / ( wS + wD ), 0.15f, 0.85f );
+	// ... and the weights that lamp paths share are asked for (Surface::dens)
+	MRT_HD void weighIn( const GpuMaterial& m, float3 plain ){
+		sf.weighIn( surfPlain( m, look, f3( 1 ) - Rp, plain ), surfTextured( m ) ); }
+
+#ifdef MRT_GLOSS_LIGHTS
+	// mrt-184, `gloss_light_samples` (path.cc roughMirror, the weights are there): the alpha of a
+	//  rough mirror that takes light samples too; 0: none. Set by tracePath after init
+	//  bareA: the same of a lamp without a size, which it takes where the path ends (last) too, as a metal does (mrt-206)
+	float mirrorA, bareA;
+	MRT_HD void setMirrorLights( bool on, bool last ){
+		bareA = on && dot( ns, wo ) > 0.0f ? glossA : 0.0f;
+		mirrorA = last ? 0.0f : bareA;
 	}
-	// c (the lobe choice) picks the GGX lobe
-	MRT_HD bool specPicked( float c ) const {
-		return ggxSpec && c >= pMirror && ( c - pMirror ) / ( 1.0f - pMirror ) < pS;
+	// the mirror's f cos / R toward wi; pm: its bounce's density
+	MRT_HD float mirrorF( float3 wi, float& pm ) const {
+		pm = 0.0f;
+		if( mirrorA <= 0.0f || dot( wi, ns ) <= 0.0f ) return 0.0f;
+		float p1;
+		const float f1 = glossF( glossy, wi, p1 );
+		pm = pMirror * p1;
+		return f1 * sf.through( toLw( wi ) );
 	}
+	MRT_HD float mirrorBare( float3 wi ) const {
+		if( bareA <= 0.0f || dot( wi, ns ) <= 0.0f ) return 0.0f;
+		float p1;
+		const float f1 = glossF( glossy, wi, p1 );
+		return f1 * sf.through( toLw( wi ) );
+	}
+#endif
 	MRT_HD float3 toHair( float3 v ) const { return f3( dot( v, hX ), dot( v, hY ), dot( v, hZ ) ); }
 
-	// a hair fibre (path.cc's onHair): tangent T along the strand, n the tube's normal
-	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 wo_ ){
-		kind = MAT_HAIR;  wo = wo_;  ns = n;
-		hasFilm = false;  ggxSpec = false;
-		ks = 0.0f;  pMirror = 0.0f;  aD = 0.0f;
+	// a hair fibre (path.cc's onHair), after init: tangent T along the strand, n the tube's normal
+	//  sigmaA: the material's (m.hairSigmaA), or a `curves` file's colour there (hair.h)
+	MRT_HD void initHair( const GpuMaterial& m, float3 T, float3 n, float3 sigmaA ){
 		hX = length( T ) > 0.0f ? T : cross( n, wo );
 		hX = normalize( hX );
 		hZ = wo - hX * dot( wo, hX );
@@ -292,181 +443,72 @@ struct Bsdf {
 		const float3 nPerp = n - hX * dot( n, hX );
 		const float lp = length( nPerp );
 		const float h = lp > 0.0f ? dot( nPerp, hY ) / lp : 0.0f;
-		hb.init( h, m.hairSigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
+		hb.init( h, sigmaA, m.hairEta, m.hairBetaM, m.hairBetaN, m.hairAlpha );
 		hwo = toHair( wo );
 	}
 
-	// where a subsurface random walk leaves (path.cc's walkExit): a white Lambertian
-	//  boundary, no mirror and no highlight (the walk's throughput holds the colour)
-	MRT_HD void initWalkExit( float3 ns_, float3 wo_ ){
-		kind = MAT_PHONG;  ns = ns_;  wo = wo_;
-		glossCone = false;  hasFilm = false;  ggxSpec = false;
-		f0 = f3( 0 );  ax = ay = 0.0f;
-		R = f3( 0 );  kd = f3( 1 );
-		aD = 1.0f;  pMirror = 0.0f;
-		ks = 0.0f;  phongExp = 0.0f;  gloss = 0.0f;
-	}
-
-	// m: the material; albedo and f0Lin: its colour and F0, already decoded; p: the hit
-	// film: the thin film here (path.cc builds it for metal and layered materials), or NULL
-	// cone: LaunchParams::glossCone; weighted: LaunchParams::layersWeighted; phongHl:
-	//  LaunchParams::shadingPhong
-	MRT_HD void init( const GpuMaterial& m, float3 albedo, float3 f0Lin, float3 p, float3 ns_, float3 wo_,
-			const thinfilm::Film* film_ = nullptr, bool cone = false, bool weighted = false, bool phongHl = false ){
-		kind = m.kind;  ns = ns_;  wo = wo_;
-		glossCone = cone;
-		traced = false;
-		hasFilm = film_ != nullptr && kind == MAT_METAL;
-		if( hasFilm ) film = *film_;
-		f0 = f0Lin;  ax = m.ax;  ay = m.ay;
-		R = kind == MAT_PHONG ? clamp01( m.reflect ) : f3( 0 );
-		kd = mul( albedo, f3( 1.0f - R.x, 1.0f - R.y, 1.0f - R.z ) );
-		const float aR = mean3( R );
-		aD = mean3( kd );
-		pMirror = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f );
-		ks = kind == MAT_PHONG ? m.ks : 0.0f;
-		ggxSpec = ks > 0.0f && !phongHl;
-		if( ggxSpec ){
-			ksG = fminf_( 1.0f, ks );
-			ks = 0.0f;
-			sA = m.specAlpha;
-			specE = m.specE;
-			kS = ( f3( 1 ) - R ) * ksG;
-			frameAround( ns, tX, tY );
-			woL = toLocal( wo );
-			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
-			Eo = ksG * specAlbedo( woL.z );
-			cplN = 1.0f / ( 1.0f - ksG * m.specEavg );
-			setSpecPick();
-		}
-		phongExp = m.phongExp;
-		gloss = m.gloss;
-		if( kind == MAT_METAL || kind == MAT_LAYERED ){
-			tX = metalTangent( m, p, ns );
-			tY = cross( ns, tX );
-			woL = toLocal( wo );
-			if( woL.z < 1e-4f ){ woL.z = 1e-4f;  woL = normalize( woL ); }
-		}
-		if( kind == MAT_LAYERED && weighted )
-			lay.init( m, m.metal != 0, f0, albedo, woL, film_ );
-		else if( kind == MAT_LAYERED ){
-			traced = true;
-			lwFilm.f = film_;
-			initTracedLayers( tl, m, m.metal != 0, f0, albedo, woL, film_ ? &lwFilm : nullptr );
-		}
-	}
-
-	// BSDF x cos toward wi; diffuseShare: 1 - the subsurface share (always 1 on the GPU so far)
-	MRT_HD float3 evalF( float3 wi, float diffuseShare = 1.0f ) const {
-		switch( kind ){
-		case MAT_HAIR:    return hb.evalCos( hwo, toHair( wi ) );
-		case MAT_LAYERED: return traced ? fromLw( tl.evalCos( toLw( toLocal( wi ) ) ) ) : lay.evalCos( toLocal( wi ) );
-		case MAT_METAL:{
-			if( hasFilm ){
-				float cosH;
-				const float k = ggx::evalCosNoF( woL, toLocal( wi ), ax, ay, cosH );
-				return k > 0.0f ? film.R( cosH ) * k : f3( 0 );
-			}
-			return ggx::evalCos( f0, woL, toLocal( wi ), ax, ay );
-		}
-		default:{
-			float c = dot( ns, wi );
-			if( ggxSpec )
-				return c > 0.0f ? kd * ( diffuseShare * c * INV_PI * coupling( wi ) )
-					+ mul( kS, ggx::evalCos( f3( 0.04f ), woL, toLocal( wi ), sA, sA ) ) : f3( 0 );
-			return c > 0.0f ? kd * ( diffuseShare * c * INV_PI ) : f3( 0 );
-		}
-		}
+	// BSDF x cos toward wi in one lane's colours, what the true face and relief take of it (Surface::through) off.
+	//  share: 1 - the subsurface share
+	MRT_HD float3 evalF( float3 wi, float share, const SurfColours& c ) const {
+		if( kind == MAT_HAIR ) return hb.evalCos( hwo, toHair( wi ) ) * sf.through( toLw( wi ) );
+		if( weighted ) return lay.evalCos( fromLw( sf.toLocal( toLw( wi ) ) ) ) * sf.through( toLw( wi ) );
+		return surfF( sf, wi, c, share );
 	}
 	MRT_HD float pdf( float3 wi ) const {
-		switch( kind ){
-		case MAT_HAIR:    return hb.pdf( hwo, toHair( wi ) );
-		case MAT_LAYERED: return traced ? tl.pdf( toLw( toLocal( wi ) ) ) : lay.pdf( toLocal( wi ) );
-		case MAT_METAL:   return ggx::pdfVNDF( woL, toLocal( wi ), ax, ay );
-		default:{
-			float c = dot( ns, wi );
-			if( ggxSpec )
-				return c > 0.0f ? ( 1.0f - pMirror ) * ( ( 1.0f - pS ) * c * INV_PI
-					+ pS * ggx::pdfVNDF( woL, toLocal( wi ), sA, sA ) ) : 0.0f;
-			return c > 0.0f ? ( 1.0f - pMirror ) * c * INV_PI : 0.0f;
-		}
-		}
+		if( kind == MAT_HAIR ) return hb.pdf( hwo, toHair( wi ) );
+		if( weighted ) return lay.pdf( fromLw( sf.toLocal( toLw( wi ) ) ) );
+		return surfPdf( sf, wi );
 	}
+	// a dye's light, over its colour (the subsurface share left out)
+	MRT_HD float dyeCos( float3 wi ) const { return sf.dyed( toLw( wi ), 1.0f ) * sf.through( toLw( wi ) ); }
 	// the Phong highlight (Phong materials only), as Whitted draws it
 	MRT_HD float highlight( float3 wi ) const {
 		if( ks <= 0.0f ) return 0.0f;
 		float c = dot( ns, wi );
-		if( c <= 0.0f ) return 0.0f;
+		if( c <= 0.0f || sf.through( toLw( wi ) ) <= 0.0f ) return 0.0f;
 		float3 r = ns * ( 2.0f * c ) - wi;
 		// pow( x, 0 ) is 1 on the CPU; __powf (fast math) gives NaN for 0^0
 		return phongExp == 0.0f ? ks : ks * powf( fmaxf_( 0.0f, dot( wo, r ) ), phongExp );
 	}
 
+	// c, the lobe choice, among all that is not the mirror share. (c >= pMirror)
+	MRT_HD float unmirrored( float c ) const { return ( c - pMirror ) / ( 1.0f - pMirror ); }
 	// the bounce from direction d (= -wo); u, v the BSDF point, c the lobe choice
 	MRT_HD BounceSample sample( float3 d, float u, float v, float c ) const {
 		BounceSample b;
 		b.ok = false;  b.specular = false;  b.countsBounce = true;  b.pdf = 0.0f;
-		b.diffuse = false;  b.dScale = 1.0f;  b.cosH = 0.0f;  b.gRatio = 0.0f;
-		b.weight = f3( 0 );  b.wi = f3( 0 );
+		b.diffuse = false;  b.scale = 1.0f;
+		b.own = f3( 0 );  b.wi = f3( 0 );
 		if( kind == MAT_HAIR ){
 			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
 			float3 wiL;
 			if( !hb.sample( hwo, c, u, v, wiL ) ) return b;
 			const float pdf = hb.pdf( hwo, wiL );
 			if( !( pdf > 0.0f ) ) return b;
-			b.weight = hb.evalCos( hwo, wiL ) / pdf;
+			b.own = hb.evalCos( hwo, wiL ) / pdf;
 			b.wi = hX * wiL.x + hY * wiL.y + hZ * wiL.z;
 			b.pdf = pdf;  b.ok = true;
 			return b;
 		}
-		if( kind == MAT_LAYERED && traced ){
-			// a part (sheen, coated, uncoated), then its direction by the walk (pbrt-v4
-			//  LayeredBxDF::Sample_f): the weight is f cos / pdf of that walk; MIS takes
-			//  the stochastic PDF
-			lw::V3<float> wiL, w;
-			if( !tl.sample( u, v, c, wiL, w ) ) return b;
-			const float pdf = tl.pdf( wiL );
-			if( !( pdf > 0.0f ) ) return b;
-			b.weight = fromLw( w );
-			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
-			b.pdf = pdf;  b.ok = true;
-			return b;
-		}
-		if( kind == MAT_LAYERED ){
+		if( weighted ){
 			float3 wiL;
 			if( !lay.valid() || !lay.sample( u, v, c, wiL ) ) return b;
 			float pdf = lay.pdf( wiL );
 			if( !( pdf > 0.0f ) ) return b;
-			b.weight = lay.evalCos( wiL ) / pdf;
-			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
+			b.own = lay.evalCos( wiL ) / pdf;
+			b.wi = fromLw( sf.toWorld( toLw( wiL ) ) );
 			b.pdf = pdf;  b.ok = true;
-			return b;
-		}
-		if( kind == MAT_METAL ){
-			float3 wm = ggx::sampleVNDF( woL, ax, ay, u, v );
-			float3 wiL = wm * ( 2.0f * dot( woL, wm ) ) - woL;
-			if( wiL.z <= 0.0f ) return b;
-			b.weight = ( hasFilm ? film.R( dot( woL, wm ) ) : ggx::schlick( f0, dot( woL, wm ) ) )
-				* ( ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay ) );
-			b.cosH = dot( woL, wm );
-			b.gRatio = ggx::G2( woL, wiL, ax, ay ) / ggx::G1( woL, ax, ay );
-			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
-			b.pdf = ggx::pdfVNDF( woL, wiL, ax, ay );
-			b.ok = true;
 			return b;
 		}
 		if( c < pMirror ){
 			// mirror, roughened by gloss as in Whitted: a rough GGX mirror (mrt-95,
-			//  ggx.h), or the 2007 cone with `gloss_cone on`; a delta lobe for MIS either way
+			//  ggx.h), or the 2007 cone with `gloss_cone on`; a delta lobe for MIS, but with mirrorF's pdf
 			float3 wi = d - ns * ( 2.0f * dot( d, ns ) );
 			b.countsBounce = false;
 			float roughW = 1.0f;
-			if( gloss > 0.0f && !glossCone ){
-				const float a = ggx::glossAlpha( gloss );
-				const float3 wm = ggx::sampleRoughNormal( d, ns, a, u, v );
-				wi = d - wm * ( 2.0f * dot( d, wm ) );
-				roughW = ggx::roughWeight( d, wi, ns, a, false );
-				if( roughW <= 0.0f ) return b;		// scattered below the surface: lost
+			if( glossA > 0.0f ){
+				roughW = glossSample( glossy, u, v, wi );
+				if( !( roughW > 0.0f ) ) return b;		// it never left the facets
 				b.countsBounce = true;
 			}
 			else if( gloss > 0.0f ){
@@ -477,42 +519,27 @@ struct Bsdf {
 			}
 			if( dot( wi, ns ) <= 0.0f ) return b;
 			b.wi = wi;
-			b.weight = R / pMirror;
-			if( roughW != 1.0f ) b.weight = b.weight * roughW;
+#ifdef MRT_GLOSS_LIGHTS
+			mirrorF( wi, b.pdf );		// 0 without light samples
+#endif
+			b.scale = roughW / pMirror;
 			b.specular = true;
 			b.ok = true;
 			return b;
 		}
-		if( specPicked( c ) ){
-			// the GGX lobe (mrt-97): weight kS F G2/G1 over its pick; MIS takes the whole pdf
-			const float3 wm = ggx::sampleVNDF( woL, sA, sA, u, v );
-			const float3 wiL = wm * ( 2.0f * dot( woL, wm ) ) - woL;
-			if( wiL.z <= 0.0f ) return b;		// scattered below the surface: lost
-			b.weight = mul( kS, ggx::schlick( f3( 0.04f ), dot( woL, wm ) ) )
-				* ( ggx::G2( woL, wiL, sA, sA ) / ggx::G1( woL, sA, sA ) / ( pS * ( 1.0f - pMirror ) ) );
-			b.wi = tX * wiL.x + tY * wiL.y + ns * wiL.z;
-			b.pdf = pdf( b.wi );
-			b.ok = true;
-			return b;
-		}
-		// cosine-weighted diffuse: f cos / pdf = albedo
-		if( aD <= 0.0f ) return b;
-		float x, y;
-		concentricDisc( u, v, x, y );
-		float z = sqrtf( fmaxf_( 0.0f, 1.0f - x * x - y * y ) );
-		float3 a, bb;
-		frameAround( ns, a, bb );
-		b.wi = a * x + bb * y + ns * z;
-		b.weight = kd / ( 1.0f - pMirror );
-		b.pdf = ( 1.0f - pMirror ) * z * INV_PI;
-		if( ggxSpec ){		// the coupled diffuse over its pick
-			b.dScale = coupling( b.wi ) / ( 1.0f - pS );
-			b.weight = b.weight * b.dScale;
-			b.pdf = pdf( b.wi );
-		}
-		b.diffuse = true;
+		if( !surfSample( sf, u, v, unmirrored( c ), b.s ) ) return b;
+		b.wi = fromLw( b.s.wi );
+		b.pdf = b.s.pdf;
+		b.diffuse = b.s.body;
+		b.scale = b.s.scale;
 		b.ok = true;
 		return b;
+	}
+	// the throughput's factor of that bounce in one lane's colours: f cos / pdf
+	MRT_HD float3 weight( const BounceSample& b, const SurfColours& c ) const {
+		if( b.specular ) return fromCols( c.mirror ) * b.scale;
+		if( kind == MAT_HAIR || weighted ) return b.own;
+		return fromCols( sf.tint( b.s, c ) ) * b.scale;
 	}
 };
 

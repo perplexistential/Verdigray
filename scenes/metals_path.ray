@@ -5,10 +5,7 @@
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure 0
 
   begin_scene
@@ -21,6 +18,7 @@ begin_frame
       normal 0 -1 0
       shadow_samples 16
       color 1 1 1
+      power 820.189
     end_light
 
     # floor: plain neutral grey

@@ -26,18 +26,19 @@ MRT_HD float safeSqrt( float x ){ return sqrtf( fmaxf_( 0.0f, x ) ); }
 MRT_HD float safeASin( float x ){ return asinf( clampf( x, -1.0f, 1.0f ) ); }
 
 MRT_HD float I0( float x ){
-	float val = 0, x2i = 1, ifact = 1, i4 = 1;
-	for( int i = 0; i < 10; ++i ){
-		if( i > 1 ) ifact *= i;
-		val += x2i / ( i4 * ifact * ifact );
-		x2i *= x * x;
-		i4 *= 4;
+	// mrt-207: as many terms as it takes (pbrt stops at 10: 2% low at x = 12)
+	float val = 1, term = 1;
+	const float q = 0.25f * x * x;
+	for( int i = 1; i < 30 && term > 1e-8f * val; ++i ){
+		term *= q / (float)( i * i );
+		val += term;
 	}
 	return val;
 }
 MRT_HD float logI0( float x ){
+	// mrt-207: the whole 1 / (8x), and the next term (hair_bsdf.h)
 	if( x > 12 )
-		return x + 0.5f * ( -logf( 2 * PI ) + logf( 1 / x ) + 1 / ( 8 * x ) );
+		return x + 0.5f * ( -logf( 2 * PI ) + logf( 1 / x ) ) + 1 / ( 8 * x ) + 1 / ( 16 * x * x );
 	return logf( I0( x ) );
 }
 MRT_HD float logistic( float x, float s ){
@@ -233,6 +234,17 @@ struct Bsdf {
 	}
 };
 
+// hair_bsdf.h's sigmaA() from a colour (pbrt SigmaAFromReflectance, Chiang eq. 9): the
+//  absorption a `curves` file's colour stands for at a point of the strand (hair.h)
+MRT_HD float3 sigmaFromColor( float3 c, float betaN ){
+	const float bn = clampf( betaN, 0, 1 );
+	const float k = 5.969f - 0.215f * bn + 2.532f * bn * bn - 10.73f * bn * bn * bn
+		+ 5.574f * bn * bn * bn * bn + 0.245f * bn * bn * bn * bn * bn;
+	const float lx = logf( clampf( c.x, 1e-4f, 1.0f ) ) / k, ly = logf( clampf( c.y, 1e-4f, 1.0f ) ) / k,
+	            lz = logf( clampf( c.z, 1e-4f, 1.0f ) ) / k;
+	return f3( lx * lx, ly * ly, lz * lz );
+}
+
 // a round uniform cubic B-spline segment (hair.cc's Embree curves, OptiX's
 //  ROUND_CUBIC_BSPLINE): its centre and its tangent (derivative) at u in [0, 1]
 MRT_HD float3 bsplineCentre( float4 p0, float4 p1, float4 p2, float4 p3, float u ){
@@ -257,6 +269,11 @@ MRT_HD float bsplineRadius( float4 p0, float4 p1, float4 p2, float4 p3, float u 
 	const float t = 1 - u;
 	return ( t * t * t * p0.w + ( 3 * u * u * u - 6 * u * u + 4 ) * p1.w
 	       + ( -3 * u * u * u + 3 * u * u + 3 * u + 1 ) * p2.w + u * u * u * p3.w ) / 6;
+}
+// and its derivative
+MRT_HD float bsplineRadiusSlope( float4 p0, float4 p1, float4 p2, float4 p3, float u ){
+	const float t = 1 - u;
+	return ( -t * t * p0.w + ( 3 * u * u - 4 * u ) * p1.w + ( -3 * u * u + 2 * u + 1 ) * p2.w + u * u * p3.w ) / 2;
 }
 // the centre's second derivative at u
 MRT_HD float3 bsplineCurvature( float4 p0, float4 p1, float4 p2, float4 p3, float u ){

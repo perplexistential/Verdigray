@@ -72,7 +72,14 @@ ifeq ($(GPU),1)
   SRCS     += src/gpu/gpu_host.cc
   $(info mray: GPU=1: building mray --gpu (CUDA $(CUDA_DIR), OptiX $(OPTIX_DIR)))
 endif
-SWITCH_IR := programs_split programs_motion_split programs_wax programs_motion_wax programs_split_wax programs_motion_split_wax
+SWITCH_IR := programs_split programs_motion_split \
+	programs_split_wax_gloss_join_all programs_motion_split_wax_gloss_join_all \
+	programs_split_wax_gloss_join_all_lens programs_motion_split_wax_gloss_join_all_lens \
+	programs_split_wax_gloss_join_all_spec programs_motion_split_wax_gloss_join_all_spec \
+	programs_split_wax_gloss_join_all_lens_spec programs_motion_split_wax_gloss_join_all_lens_spec \
+	programs_split_rough programs_motion_split_rough \
+	programs_split_aim programs_motion_split_aim programs_split_rough_aim programs_motion_split_rough_aim \
+	programs_split_wax_gloss_eye programs_motion_split_wax_gloss_eye programs_split_wax_gloss_eye_lens programs_motion_split_wax_gloss_eye_lens
 OBJS := $(SRCS:%.cc=build/%.o)
 ifeq ($(GPU),1)
   OBJS += build/gpu/programs_ir.o build/gpu/programs_motion_ir.o $(SWITCH_IR:%=build/gpu/%_ir.o)
@@ -97,7 +104,7 @@ mray: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 
 # GPU=1: programs.cu -> OptiX-IR -> a C array linked into mray (no file to ship beside it)
-build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h) src/camera_optics.h
+build/gpu/programs.optixir: src/gpu/programs.cu $(wildcard src/gpu/*.cuh) $(wildcard src/gpu/shared/*.h) src/camera_optics.h src/glare_aim.h
 	@mkdir -p $(dir $@)
 	@mkdir -p $(NVCC_FIXED_DIR) && printf '#include "programs.cu"\n' > $(NVCC_FIXED_DIR)/.w$$$$ \
 		&& mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_programs.cu
@@ -118,10 +125,18 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 	$(CC) -c -o $@ $<
 # programs.cu with a switch's code, for the pictures that use it; all others keep the IRs above,
 #  without that code (gpu_host.cc makePipeline; topics/gpu-byte-identity-merged-branch-codegen).
-#  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _wax: lamp paths that walk through wax
-#  (MRT_LAMP_WAX, mrt-173). The words of a name are its defines
+#  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _rough: light samples for rough mirrors
+#  (MRT_GLOSS_LIGHTS, mrt-184; only with _split). _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM,
+#  mrt-186; only with _split). _split_wax_gloss_join_all: every picture with lamp paths (MRT_LAMP_ALL, mrt-180,
+#  with the lamp paths' wax, glossy surfaces, lamp images, lens and rough mirrors: MRT_LAMP_WAX, MRT_LAMP_GLOSS,
+#  MRT_MESH_JOIN, MRT_LAMP_LENS, MRT_GLOSS_LIGHTS; LaunchParams says which are on); _lens: the same for
+#  cameras with stars or glare (MRT_CAMERA_LENS, mrt-179, with _aim's); _spec: the same in a spectral scene (MRT_LAMP_SPECTRAL, mrt-201). _split_wax_gloss_eye: the lamps seen
+#  through a lens joined to it (MRT_LAMP_LENS, mrt-181's lens_lamps) in a picture without lamp paths, and a traced lens's
+#  colours each in the pixel they land in (mrt-202); _lens likewise.
+#  The words of a name are its defines. (mrt-193: lamp paths always go everywhere; the programs with some of
+#  their code alone, _wax, _gloss and _join without _all, are gone)
 $(SWITCH_IR:%=build/gpu/%.optixir): build/gpu/%.optixir: build/gpu/programs.optixir
-	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)#include "programs.cu"\n' \
+	@mkdir -p $(NVCC_FIXED_DIR) && printf '$(if $(findstring _motion,$*),#define MRT_MESH_KEYS 1\n)$(if $(findstring _split,$*),#define MRT_GLASS_SPLIT 1\n)$(if $(findstring _wax,$*),#define MRT_LAMP_WAX 1\n)$(if $(findstring _gloss,$*),#define MRT_LAMP_GLOSS 1\n)$(if $(findstring _join,$*),#define MRT_MESH_JOIN 1\n)$(if $(findstring _all,$*),#define MRT_LAMP_ALL 1\n)$(if $(findstring _spec,$*),#define MRT_LAMP_SPECTRAL 1\n)$(if $(findstring _lens,$*),#define MRT_CAMERA_LENS 1\n)$(if $(findstring _eye,$*)$(findstring _all,$*),#define MRT_LAMP_LENS 1\n)$(if $(findstring _rough,$*)$(findstring _eye,$*)$(findstring _all,$*),#define MRT_GLOSS_LIGHTS 1\n)$(if $(findstring _aim,$*)$(findstring _lens,$*),#define MRT_CAMERA_AIM 1\n)#include "programs.cu"\n' \
 		> $(NVCC_FIXED_DIR)/.w$$$$ && mv -f $(NVCC_FIXED_DIR)/.w$$$$ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 	$(NVCC) $(NVCCFLAGS) -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include -Isrc/gpu -o $@ $(NVCC_FIXED_DIR)/verdigray_$*.cu
 $(SWITCH_IR:%=build/gpu/%_ir.c): build/gpu/%_ir.c: build/gpu/%.optixir
@@ -157,3 +172,7 @@ fetch-textures:
 
 -include $(OBJS:.o=.d)
 .PHONY: debug clean gallery-render movie fetch-models fetch-hdri fetch-textures
+
+# compares the meshes of two scenes bit for bit, no picture (mrt-195: a mesh as text and as raw files)
+tools/mesh_same: tools/mesh_same.cc $(filter-out build/src/mray.o,$(OBJS))
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)

@@ -4,9 +4,7 @@
 # pinker under a tungsten bulb and darker under a sodium lamp (spectral.h).
 begin_frame
   integrator path
-  max_bounces 4
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

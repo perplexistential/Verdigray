@@ -3,9 +3,7 @@
 # tube (spectral.h). Each lamp's colour is scaled to equal brightness, so only the colours change.
 begin_frame
   integrator path
-  max_bounces 4
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0
@@ -18,6 +16,7 @@ begin_frame
       shadow_samples 16
       spectrum daylight
       color 1.000 1.000 1.000
+      power 283.751
     end_light
 
     # booth 2: candle
@@ -28,6 +27,7 @@ begin_frame
       shadow_samples 16
       spectrum candle
       color 3.300 3.300 3.300
+      power 106.098
     end_light
 
     # booth 3: sodium
@@ -38,6 +38,7 @@ begin_frame
       shadow_samples 16
       spectrum sodium
       color 0.381 0.381 0.381
+      power 106.098
     end_light
 
     # booth 4: fluorescent
@@ -48,6 +49,7 @@ begin_frame
       shadow_samples 16
       spectrum fluorescent
       color 0.508 0.508 0.508
+      power 283.751
     end_light
 
     # floor

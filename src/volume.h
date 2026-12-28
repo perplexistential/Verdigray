@@ -28,6 +28,8 @@
 //     flame_sheet 0.5 0.05 0.04 # level width interior: flames as thin sheets (below)
 //     temperature 1900 500      # fire: kelvin at the bottom and at the top (below)
 //     temperature_noise 0.35    # how far the noise pushes the flames up and down
+//     temperature_law planck    # cooler gas as dim as it looks (heat: as before; below)
+//     spectrum temperature      # the glow by wavelength (below); or a lamp's: spectrum sodium
 //     light_proxy               # a light at the fire's core lights the scene for it
 //   end_volume
 //
@@ -56,13 +58,30 @@
 // blackbody(T) is spectrum.h's colour with its largest channel 1 (Planck through
 // the CIE matching functions); (T / BASE)^4 is Stefan-Boltzmann's law for the
 // brightness, and glow(T) fades it out from 1000 K down to 700 K (Draper's point,
-// about 800 K, is where hot things start to glow visibly). `emission` defaults to
-// 1 1 1 here and scales (and may tint) it. The glow is added where delta tracking
+// about 800 K, is where hot things start to glow visibly). That law counts all the
+// heat a body gives off. Visible light falls much faster as gas cools:
+// `temperature_law planck` takes Planck's law for the brightness too,
+//   Le(p)   = emission x RGB(T) / max RGB(BASE)                       (per sigma_t)
+// RGB(T) the linear sRGB of a blackbody at T (spectrum.h, with the source): at BASE
+// 2400 K, gas at 1800 K gives 1/25 of the light, not 1/3, at 1000 K nothing that can be
+// seen. `temperature_law heat` is the first one, as without the word. `emission` defaults
+// to 1 1 1 with both and scales (and may tint) it. The glow is added where delta tracking
 // makes a real collision (mrt-45's estimator: Le per unit sigma_t, so the
 // expected glow along a ray is the integral of T(t) sigma_t Le; the collision
 // estimator of Novak et al.'s 2018 STAR). pbrt-v4's VolPathIntegrator instead
 // adds beta sigma_a Le / sigma_maj at every tentative collision (pbrt-v4 chapter
 // 14), lower in variance; ours costs nothing extra and needs no sigma_a.
+// With `glow_along_ray on` (the default, mrt-206; mrt-187, Scene::volumeGlow in path.cc) collisions add no
+// glow: every ray through the gas brings all of it, added up along the ray. A thin
+// flame is then no longer found by luck.
+// With `aim_at_glow on` too (mrt-167, gpu/shared/glow_grid.h) surfaces and smoke send rays at it.
+//
+// The glow by wavelength (mrt-201). In a scene with spectra (spectral.h) a fire with `temperature_law planck` gives Planck's law
+// B(l, T) at each path's own wavelengths, T the gas's temperature there. It is scaled as `emission` says it: gas at BASE has the
+// brightest channel `emission`, as the camera sees it, and cooler gas follows from Planck's law alone, as in RGB. `spectrum NAME`,
+// any of begin_light's, gives a glow without a temperature that lamp's spectrum, scaled as there. `spectrum temperature` is that
+// law for a fire, and makes a scene that has no other spectrum one, so that a flame alone gives its true light. A glow with none of
+// these is RGB light, as a lamp's plain `color`.
 //
 // Flame sheets (`flame_sheet T W I`, needs density_noise): a flame's light comes
 // from its thin reaction zone, which folds and twists like ribbons, not from a
@@ -99,9 +118,12 @@
 #define VOLUME_H
 
 #include <iostream>
+#include <memory>
 #include <utility>
 #include <vector>
 #include <gmVec3.h>
+
+namespace spectral { struct Curve; }
 
 struct Volume {
 	enum Shape { BOX, SPHERE, TEARDROP };
@@ -117,7 +139,11 @@ struct Volume {
 	// fire: a temperature field (kelvin; tBase 0 = none)
 	double    tBase = 0.0, tTop = 0.0;
 	double    tNoise = 0.35;
+	bool      planck = false;		// `temperature_law planck`: its brightness by Planck's law, not by all the heat
 	bool      lightProxy = false;
+	// by wavelength (`spectrum`): a lamp's curve, or the temperature's own light asked for (which takes planck along)
+	std::shared_ptr<const spectral::Curve> spd;
+	bool      ownSpectrum = false;
 	// the density field
 	bool      noise = false;
 	double    noiseScale = 1.0;
@@ -146,10 +172,27 @@ struct Volume {
 	// sigma_t at p (0..density)
 	double sigmaT( const gmVector3& p ) const;
 	// the glow at p per unit of sigma_t: `emission`, or the fire's (above)
-	gmVector3 emissionAt( const gmVector3& p ) const;
+	//  (known > 0: a fire's temperature there, if it has been worked out)
+	gmVector3 emissionAt( const gmVector3& p, double known = 0.0 ) const;
+	// both at once; Le is only set where sigma_t > 0 (a fire's costs one look at the field)
+	double sigmaGlow( const gmVector3& p, gmVector3& Le ) const;
+	// mrt-201, by wavelength: has the glow a spectrum of its own? Then its light at l is the Le of the second sigmaGlow x
+	//  overWhite( l, T ), as a lamp's color x S / W (spectral.h); if not that Le alone. T: a fire's temperature at p, else 0
+	bool bySpectrum( void ) const { return planck || spd; }
+	double sigmaGlow( const gmVector3& p, gmVector3& Le, double& T ) const;
+	double overWhite( double l, double T ) const;
+	// about the RGB the camera sees of it: for picks and grids, not light
+	gmVector3 seenRGB( const gmVector3& Le, double T ) const;
+	// its spectrum where it is brightest
+	spectral::Curve curve( void ) const;
 	// the temperature at p (kelvin; tBase > 0)
 	double temperature( const gmVector3& p ) const;
+	// how fine to step through the glow along a stretch of this length (Scene::volumeGlow)
+	double glowStep( double length ) const;
 private:
+	double planckScale = 0.0;		// 1 / the brightest channel of Planck's law at tBase
+	gmVector3 spdRGB;				// spd as the camera sees it
+	double temperatureOf( double h, double n, double e ) const;
 	// sigma_t, and the height h, the noise n (before the edges and threshold)
 	//  and the edge fade e (0..1) at p
 	double field( const gmVector3& p, double& h, double& n, double& e ) const;

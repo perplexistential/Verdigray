@@ -2,7 +2,7 @@
 """A furry creature made of cubes (begin_hair on boxes): writes scenes/fur_creature.ray,
 a sitting fox-like critter of 15 boxes, every one covered in fur, with two sphere eyes.
 
-Path traced under the studio HDRI (make fetch-hdri) and a warm key light, AgX, denoised.
+Path traced under the studio HDRI (make fetch-hdri) and a warm key light, AgX.
   python3 scenes/make_fur_creature.py
   ./render.sh scenes/fur_creature.ray out.png
 """
@@ -291,10 +291,7 @@ scene = """# scenes/fur_creature.ray: a furry creature made of 15 cubes (begin_h
 begin_frame
 
   integrator path
-  max_bounces 10
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure 0.25
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100

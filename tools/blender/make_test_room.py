@@ -117,6 +117,9 @@ def add(name, mesh, mat, loc=(0, 0, 0), smooth=False):
     if smooth:
         for p in mesh.polygons:
             p.use_smooth = True
+        # an edge sharper than 30 degrees stays sharp (Blender's own default for Smooth by Angle): the lamp
+        #  pole's side was smoothed into its caps, and its metal gave off light that never came to it
+        mesh.set_sharp_from_angle(angle=math.radians(30))
     scene.collection.objects.link(obj)
     return obj
 
@@ -252,5 +255,11 @@ scene.cycles.use_denoising = True
 scene.cycles.max_bounces = 8
 scene.view_settings.view_transform = "AgX"
 
+for screen in bpy.data.screens:      # the file browsers of the window layout remember the maker's own folder
+    for area in screen.areas:
+        for space in area.spaces:
+            if space.type == "FILE_BROWSER" and space.params:
+                space.params.directory = b"/" * 1000       # the field keeps what a shorter text does not cover
+                space.params.directory = b"//"
 bpy.context.preferences.filepaths.save_version = 0       # no .blend1 beside it
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "test_room.blend"), compress=True)

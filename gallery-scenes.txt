@@ -4,4 +4,3 @@ scenes/desert_1_1000px.ray    # the author's desert at 1000px: engraved pyramid 
 scenes/ass4_refract.ray       # copperplate engraving of refracting glass spheres over an engraved block
 scenes/heavy_field.ray        # 3200-triangle terrain + 100 cubes, textured sphere, motion blur
 scenes/pyramid.ray            # blurred reflections and textures
-scenes/triforce.ray           # polygons and translucency

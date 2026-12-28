@@ -136,16 +136,13 @@ write("dispersion_prism.ray", """# scenes/dispersion_prism.ray: dispersion, a gl
 # small hard lamp, low on the left, shines through a vertical slit in a black card; the beam runs along the table into
 # the prism, which bends it about 65 degrees and spreads it by wavelength (violet most) into a fan of colour. The fan
 # is the caustic photon map (caustic_photons): photons through a dispersive glass each take one wavelength (src/spectrum.h).
-# Path traced, AgX, denoised. Units: 1 = 10 cm, y up.
-# Render (from scenes/):  ../mray --denoise < dispersion_prism.ray | magick - -flip out.png
+# Path traced, AgX. Units: 1 = 10 cm, y up.
+# Render (from scenes/):  ../mray < dispersion_prism.ray | magick - -flip out.png
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure 0
-  denoise on
 
   caustic_photons 6000000
   caustic_k 60
@@ -161,6 +158,7 @@ begin_frame
       radius 0.02
       shadow_samples 4
       color 1.0 0.97 0.92
+      power 7651.16
     end_light
 
 {table}
@@ -171,6 +169,9 @@ begin_frame
       file "../models/dispersion/prism.obj"
       smooth 0
       rotate 0 {prot} 0
+      # 1 mm above the table: a base on the table's plane is z-fighting (which of the
+      #  two a ray finds is up to the BVH: Embree and OptiX choose differently)
+      translate 0 0.001 0
       begin_material
         color .01 .01 .01
         ambient 0 0 0
@@ -208,19 +209,16 @@ write("dispersion_gem.ray", """# scenes/dispersion_gem.ray: dispersion, the fire
 # the studio HDRI (make fetch-hdri). Light enters the crown, reflects off the pavilion's facets and leaves through the
 # crown again, split by wavelength: the coloured flashes are the "fire". Diamond's index (2.42) with a lower Abbe number
 # (20 against diamond's 55, about twice its spread) so the fire reads at this size; the map is hidden from the camera.
-# Path traced, AgX, denoised. Render (from scenes/):  ../mray --denoise < dispersion_gem.ray | magick - -flip out.png
+# Path traced, AgX. Render (from scenes/):  ../mray < dispersion_gem.ray | magick - -flip out.png
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 20
   tonemap agx
   exposure -1
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate 30
   environment_intensity 1.0
   environment_visible off
-  denoise on
 
   begin_scene
     background 0.01 0.01 0.012

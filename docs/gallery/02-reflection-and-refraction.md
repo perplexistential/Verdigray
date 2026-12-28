@@ -1,6 +1,6 @@
 # Reflection, gloss and refraction
 
-Mirror reflection, glossy reflection, then refraction through dielectric spheres (assignments 2-4). Refraction follows Shirley's dielectric algorithm.
+Mirror reflection, glossy reflection, then refraction through dielectric spheres (assignments 2-4). Refraction follows Shirley's dielectric algorithm (Peter Shirley and others, *Fundamentals of Computer Graphics*, second edition, 2005, page 215).
 
 [Gallery index](README.md)
 

@@ -7,7 +7,7 @@
 # the CA, vignette and bokeh boards, since the glass makes all three at once.
 #   tools/physical_camera_sheet.sh [outdir] [xres] [n] [threads]
 # The traced camera follows four wavelengths per ray (hero-wavelength sampling, mrt-85).
-# Needs magick. Writes OUTDIR/sheet.png (default ~/renders/mrt-85-camera) and the panels.
+# Needs magick. Writes OUTDIR/sheet.png (default ~/renders/physical-camera) and the panels.
 # COMPOSE=1: no renders, the sheet again from the panels and OUTDIR/times.txt.
 set -e
 export LC_ALL=C
@@ -15,7 +15,7 @@ command -v bc >/dev/null || { echo "physical_camera_sheet: needs bc" >&2; exit 1
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 make >/dev/null
-out=${1:-$HOME/renders/mrt-85-camera}
+out=${1:-$HOME/renders/physical-camera}
 xres=${2:-640}
 n=${3:-5}
 threads=$4

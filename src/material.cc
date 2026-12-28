@@ -17,9 +17,14 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include "material.h"
 #include "file_stamp.h"
 #include "input_line.h"
+#include "gpu/shared/layered_walk.h"
+#include "gpu/shared/surface.h"
+#include "gpu/shared/sss_walk.h"
+extern bool clothDye;		// (lamp_paths.h)
 
 // A material ends by tabulating its highlight's and its sheen's directional albedo, about
 //  10 ms each. A table depends only on the numbers it is made from, so each is worked out
@@ -98,6 +103,8 @@ material::material( void ){
 	sssStrength = 0.0;
 	sssSamples = 16;
 	sssWalk = true;
+	sssIor = sssTurn = 0.0;
+	sssMirror = false;
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -108,6 +115,11 @@ material::material( void ){
 }
 
 material::~material( void ){}
+
+bool material::mattWorked = false, material::glossFacets = false, material::blurFacets = false, material::hairLamps = false, material::hairTips = false, material::farHair = false, material::lampsPass = false, material::fireOnce = false, material::flatFound = false, material::mattLives = false, material::longLives = false, material::lampStandIns = false, material::lampMovers = false;
+bool mrt::lw::facetsBothEnds = false;		// (gpu/shared/facets.h)
+double mrt::surf::mergeLimitSet = 25.0;		// (gpu/shared/surface.h WIDE)
+bool material::reliefMirror = false, material::reliefGlass = false, material::reliefWax = false, material::reliefPoints = false, material::reliefPanes = false;
 
 // true if the next word on this line is a number (it is not read)
 static bool numberNext( std::istream& ins ){
@@ -191,12 +203,15 @@ void material::read( std::istream& ins ){
 	sssStrength = 0.0;
 	sssSamples = 16;
 	sssWalk = true;
+	sssIor = sssTurn = 0.0;
+	sssMirror = false;
 	// metal (off)
 	metal = metal_params();
 	// principled layers (off)
 	layers = layer_params();
 	// hair (off; begin_hair turns it on)
 	hair = hair_params();
+	cloth = cloth_params();
 	// emission (off)
 	emission = gmVector3();
 	bHasEmission = false;
@@ -518,6 +533,13 @@ void material::read( std::istream& ins ){
 		//             closed surface and leaves where it meets it again (thin parts
 		//             glow through; Scene::sssWalk). profile: the Christensen-Burley
 		//             diffusion profile, a faster fitted blur (Scene::calcSubsurface)
+		//  subsurface_mirror on|off   (default off) the inside of the surface mirrors a
+		//             share of the walk's light back (gpu/shared/sss_walk.h). For new, thick
+		//             bodies: a thin wall passes less light with it and takes another
+		//             colour, so a scene matched by eye without it needs new numbers
+		//  subsurface_ior N       the index it mirrors by; 1: not at all. Without it skin's
+		//             skin_ior, else 1.5, which is also what the plain highlight's 4 %
+		//             outside belong to
 		else if( cmd == "subsurface" ){
 			gmVector3 rgb;
 			double radius = 0.0, strength = 0.0;
@@ -557,6 +579,25 @@ void material::read( std::istream& ins ){
 				sssWalk = true;
 			}
 		}
+		else if( cmd == "subsurface_mirror" ){
+			std::string how;
+			ins >> how;
+			if( how == "on" ) sssMirror = true;
+			else if( how == "off" ) sssMirror = false;
+			else{
+				std::cerr << "material: 'subsurface_mirror " << how << "' is not on or off; ignored" << std::endl;
+				if( ins.fail() && !ins.eof() ) ins.clear();
+			}
+		}
+		else if( cmd == "subsurface_ior" ){
+			double n = 0.0;
+			ins >> n;
+			if( ins.fail() || !( n >= 1.0 && n <= 4.0 ) ){		// (4: germanium; nothing that light walks through has more)
+				std::cerr << "material: 'subsurface_ior N' needs an index from 1 to 4; ignored" << std::endl;
+				if( ins.fail() && !ins.eof() ) ins.clear();
+			}
+			else sssIor = n;
+		}
 		////
 
 		// Physically based metal (microfacet.h) ////
@@ -564,6 +605,12 @@ void material::read( std::istream& ins ){
 
 		// Principled layers: plastic, clearcoat, sheen (principled.h) ////
 		else if( layers.read( cmd, ins ) ){}
+
+		// Skin: two highlight lobes and fuzz over the subsurface walk (skin.h) ////
+		else if( skin.read( cmd, ins ) ){}
+
+		// A thin sheet of cloth that lets light through (cloth.h) ////
+		else if( cloth.read( cmd, ins ) ){}
 
 		// Hair fibres: eumelanin, hair_color, hair_roughness... (hair_bsdf.h) ////
 		else if( hair.read( cmd, ins ) ){}
@@ -575,7 +622,14 @@ void material::read( std::istream& ins ){
 
 		// UV-mapped images (image_texture.h; meshes with texture coordinates) ////
 		//  The rest of the line holds the arguments, so `strength` can be left out.
-		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale" ){
+		else if( cmd == "bump_roughness" ){
+			std::string w;
+			ins >> w;
+			if( w == "on" || w == "off" ) bumpRough = w == "on";
+			else std::cerr << "material: 'bump_roughness on|off'; ignored" << std::endl;
+		}
+		else if( cmd == "texture_map" || cmd == "normal_map" || cmd == "uv_scale"
+				|| cmd == "roughness_map" || cmd == "specular_map" ){
 			std::string rest;
 			std::getline( ins, rest );
 			std::istringstream ls( rest );
@@ -601,6 +655,10 @@ void material::read( std::istream& ins ){
 					std::cerr << "material: '" << cmd << " FILE' needs a file; ignored" << std::endl;
 				else if( cmd == "texture_map" )
 					colorMap = image_texture::load( path );
+				else if( cmd == "roughness_map" )
+					roughMap = image_texture::load( path );
+				else if( cmd == "specular_map" )
+					specMap = image_texture::load( path );
 				else{
 					normalMap = image_texture::load( path );
 					normalStrength = strength;
@@ -652,11 +710,11 @@ void material::read( std::istream& ins ){
 					int w = 0, h = 0;
 					double maxval = 0.0;
 					if( !token( magic ) || magic != "P3" )
-						std::cerr << "texture " << texPath << ": not a plain PPM (P3); got \"" << magic << "\"" << std::endl;
+						filestamp::miss( texPath, "texture: not a plain PPM (P3); got \"" + magic + "\"" );
 					else if( !token( ws ) || !token( hs ) || !token( ms )
 							|| ( w = atoi( ws.c_str() ) ) <= 0 || ( h = atoi( hs.c_str() ) ) <= 0
 							|| ( maxval = atof( ms.c_str() ) ) <= 0.0 )
-						std::cerr << "texture " << texPath << ": bad PPM header (" << ws << " " << hs << " " << ms << ")" << std::endl;
+						filestamp::miss( texPath, "texture: bad PPM header (" + ws + " " + hs + " " + ms + ")" );
 					else{
 						std::vector<gmVector3> px( (size_t)w * h );
 						bool ok = true;
@@ -667,7 +725,7 @@ void material::read( std::istream& ins ){
 								px[i][c] = x / maxval;
 							}
 						if( !ok )
-							std::cerr << "texture " << texPath << ": truncated (" << w << "x" << h << " texels expected)" << std::endl;
+							filestamp::miss( texPath, "texture: truncated (" + std::to_string( w ) + "x" + std::to_string( h ) + " texels expected)" );
 						else{
 							texWidth = w;  texHeight = h;
 							texOwner.reset( new gmVector3[px.size()] );
@@ -679,7 +737,7 @@ void material::read( std::istream& ins ){
 					}
 				}
 				else
-					std::cerr << "The file was not opened" << std::endl;
+					filestamp::miss( texPath, "texture: cannot open it" );
 
 				// close that shit
 				texIn.close();
@@ -737,6 +795,10 @@ void material::read( std::istream& ins ){
 		bHasEdges = false;
 	}
 
+	// smoother than the rough lobe is good for: a perfect mirror, clear glass (microfacet.h SMOOTH)
+	if( gloss > 0.0 && ggx::glossAlpha( gloss ) < ggx::SMOOTH ) gloss = 0.0;
+	if( blur > 0.0 && ggx::blurAlpha( blur, getRefractIndex() ) < ggx::SMOOTH ) blur = 0.0;
+
 	// Is this material Refractive?
 	if( seen_extinct && seen_refr_index )
 		bIsDielectric = true;
@@ -749,9 +811,38 @@ void material::read( std::istream& ins ){
 	else layers.finish();
 	// the Phong highlight's GGX lobe (mrt-97, microfacet.h)
 	specAlpha = ggx::phongAlpha( phongExp );
+	// mrt-194 (skin.h): skin's words win over the layers', metal's, glass's, a mirror's
+	if( skin.on ){
+		if( metal.on || layers.plastic || layers.coat > 0.0 || bIsDielectric || bIsReflective || hair.on )
+			std::cerr << "material: `skin` with metal / plastic / clearcoat / refraction / reflect / hair words: those are ignored" << std::endl;
+		metal.on = false;  layers.plastic = false;  layers.coat = 0.0;
+		bIsDielectric = false;  bIsReflective = false;  hair.on = false;
+		bShadingOn = true;
+		specAlpha = skin.a1;
+	}
+	// mrt-194 (cloth.h): a sheet of cloth is matt on both sides and nothing else (but a dye with `--cloth-dye on`, mrt-202)
+	if( cloth.on ){
+		if( skin.on || metal.on || layers.on() || bIsDielectric || bIsReflective || hair.on || bHasSubsurface
+			|| ( fluor && !clothDye ) || roughMap || specMap || bumpRough )
+			std::cerr << "material: `cloth` with skin / metal / plastic / clearcoat / sheen / refraction / reflect / hair / subsurface " << ( clothDye ? "" : "/ fluorescence " ) << "/ roughness_map / specular_map / bump_roughness words: those are ignored" << std::endl;
+		skin.on = false;  metal.on = false;  layers = layer_params();  layers.finish();
+		bIsDielectric = false;  bIsReflective = false;  hair.on = false;  bHasSubsurface = false;  sssMirror = false;  sssIor = 0.0;
+		if( !clothDye ) fluor = nullptr;
+		roughMap = specMap = nullptr;  bumpRough = false;
+		specStrength = 0.0;  sssStrength = 0.0;
+		bShadingOn = true;
+	}
+	if( sssMirror && bHasSubsurface && sssWalk ) sssTurn = mrt::sssw::turnShare( sssIor > 0.0 ? sssIor : skin.on ? skin.ior : 1.5 );
+	else if( sssMirror ) std::cerr << "material: subsurface_mirror needs `subsurface` and its random walk; ignored" << std::endl;
+	else if( sssIor > 0.0 ) std::cerr << "material: subsurface_ior needs `subsurface_mirror on`; ignored" << std::endl;
+	if( bumpRough && !normalMap ){
+		std::cerr << "material: bump_roughness needs a normal_map; ignored" << std::endl;
+		bumpRough = false;
+	}
+	slopeMap = bumpRough ? image_texture::slopeMoments( normalMap ) : nullptr;
 	if( specStrength > 0.0 ){
 		static TableCache<HighlightTable> highlights;
-		const double f0 = 0.04;
+		const double f0 = lobeF0();
 		const HighlightTable& t = highlights.get( f0, specAlpha, [&]{
 			HighlightTable n;
 			ggx::tabulateAlbedo( f0, specAlpha, n.E, n.Eavg );
@@ -759,6 +850,27 @@ void material::read( std::istream& ins ){
 		} );
 		std::copy( t.E, t.E + ggx::SPEC_E_N, specE );
 		specEavg = t.Eavg;
+	}
+	// what a clear skin over a matt body lets through, one table for an index (gpu/shared/layered_walk.h). Read where the body is worked
+	//  out, and by `seen_color`, whose colour comes from them either way
+	if( ( mattWorked || layers.seen ) && !metal.on && ( layers.plastic || layers.coat > 0.0 ) ){
+		static TableCache<skin::Table> skins;
+		auto through = [&]( double ior ){ return &skins.get( ior, 0.0, [&]{
+			skin::Table n;
+			std::vector<std::thread> rows;		// (0.25 s of one core for a table; a film's scene had 18 indices)
+			for( int j = 0; j < skin::Table::NR; j++ )
+				rows.emplace_back( [&n, ior, j]{ n.Eavg[j] = mrt::lw::tabulateThrough( ior, mrt::lw::throughAlpha( j ), n.E[j] ); } );
+			for( std::thread& t : rows ) t.join();
+			return n;
+		} ); };
+		if( layers.coat > 0.0 ) coatThrough = through( 1.5 );
+		if( layers.plastic ) plasticThrough = through( layers.ior );
+	}
+	// the lobes' table by roughness (skin.h): skin, or a highlight that changes over the surface
+	if( !metal.on && !isLayered() && ( skin.on || ( specStrength > 0.0 && ( roughMap || slopeMap ) ) ) ){
+		static TableCache<skin::Table> lobeTables;
+		const double f0 = lobeF0();
+		lobeTable = &lobeTables.get( f0, 0.0, [&]{ skin::Table n;  n.fill( f0 );  return n; } );
 	}
 }
 

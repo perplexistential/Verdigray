@@ -2,9 +2,7 @@
 # unit, refract_index 1.33), on white. Red goes first: the red ball behind it dims, and the water turns blue-green with the path length.
 begin_frame
   integrator path
-  max_bounces 8
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

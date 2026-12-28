@@ -13,8 +13,11 @@
 #include <unordered_map>
 #include <sys/stat.h>
 #include "mesh.h"
+#include "clock_log.h"
 #include "file_stamp.h"
 #include "input_line.h"
+#include "parallel.h"
+#include "raw_mesh.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -123,14 +126,24 @@ bool meshSurface::cacheFiles = false;
 
 // an OBJ file as tinyobjloader parsed it; with meshSurface::cacheFiles kept by path while
 //  the file is unchanged on disk (file_stamp.h)
+//  or, from a raw points file (raw_mesh.h), the same thing with the shape's one list of faces
 struct ObjFile {
 	tinyobj::attrib_t attrib;
-	vector<tinyobj::shape_t> shapes;
+	shared_ptr<const vector<tinyobj::shape_t>> shapes;
+	bool raw = false;		// (without its `shape` a block may not have it)
 	string warning;
 	filestamp::Stamp stamp;
 	mutable unsigned long long frame = 0;	// the last frame that read it
 };
 static map<string, shared_ptr<const ObjFile>> objFiles;
+// a raw shape file: kept while a scene names it, by `deforming` meshes too, whose points alone are read again
+struct ShapeFile {
+	rawmesh::Shape raw;			// (the corners' lists are given to `faces`)
+	shared_ptr<const vector<tinyobj::shape_t>> faces;
+	filestamp::Stamp stamp;
+	mutable unsigned long long frame = 0;
+};
+static map<string, shared_ptr<const ShapeFile>> shapeFiles;
 static unsigned long long objFrame = 0;
 
 // a frame has been read: files it did not use are let go (a per-frame file that was not
@@ -138,33 +151,101 @@ static unsigned long long objFrame = 0;
 void meshSurface::endFrame( void ){
 	for( auto it = objFiles.begin(); it != objFiles.end(); )
 		it = it->second->frame == objFrame ? std::next( it ) : objFiles.erase( it );
+	for( auto it = shapeFiles.begin(); it != shapeFiles.end(); )
+		it = it->second->frame == objFrame ? std::next( it ) : shapeFiles.erase( it );
 	objFrame++;
 }
 
-static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& cached ){
+void meshSurface::uses( const string& path ){
+	const auto o = objFiles.find( path );
+	if( o != objFiles.end() ) o->second->frame = objFrame;
+	const auto s = shapeFiles.find( path );
+	if( s != shapeFiles.end() ) s->second->frame = objFrame;
+}
+
+static shared_ptr<const ShapeFile> readShape( const string& path ){
+	const filestamp::Stamp stamp = filestamp::of( path );
+	auto it = shapeFiles.find( path );
+	if( it != shapeFiles.end() && stamp.exists() && it->second->stamp == stamp ){
+		it->second->frame = objFrame;
+		return it->second;
+	}
+	clocklog::In timed( clocklog::filesRead );
+	auto f = make_shared<ShapeFile>();
+	const string why = rawmesh::read( path, f->raw );
+	if( !why.empty() ){
+		filestamp::miss( path, why );
+		return nullptr;
+	}
+	auto faces = make_shared<vector<tinyobj::shape_t>>( 1 );
+	vector<tinyobj::index_t>& ix = ( *faces )[0].mesh.indices;
+	ix.resize( f->raw.v.size() );
+	for( size_t i = 0; i < ix.size(); i++ ){
+		ix[i].vertex_index = f->raw.v[i];
+		ix[i].texcoord_index = f->raw.t.empty() ? -1 : f->raw.t[i];
+		ix[i].normal_index = f->raw.n.empty() ? -1 : f->raw.n[i];
+	}
+	for( vector<int32_t>* v : { &f->raw.v, &f->raw.t, &f->raw.n } ) vector<int32_t>().swap( *v );
+	f->faces = faces;
+	f->stamp = stamp;
+	f->frame = objFrame;
+	if( meshSurface::cacheFiles && stamp.exists() ) shapeFiles[path] = f;
+	return f;
+}
+
+// the one reader: an OBJ text file, or, with a `shape`, the raw points that go with it. Nothing stands in for a file
+//  that is not what the block says: filestamp::miss, and nothing is rendered
+static shared_ptr<const ObjFile> readObj( const string& path, const string& shapePath, bool keep, bool& cached ){
 	auto& files = objFiles;
 	cached = false;
 	const filestamp::Stamp stamp = filestamp::of( path );
 	const bool known = stamp.exists();
+	shared_ptr<const ShapeFile> shape;
+	if( !shapePath.empty() && !( shape = readShape( shapePath ) ) ) return nullptr;
 	if( keep && known ){
 		auto it = files.find( path );
-		if( it != files.end() && it->second->stamp == stamp ){
+		if( it != files.end() && it->second->stamp == stamp && ( shape ? it->second->shapes == shape->faces : !it->second->raw ) ){
 			cached = true;
 			it->second->frame = objFrame;
 			return it->second;
 		}
 	}
+	if( shape ){
+		clocklog::In timed( clocklog::filesRead );
+		rawmesh::Points p;
+		const string why = rawmesh::read( path, shape->raw, shapePath, p );
+		if( !why.empty() ){
+			filestamp::miss( path, why );
+			return nullptr;
+		}
+		auto f = make_shared<ObjFile>();
+		f->attrib.vertices.swap( p.pos );
+		f->attrib.normals.swap( p.nrm );
+		f->attrib.texcoords = shape->raw.uv;
+		f->shapes = shape->faces;
+		f->raw = true;
+		f->stamp = stamp;
+		f->frame = objFrame;
+		if( keep && known ) files[path] = f;
+		else files.erase( path );
+		return f;
+	}
+	if( rawmesh::isRaw( path ) ){
+		filestamp::miss( path, "mesh: raw points or a raw shape; the block needs both: `shape` SHAPE and `file` POINTS" );
+		return nullptr;
+	}
+	clocklog::In timed( clocklog::filesRead );
 	tinyobj::ObjReaderConfig cfg;
 	cfg.triangulate = true;
 	cfg.vertex_color = false;
 	tinyobj::ObjReader reader;
 	if( !reader.ParseFromFile( path, cfg ) ){
-		cerr << "Error reading mesh '" << path << "': " << reader.Error() << "; the mesh is dropped" << endl;
+		filestamp::miss( path, "mesh: " + reader.Error() );
 		return nullptr;
 	}
 	auto f = make_shared<ObjFile>();
 	f->attrib = std::move( const_cast<tinyobj::attrib_t&>( reader.GetAttrib() ) );		// the reader is ours, and done
-	f->shapes = std::move( const_cast<vector<tinyobj::shape_t>&>( reader.GetShapes() ) );
+	f->shapes = make_shared<const vector<tinyobj::shape_t>>( std::move( const_cast<vector<tinyobj::shape_t>&>( reader.GetShapes() ) ) );
 	f->warning = reader.Warning();
 	f->stamp = stamp;
 	f->frame = objFrame;
@@ -173,12 +254,137 @@ static shared_ptr<const ObjFile> readObj( const string& path, bool keep, bool& c
 	return f;
 }
 
+// mray --pack-mesh SHAPE IN.obj POINTS [IN.obj POINTS ..]: text files of one mesh, as this program reads them, into the raw
+//  ones (raw_mesh.h), so that the same scene with either draws the same. The shape is the first file's; one that has
+//  other faces or texture coordinates is an error, and nothing is left for the scene to find
+int packMesh( const string& shapePath, const vector<string>& files ){
+	rawmesh::Shape shape;
+	vector<string> made;
+	auto fail = [&]( const string& path, const string& why ){
+		cerr << "--pack-mesh: " << path << ": " << why << endl;
+		for( const string& m : made ) remove( m.c_str() );
+		return 1;
+	};
+	if( files.empty() || files.size() % 2 ){ cerr << "--pack-mesh SHAPE IN.obj POINTS [IN.obj POINTS ..]" << endl;  return 1; }
+	for( size_t k = 0; k < files.size(); k += 2 ){
+		bool cached = false;
+		shared_ptr<const ObjFile> obj = readObj( files[k], "", false, cached );
+		if( !obj ) return fail( files[k], filestamp::unread.empty() ? "cannot be read" : filestamp::unread.back().why );
+		if( !obj->warning.empty() ) cerr << "mesh '" << files[k] << "': " << obj->warning;
+		rawmesh::Shape s;
+		s.vertices = obj->attrib.vertices.size() / 3;  s.normals = obj->attrib.normals.size() / 3;
+		s.uv = obj->attrib.texcoords;
+		for( const tinyobj::shape_t& sh : *obj->shapes )
+			for( const tinyobj::index_t& ix : sh.mesh.indices ){
+				s.v.push_back( ix.vertex_index );
+				if( !s.uv.empty() ) s.t.push_back( ix.texcoord_index );
+				if( s.normals ) s.n.push_back( ix.normal_index );
+			}
+		s.id = rawmesh::idOf( s );
+		if( k == 0 ){
+			made.push_back( shapePath );
+			const string why = rawmesh::write( shapePath, s );
+			if( !why.empty() ) return fail( shapePath, why );
+			shape = std::move( s );
+		}
+		else if( !( s.id == shape.id ) ) return fail( files[k], "has other faces, texture coordinates or numbers of points than " + files[0] );
+		rawmesh::Points p;
+		p.pos = obj->attrib.vertices;  p.nrm = obj->attrib.normals;
+		made.push_back( files[k+1] );
+		const string why = rawmesh::write( files[k+1], shape, p );
+		if( !why.empty() ) return fail( files[k+1], why );
+	}
+	cerr << "--pack-mesh: " << shapePath << ": " << shape.v.size() / 3 << " triangles, " << files.size() / 2 << " points file(s)" << endl;
+	return 0;
+}
+
+// a triangle's texture edges and their determinant; false if it has no texture coordinates, or no area in them
+static bool uvEdges( const tinyobj::index_t* ix, const vector<tinyobj::real_t>& uv, double& du1, double& dv1, double& du2, double& dv2, double& r ){
+	for( int k = 0; k < 3; k++ ) if( ix[k].texcoord_index < 0 ) return false;
+	const auto *t0 = &uv[2*ix[0].texcoord_index], *t1 = &uv[2*ix[1].texcoord_index], *t2 = &uv[2*ix[2].texcoord_index];
+	du1 = t1[0] - t0[0];  dv1 = t1[1] - t0[1];  du2 = t2[0] - t0[0];  dv2 = t2[1] - t0[1];
+	r = du1 * dv2 - du2 * dv1;
+	return fabs( r ) > 1e-20;
+}
+
+// all that a mesh's faces alone decide, whatever its points are (mrt-195): kept with the mesh from frame to frame
+//  while its raw `shape` is the same one
+struct MeshTopology {
+	shared_ptr<const vector<tinyobj::shape_t>> faces;	// whose it is
+	size_t tris = 0;
+	vector<tinyobj::index_t> row;		// the corners of all shapes in a row, if there are several
+	vector<size_t> fanAt;				// a vertex's first entry in fan (computed normals)
+	vector<int> fan;					// the triangles round each vertex
+	vector<int> groupOf;				// tangents: a corner's (vertex, texcoord) pair, by number
+	vector<size_t> groupAt;				// a pair's first entry in groupTri
+	vector<int> groupTri;				// the triangles that add to it, in their order (one with two such corners: twice)
+	vector<char> area;					// which triangles had an area when the faces were laid out
+	vector<int> faceTri;				// a face's triangle
+	vector<long> tangentAt;				// a face's place in cornerTangents, or -1
+
+	size_t groups( void ) const { return groupAt.empty() ? 0 : groupAt.size() - 1; }
+	const tinyobj::index_t* index( const vector<tinyobj::shape_t>& shapes ) const { return shapes.size() == 1 ? shapes[0].mesh.indices.data() : row.data(); }
+	void flatten( const vector<tinyobj::shape_t>& shapes ){
+		if( tris ) return;
+		if( shapes.size() != 1 ) for( const auto& sh : shapes ) row.insert( row.end(), sh.mesh.indices.begin(), sh.mesh.indices.end() );
+		tris = ( shapes.size() == 1 ? shapes[0].mesh.indices.size() : row.size() ) / 3;
+		start = index( shapes );
+	}
+	void buildFans( size_t nV ){
+		if( !fan.empty() ) return;
+		fanAt.assign( nV + 1, 0 );
+		for( size_t i = 0; i < 3 * tris; i++ ) fanAt[start[i].vertex_index + 1]++;
+		for( size_t v = 0; v < nV; v++ ) fanAt[v+1] += fanAt[v];
+		fan.resize( 3 * tris );
+		vector<size_t> next( fanAt.begin(), fanAt.end() - 1 );
+		for( size_t i = 0; i < 3 * tris; i++ ) fan[next[start[i].vertex_index]++] = (int)( i / 3 );
+	}
+	void buildTangents( const vector<tinyobj::real_t>& uv ){
+		if( !groupOf.empty() ) return;
+		groupOf.assign( 3 * tris, -1 );
+		unordered_map<long long, int> number;
+		vector<size_t> many;
+		for( size_t t = 0; t < tris; t++ ){
+			double a, b, c, d, r;
+			if( !uvEdges( start + 3 * t, uv, a, b, c, d, r ) ) continue;
+			for( size_t i = 3 * t; i < 3 * t + 3; i++ ){
+				const auto it = number.emplace( (long long)start[i].vertex_index * 4294967296LL + start[i].texcoord_index, (int)many.size() ).first;
+				if( it->second == (int)many.size() ) many.push_back( 0 );
+				groupOf[i] = it->second;
+				many[it->second]++;
+			}
+		}
+		groupAt.assign( many.size() + 1, 0 );
+		for( size_t g = 0; g < many.size(); g++ ) groupAt[g+1] = groupAt[g] + many[g];
+		groupTri.resize( groupAt.back() );
+		vector<size_t> next( groupAt.begin(), groupAt.end() - 1 );
+		for( size_t i = 0; i < 3 * tris; i++ ) if( groupOf[i] >= 0 ) groupTri[next[groupOf[i]]++] = (int)( i / 3 );
+	}
+	private:
+		const tinyobj::index_t* start = nullptr;	// index()
+};
+
+void meshSurface::clearFaces( void ){
+	polyList.clear();
+	for( gmVector4* v : vertices ) delete v;
+	vertices.clear();
+	cornerNormals.clear();
+	cornerUVs.clear();
+	cornerTangents.clear();
+}
+
 void meshSurface::read( std::istream& ins ){
-	string cmd, path;
+	// an object may be read again (mray --sequence): its faces are then filled anew where the block has the same raw
+	//  shape, and made anew where not. Else nothing of what it was stays: `had` is given up on every way out
+	const shared_ptr<MeshTopology> had = std::move( topology );
+	topology = nullptr;
+	struct Leave { meshSurface* m;  bool made = false;  ~Leave(){ if( !made ) m->clearFaces(); } } leave{ this };
+	string cmd, path, shapePath;
 	string dispPath;
 	vector<string> keyFiles;		// motion_file: the shape at shutter keys 1..
 	vector<gmMatrix4> keyMats;		// motion_transform: time matrices at keys 1..
 	bool seen_end_tag = false, seen_mat = false, recenter = false, smooth = true;
+	double crease = 30.0;		// degrees (mrt-202)
 	double scale = 1, dispAmount = 0;
 	int subdivide = 6;
 	gmVector3 rot( 0, 0, 0 ), trans( 0, 0, 0 );
@@ -187,12 +393,11 @@ void meshSurface::read( std::istream& ins ){
 	timeTransform = gmMatrix4::identity();
 	transformMatrix = gmMatrix4::identity();
 	edgePoly = NULL;
+	deforming = false;
 	changesWithTime = false;
 	motion.clear();
 	motionTurns = false;
 	vertexKeys = 0;
-	keyPos.clear();
-	keyNormals.clear();
 	keyStride = normalStride = 0;
 	normalBase = NULL;
 	mesh = true;
@@ -207,6 +412,11 @@ void meshSurface::read( std::istream& ins ){
 			ins >> path;
 			if( path.size() >= 2 && path.front() == '"' && path.back() == '"' )
 				path = path.substr( 1, path.size() - 2 );
+		}
+		else if( cmd == "shape" ){
+			ins >> shapePath;
+			if( shapePath.size() >= 2 && shapePath.front() == '"' && shapePath.back() == '"' )
+				shapePath = shapePath.substr( 1, shapePath.size() - 2 );
 		}
 		else if( cmd == "scale" )     ins >> scale;
 		else if( cmd == "rotate" )    ins >> rot[0] >> rot[1] >> rot[2];
@@ -230,6 +440,7 @@ void meshSurface::read( std::istream& ins ){
 			if( ins ) keyMats.push_back( M );
 		}
 		else if( cmd == "smooth" ){ int s; ins >> s; smooth = ( s != 0 ); }
+		else if( cmd == "crease" ) ins >> crease;
 		else if( cmd == "displace" ){
 			ins >> dispPath >> dispAmount;
 			if( dispPath.size() >= 2 && dispPath.front() == '"' && dispPath.back() == '"' )
@@ -268,9 +479,10 @@ void meshSurface::read( std::istream& ins ){
 	}
 
 	auto t0 = chrono::steady_clock::now();
+	clocklog::In timedAll( clocklog::meshesMade );
 
 	bool cached = false;
-	shared_ptr<const ObjFile> obj = readObj( path, cacheFiles && !deforming, cached );
+	shared_ptr<const ObjFile> obj = readObj( path, shapePath, cacheFiles && !deforming, cached );
 	if( !obj )
 		return;
 	if( !obj->warning.empty() && !cached )
@@ -283,14 +495,14 @@ void meshSurface::read( std::istream& ins ){
 		auto dmap = image_texture::load( dispPath );
 		if( !dmap )
 			cerr << "begin_mesh: displace map not read; the mesh is not displaced" << endl;
-		else if( !( displaced = displaceMesh( obj->attrib, obj->shapes, *dmap,
+		else if( !( displaced = displaceMesh( obj->attrib, *obj->shapes, *dmap,
 				dispAmount / scale, subdivide, mat.getUScale(), mat.getVScale(), dispAt, dispShapes ) ) )
 			cerr << "begin_mesh: displace needs texture coordinates (OBJ vt); the mesh is not displaced" << endl;
 		if( displaced && !smooth )
 			cerr << "begin_mesh: displace with smooth 0: the relief is shaded as flat facets" << endl;
 	}
 	const tinyobj::attrib_t& at = displaced ? dispAt : obj->attrib;
-	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : obj->shapes;
+	const vector<tinyobj::shape_t>& shapes = displaced ? dispShapes : *obj->shapes;
 	const size_t nV = at.vertices.size() / 3;
 
 	// motion_file: the same mesh (vertex count and faces) at the later shutter keys,
@@ -303,15 +515,15 @@ void meshSurface::read( std::istream& ins ){
 		bool sameCorners = true; };
 	vector<Key> keys( keyFiles.size() );
 	auto keyAttrib = [&]( const Key& k ) -> const tinyobj::attrib_t& { return displaced ? k.dispAt : k.obj->attrib; };
-	auto keyShapes = [&]( const Key& k ) -> const vector<tinyobj::shape_t>& { return displaced ? k.dispShapes : k.obj->shapes; };
+	auto keyShapes = [&]( const Key& k ) -> const vector<tinyobj::shape_t>& { return displaced ? k.dispShapes : *k.obj->shapes; };
 	for( size_t k = 0; k < keyFiles.size(); k++ ){
 		bool kc = false;
-		keys[k].obj = readObj( keyFiles[k], cacheFiles && !deforming, kc );
+		keys[k].obj = readObj( keyFiles[k], shapePath, cacheFiles && !deforming, kc );
 		string why;
 		if( !keys[k].obj ) why = "not read";
 		else if( displaced ){
 			auto dmap = image_texture::load( dispPath );
-			if( !dmap || !displaceMesh( keys[k].obj->attrib, keys[k].obj->shapes, *dmap, dispAmount / scale, subdivide,
+			if( !dmap || !displaceMesh( keys[k].obj->attrib, *keys[k].obj->shapes, *dmap, dispAmount / scale, subdivide,
 					mat.getUScale(), mat.getVScale(), keys[k].dispAt, keys[k].dispShapes ) )
 				why = "not displaced";
 		}
@@ -321,7 +533,7 @@ void meshSurface::read( std::istream& ins ){
 			bool same = ka.vertices.size() == at.vertices.size() && ks.size() == shapes.size();
 			for( size_t i = 0; same && i < ks.size(); i++ ){
 				same = ks[i].mesh.indices.size() == shapes[i].mesh.indices.size();
-				for( size_t j = 0; same && keys[k].sameCorners && j < ks[i].mesh.indices.size(); j++ )
+				for( size_t j = 0; &ks != &shapes && same && keys[k].sameCorners && j < ks[i].mesh.indices.size(); j++ )
 					keys[k].sameCorners = ks[i].mesh.indices[j].vertex_index == shapes[i].mesh.indices[j].vertex_index;
 			}
 			if( !same ) why = "has other vertices or faces than the file";
@@ -338,28 +550,35 @@ void meshSurface::read( std::istream& ins ){
 
 	// world-space positions: scale, rotate x then y then z, (recenter), translate
 	double rx = rot[0] * M_PI / 180, ry = rot[1] * M_PI / 180, rz = rot[2] * M_PI / 180;
+	const double crx = cos( rx ), srx = sin( rx ), cry = cos( ry ), sry = sin( ry ), crz = cos( rz ), srz = sin( rz );
 	auto xform = [&]( double x, double y, double z ){
 		x *= scale; y *= scale; z *= scale;
-		double y1 = y*cos(rx) - z*sin(rx), z1 = y*sin(rx) + z*cos(rx); y = y1; z = z1;
-		double x2 = x*cos(ry) + z*sin(ry), z2 = -x*sin(ry) + z*cos(ry); x = x2; z = z2;
-		double x3 = x*cos(rz) - y*sin(rz), y3 = x*sin(rz) + y*cos(rz); x = x3; y = y3;
+		double y1 = y*crx - z*srx, z1 = y*srx + z*crx; y = y1; z = z1;
+		double x2 = x*cry + z*sry, z2 = -x*sry + z*cry; x = x2; z = z2;
+		double x3 = x*crz - y*srz, y3 = x*srz + y*crz; x = x3; y = y3;
 		return gmVector3( x, y, z );
 	};
-	vector<gmVector3> pos( nV );
-	gmVector3 lo( 1e300, 1e300, 1e300 ), hi( -1e300, -1e300, -1e300 );
-	for( size_t i = 0; i < nV; i++ ){
-		pos[i] = xform( at.vertices[3*i], at.vertices[3*i+1], at.vertices[3*i+2] );
-		for( int a = 0; a < 3; a++ ){
-			lo[a] = min( lo[a], pos[i][a] );
-			hi[a] = max( hi[a], pos[i][a] );
-		}
-	}
 	if( nV == 0 ){
 		cerr << "Error: mesh '" << path << "' has no vertices; the mesh is dropped" << endl;
 		return;
 	}
+	vector<gmVector3> pos( nV );
+	gmVector3 lo( 1e300, 1e300, 1e300 ), hi( -1e300, -1e300, -1e300 );
+	{
+		vector<gmVector3> los( parallel::parts( nV ), lo ), his( los.size(), hi );
+		parallel::loop( nV, [&]( size_t from, size_t to, int part ){
+			for( size_t i = from; i < to; i++ ){
+				pos[i] = xform( at.vertices[3*i], at.vertices[3*i+1], at.vertices[3*i+2] );
+				for( int a = 0; a < 3; a++ ){
+					los[part][a] = min( los[part][a], pos[i][a] );
+					his[part][a] = max( his[part][a], pos[i][a] );
+				}
+			}
+		} );
+		for( size_t p = 0; p < los.size(); p++ ) for( int a = 0; a < 3; a++ ){ lo[a] = min( lo[a], los[p][a] );  hi[a] = max( hi[a], his[p][a] ); }
+	}
 	gmVector3 shift = trans - ( recenter ? 0.5 * ( lo + hi ) : gmVector3( 0, 0, 0 ) );
-	for( size_t i = 0; i < nV; i++ ) pos[i] += shift;
+	parallel::loop( nV, [&]( size_t from, size_t to, int ){ for( size_t i = from; i < to; i++ ) pos[i] += shift; } );
 	lo += shift;
 	hi += shift;
 	// the keys placed as key 0 is (its recenter shift, so they move relative to it)
@@ -368,8 +587,9 @@ void meshSurface::read( std::istream& ins ){
 	for( size_t k = 1; k < K; k++ ){
 		const tinyobj::attrib_t& ka = keyAttrib( keys[k-1] );
 		kpos[k].resize( nV );
-		for( size_t i = 0; i < nV; i++ )
-			kpos[k][i] = xform( ka.vertices[3*i], ka.vertices[3*i+1], ka.vertices[3*i+2] ) + shift;
+		parallel::loop( nV, [&]( size_t from, size_t to, int ){
+			for( size_t i = from; i < to; i++ ) kpos[k][i] = xform( ka.vertices[3*i], ka.vertices[3*i+1], ka.vertices[3*i+2] ) + shift;
+		} );
 	}
 
 	// object frame (stippling): world -> the file's orientation, in world
@@ -387,50 +607,87 @@ void meshSurface::read( std::istream& ins ){
 
 	// the file's normals take the same rotation (no scale), else compute them
 	//  per vertex, area weighted
-	bool fileNormals = smooth && !at.normals.empty();
-	vector<gmVector3> vn;
-	if( smooth && !fileNormals ){
-		vn.assign( nV, gmVector3( 0, 0, 0 ) );
-		for( const auto& sh : shapes )
-			for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
-				int a = sh.mesh.indices[i].vertex_index, b = sh.mesh.indices[i+1].vertex_index,
-					c = sh.mesh.indices[i+2].vertex_index;
-				gmVector3 n = cross( pos[b] - pos[a], pos[c] - pos[a] );	// length = 2 * area
-				vn[a] += n; vn[b] += n; vn[c] += n;
+	const bool fileNormals = smooth && !at.normals.empty();
+	const bool ownNormals = smooth && !fileNormals;
+	// the keys' corner normals as key 0's: the key file's own normals, else computed
+	//  from its positions (also when the file has none: then all keys compute them)
+	vector<char> keyOwn( K, 0 );
+	bool fans = ownNormals;
+	if( smooth )
+		for( size_t k = 1; k < K; k++ ){
+			if( fileNormals && !keyAttrib( keys[k-1] ).normals.empty() && keys[k-1].sameCorners ) continue;
+			keyOwn[k] = 1;
+			fans = true;
+		}
+	// UVs only when the material uses them; tangents only for a normal map
+	const bool wantUV = mat.usesUVs() && !at.texcoords.empty();
+	const bool wantTangents = wantUV && mat.getNormalMap();
+	if( mat.usesUVs() && at.texcoords.empty() )
+		cerr << "begin_mesh: '" << path << "' has no texture coordinates (vt); texture_map / normal_map unused" << endl;
+
+	// what hangs on the faces alone (MeshTopology): of a raw `shape` the last frame's, if this object had it
+	const shared_ptr<const vector<tinyobj::shape_t>> faceList = displaced ? nullptr : obj->shapes;
+	shared_ptr<MeshTopology> topo = had && had->faces && had->faces == faceList ? had : nullptr;
+	const bool sameFaces = topo != nullptr;
+	if( !topo ) topo = make_shared<MeshTopology>();
+	topo->faces = faceList;
+	topo->flatten( shapes );
+	if( fans ) topo->buildFans( nV );
+	if( wantTangents ) topo->buildTangents( at.texcoords );
+	const MeshTopology& M = *topo;
+	const tinyobj::index_t* const ix0 = M.index( shapes );
+	const size_t nTris = M.tris;
+	// a key file with corners of its own order: its normal numbers follow it
+	vector<vector<tinyobj::index_t>> keyIndex( K );
+	for( size_t k = 1; k < K; k++ )
+		if( keys[k-1].sameCorners && &keyShapes( keys[k-1] ) != &shapes )
+			for( const auto& sh : keyShapes( keys[k-1] ) ) keyIndex[k].insert( keyIndex[k].end(), sh.mesh.indices.begin(), sh.mesh.indices.end() );
+
+	// mrt-202: a corner's normal is the mean of the faces round its vertex that turn from the corner's own by no more
+	//  than `crease` degrees; past it the edge is sharp. Averaged over a sharp edge (a tube's side and its cap) the
+	//  normals leaned far from both faces, and grazing light left the metal many times stronger than it came. Not for a
+	//  displaced mesh: its small steep faces are one relief. The keys of a moving mesh are creased as key 0 is
+	vector<gmVector3> triN;		// unit, key 0
+	const double creaseCos = displaced || crease >= 180.0 ? -2.0 : cos( ( crease + 0.01 ) * M_PI / 180.0 );		// (a 12-sided tube turns by 30 itself)
+	auto vertexOf = [&]( size_t t, int k ){ return ix0[3*t+k].vertex_index; };
+	if( fans ){
+		triN.resize( nTris );
+		parallel::loop( nTris, [&]( size_t from, size_t to, int ){
+			for( size_t t = from; t < to; t++ ){
+				gmVector3 n = cross( pos[vertexOf( t, 1 )] - pos[vertexOf( t, 0 )], pos[vertexOf( t, 2 )] - pos[vertexOf( t, 0 )] );
+				const double l = n.length();
+				triN[t] = l > 1e-300 ? n * ( 1.0 / l ) : gmVector3( 0, 0, 0 );
 			}
+		} );
 	}
+	// the sum at corner k of triangle t (its index in all shapes), from the positions q; not normalised
+	auto meanNormal = [&]( const vector<gmVector3>& q, size_t t, int k ){
+		gmVector3 sum( 0, 0, 0 );
+		const int v = vertexOf( t, k );
+		const bool flat = triN[t].length() < 0.5;		// (no area: no side of its own)
+		for( size_t i = M.fanAt[v]; i < M.fanAt[v+1]; i++ ){
+			const int f = M.fan[i];
+			if( !flat && dot( triN[t], triN[f] ) < creaseCos ) continue;
+			sum += cross( q[vertexOf( f, 1 )] - q[vertexOf( f, 0 )], q[vertexOf( f, 2 )] - q[vertexOf( f, 0 )] );	// length = 2 * area
+		}
+		return sum;
+	};
 	auto fileNormal = [&]( int ni ){
 		gmVector3 n = xform( at.normals[3*ni], at.normals[3*ni+1], at.normals[3*ni+2] );
 		double len = n.length();
 		return len > 0 ? n * ( 1.0 / len ) : n;		// xform scaled it; renormalise
 	};
-	// the keys' corner normals as key 0's: the key file's own normals, else computed
-	//  from its positions (also when the file has none: then all keys compute them)
-	vector< vector<gmVector3> > kvn( K );
-	if( smooth )
-		for( size_t k = 1; k < K; k++ ){
-			if( fileNormals && !keyAttrib( keys[k-1] ).normals.empty() && keys[k-1].sameCorners ) continue;
-			kvn[k].assign( nV, gmVector3( 0, 0, 0 ) );
-			for( const auto& sh : shapes )
-				for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
-					int a = sh.mesh.indices[i].vertex_index, b = sh.mesh.indices[i+1].vertex_index,
-						c = sh.mesh.indices[i+2].vertex_index;
-					gmVector3 n = cross( kpos[k][b] - kpos[k][a], kpos[k][c] - kpos[k][a] );
-					kvn[k][a] += n; kvn[k][b] += n; kvn[k][c] += n;
-				}
-		}
-	vector< vector<gmVector3> > kcn( K );		// corner normals per key (key 0: cornerNormals)
-	auto keyCornerNormal = [&]( size_t k, size_t shape, size_t corner, const gmVector3& n ){
+	auto keyCornerNormal = [&]( size_t k, size_t t, int corner, const gmVector3& n ){
 		const tinyobj::attrib_t& ka = keyAttrib( keys[k-1] );
-		const tinyobj::index_t& ix = ( keys[k-1].sameCorners ? keyShapes( keys[k-1] ) : shapes )[shape].mesh.indices[corner];
+		const tinyobj::index_t& ix = ( keyIndex[k].empty() ? ix0 : keyIndex[k].data() )[3*t+corner];
 		gmVector3 c;
-		if( kvn[k].empty() && ix.normal_index >= 0 && 3 * (size_t)ix.normal_index + 2 < ka.normals.size() ){
+		if( !keyOwn[k] && ix.normal_index >= 0 && 3 * (size_t)ix.normal_index + 2 < ka.normals.size() ){
 			c = xform( ka.normals[3*ix.normal_index], ka.normals[3*ix.normal_index+1], ka.normals[3*ix.normal_index+2] );
 			double cl = c.length();
 			c = cl > 0 ? c * ( 1.0 / cl ) : n;
 		}
-		else if( !kvn[k].empty() ){
-			c = kvn[k][ix.vertex_index];
+		else if( keyOwn[k] ){
+			c = meanNormal( kpos[k], t, corner );
 			double cl = c.length();
 			c = cl > 0 ? c * ( 1.0 / cl ) : n;
 		}
@@ -439,133 +696,164 @@ void meshSurface::read( std::istream& ins ){
 		return c;
 	};
 
-	size_t nTris = 0;
-	for( const auto& sh : shapes ) nTris += sh.mesh.indices.size() / 3;
-	cornerNormals.reserve( smooth ? nTris * 3 : 0 );	// planes point into it: no reallocation
-
-	// UVs only when the material uses them; tangents only for a normal map
-	const bool wantUV = mat.usesUVs() && !at.texcoords.empty();
-	const bool wantTangents = wantUV && mat.getNormalMap();
-	if( mat.usesUVs() && at.texcoords.empty() )
-		cerr << "begin_mesh: '" << path << "' has no texture coordinates (vt); texture_map / normal_map unused" << endl;
-	cornerUVs.reserve( wantUV ? nTris * 6 : 0 );
-	cornerTangents.reserve( wantTangents ? nTris * 3 : 0 );
 	// the face's dP/du and dP/dv from its UVs (Lengyel, "Computing tangent space
 	//  basis vectors for an arbitrary mesh", 2001); false if the UVs are degenerate
 	auto faceTangent = [&]( const tinyobj::index_t* ix, gmVector3& T, gmVector3& B ){
-		for( int k = 0; k < 3; k++ ) if( ix[k].texcoord_index < 0 ) return false;
+		double du1, dv1, du2, dv2, r;
+		if( !uvEdges( ix, at.texcoords, du1, dv1, du2, dv2, r ) ) return false;
 		gmVector3 e1 = pos[ix[1].vertex_index] - pos[ix[0].vertex_index],
 				  e2 = pos[ix[2].vertex_index] - pos[ix[0].vertex_index];
-		const auto* t0 = &at.texcoords[2*ix[0].texcoord_index];
-		const auto* t1 = &at.texcoords[2*ix[1].texcoord_index];
-		const auto* t2 = &at.texcoords[2*ix[2].texcoord_index];
-		double du1 = t1[0] - t0[0], dv1 = t1[1] - t0[1], du2 = t2[0] - t0[0], dv2 = t2[1] - t0[1];
-		double r = du1 * dv2 - du2 * dv1;
-		if( !( fabs( r ) > 1e-20 ) ) return false;
 		T = ( e1 * dv2 - e2 * dv1 ) * ( 1.0 / r );
 		B = ( e2 * du1 - e1 * du2 ) * ( 1.0 / r );
 		return true;
 	};
 	// tangents summed per (vertex, texcoord), so faces sharing a corner agree
-	unordered_map<long long, gmVector3> vt;
-	auto tkey = [&]( const tinyobj::index_t& ix ){ return (long long)ix.vertex_index * 4294967296LL + ix.texcoord_index; };
-	if( wantTangents )
-		for( const auto& sh : shapes )
-			for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
-				gmVector3 T, B;
-				if( !faceTangent( &sh.mesh.indices[i], T, B ) ) continue;
-				for( int k = 0; k < 3; k++ ) vt[tkey( sh.mesh.indices[i+k] )] += T;
+	vector<gmVector3> groupT;
+	if( wantTangents ){
+		groupT.resize( M.groups() );
+		parallel::loop( M.groups(), [&]( size_t from, size_t to, int ){
+			for( size_t g = from; g < to; g++ ){
+				gmVector3 sum( 0, 0, 0 ), T, B;
+				for( size_t i = M.groupAt[g]; i < M.groupAt[g+1]; i++ )
+					if( faceTangent( ix0 + 3 * (size_t)M.groupTri[i], T, B ) ) sum += T;
+				groupT[g] = sum;
 			}
-	polyList.reserve( nTris );
-	vertices.reserve( nV );
-	for( size_t i = 0; i < nV; i++ )
-		vertices.push_back( new gmVector4( pos[i][0], pos[i][1], pos[i][2], 1.0 ) );
+		} );
+	}
 
-	size_t degenerate = 0;
-	for( size_t si = 0; si < shapes.size(); si++ ){
-		const auto& sh = shapes[si];
-		for( size_t i = 0; i + 2 < sh.mesh.indices.size(); i += 3 ){
-			const tinyobj::index_t* ix = &sh.mesh.indices[i];
-			gmVector3 p0 = pos[ix[0].vertex_index], p1 = pos[ix[1].vertex_index], p2 = pos[ix[2].vertex_index];
-			// the same normal convention as begin_poly: (p2-p1) x (p0-p1)
+	// the triangles with an area, and their normals; the same convention as begin_poly: (p2-p1) x (p0-p1)
+	vector<gmVector3> faceN( nTris );
+	vector<char> area( nTris );
+	parallel::loop( nTris, [&]( size_t from, size_t to, int ){
+		for( size_t t = from; t < to; t++ ){
+			const gmVector3 &p0 = pos[vertexOf( t, 0 )], &p1 = pos[vertexOf( t, 1 )], &p2 = pos[vertexOf( t, 2 )];
 			gmVector3 n = cross( p2 - p1, p0 - p1 );
 			double len = n.length();
-			if( !( len > 1e-300 ) ){ degenerate++; continue; }
-			n = n * ( 1.0 / len );		// (operator/ asserts on tiny divisors)
+			area[t] = len > 1e-300;
+			if( area[t] ) faceN[t] = n * ( 1.0 / len );		// (operator/ asserts on tiny divisors)
+		}
+	} );
 
-			plane face;
+	// laid out once: the faces, and the places of their numbers. A later frame of the same faces only fills them again
+	const bool refill = sameFaces && M.area == area && polyList.size() && vertices.size() == nV && layout.keys == (int)K
+		&& layout.smooth == smooth && layout.uv == wantUV && layout.tangents == wantTangents;
+	if( !refill ){
+		clearFaces();
+		layout.keys = (int)K;  layout.smooth = smooth;  layout.uv = wantUV;  layout.tangents = wantTangents;
+		topo->area = area;
+		topo->faceTri.clear();
+		for( size_t t = 0; t < nTris; t++ ) if( area[t] ) topo->faceTri.push_back( (int)t );
+		const size_t F = topo->faceTri.size();
+		vertices.reserve( nV );
+		for( size_t i = 0; i < nV; i++ ) vertices.push_back( new gmVector4( 0, 0, 0, 1.0 ) );
+		cornerNormals.resize( smooth ? F * 3 : 0 );
+		topo->tangentAt.assign( F, -1 );
+		vector<size_t> uvFace;
+		size_t tans = 0;
+		for( size_t f = 0; wantUV && f < F; f++ ){
+			const tinyobj::index_t* ix = ix0 + 3 * (size_t)M.faceTri[f];
+			if( ix[0].texcoord_index < 0 || ix[1].texcoord_index < 0 || ix[2].texcoord_index < 0 ) continue;
+			uvFace.push_back( f );
+			double du1, dv1, du2, dv2, r;
+			if( wantTangents && uvEdges( ix, at.texcoords, du1, dv1, du2, dv2, r ) ) topo->tangentAt[f] = (long)( 3 * tans++ );
+		}
+		cornerUVs.resize( uvFace.size() * 6 );
+		cornerTangents.resize( tans * 3 );
+		polyList.resize( F );
+		for( size_t f = 0; f < F; f++ ){
+			const tinyobj::index_t* ix = ix0 + 3 * (size_t)M.faceTri[f];
 			for( int k = 0; k < 3; k++ ){
-				face.addVertex( vertices[ix[k].vertex_index] );
-				face.addIndex( ix[k].vertex_index );
+				polyList[f].addVertex( vertices[ix[k].vertex_index] );
+				polyList[f].addIndex( ix[k].vertex_index );
 			}
+			if( smooth ) polyList[f].setCornerNormals( &cornerNormals[3 * f] );
+		}
+		for( size_t u = 0; u < uvFace.size(); u++ ){
+			const tinyobj::index_t* ix = ix0 + 3 * (size_t)M.faceTri[uvFace[u]];
+			for( int k = 0; k < 3; k++ ){
+				cornerUVs[6 * u + 2 * k] = at.texcoords[2*ix[k].texcoord_index];
+				cornerUVs[6 * u + 2 * k + 1] = at.texcoords[2*ix[k].texcoord_index+1];
+			}
+			polyList[uvFace[u]].setCornerUVs( &cornerUVs[6 * u] );
+		}
+	}
+	const size_t F = polyList.size(), degenerate = nTris - F;
+	if( K > 1 ){
+		vertexKeys = (int)K;
+		keyStride = nV;
+		keyPos.resize( K * nV );
+		if( smooth ){
+			normalStride = cornerNormals.size();
+			normalBase = cornerNormals.data();
+			keyNormals.resize( K * normalStride );
+		}
+	}
+	parallel::loop( nV, [&]( size_t from, size_t to, int ){
+		for( size_t i = from; i < to; i++ ){
+			*vertices[i] = gmVector4( pos[i][0], pos[i][1], pos[i][2], 1.0 );
+			for( size_t k = 0; K > 1 && k < K; k++ ) keyPos[k * nV + i] = k ? kpos[k][i] : pos[i];
+		}
+	} );
+	const double leanCos = cos( 30.0 * M_PI / 180.0 );
+	vector<size_t> leans( parallel::parts( F ), 0 );
+	parallel::loop( F, [&]( size_t from, size_t to, int part ){
+		for( size_t f = from; f < to; f++ ){
+			const size_t t = M.faceTri[f];
+			const tinyobj::index_t* ix = ix0 + 3 * t;
+			const gmVector3 n = faceN[t];
+			plane& face = polyList[f];
 			face.setNormal( n );
 			if( smooth ){
-				size_t base = cornerNormals.size();
+				bool lean = false;
 				for( int k = 0; k < 3; k++ ){
 					gmVector3 c;
 					if( fileNormals && ix[k].normal_index >= 0 )
 						c = fileNormal( ix[k].normal_index );
-					else if( !vn.empty() ){
-						c = vn[ix[k].vertex_index];
+					else if( ownNormals ){
+						c = meanNormal( pos, t, k );
 						double cl = c.length();
 						c = cl > 0 ? c * ( 1.0 / cl ) : n;
 					}
 					else
 						c = n;
-					cornerNormals.push_back( c );
+					cornerNormals[3 * f + k] = c;
+					if( fabs( dot( c, n ) ) < leanCos ) lean = true;
 				}
-				face.setCornerNormals( &cornerNormals[base] );
+				if( lean ) leans[part]++;
 				for( size_t k = 1; k < K; k++ ){
 					const gmVector3* q = kpos[k].data();
 					gmVector3 nk = cross( q[ix[2].vertex_index] - q[ix[1].vertex_index], q[ix[0].vertex_index] - q[ix[1].vertex_index] );
 					double nl = nk.length();
 					nk = nl > 1e-300 ? nk * ( 1.0 / nl ) : n;
-					for( int c = 0; c < 3; c++ ) kcn[k].push_back( keyCornerNormal( k, si, i + c, nk ) );
+					for( int c = 0; c < 3; c++ ) keyNormals[k * normalStride + 3 * f + c] = keyCornerNormal( k, t, c, nk );
 				}
+				for( int c = 0; K > 1 && c < 3; c++ ) keyNormals[3 * f + c] = cornerNormals[3 * f + c];
 			}
-			if( wantUV && ix[0].texcoord_index >= 0 && ix[1].texcoord_index >= 0 && ix[2].texcoord_index >= 0 ){
-				size_t ub = cornerUVs.size();
+			gmVector3 T, B;
+			if( wantTangents && M.tangentAt[f] >= 0 && faceTangent( ix, T, B ) ){
+				gmVector3* out = &cornerTangents[M.tangentAt[f]];
+				double sign = dot( cross( n, T ), B ) < 0.0 ? -1.0 : 1.0;
 				for( int k = 0; k < 3; k++ ){
-					cornerUVs.push_back( at.texcoords[2*ix[k].texcoord_index] );
-					cornerUVs.push_back( at.texcoords[2*ix[k].texcoord_index+1] );
+					gmVector3 c = smooth ? cornerNormals[3 * f + k] : n;
+					gmVector3 v = groupT[M.groupOf[3 * t + k]];
+					v = v - c * dot( v, c );		// Gram-Schmidt against the corner normal
+					double tl = v.length();
+					if( !( tl > 1e-20 ) ){ v = T - n * dot( T, n ); tl = v.length(); }
+					out[k] = tl > 1e-20 ? v * ( 1.0 / tl ) : v;
 				}
-				face.setCornerUVs( &cornerUVs[ub] );
-				gmVector3 T, B;
-				if( wantTangents && faceTangent( ix, T, B ) ){
-					size_t tb = cornerTangents.size();
-					double sign = dot( cross( n, T ), B ) < 0.0 ? -1.0 : 1.0;
-					for( int k = 0; k < 3; k++ ){
-						gmVector3 c = smooth ? cornerNormals[cornerNormals.size() - 3 + k] : n;
-						gmVector3 t = vt[tkey( ix[k] )];
-						t = t - c * dot( t, c );		// Gram-Schmidt against the corner normal
-						double tl = t.length();
-						if( !( tl > 1e-20 ) ){ t = T - n * dot( T, n ); tl = t.length(); }
-						cornerTangents.push_back( tl > 1e-20 ? t * ( 1.0 / tl ) : t );
-					}
-					face.setCornerTangents( &cornerTangents[tb], sign );
-				}
+				face.setCornerTangents( out, sign );
 			}
-			polyList.push_back( face );
 		}
-	}
-
-	if( K > 1 ){
-		vertexKeys = (int)K;
-		keyStride = nV;
-		keyPos.reserve( K * nV );
-		keyPos.insert( keyPos.end(), pos.begin(), pos.end() );
-		for( size_t k = 1; k < K; k++ ) keyPos.insert( keyPos.end(), kpos[k].begin(), kpos[k].end() );
-		if( smooth ){
-			normalStride = cornerNormals.size();
-			normalBase = cornerNormals.data();
-			keyNormals.reserve( K * normalStride );
-			keyNormals.insert( keyNormals.end(), cornerNormals.begin(), cornerNormals.end() );
-			for( size_t k = 1; k < K; k++ ) keyNormals.insert( keyNormals.end(), kcn[k].begin(), kcn[k].end() );
-		}
-	}
+	} );
+	size_t leaning = 0;
+	for( size_t l : leans ) leaning += l;
+	topology = faceList && !shapePath.empty() ? topo : nullptr;		// (text files have new faces each time they are read)
 	// time_xform / motion_transform: time matrices over the placed mesh (a mesh has no
 	//  `transform`: motion_transform M is the matrix that moves it at that key). Its face
 	//  and corner normals turn with it either way (plane::intersectAt)
+	leave.made = true;
+	if( K < 2 ) keyPos.clear();
+	if( K < 2 || !smooth ) keyNormals.clear();
 	setMotion( keyMats );
 	if( changesWithTime ) motionTurns = true;
 	if( movesWithTime() ) mat.setMovingMesh( true );
@@ -576,10 +864,14 @@ void meshSurface::read( std::istream& ins ){
 	if( vertexKeys > 1 ) cerr << " (" << vertexKeys << " shutter keys)";
 	else if( changesWithTime ) cerr << " (moving: " << numTimeKeys() << " shutter keys)";
 	if( cached ) cerr << " (file parsed before)";
+	if( refill ) cerr << " (its faces kept)";
 	if( degenerate ) cerr << " (" << degenerate << " degenerate dropped)";
 	if( displaced ) cerr << ", displaced (subdivide " << subdivide << ", amount " << dispAmount << ")";
 	if( wantUV ) cerr << ", UVs" << ( wantTangents ? " + tangents" : "" );
 	cerr << ", " << nV << " vertices, " << ( smooth ? ( fileNormals ? "file normals" : "computed normals" ) : "flat" )
 		 << "; world bbox (" << lo[0] << " " << lo[1] << " " << lo[2] << ") to ("
 		 << hi[0] << " " << hi[1] << " " << hi[2] << "); loaded in " << secs << " s" << endl;
+	if( leaning && fileNormals )
+		cerr << "warning: mesh '" << path << "': " << leaning << " of " << polyList.size() << " faces have a normal in the file that leans over 30 degrees"
+			" from the face: averaged over a sharp edge? Light that grazes such a face comes out too strong" << endl;
 }

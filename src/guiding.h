@@ -86,6 +86,7 @@ public:
 	//  distribution, the S-tree splits, the D-trees refine; recording starts afresh
 	void refine( void );
 
+
 	size_t leaves( void ) const { return sampleRoot.size(); }
 	size_t sampleNodes( void ) const { return qs.size(); }
 

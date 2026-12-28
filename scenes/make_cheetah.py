@@ -859,23 +859,23 @@ def build(key, c):
     for r, u, back, colour, ang in c["fills"]:		# from the camera's side
         keys.append((norm(add(add(mul(cam.right, r), (0, u, 0)), mul(cam.fh, -back))), colour, ang))
     for d, colour, ang in keys:
+        at = mul(d, far)
+        watts = 4 * math.pi ** 2 * sum(x * x for x in sub(at, cam.coi))		# so `color` is what the cheetah gets
         lights.append("""    begin_light
       position %s
       radius %.1f
       shadow_samples 1
       color %s
+      power %.6g
     end_light
-""" % (v3(mul(d, far)), far * math.tan(math.radians(ang)), v3(colour)))
+""" % (v3(at), far * math.tan(math.radians(ang)), v3(colour), watts))
 
     text = """# scenes/cheetah_%s.ray: %s
 # Written by scenes/make_cheetah.py (edit that, not this; it also writes models/cheetah/).
 begin_frame
 
   integrator path
-  max_bounces 6
-  clamp_indirect 6
   tonemap %s
-  denoise on
   exposure %g
   bloom %g
   bloom_radius 0.5
@@ -959,7 +959,7 @@ CONCEPTS = {
         ridges=[(48.0, 2.2, (0.17, 0.09, 0.065)), (74.0, 4.6, (0.22, 0.14, 0.15))]),
 }
 
-# the hero: the owner's pick, (d), with its composition and mood
+# the hero: the chosen one, (d), with its composition and mood
 CONCEPTS["hero"] = dict(CONCEPTS["d"])
 CONCEPTS["hero"].update(
     title="the lookout: a cheetah on a kopje looks over the plains at golden hour",

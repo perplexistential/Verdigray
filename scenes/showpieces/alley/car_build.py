@@ -1,8 +1,8 @@
 """scenes/showpieces/alley/car_build.py: the alley's dusty sedan, rear detail over the sheet blockout.
 
 Run headless in Blender 5.2 on the blockout traced from the car's six-view model sheet
-(the visual hull of its front, side, top and back views, at 5.2 m long; the sheet is
-internal concept art, so neither it nor the .blend is in the repo):
+(the visual hull of its front, side, top and back views, at 5.2 m long; the sheet was
+drawn for this scene, and neither it nor the .blend is in the repo):
 
     blender -b car_blockout.blend --python car_build.py -- OUT_DIR
 

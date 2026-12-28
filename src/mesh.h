@@ -13,6 +13,10 @@
 //     translate 0 -1 0                 # applied last
 //     smooth 1                         # 1 (default): smooth normals (the file's
 //                                      #   vn, else computed); 0: flat faces
+//     crease 30                        # computed normals only: faces that meet at a sharper
+//                                      #   angle (degrees) keep a hard edge between them; 180:
+//                                      #   none does. 30 is Blender's own default (Smooth by
+//                                      #   Angle). Not for a displaced mesh
 //     displace FILE AMOUNT             # optional: move the surface along its normal
 //                                      #   by (height - 0.5) x AMOUNT world units,
 //                                      #   height = the image's red channel 0..1 at
@@ -28,6 +32,14 @@
 //                                      #   its own acceleration structure, rebuilt each
 //                                      #   frame, while everything else stays built; on the
 //                                      #   CPU it only keeps the file out of the cache below
+//     shape FILE                       # optional (mrt-195): `file` and every motion_file are
+//                                      #   raw points, not OBJ text, and FILE is the raw shape
+//                                      #   they were written with: the triangles and texture
+//                                      #   coordinates, which stay for a whole shot, while the
+//                                      #   points change (raw_mesh.h; `mray --pack-mesh` and
+//                                      #   tools/blender/export_verdigray.py --raw write both).
+//                                      #   Files that do not belong together, are cut short or
+//                                      #   damaged are errors: nothing is rendered
 //     motion_file FILE                 # optional, repeatable: motion blur of a bending mesh.
 //                                      #   The same mesh (vertex count and faces; only the
 //                                      #   positions and normals differ) at the next shutter
@@ -61,7 +73,8 @@
 // mray --sequence sets meshSurface::cacheFiles: an OBJ file is then parsed once per
 // process (its parse kept, by path, while the file is unchanged, file_stamp.h), so
 // the static meshes of a movie are not read again for every frame; `deforming` meshes
-// are read each time, and never kept, and a file a frame does not use is let go.
+// are read each time, and never kept, and a file a frame does not use is let go. A raw
+// `shape` is kept by all, `deforming` or not: of a bending mesh only the points are read.
 //
 // With OBJ texture coordinates (`vt`) the faces carry UVs for the material's
 // texture_map / normal_map (material.h); a normal map also gets a tangent per
@@ -80,7 +93,10 @@
 #ifndef MESH_H
 #define MESH_H
 
+#include <memory>
 #include "surfaces.h"
+
+int packMesh( const std::string& shapePath, const std::vector<std::string>& files );	// mray --pack-mesh (mesh.cc)
 
 class meshSurface : public polygon{
 	public:
@@ -88,8 +104,12 @@ class meshSurface : public polygon{
 		const char* end_tag(void){ return "end_mesh"; }
 		void read( std::istream& ins );
 		static bool cacheFiles;		// mray --sequence: keep parsed OBJ files (above)
+		static void uses( const std::string& path );	// a mesh kept from the last frame stands on this file (surface_pool.h)
 		static void endFrame( void );	// after each frame's scene is read: drop files it did not use
 	private:
+		void clearFaces( void );
+		std::shared_ptr<struct MeshTopology> topology;	// a raw shape's: kept for the next frame's reading (mesh.cc)
+		struct { int keys = 0;  bool smooth = false, uv = false, tangents = false; } layout;		// what the faces are laid out for
 		std::vector<gmVector3> cornerNormals;	// 3 per face; planes point into this
 		std::vector<double> cornerUVs;			// 6 per face (with UVs)
 		std::vector<gmVector3> cornerTangents;	// 3 per face (with a normal map)

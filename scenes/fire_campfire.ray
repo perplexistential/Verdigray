@@ -1,48 +1,28 @@
 # scenes/fire_campfire.ray: a campfire at dusk: ribbons of flame, smoke, firelight on logs, stones and ground (begin_volume flame_sheet)
 # Written by scenes/make_fire.py (edit that, not this).
+# The flames' own soot, the embers and the dusk sky light this scene; nothing else does.
+# Flames: 873-1303 K and soot 0.6 ppm, measured in wood crib flames (second-hand; make_fire.py).
+# Flame size 0.75 x 0.6 m: NOT measured (Heskestad's flame height, 0.235 Q^0.4 - 1.02 D with Q in kW,
+# 2nd, for about 80 kW, my estimate from a fuel burn).
+# Checked against Hoare, J. Paleolithic Archaeology 3 (2020) 537: 4.5-46 lux at 1 m, from hearths
+# larger (35 kg, 1 m across) than this fire. It renders 5.4 cd, mostly from the embers.
+# Embers and charred log ends: 1023-1343 K x 0.73, measured on single maple embers (Kim 2019).
+# How much ember there is (110 coals, 1.2-3 cm, within 0.30 m, and the log ends) is NOT measured, and
+# it sets most of the fire's light.
+# The smoke only scatters; its density and colour are NOT measured. 1 unit = 1 m, 1 radiance = 20 cd/m^2.
+# Camera: f/2, 1/30 s, ISO 1600.
 # Render (from the repo):  ./render.sh scenes/fire_campfire.ray out.png
 begin_frame
 
   integrator path
   tonemap agx
-  denoise on
 
-  max_bounces 6
-  clamp_indirect 10
-  exposure 1.0
-  bloom 0.22
-  bloom_radius 0.035
+  exposure 1.941
 
   begin_scene
 
-    background .24 .27 .40
-    background2 .030 .062 .165
-
-    # what is left of the daylight: a blue sky's light from above and behind
-    begin_light
-      direction -0.3 1 -0.6
-      color .14 .22 .42
-    end_light
-
-    # the fire's light: a ball in the flames' hot core, blackbody 2000 K, falling off
-    #  as 1 / d^2 (`color` S at 1 m), and next-event estimated from every surface and the smoke
-    begin_light
-      position 0 0.46 0
-      radius 0.17
-      blackbody 2050 9
-      falloff 1
-      shadow_samples 2
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
-    # the flames in front of the logs: a weaker light low on the camera's side
-    begin_light
-      position 0.04 0.30 0.40
-      radius 0.12
-      blackbody 1950 1.17
-      falloff 1
-      shadow_samples 1
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
-    end_light
+    background 0.5210 0.5796 0.8334
+    background2 0.1095 0.1734 0.3745
 
     # the ground: bare earth
     begin_poly
@@ -98,7 +78,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -130,7 +110,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -162,7 +142,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -194,7 +174,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -226,7 +206,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -258,7 +238,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -290,7 +270,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -322,7 +302,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -354,7 +334,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
     begin_mesh
@@ -386,7 +366,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.10 0.018 0.002
+        emission 20.409 1.508 0.000
       end_material
     end_mesh
 
@@ -401,7 +381,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.062 0.007 0.0002
+        emission 9.034 0.564 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -415,7 +395,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.638 0.086 0.0033
+        emission 110.465 11.210 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -429,7 +409,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.067 0.008 0.0002
+        emission 8.721 0.541 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -443,7 +423,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.137 0.018 0.0006
+        emission 14.828 1.027 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -457,7 +437,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.079 0.010 0.0003
+        emission 11.347 0.744 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -471,7 +451,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.183 0.024 0.0008
+        emission 23.403 1.776 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -485,7 +465,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.217 0.028 0.0010
+        emission 22.769 1.719 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -499,7 +479,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.579 0.078 0.0030
+        emission 50.162 4.407 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -513,7 +493,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.123 0.016 0.0005
+        emission 18.015 1.298 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -527,7 +507,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.304 0.040 0.0015
+        emission 28.622 2.260 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -541,7 +521,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.532 0.071 0.0027
+        emission 56.642 5.090 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -555,7 +535,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.449 0.060 0.0023
+        emission 50.889 4.482 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -569,7 +549,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.374 0.050 0.0019
+        emission 38.805 3.248 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -583,7 +563,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.038 0.004 0.0000
+        emission 4.617 0.249 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -597,7 +577,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.056 0.006 0.0001
+        emission 7.376 0.441 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -611,7 +591,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.088 0.011 0.0003
+        emission 9.765 0.620 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -625,7 +605,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.316 0.042 0.0016
+        emission 32.617 2.641 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -639,7 +619,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.092 0.011 0.0003
+        emission 13.336 0.904 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -653,7 +633,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.059 0.007 0.0002
+        emission 5.802 0.329 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -667,7 +647,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.375 0.050 0.0019
+        emission 36.154 2.985 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -681,7 +661,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.077 0.009 0.0003
+        emission 8.640 0.535 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -695,7 +675,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.803 0.108 0.0042
+        emission 64.935 5.984 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -709,7 +689,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.366 0.049 0.0018
+        emission 43.588 3.729 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -723,7 +703,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.234 0.031 0.0011
+        emission 33.385 2.715 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -737,7 +717,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.443 0.059 0.0023
+        emission 37.207 3.089 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -751,7 +731,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.071 0.009 0.0002
+        emission 9.549 0.604 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -765,7 +745,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.574 0.077 0.0030
+        emission 38.669 3.234 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -779,7 +759,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.389 0.052 0.0020
+        emission 57.105 5.139 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -793,7 +773,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.082 0.010 0.0003
+        emission 10.178 0.652 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -807,7 +787,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.042 0.005 0.0001
+        emission 5.360 0.299 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -821,7 +801,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.454 0.061 0.0023
+        emission 40.085 3.376 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -835,7 +815,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.144 0.018 0.0006
+        emission 14.735 1.019 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -849,7 +829,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.273 0.036 0.0013
+        emission 24.996 1.922 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -863,7 +843,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.928 0.125 0.0049
+        emission 90.191 8.825 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -877,7 +857,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.280 0.037 0.0014
+        emission 22.174 1.665 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -891,7 +871,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.031 0.003 0.0000
+        emission 2.068 0.092 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -905,7 +885,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.065 0.008 0.0002
+        emission 6.326 0.366 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -919,7 +899,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.272 0.036 0.0013
+        emission 29.323 2.326 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -933,7 +913,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.622 0.084 0.0032
+        emission 51.158 4.511 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -947,7 +927,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.295 0.039 0.0014
+        emission 33.533 2.729 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -961,7 +941,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.132 0.017 0.0006
+        emission 18.160 1.311 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -975,7 +955,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.666 0.090 0.0035
+        emission 59.224 5.366 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -989,7 +969,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.360 0.048 0.0018
+        emission 30.402 2.428 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1003,7 +983,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.155 0.020 0.0007
+        emission 18.135 1.308 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1017,7 +997,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.090 0.011 0.0003
+        emission 13.821 0.944 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1031,7 +1011,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.689 0.093 0.0036
+        emission 53.545 4.761 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1045,7 +1025,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.114 0.014 0.0005
+        emission 12.092 0.803 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1059,7 +1039,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.127 0.016 0.0005
+        emission 18.253 1.319 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1073,7 +1053,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.057 0.007 0.0001
+        emission 6.896 0.407 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1087,7 +1067,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.035 0.004 0.0000
+        emission 3.873 0.201 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1101,7 +1081,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.288 0.038 0.0014
+        emission 28.666 2.264 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1115,7 +1095,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.274 0.036 0.0013
+        emission 28.293 2.229 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1129,7 +1109,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.560 0.075 0.0029
+        emission 36.795 3.049 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1143,7 +1123,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.267 0.035 0.0013
+        emission 37.494 3.118 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1157,7 +1137,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.316 0.042 0.0016
+        emission 28.216 2.221 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1171,7 +1151,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.186 0.024 0.0008
+        emission 24.717 1.896 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1185,7 +1165,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.609 0.082 0.0032
+        emission 42.518 3.621 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1199,7 +1179,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.464 0.062 0.0024
+        emission 58.720 5.312 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1213,7 +1193,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.071 0.009 0.0002
+        emission 6.924 0.409 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1227,7 +1207,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.469 0.063 0.0024
+        emission 39.674 3.335 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1241,7 +1221,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.047 0.005 0.0001
+        emission 5.472 0.307 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1255,7 +1235,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.382 0.051 0.0019
+        emission 33.651 2.741 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1269,7 +1249,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.574 0.077 0.0030
+        emission 109.995 11.154 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1283,7 +1263,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.516 0.069 0.0027
+        emission 50.450 4.437 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1297,7 +1277,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.031 0.003 0.0000
+        emission 2.265 0.103 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1311,7 +1291,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.472 0.063 0.0024
+        emission 65.882 6.088 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1325,7 +1305,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.107 0.014 0.0004
+        emission 14.168 0.972 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1339,7 +1319,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.236 0.031 0.0011
+        emission 19.341 1.414 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1353,7 +1333,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.636 0.086 0.0033
+        emission 58.028 5.238 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1367,7 +1347,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.565 0.076 0.0029
+        emission 51.002 4.494 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1381,7 +1361,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.054 0.006 0.0001
+        emission 6.360 0.368 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1395,7 +1375,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.060 0.007 0.0002
+        emission 6.396 0.371 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1409,7 +1389,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.398 0.053 0.0020
+        emission 39.165 3.284 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1423,7 +1403,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.211 0.028 0.0010
+        emission 21.142 1.573 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1437,7 +1417,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.600 0.081 0.0031
+        emission 53.997 4.809 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1451,7 +1431,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.285 0.038 0.0014
+        emission 29.182 2.312 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1465,7 +1445,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.241 0.032 0.0011
+        emission 32.397 2.620 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1479,7 +1459,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.133 0.017 0.0006
+        emission 14.239 0.978 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1493,7 +1473,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.548 0.074 0.0028
+        emission 95.352 9.424 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1507,7 +1487,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.620 0.083 0.0032
+        emission 49.631 4.351 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1521,7 +1501,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.396 0.053 0.0020
+        emission 28.646 2.262 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1535,7 +1515,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.066 0.008 0.0002
+        emission 7.373 0.441 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1549,7 +1529,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.217 0.028 0.0010
+        emission 31.132 2.498 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1563,7 +1543,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.741 0.100 0.0039
+        emission 87.815 8.551 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1577,7 +1557,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.030 0.003 0.0000
+        emission 1.436 0.058 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1591,7 +1571,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.030 0.003 0.0000
+        emission 1.136 0.043 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1605,7 +1585,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.074 0.009 0.0002
+        emission 11.266 0.737 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1619,7 +1599,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.051 0.006 0.0001
+        emission 5.674 0.320 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1633,7 +1613,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.373 0.050 0.0019
+        emission 38.898 3.257 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1647,7 +1627,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.072 0.009 0.0002
+        emission 10.844 0.704 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1661,7 +1641,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.605 0.081 0.0031
+        emission 51.355 4.531 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1675,7 +1655,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.405 0.054 0.0020
+        emission 56.964 5.124 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1689,7 +1669,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.043 0.005 0.0001
+        emission 5.780 0.328 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1703,7 +1683,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.470 0.063 0.0024
+        emission 68.363 6.360 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1717,7 +1697,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.342 0.046 0.0017
+        emission 32.523 2.632 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1731,7 +1711,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.122 0.015 0.0005
+        emission 13.474 0.915 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1745,7 +1725,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.152 0.020 0.0007
+        emission 16.272 1.149 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1759,7 +1739,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.545 0.073 0.0028
+        emission 60.259 5.477 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1773,7 +1753,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.268 0.035 0.0013
+        emission 35.416 2.913 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1787,7 +1767,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.064 0.008 0.0002
+        emission 6.692 0.392 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1801,7 +1781,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.177 0.023 0.0008
+        emission 25.921 2.007 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1815,7 +1795,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.466 0.062 0.0024
+        emission 50.101 4.400 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1829,7 +1809,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.111 0.014 0.0004
+        emission 13.175 0.891 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1843,7 +1823,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.031 0.003 0.0000
+        emission 2.062 0.092 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1857,7 +1837,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.142 0.018 0.0006
+        emission 19.268 1.407 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1871,7 +1851,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.619 0.083 0.0032
+        emission 70.079 6.549 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1885,7 +1865,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.582 0.078 0.0030
+        emission 40.062 3.373 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1899,7 +1879,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.877 0.118 0.0046
+        emission 55.310 4.948 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1913,7 +1893,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.567 0.076 0.0029
+        emission 67.238 6.236 0.0000
       end_material
     end_mesh
     begin_mesh
@@ -1927,7 +1907,7 @@ begin_frame
         ambient .1 .1 .1
         phong 5
         specular 0
-        emission 0.052 0.006 0.0001
+        emission 7.183 0.427 0.0000
       end_material
     end_mesh
 
@@ -4209,10 +4189,10 @@ begin_frame
 
     # the flames: thin glowing sheets (flame_sheet: near a level set of the noise), the noise
     #  drawn out upward (noise_stretch) so they stand as ribbons, folded by the turbulence;
-    #  yellow-white low down, orange, red where they tear off at the top
+    #  hottest low down, cooler where they tear off at the top
     begin_volume
-      box -0.42 0.07 -0.42  0.42 1.42 0.42
-      density 40
+      box -0.30 0.07 -0.30  0.30 0.82 0.30
+      density 188.9
       albedo 0 0 0
       density_noise 7.4 2 0.85
       noise_stretch 1 0.33 1
@@ -4223,16 +4203,15 @@ begin_frame
       height_falloff 0.75
       taper 0.05
       taper_top 0.60
-      temperature 2400 1000
+      temperature 1303 873
       temperature_noise 0.4
-      emission 13 13 13
-      light_proxy
+      emission 116 136.9 0
     end_volume
 
     # the dimmer body of the fire behind the ribbons, low among the logs
     begin_volume
-      box -0.24 0.05 -0.24  0.24 0.72 0.24
-      density 16
+      box -0.17 0.05 -0.17  0.17 0.45 0.17
+      density 75.6
       albedo 0 0 0
       density_noise 9 3 0.7
       noise_stretch 1 0.45 1
@@ -4241,10 +4220,9 @@ begin_frame
       offset 3.1 7.7 1.9
       edge_falloff 1
       taper_top 0.5
-      temperature 2100 1100
+      temperature 1303 873
       temperature_noise 0.2
-      emission 6 6 6
-      light_proxy
+      emission 116 136.9 0
     end_volume
 
     # the smoke: thin, grey, drifting up from above the flames, lit by the fire
@@ -4265,7 +4243,7 @@ begin_frame
   end_scene
 
   begin_view
-    coi 0 0.62 0
+    coi 0 0.45 0
     eye 0 1.2 2.85
     focal 1.1
     vwidth 1

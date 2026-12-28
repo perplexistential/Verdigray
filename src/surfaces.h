@@ -36,14 +36,14 @@ class sphere : public surface_t{
 		void print( std::ostream& os );
 
 		double getRadius( void ){ return sphereRadius; }
-		double getRadiusSquared( void ){ return sphereRadiusSqrd; }
 
 		gmVector3 getCenter( void ){ return sphereCenter; }
+		// where it is at that time of the shutter (its time keys), and how large
+		void at( double time, gmVector3& center, double& radius );
 	
 	protected:
 		// mathematical components
-		double sphereRadius,
-			   sphereRadiusSqrd;
+		double sphereRadius;
 		gmVector3 sphereCenter;
 
 		// surface's material 

@@ -25,3 +25,18 @@ fetch red_brick_03  disp   c59c7944c3b4701b4226523ced4291e6
 fetch bark_brown_02 diff   54c7735e62b91d06144ebe412778bbed
 fetch bark_brown_02 nor_gl 00616c5620413e714ea8a35848c6b2fc
 fetch bark_brown_02 disp   48cf9f66cadfd41b47789476b7233722
+
+# the wiki's old tree (scenes/wiki/make_bark.py): 2k, 10 MB in all; an md5 per file from the same place
+wiki(){	# folder file md5
+	f="$dir/$2"
+	if [ -f "$f" ] && [ "$(md5sum < "$f" | cut -d' ' -f1)" = "$3" ]; then
+		echo "have $f"; return
+	fi
+	curl -sSfL -A "MoRayTracer fetch-textures (hand-run)" -o "$f.part" "https://dl.polyhaven.org/file/ph-assets/Textures/$1/$2"
+	[ "$(md5sum < "$f.part" | cut -d' ' -f1)" = "$3" ] || { echo "checksum mismatch: $2" >&2; rm -f "$f.part"; exit 1; }
+	mv "$f.part" "$f"
+	echo "wrote $f"
+	sleep 2
+}
+wiki jpg/2k/tree_bark_03 tree_bark_03_diff_2k.jpg 5ca9ee65b42be92e1c7800385721ff56
+wiki png/2k/tree_bark_03 tree_bark_03_disp_2k.png 774077f3ec95e88b9778bf971909fa82

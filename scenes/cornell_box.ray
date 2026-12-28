@@ -10,20 +10,26 @@ begin_frame
   begin_scene
     background 0 0 0
 
+    # the lamp you see under the ceiling: an area light has a body, bright on the side of its normal
     begin_light
       position 0 1.9 0
       size 1.1 1.1
       normal 0 -1 0
       shadow_samples 16
       color 1.25 1.18 1
+      power 39.4784
     end_light
 
+    # the second lamp, over the front of the box: .8 wide, 1.803 deep (with this normal the first number runs
+    # along z). Its plane goes through the eye, so the camera sees it exactly from the edge: it lights the room
+    # and is not in the picture. Move the camera and you see it: lit from below, black from above.
     begin_light
-      position 0 1.9 1.5
-      size 3 .8
-      normal 0 -1 -.35
+      position 0 1.7025 2.065
+      size 1.803 .8
+      normal 0 -1 -.1687
       shadow_samples 9
       color 0.55 0.52 0.45
+      power 37.0726
     end_light
 
     # floor
@@ -103,24 +109,6 @@ begin_frame
         ambient .03 .17 .05
         phong 4
         specular .05
-      end_material
-    end_poly
-
-    # the lamp panel you see in the ceiling (the light itself is the area light just below it).
-    # `emission` makes it a light for `integrator path` (Whitted ignores it; ambient 1 is its glow).
-    begin_poly
-      vertex -0.55 1.985 0.55
-      vertex 0.55 1.985 0.55
-      vertex 0.55 1.985 -0.55
-      vertex -0.55 1.985 -0.55
-      poly 3 2 1 0
-      transform 1 0 0 0  0 1 0 0  0 0 1 0  0 0 0 1
-      begin_material
-        color 1 .96 .85
-        ambient 1 1 1
-        phong 1
-        specular 0
-        emission 4 3.8 3.3
       end_material
     end_poly
 

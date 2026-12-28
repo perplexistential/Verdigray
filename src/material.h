@@ -16,6 +16,8 @@
 #include "stipple_set.h"
 #include "microfacet.h"
 #include "principled.h"
+#include "skin.h"
+#include "cloth.h"
 #include "hair_bsdf.h"
 #include "thin_film.h"
 #include "procedural_texture.h"
@@ -103,6 +105,8 @@ class material{
 		// `subsurface_method random_walk` (the default: light walks inside the closed
 		//  surface, gpu/shared/sss_walk.h) or `profile` (Christensen-Burley probes)
 		bool subsurfaceWalk( void ){ return sssWalk; }
+		// the share of a walk's light that the inside of the surface sends back (`subsurface_mirror on`; mrt-209, sss_walk.h); 0: none
+		double getSubsurfaceTurn( void ){ return sssTurn; }
 
 		// Silhouette and Contour edges
 		gmVector3 getEdgeColor( void ){ return edgeColor; }
@@ -179,10 +183,71 @@ class material{
 		double getNormalStrength( void ){ return normalStrength; }
 		double getUScale( void ){ return uvScaleU; }
 		double getVScale( void ){ return uvScaleV; }
-		bool usesUVs( void ){ return colorMap || normalMap; }
+		bool usesUVs( void ){ return colorMap || normalMap || roughMap || specMap; }
+		// mrt-194: the highlight's maps (single channel: the image's first; linear, as
+		//  Blender's Non-Color data), for the plain, skin, plastic and metal highlights
+		//  of the path tracer (Whitted keeps the material's own values):
+		//  roughness_map FILE     the roughness (alpha = R^2) at each point, in place
+		//                         of `roughness` / the Phong exponent's / skin_lobes'
+		//                         first lobe (skin's second keeps its ratio to the first;
+		//                         so does a `roughness_uv` pair: the map gives the
+		//                         two alphas' geometric mean. A clearcoat keeps its own
+		//                         `clearcoat_roughness`: the map is the base's)
+		//  specular_map FILE      a 0..1 factor on the highlight's strength (`specular`;
+		//                         a plastic's or a metal's is not scaled: ignored there)
+		//  bump_roughness on|off  (default off) the normal map's detail that a pixel
+		//                         averages away widens the highlight instead of
+		//                         vanishing (skin.h; needs normal_map and texture
+		//                         filtering, so camera rays and their mirror images)
+		image_texture* getRoughMap( void ){ return roughMap.get(); }
+		image_texture* getSpecMap( void ){ return specMap.get(); }
+		image_texture* getSlopeMap( void ){ return slopeMap.get(); }
+		// skin (skin.h), and the table its lobes' albedo comes from: also a plain
+		//  material's whose roughness changes over the surface (NULL otherwise)
+		bool isSkin( void ){ return skin.on; }
+		const skin_params* getSkin( void ){ return &skin; }
+		const skin::Table* getLobeTable( void ){ return lobeTable; }
+		bool hasLobes( void ){ return lobeTable != nullptr; }
+		// what the clear skin of a coat and of a plastic over a matt body lets through (gpu/shared/layered_walk.h Through; NULL: no such skin)
+		const skin::Table* getCoatThrough( void ){ return coatThrough; }
+		const skin::Table* getPlasticThrough( void ){ return plasticThrough; }
+		// a matt body under them is worked out (`--matt-worked`), off: walked, as before. It goes when that is proven (mrt-209)
+		static bool mattWorked;
+		// a rough mirror share (`gloss`) goes on from facet to facet (`--gloss-facets`), off: one facet, as before. It goes when that is proven
+		static bool glossFacets;
+		// ... and rough glass (`blur`; `--blur-facets`). Whitted's has one facet either way
+		static bool blurFacets;
+		// lamp paths join the camera at a hair and go on from it (`--hair-lamps`; gpu/shared/strand.h), off: they end there. It goes when that is proven
+		static bool hairLamps;
+		static bool hairTips;			// ... and `--hair-tips`: a strand's two ends are closed by flat discs, as on the card (hair.cc), off: open; card: a ray that starts inside a strand goes on through its joints and ends at those discs (programs.cu strandDepth), off: each segment is a body with round ends to it
+		static bool farHair;			// ... and `--far-hair`: a ray that comes to hair from so far off that a float's step is wider than a strand looks for strands from their box's edge on (gpu/shared/hair_far.h), off: from its start, as any ray
+		static bool flatFound;			// ... and `--flat-found`: card: a flat colour or a drawing is shaded at the hit the path found (whitted.cuh castRayW), off: the ray is sent again
+		static bool mattLives;			// ... and `--matt-lives`: a lamp path goes on from the body under a sharp mirror share with what is left of it over the chance of its pick, off: with its colour alone (lamp_paths.cc)
+		static bool longLives;			// ... and `--long-lives`: a camera path that loses no light at a surface, a hair or in fog goes on, as at glass and mirrors, off: 5% end at every such bounce (gpu/shared/glass_split.h ends)
+		static bool lampMovers;			// ... and `--moving-lamps`: from glowing spheres that move (scene.h lampStarts)
+		static bool lampsPass;			// ... and `--lamps-pass`: a `geometry off` lamp stops no bounce, as it stops no shadow ray: the path takes its light and goes on (path.cc), off: it ends there, and its share of what is behind is lost
+		static bool fireOnce;			// ... and `--fire-once`: a way of mirrors and glass alone from the eye sees a `light_proxy` fire's own glow and not the lamp that stands for it, any other way that lamp and not the glow (scene.h Light::forFire), off: both by mirrors and glass
+		static bool lampStandIns;		// mrt-206, `--stand-in-lamps`: lamp paths start from `geometry off` lamps too (scene.h standsIn)
+		// lamp paths go by a mirror share under relief too (lamp_paths.h lampReliefMirror; `--relief-mirror`), off: the bounce's alone, as before
+		static bool reliefMirror;
+		// ... and through rough glass under relief (`--relief-glass`), off: the bounce's and the photon map's, as before
+		static bool reliefGlass;
+		// where a walk through wax or skin under relief comes out, the lamp paths' hits are collected too (`--relief-wax`), off: not, as before
+		static bool reliefWax;
+		// the lamp images' points go on where a surface has relief or maps too, read over the pixel as the camera reads them
+		//  (lamp_paths.h lampImageMirror, lampImageLobe (that by `--relief-mirror` too), lampImageBody; `--relief-points`), off: they end there, as before
+		static bool reliefPoints;
+		// a thin-walled sheet under relief is read by that relief by every maker, shadow rays too, and lamp paths pass it (lamp_paths.h lampPane;
+		//  `--relief-panes`), off: shadow rays read the smooth normal and lamp paths end there, as before
+		static bool reliefPanes;
+		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
+
+		// a thin sheet of cloth that lets light through (`cloth F`; cloth.h)
+		bool isCloth( void ){ return cloth.on; }
+		const cloth_params* getCloth( void ){ return &cloth; }
 
 		// principled layers for path mode (`plastic`, `clearcoat`, `sheen`...; principled.h)
-		bool isLayered( void ){ return layers.on(); }
+		bool isLayered( void ){ return layers.on() && !skin.on; }	// (skin takes the sheen itself)
 		layer_params* getLayers( void ){ return &layers; }
 
 		// hair fibre BSDF for path mode (begin_hair turns it on; hair_bsdf.h)
@@ -236,6 +301,9 @@ class material{
 		double sssStrength;
 		int sssSamples;
 		bool sssWalk;		// random walk (default) or the profile
+		bool sssMirror;		// `subsurface_mirror on` (default off)
+		double sssIor;		// `subsurface_ior`, 0: not given
+		double sssTurn;		// sss_walk.h turnShare of its index, 0 without the word
 
 		// hatching pattern params
 		hatch_set hatches;
@@ -254,6 +322,11 @@ class material{
 		std::vector<gmVector3> paintRGB;
 		void setReflectance( std::shared_ptr<spectral::Curve> c );
 		std::shared_ptr<image_texture> colorMap, normalMap;	// NULL = none
+		std::shared_ptr<image_texture> roughMap, specMap, slopeMap;	// mrt-194 (slopeMap: bump_roughness, from normalMap)
+		bool bumpRough = false;
+		skin_params skin;
+		cloth_params cloth;
+		const skin::Table* lobeTable = nullptr, * coatThrough = nullptr, * plasticThrough = nullptr;	// finish(); kept for the run
 		double normalStrength;
 		double uvScaleU, uvScaleV;
 		

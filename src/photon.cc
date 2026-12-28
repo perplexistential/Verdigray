@@ -16,16 +16,12 @@
 // projection maps, here simplified to one cone per light around the bounding
 // sphere of every glass, liquid and mirror surface), so almost none are wasted.
 //
-// Light units. mray's point and area lights have no falloff: a light of colour C
-// gives irradiance pi C cos at any distance (path.cc). So a photon from one is
-// given the intensity pi C (per steradian, in every direction it is aimed) and,
-// when it is stored, is multiplied by the square of the length of its whole path
-// (the distance the light "unfolded" along the bent path): a photon that went
-// straight would then give exactly pi C cos, as the direct light does, and the
-// caustic keeps the same brightness relative to the lit table as it would with a
-// real (inverse-square) light at that distance. Directional lights send parallel
-// photons, irradiance pi C. Emissive surfaces are physical (radiance, with
-// falloff): photon flux = Le cos / (pdf_area pdf_dir N), no path-length factor.
+// Light units, as path.cc's: a lamp's photons carry its power (scene.h). A point light
+// of intensity I sends the flux I / (pdf_dir N), a lamp with a size or an emissive
+// surface Le cos / (pdf_area pdf_dir N). Directional lights send parallel photons,
+// irradiance pi C. Only an untraced area light (`geometry off`) has no falloff: its
+// photons have the intensity pi C and are multiplied by the square of the length of
+// their whole path when they are stored, to match its direct light.
 //
 // Dispersion (`dispersion ABBE`, spectrum.h): a photon that meets a dispersive
 // glass picks one wavelength there, its power takes that wavelength's RGB weight,
@@ -39,12 +35,14 @@
 
 #include "scene.h"
 #include "photon.h"
+#include "lamp_paths.h"
 #include "functions.h"
 #include "rng.h"
 #include "accel.h"
 #include "tonemap.h"
 #include "spectrum.h"
 #include "microfacet.h"
+#include "surface_look.h"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -126,7 +124,7 @@ void CausticMap::knn( int lo, int hi, const float q[3], KnnHeap& heap ) const {
 		heap.add( d2, mid );
 }
 
-gmVector3 CausticMap::irradiance( const gmVector3& p, const gmVector3& ns ) const {
+gmVector3 CausticMap::irradiance( const gmVector3& p, const gmVector3& ns, const gmVector3& face ) const {
 	if( photons.empty() )
 		return gmVector3();
 	thread_local KnnHeap heap;
@@ -147,7 +145,8 @@ gmVector3 CausticMap::irradiance( const gmVector3& p, const gmVector3& ns ) cons
 	for( const auto& e : heap.h ){
 		const Photon& ph = photons[e.second];
 		// only light that arrived on the side we are looking at
-		if( ph.dir[0] * ns[0] + ph.dir[1] * ns[1] + ph.dir[2] * ns[2] >= 0.0 )
+		if( ph.dir[0] * ns[0] + ph.dir[1] * ns[1] + ph.dir[2] * ns[2] >= 0.0
+				|| ph.dir[0] * face[0] + ph.dir[1] * face[1] + ph.dir[2] * face[2] >= 0.0 )
 			continue;
 		const double w = 1.0 - sqrt( e.first ) / r;		// cone filter, k = 1
 		sum += gmVector3( ph.power[0], ph.power[1], ph.power[2] ) * w;
@@ -198,14 +197,16 @@ static inline gmVector3 sampleLightCone( Light* L, gmVector3 axis, double cosMax
 // One photon from o along d with flux phi. unfold: multiply by the squared path
 //  length when stored (lights without falloff). Stores at the first diffuse
 //  surface after a specular one (path.cc's dielectric and mirror rules).
-void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
+void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, bool lampsHave,
 		std::vector<Photon>& out ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 	int specularCount = 0;
-	bool fallback = false;		// met a photonFallbackCaster (Scene::causticFallback)
+	bool fallback = false;		// met a photonFallbackCaster (Scene::causticFallback); only: one that lamp paths refuse
+	bool only = false;
 	double pathLen = 0.0;
 	double lambda = 0.0;		// dispersion: the photon's wavelength (nm) once it has one
+	GlassList inside;			// mrt-203: Beer's law as in tracePath (scene.h; no map in a spectral scene)
 	d.normalize();
 	for( int depth = 0; depth < 24; depth++ ){
 		ray_t ray;
@@ -216,6 +217,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		if( !s )
 			return;
 		const double t = hit.getT();
+		if( beerOn && depth == 0 ) glassAround( o + d * std::min( 1.0, 0.5 * t ), 0.0, inside );		// (any point before the first face is in the same glasses; as lampPathAs)
 		// a traced light before the surface (mrt-86): it is opaque from both sides and
 		//  reflects nothing, so the photon ends there (t-caf9ed: it went through)
 		if( !tracedLights.empty() ){
@@ -236,11 +238,12 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 			return;
 
 		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
-			const bool entering = dot( d, n ) < 0.0;
-			if( !entering ){		// Beer, as path.cc
-				gmVector3 ext = m->getRefractExtinction();
-				phi = mulv( phi, gmVector3( exp( -ext[0] * t ), exp( -ext[1] * t ), exp( -ext[2] * t ) ) );
-			}
+			// mrt-193: the side by the true face, the way by n turned to the ray (lamp::glassWay, as path.cc)
+			gmVector3 gface;
+			const bool blended = glassFace( hit, n, n, gface );
+			const bool entering = dot( d, gface ) < 0.0;
+			if( !entering ) phi = mulv( phi, beer( s, t, 0.0 ) );
+			if( inside.n && ( entering || m->isThinWalled() ) ) phi = mulv( phi, beer( inside.top(), t, 0.0 ) );		// (a glass or a sheet in another)
 			double ior = m->getRefractIndex();
 			if( m->isDispersive() ){		// as path.cc: one wavelength from here on
 				if( lambda <= 0.0 ){
@@ -251,7 +254,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				ior = m->getRefractIndexAt( lambda );
 			}
 			const double eta = entering ? 1.0 / ior : ior;
-			const gmVector3 nn = entering ? n : -n;
+			const gmVector3 nn = dot( d, n ) < 0.0 ? n : -n;
 			// blur: a rough GGX dielectric, as path.cc (mrt-95), unless `gloss_cone on`
 			const double blurK = m->getBlur();
 			const bool rough = blurK > 0.0 && !settings.glossCone;
@@ -274,16 +277,32 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 				F = 0.5 * ( rs * rs + rp * rp );
 			}
 			gmVector3 wi;
+			bool reflected = false;
 			if( rough ){
 				const bool refl = randDouble() < F;
+				reflected = refl;
 				wi = refl ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
-				const double w = ggx::roughWeight( d, wi, nn, roughA, !refl );
-				if( w <= 0.0 )
+				// what does not leave there goes on to other facets (surface.h RoughGlass; without a film, as F above)
+				if( !material::blurFacets ){		// (one facet, as before)
+					const double w = ggx::roughWeight( d, wi, nn, roughA, !refl );
+					if( w <= 0.0 )
+						return;
+					phi = phi * w;
+				}
+				else{
+				SurfGlass frost;
+				frost.init( toLw( nn ), toLw( -d ), roughA, eta, nullptr );
+				mrt::lw::V3<double> way = toLw( wi ), took;
+				int facets;
+				if( !frost.onward( way, reflected, took, facets ) )
 					return;
-				phi = phi * w;
+				wi = fromLw( way );
+				}
 			}
-			else if( randDouble() < F )
+			else if( randDouble() < F ){
+				reflected = true;
 				wi = d + nn * ( 2.0 * cosI );
+			}
 			else{
 				wi = d * eta + nn * ( eta * cosI - cosT );
 				double blur = m->getBlur();
@@ -296,18 +315,23 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 			}
 			if( wi.length() <= gmEPSILON )
 				return;
+			if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( wi, gface ) ) )
+				return;
 			wi.normalize();
+			if( beerOn && !reflected && !m->isThinWalled() ){ if( entering ) inside.enter( s );  else inside.leave( s ); }
 			specularCount++;
 			if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
+			if( mapsOnly( s, settings.glossCone ) ) only = true;
 			o = p;  d = wi;
 			continue;
 		}
 
 		if( m->isMetal() )
 			return;		// not a Lambertian surface: the photon ends unstored
+		if( inside.n ) phi = mulv( phi, beer( inside.top(), t, 0.0 ) );		// mrt-203: a thing inside glass
 
 		// a diffuse (Phong) surface: store, if light got here through glass or a mirror
-		if( specularCount > 0 && ( !causticFallback || fallback ) ){
+		if( specularCount > 0 && ( !causticFallback || only || ( fallback && !lampsHave ) ) ){
 			Photon ph;
 			const gmVector3 P = unfold ? phi * ( pathLen * pathLen ) : phi;
 			for( int a = 0; a < 3; a++ ){
@@ -344,28 +368,57 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold,
 		}
 		if( dot( wi, ns ) <= 0.0 )
 			return;
+		// mrt-202: to the side of the true face it came from (path.cc `through`)
+		if( hit.hasTrueNormal() && dot( d, hit.getTrueNormal() ) * dot( wi, hit.getTrueNormal() ) >= 0.0 )
+			return;
 		phi = mulv( phi, R ) / pMirror;
 		if( max3v( phi ) <= 0.0 )
 			return;
 		specularCount++;
 		if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
+		if( mapsOnly( s, settings.glossCone ) ) only = true;
 		o = p;  d = wi;
 	}
+}
+
+long Scene::causticMapPhotons( void ) const {
+	if( settings.causticsMode != CAUSTICS_PHOTONS && !causticFallback ) return 0;
+	// mrt-108, `caustics traced` with casters it cannot solve: the map for those only,
+	//  caustic_photons of them or CAUSTIC_FALLBACK_PHOTONS
+	return causticFallback && settings.causticPhotons <= 0 ? (long)CAUSTIC_FALLBACK_PHOTONS : settings.causticPhotons;
+}
+
+const char* Scene::causticMapNot( bool& skips ){
+	skips = false;
+	if( causticMapPhotons() <= 0 ) return "";
+	if( spectralOn )		// photons are RGB: they would skip `absorption`, dyes and lamp spectra
+		return "caustics: off in a scene with lamp spectra or spectral materials (spectral.h; path tracing finds those caustics, more noisily)";
+	bool casters = false, onlyMaps = false;
+	for( surface_t* s : surfacesInScene ){
+		polygon* poly = dynamic_cast<polygon*>( s );
+		if( ( poly && !poly->getNumFaces() ) || !isCausticCaster( s->getMaterial() ) ) continue;
+		casters = true;
+		onlyMaps = onlyMaps || mapsOnly( s, settings.glossCone );
+	}
+	if( !casters ) return "caustics: no glass, liquid or mirror to aim photons at; off";
+	if( lightsInScene.empty() && !stillEmitters() ) return "caustics: no lights; off";
+	// mrt-207 (lamp_paths.h mapsOnly): the lamps whose light through the casters here lamp paths bring
+	skips = causticFallback && lamp.on && !onlyMaps;
+	if( skips && std::all_of( lightsInScene.begin(), lightsInScene.end(), [&]( Light* L ){ return lampDensity( L ) > 0.0; } )
+			&& std::all_of( emitters.begin(), emitters.end(), [&]( const Emitter& e ){ return e.moves || lampDensity( e.surface ) > 0.0; } ) )
+		return "caustics: no photon map: lamp paths bring all the light that it held";
+	return nullptr;
 }
 
 void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 	delete caustics;
 	caustics = NULL;
-	// mrt-108, `caustics traced` with casters it cannot solve: the map for those only,
-	//  caustic_photons of them or CAUSTIC_FALLBACK_PHOTONS
-	const long N = causticFallback && settings.causticPhotons <= 0 ? (long)CAUSTIC_FALLBACK_PHOTONS : settings.causticPhotons;
-	if( N <= 0 )
-		return;
-	if( spectralOn ){		// photons are RGB: they would skip `absorption`, dyes and lamp spectra
-		cerr << "caustics: off in a scene with lamp spectra or spectral materials (spectral.h; path tracing finds"
-			" those caustics, more noisily)" << endl;
+	bool skips;
+	if( const char* why = causticMapNot( skips ) ){
+		if( why[0] ) cerr << why << endl;
 		return;
 	}
+	const long N = causticMapPhotons();
 	auto t0 = std::chrono::steady_clock::now();
 
 	// what to aim at: the bounding sphere of the glass, liquid and mirror surfaces
@@ -376,17 +429,11 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 		lo[a] = slo[a] = std::numeric_limits<double>::infinity();
 		hi[a] = shi[a] = -lo[a];
 	}
-	int casters = 0;
 	for( const AccelPrim& p : prims ){
 		for( int a = 0; a < 3; a++ ){ slo[a] = std::min( slo[a], p.lo[a] ); shi[a] = std::max( shi[a], p.hi[a] ); }
 		if( !isCausticCaster( p.owner->getMaterial() ) )
 			continue;
-		casters++;
 		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] ); hi[a] = std::max( hi[a], p.hi[a] ); }
-	}
-	if( !casters ){
-		cerr << "caustics: no glass, liquid or mirror to aim photons at; off" << endl;
-		return;
 	}
 	const gmVector3 tc( 0.5 * ( lo[0] + hi[0] ), 0.5 * ( lo[1] + hi[1] ), 0.5 * ( lo[2] + hi[2] ) );
 	const double tr = 0.5 * sqrt( ( hi[0] - lo[0] ) * ( hi[0] - lo[0] ) + ( hi[1] - lo[1] ) * ( hi[1] - lo[1] )
@@ -397,12 +444,9 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 
 	// the sources: each light, and the emissive surfaces as one; photons shared equally
 	std::vector<Light*> lights( lightsInScene.begin(), lightsInScene.end() );
-	const int numSources = (int)lights.size() + ( emitters.empty() ? 0 : 1 );
-	if( numSources == 0 ){
-		cerr << "caustics: no lights; off" << endl;
-		return;
-	}
+	const int numSources = (int)lights.size() + ( stillEmitters() ? 1 : 0 );
 	const long perSource = std::max( 1L, N / numSources );
+	const bool shared = causticFallback && lamp.on;		// (causticMapNot)
 
 	// one photon of source src, number i (its own random stream: any thread count, same map)
 	auto emit = [&]( int src, std::vector<Photon>& out ){
@@ -410,6 +454,8 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 		if( src < (int)lights.size() ){
 			Light* L = lights[src];
 			const gmVector3 C = L->getColor();
+			const bool has = shared && lampDensity( L ) > 0.0;
+			if( has && skips ) return;		// (none of its photons would be kept)
 			if( L->getIdentity() == DIR_LIGHT ){
 				// parallel photons over a disc covering the target, from outside the scene
 				gmVector3 w = L->getVector();
@@ -419,7 +465,7 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 				double r = tr * sqrt( u ), ph = 2.0 * M_PI * v;
 				gmVector3 o = tc + w * ( 2.0 * sceneR + tr ) + a * ( r * cos( ph ) ) + b * ( r * sin( ph ) );
 				gmVector3 phi = C * ( M_PI * M_PI * tr * tr / (double)perSource );
-				tracePhoton( o, -w, phi, false, out );
+				tracePhoton( o, -w, phi, false, has, out );
 				return;
 			}
 			// a traced light (scene.h, mrt-86): a uniform point on its surface, a
@@ -449,10 +495,11 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 					if( sp <= 0.0 ) return;
 					Le = Le * sp;
 				}
-				tracePhoton( o + nl * ( 1e-6 * ( 1.0 + dist ) ), d, Le * ( c * area / ( pdf * (double)perSource ) ), false, out );
+				tracePhoton( o + nl * ( 1e-6 * ( 1.0 + dist ) ), d, Le * ( c * area / ( pdf * (double)perSource ) ), false, has, out );
 				return;
 			}
-			// point or area light: a point on it, then a direction in the cone to the target
+			// a point light, or an untraced area light: a point on it, then a direction in
+			//  the cone to the target
 			gmVector3 o = L->isArea() ? L->pointAt( tc, randDouble(), randDouble() ) : L->getVector();
 			gmVector3 axis = tc - o;
 			double dist = axis.length();
@@ -470,14 +517,18 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 			const double sp = L->spotToward( d );		// 1: not a spot
 			if( sp <= 0.0 )
 				return;
-			tracePhoton( o, d, C * ( M_PI * sp / ( pdf * (double)perSource ) ), true, out );
+			if( L->isArea() )
+				tracePhoton( o, d, C * ( M_PI * sp / ( pdf * (double)perSource ) ), true, has, out );
+			else		// intensity pi C strength (scene.h)
+				tracePhoton( o, d, C * ( M_PI * L->strength() * sp / ( pdf * (double)perSource ) ), false, has, out );
 			return;
 		}
 		// the emissive surfaces: a point by power, then a direction in the cone
 		double u0 = randDouble(), u1 = randDouble(), u2 = randDouble();
 		gmVector3 y, ny;
 		double pA;
-		gmVector3 E = sampleEmitter( tc, u0, u1, u2, y, ny, pA );
+		surface_t* on = nullptr;
+		gmVector3 E = sampleEmitter( tc, u0, u1, u2, y, ny, pA, &on );
 		gmVector3 axis = tc - y;
 		double dist = axis.length();
 		double cosMax = -1.0;
@@ -492,7 +543,7 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 		if( c <= 0.0 || pA <= 0.0 )
 			return;		// emitted on the back
 		const double pdf = 1.0 / ( 2.0 * M_PI * ( 1.0 - cosMax ) );
-		tracePhoton( y + ny * gmEPSILON, d, E * ( c / ( pA * pdf * (double)perSource ) ), false, out );
+		tracePhoton( y + ny * gmEPSILON, d, E * ( c / ( pA * pdf * (double)perSource ) ), false, shared && on && lampDensity( on ) > 0.0, out );
 	};
 
 	// batches of photons on the threads; concatenated in batch order

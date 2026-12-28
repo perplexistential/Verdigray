@@ -24,5 +24,5 @@ panel dispersion_prism "(1) flint prism (n 1.785, Abbe 25.7): rainbow fan from t
 panel dispersion_gem "(2) brilliant-cut gem (n 2.42, Abbe 20), studio HDRI: fire"
 panel caustics_wine_dispersion "(3) caustics wine glass, dispersion on (glass Abbe 45, wine 55)"
 eval magick montage $args -tile 3x1 -geometry +6+6 -pointsize 18 -background white docs/notes/dispersion.png
-echo "wrote docs/notes/dispersion.png ($(nproc) threads, ${1:-all}; 960 x 720 each, denoised)"
+echo "wrote docs/notes/dispersion.png ($(nproc) threads, ${1:-all}; 960 x 720 each)"
 rm -rf "$tmp"

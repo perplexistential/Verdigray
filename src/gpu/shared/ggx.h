@@ -2,7 +2,7 @@
 //    file: gpu/shared/ggx.h
 // purpose: microfacet.h's GGX in floats (local frame, z = normal), and the rough
 //          mirror / rough dielectric of `gloss` and `blur` (mrt-95). bsdf.h (metal,
-//          layered, the Phong mirror lobe) and glass.h (glassScatterRough) share it.
+//          layered, the Phong mirror lobe) and glass.h (glassFirstFacet) share it.
 // *****************************************************************************
 
 #ifndef MRT_GPU_GGX_H
@@ -90,13 +90,13 @@ MRT_HD float3 evalCos( float3 f0, float3 wo, float3 wi, float ax, float ay ){
 //  (LaunchParams::glossCone) keeps the 2007 cone in their place.
 
 MRT_HD float glossAlpha( float g ){
-	return fminf_( 1.0f, fmaxf_( 1e-3f, tanf( 0.5f * atanf( 0.365f * g ) ) ) );
+	return fminf_( 1.0f, tanf( 0.5f * atanf( 0.365f * g ) ) );
 }
 MRT_HD float blurAlpha( float b, float ior ){
 	const float k = 1.0f - 1.0f / fmaxf_( ior, 1.0001f );
 	const float th = atanf( 0.365f * b ) / k;
 	if( th >= 1.0f ) return 1.0f;
-	return fminf_( 1.0f, fmaxf_( 1e-3f, tanf( th ) ) );
+	return fminf_( 1.0f, tanf( th ) );
 }
 
 // the local frame about nf (microfacet.h RoughFrame)
@@ -132,6 +132,12 @@ MRT_HD float roughWeight( float3 d, float3 wi, float3 nf, float alpha, bool tran
 	w = w / len;
 	if( transmitted ? w.z >= 0.0f : w.z <= 0.0f ) return 0.0f;
 	return G2( wo, w, alpha, alpha ) / G1( wo, alpha, alpha );
+}
+// mrt-207 (microfacet.h): where a path goes on from rough glass, ( the camera's density toward the light over its cosine ) over
+//  ( a lamp path's toward the camera over its own ), but for the index's square
+MRT_HD float roughWay( float3 eye, float3 light, float3 nf, float alpha ){
+	const RoughFrame fr( nf );
+	return G1( normalize( fr.toLocal( eye ) ), alpha, alpha ) / G1( normalize( fr.toLocal( light ) ), alpha, alpha );
 }
 
 } // namespace ggx

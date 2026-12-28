@@ -1,6 +1,6 @@
 // *****************************************************************************
 //    file: gpu/shared/glass_split.h
-// purpose: Both ways at glass (`glass_split on`, the default): the rule, one copy for the
+// purpose: Both ways at glass: the rule, one copy for the
 //          CPU (path.cc, in doubles) and the GPU (programs.cu, in floats).
 //
 // Until a path makes its first matt or glossy bounce, it follows both the reflection and
@@ -17,9 +17,14 @@
 //
 // Total reflection and mirrors can keep a branch over the floor for ever, and in a closed
 // room of them up to 1 / FLOOR branches would go on at once. So from its vertex LONG on a
-// branch goes back to the pick, and at least 5% end at each vertex, as in the path tracer's
-// roulette: none gets to the limit where light is cut (RenderSettings::PATH_SAFETY). That
-// roulette starts at vertex 3; here it would bring back noise that the splitting removes.
+// branch goes back to the pick. The path tracer's roulette starts at vertex 3; here it would
+// bring back noise that the splitting removes.
+//
+// No path ends at glass or a mirror while it loses no light there (mrt-179). Until then at least
+// 5% ended at each such vertex, and those that went on were made 1 / 0.95 stronger: light led
+// round 140 times inside a wine glass by total reflection came out at 300 times its strength, as
+// bright dots, in the glass and on all it lights. Only from vertex ROUND on do 5% end: glass and
+// mirrors alone bring none to the limit where light is cut (RenderSettings::PATH_SAFETY).
 //
 // The weaker of the two is followed first, which keeps the list of waiting branches short:
 // where the two shares add up to the whole (a colourless reflectance), a path with k
@@ -44,15 +49,60 @@
 namespace mrt {
 namespace split {
 
-enum { MAX_WAITING = 8, LONG = 16, BRANCH_BYTES = 176, POOL_PIXELS = 1 << 18 };
+enum { MAX_WAITING = 8, LONG = 16, ROUND = 512, BRANCH_BYTES = 192, POOL_PIXELS = 1 << 18 };
 
-// what a branch of throughput w (its brightest channel) is multiplied by to go on; 0: it
-//  ends. u: a random number in [0, 1); depth: of this vertex
+// the chance of the reflection where one of the two ways is picked and the reflectance has a colour (a thin film, a thin-walled sheet): by its
+//  mean, but never quite 0 or 1, or a way that a single colour goes would never be picked and its light lost. The path's light is divided by
+//  the same chance, so where the ends are set moves noise alone
+template<class R> MRT_GS R pickChance( R mean ){
+	return !( mean > R( 0.001 ) ) ? R( 0.001 ) : mean > R( 0.999 ) ? R( 0.999 ) : mean; }
+
+// the least share of the paths that end at glass or a mirror, vertex number depth
+template<class R> MRT_GS R least( int depth ){ return depth < ROUND ? R( 0 ) : R( 0.05 ); }
+// mrt-206: ... and at any other surface, hair or fog. all (`--long-lives on`, material.h longLives): none, ever. A path that loses nothing goes
+//  on, and is not made 1 / 0.95 stronger at each bounce for those that ended: white fur, a white room and dense white fog lead light round
+//  as total reflection does. No 5% from vertex ROUND on either: in white fur (.99) one path in 500 gets to vertex 1024, with all its light,
+//  and those left would be 1e11 times too strong there. The limit itself ends them; it counts and reports them (PATH_SAFETY).
+//  A lobe followed at least so often, whatever it gives (surface.h LEAST, a mirror share under 5%), still makes the other way's paths stronger.
+//  Off: at least 5% end there at every bounce. sharp: glass or a mirror
+template<class R> MRT_GS R ends( int depth, bool sharp, bool all ){ return sharp ? least<R>( depth ) : all ? R( 0 ) : R( 0.05 ); }
+
+// the chance a branch of throughput w (its brightest channel) has to go on; depth: of this vertex.
+//  Everything that needs it reads it here: keep(), and along() for the weights of lamp_image.h
+template<class R> MRT_GS R chance( R w, int depth ){
+	const R FLOOR = R( 0.01 ), most = R( 1 ) - least<R>( depth );
+	return w < most * FLOOR ? w / FLOOR : most;
+}
+// what it is multiplied by to go on; 0: it ends. u: a random number in [0, 1)
 template<class R> MRT_GS R keep( R w, R u, int depth ){
-	const R FLOOR = R( 0.01 ), most = depth < LONG ? R( 1 ) : R( 0.95 );
-	const R p = w < most * FLOOR ? w / FLOOR : most;		// it goes on with probability p
+	const R p = chance( w, depth );
 	return u < p ? R( 1 ) / p : R( 0 );
 }
+
+// k: of the camera paths that set out, how many keep to one way through glass alone (lamp_image.h),
+//  expected; this: the same past vertex number depth, where the way there has `share` of the
+//  light and a path comes with throughput w: both ways are followed, or from LONG on one is picked
+template<class R> MRT_GS R along( R k, R share, R w, int depth ){
+	return depth < LONG ? k * chance( w * share, depth ) : k * share * chance( w, depth );
+}
+// ... where one is picked at each (past a matt surface), and the path tracer's roulette ends some from vertex 3 on
+template<class R> MRT_GS R alongOne( R k, R share, R w, int depth ){
+	const R most = R( 1 ) - least<R>( depth );
+	return k * share * ( depth < 3 ? R( 1 ) : w < most ? w : most );
+}
+// mrt-193 (lamp_image.h): k past a sharp mirror share at vertex number depth: the camera takes the share with
+//  the chance p and then, with throughput w, goes on as the path tracer's end rule says. split: it has come to
+//  glass before, so the floor; else the roulette from vertex 3 on. One function for the
+//  camera and the points, CPU and card
+template<class R> MRT_GS R alongMirror( R k, R p, R w, int depth, bool split ){
+	return split ? k * p * chance( w, depth ) : alongOne( k, p, w, depth );
+}
+
+// mrt-203, dispersive glass: from there a path is one wavelength's, and its light takes that one's colour weight (spectrum.h
+//  sampleWavelength: r + g + b = 3). k above goes by the light WITH it, on both sides, as the camera's end rule does. The points'
+//  own chance (lamp_image.h share) may only fall along a way, and the weight can raise the light: it goes by the light WITHOUT it, in
+//  this channel, the weight's largest. That is 1 at least, so the camera's side can divide it out again
+template<class R> MRT_GS int strongest( R r, R g, R b ){ return r >= g && r >= b ? 0 : g >= b ? 1 : 2; }
 
 // the reflection's name at this depth of the branch called parent (the refraction keeps the
 //  parent's): the sampler hashes it in, so every branch has random numbers of its own.

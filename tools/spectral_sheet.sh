@@ -2,7 +2,7 @@
 # Render the spectral demo panels (scenes/make_spectral.py) into one labelled, timed sheet, docs/notes/spectral.png:
 # four rows, one per effect: fluorescence (ordinary light | blacklight) | four lamps on one still life | two metamers under
 # daylight, tungsten, sodium | water tank, didymium glass under three lamps, four paints. Needs magick.
-# --draft: laptop settings (320 px, n 4) written to ~/renders/mrt-57-spectral/sheet-draft.png instead.
+# --draft: quick settings (320 px, n 4) written to ~/renders/spectral/sheet-draft.png instead.
 #   tools/spectral_sheet.sh [threads] [--draft]
 set -e
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,7 +12,7 @@ threads=""
 draft=""
 for a in "$@"; do case "$a" in --draft) draft=--draft ;; *) threads=$a ;; esac; done
 python3 scenes/make_spectral.py $draft >/dev/null
-if [ -n "$draft" ]; then out=$HOME/renders/mrt-57-spectral/sheet-draft.png; tmp=$HOME/renders/mrt-57-spectral/panels; else out=docs/notes/spectral.png; tmp=$(mktemp -d); fi
+if [ -n "$draft" ]; then out=$HOME/renders/spectral/sheet-draft.png; tmp=$HOME/renders/spectral/panels; else out=docs/notes/spectral.png; tmp=$(mktemp -d); fi
 mkdir -p "$tmp" "$(dirname "$out")"
 panel() {	# scene (without spectral_ and .ray), label
 	if [ -z "$SPECTRAL_REUSE" ]; then	# SPECTRAL_REUSE=1: only rebuild the sheet from the panels already rendered

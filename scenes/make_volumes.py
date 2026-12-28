@@ -8,7 +8,7 @@ writes the cup models and the four scenes of docs/notes/volumes.png.
   scenes/volumes_shafts.ray   (3a) a hazy room; the sun comes in through a slatted window
   scenes/volumes_spot.ray     (3b) a spotlight's cone in haze on a dark stage (spot_angle, spot_falloff)
 
-All path traced, AgX, denoised. The steam and the cloud need make fetch-hdri.
+All path traced, AgX. The steam and the cloud need make fetch-hdri.
 Run from anywhere:  python3 scenes/make_volumes.py     Render the sheet:  tools/volumes_sheet.sh
 Animate: a volume's `offset` takes movie.py's {expressions}, e.g. `offset 0 {-0.6*t} 0` makes the
 steam's noise drift upward over time t (seconds).
@@ -23,8 +23,8 @@ mdir = os.path.join(here, "..", "models", "volumes")
 os.makedirs(mdir, exist_ok=True)
 # the cup: walk the profile with the solid on the left (lathe.py): out along the foot, up the
 # outside, over the rim, down the inside, back to the axis
-lathe.revolve([(0, 0), (0.30, 0), (0.30, 0), (0.33, 0.04), (0.40, 0.45), (0.42, 0.95), (0.42, 0.95),
-               (0.385, 0.95), (0.385, 0.95), (0.36, 0.45), (0.27, 0.10), (0, 0.10)],
+lathe.revolve(lathe.rounded([(0, 0), (0.30, 0), (0.30, 0), (0.33, 0.04), (0.40, 0.45), (0.42, 0.95), (0.42, 0.95),
+               (0.385, 0.95), (0.385, 0.95), (0.36, 0.45), (0.27, 0.10), (0, 0.10)], widest=0.015),
               os.path.join(mdir, "cup.obj"), segments=96)
 # the tea: a disc facing up just under the rim
 lathe.revolve([(0.375, 0.80), (0, 0.80)], os.path.join(mdir, "tea.obj"), segments=96)
@@ -71,7 +71,6 @@ begin_frame
 
   integrator path
   tonemap agx
-  denoise on
 %s
   begin_scene
 %s
@@ -97,7 +96,6 @@ def write(name, text):
 
 # ---------------------------------------------------------------- (1) steam
 write("volumes_steam", frame("volumes_steam", "steam rising from a cup of tea (begin_volume)", """
-  max_bounces 6
   exposure 0.3
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100
@@ -179,8 +177,6 @@ CLOUD = """    begin_volume
 puffs = [("0 0 0", 1.5, "0 0 0"), ("-1.5 -0.35 0.2", 1.05, "5 1 2"),
          ("1.45 -0.4 -0.1", 1.1, "9 3 7"), ("0.3 0.95 -0.2", 1.0, "13 5 1")]
 write("volumes_cloud", frame("volumes_cloud", "a cumulus puff lit by the sun (four noisy begin_volume spheres)", """
-  max_bounces 12
-  clamp_indirect 20
   exposure -0.6
   environment ../models/hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr
   environment_intensity 0.15
@@ -228,8 +224,6 @@ walls = [((-W - t, -t, Z0 - t), (W + t, 0, Z1 + t)),	# floor
          ((-W - t, 0, wz0), (-W, wy0, wz1)), ((-W - t, wy1, wz0), (-W, H, wz1))]
 slats = [((-W - t, wy0, wz0 + k * 0.275), (-W, wy1, wz0 + k * 0.275 + 0.09)) for k in range(1, 8)]
 write("volumes_shafts", frame("volumes_shafts", "sun through a slatted window into a hazy room (fog + slats)", """
-  max_bounces 4
-  clamp_indirect 3
   exposure 0.6
   fog density 0.22
   fog_color .95 .95 .95
@@ -251,8 +245,6 @@ write("volumes_shafts", frame("volumes_shafts", "sun through a slatted window in
 
 # ---------------------------------------------------------------- (3b) spotlight in haze
 write("volumes_spot", frame("volumes_spot", "a spotlight's cone in haze (spot_angle, spot_falloff)", """
-  max_bounces 4
-  clamp_indirect 3
   exposure 0.9
   fog density 0.16
   fog_g 0.4

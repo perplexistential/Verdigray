@@ -30,7 +30,6 @@ outdir = args[0] if args else here
 
 base = open(os.path.join(here, "lens_wine.ray")).read()
 base = base[base.index("begin_frame"):]
-base = base.replace("  denoise on\n", "")
 
 # one very bright, very small lamp among the others: a street light far off
 bright = """    begin_sphere

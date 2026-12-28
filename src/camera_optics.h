@@ -364,6 +364,48 @@ template<class T> OPT_HD T psfDensity( const PsfView& P, T sx, T sy ){
 	return ( (T)P.row[r + 1] - (T)P.row[r] ) * ( (T)cc[c + 1] - (T)cc[c] ) * (T)P.perUnit * (T)P.perUnit;
 }
 
+// The card's older programs keep their text, and so their bytes, without these two (mrt-202: heroLens's `land`)
+#if !defined( __CUDACC__ ) || defined( MRT_LAMP_LENS )
+#define OPT_LENS_LAND 1
+#endif
+// (and those with one raygen, that of cameras without stars or glare, keep heroLens's old wSkip, which none of their cameras asks for: mrt-206)
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_LENS ) || !( defined( MRT_LAMP_ALL ) || defined( MRT_LAMP_LENS ) )
+#define OPT_STAR_SHARES 1
+#endif
+#if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
+#define OPT_PIXEL_SHARES 1
+// mrt-186 `glare_wavelengths`: the same density averaged over the film points x0 of the pixel
+//  (rect: x0, y0, x1, y1), the density of landing at (qx, qy) when x0 is drawn evenly in the
+//  pixel: the pattern's mass in a box, over the pixel's area. s: film units per (lambda / D).
+//  sat: the pattern summed over rows and columns (n + 1)^2, as samplePsf draws it (traced_camera.cc
+//  buildPsfSums); doubles, since far out a box is a small difference of large sums.
+//  core > 0: only the x0 within `core` lambda / D of q in x and in y (a square).
+OPT_HD double psfSumAt( const double* sat, int n, double x, double y ){
+	x = x < 0.0 ? 0.0 : x > n ? n : x;
+	y = y < 0.0 ? 0.0 : y > n ? n : y;
+	const int i = x < n ? (int)x : n - 1, j = y < n ? (int)y : n - 1;
+	const double fx = x - i, fy = y - j;
+	const double* a = sat + (long)j * ( n + 1 ) + i;
+	const double* b = a + n + 1;
+	return ( a[0] * ( 1.0 - fx ) + a[1] * fx ) * ( 1.0 - fy ) + ( b[0] * ( 1.0 - fx ) + b[1] * fx ) * fy;
+}
+template<class T> OPT_HD T psfPixelDensity( const PsfView& P, const double* sat, T s, const T* rect, T qx, T qy, T core = T( 0 ) ){
+	const double c = (double)P.perUnit / (double)s, m = 0.5 * P.n;
+	double x0 = ( (double)qx - (double)rect[2] ) * c + m, x1 = ( (double)qx - (double)rect[0] ) * c + m;
+	double y0 = ( (double)qy - (double)rect[3] ) * c + m, y1 = ( (double)qy - (double)rect[1] ) * c + m;
+	if( core > T( 0 ) ){
+		const double h = (double)core * P.perUnit;
+		if( x0 < m - h ) x0 = m - h;
+		if( y0 < m - h ) y0 = m - h;
+		if( x1 > m + h ) x1 = m + h;
+		if( y1 > m + h ) y1 = m + h;
+	}
+	if( !( x1 > x0 && y1 > y0 ) ) return T( 0 );
+	const double mass = psfSumAt( sat, P.n, x1, y1 ) - psfSumAt( sat, P.n, x0, y1 ) - psfSumAt( sat, P.n, x1, y0 ) + psfSumAt( sat, P.n, x0, y0 );
+	return mass > 0.0 ? (T)( mass / ( ( (double)rect[2] - (double)rect[0] ) * ( (double)rect[3] - (double)rect[1] ) ) ) : T( 0 );
+}
+#endif
+
 // pbrt-v4 TraceLensesFromScene at wavelength lambda: a ray in lens space from in
 //  front of the lens (d toward the film) traced back through every interface. Out:
 //  where it meets the film (z = 0) and where its last segment crosses the rear
@@ -514,6 +556,13 @@ template<class T> OPT_HD T heroStratU( T u, T v ){
 	return x < T( 1 ) ? x : T( 1 ) - T( 1 ) / T( 16777216 );		// float rounding
 }
 
+#ifdef OPT_STAR_SHARES
+// what the camera ray's four wavelengths leave to starSkip (mrt-206): x, y the film point starNee starts
+//  from; q the wavelength's film and rear-plane points; pc its density as a camera ray, per mm^2 of film and
+//  of rear plane; w its RGB share of wMis in the PSF's tail (0: none)
+template<class T> struct StarTail { T x, y, lambda[HERO_N], q[4 * HERO_N], pc[HERO_N], w[3 * HERO_N]; };
+#endif
+
 // One camera sample through the traced lens with four wavelengths (see above).
 //  In: the pixel's film point (fx0, fy0) mm; rect: the pixel on the film (x0, y0,
 //  x1, y1) mm, used without diffraction; psf: the diffraction table or null, kPsf
@@ -522,16 +571,40 @@ template<class T> OPT_HD T heroStratU( T u, T v ){
 //  Out: the hero's ray (lens space); weight: pbrt's G x area at the hero (a spectral
 //  scene's single wavelength); wHero = weight x lbeta[0]; wMis the four wavelengths'
 //  combined RGB weight. false: the glass blocks the hero's ray.
-//  rhoCore > 0 (with psf; the stars, starNee below): wSkip is the share of wMis for the
-//  radiance of an emitter the ray sees directly, from wavelengths whose PSF draw is in
-//  the tail (beyond rhoCore lambda / D) with the rear-plane point inside the pixel point's
-//  exit pupil bounds: starNee estimates that part, so the caller takes it out here.
+//  rhoCore > 0 (with psf; the stars, starNee below): `tail` gets each wavelength's part of wMis
+//  whose PSF draw is in the tail (beyond rhoCore lambda / D), and what starSkip needs to share that
+//  part of a directly seen emitter's light with starNee.
 //  wLane (mrt-102, a spectral scene's path lanes): each wavelength's scalar share,
 //  wMis = sum_k wLane[k] x lbeta[k]; the hero alone: wLane = { weight, 0, 0, 0 }.
+//  sat (mrt-186, `glare_wavelengths`): the wavelengths compared by the pattern averaged over
+//  the pixel (psfPixelDensity) and not about the one point (fx0, fy0): the exact density of the
+//  same draw, since that point is even in the pixel. About the point, the glass's spread of
+//  colour, much wider than the pattern, leaves the hero alone. The tail then is an average too,
+//  its core a square, and starNee draws from the exit pupil bounds of the pixel's middle.
+//  land (mrt-202): each wavelength's film point (x, y), mm, where its wLane is over 0. With rect the whole
+//  film, not one pixel, the caller adds each wavelength at the pixel it lands in (mray.cc lensWide).
+//  often (mrt-202): how often each wavelength is the hero, over 1 / HERO_N (lamp_draw.h loneLane); null: all alike.
 template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf, T kPsf, T fx0, T fy0, const T* rect,
 		const T* lambda, const T* lbeta, T u, T v, T su, T sv, V3<T>& o, V3<T>& d, T& weight, T* wHero, T* wMis,
-		T rhoCore = T( 0 ), T* wSkip = nullptr, T* wLane = nullptr ){
+		T rhoCore = T( 0 ),
+#ifdef OPT_STAR_SHARES
+		StarTail<T>* tail = nullptr,
+#else
+		T* wSkip = nullptr,
+#endif
+		T* wLane = nullptr
+#ifdef OPT_PIXEL_SHARES
+		, const double* sat = nullptr
+#endif
+#ifdef OPT_LENS_LAND
+		, T* land = nullptr
+#endif
+		, const T* often = nullptr ){
+#ifdef OPT_STAR_SHARES
+	if( tail ) for( int k = 0; k < 3 * HERO_N; k++ ) tail->w[k] = T( 0 );
+#else
 	if( wSkip ) wSkip[0] = wSkip[1] = wSkip[2] = T( 0 );
+#endif
 	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = T( 0 );
 	T sx = 0, sy = 0, fx = fx0, fy = fy0;
 	if( psf ){
@@ -544,12 +617,34 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 	if( !traceFromFilm<T>( L, pF, normalized( pR - pF ), lambda[0], o, d ) ) return false;
 	weight = filmWeight<T>( L, fx, fy, pR.x, pR.y ) * area;
 	for( int c = 0; c < 3; c++ ) wHero[c] = wMis[c] = weight * lbeta[c];
+#ifdef OPT_STAR_SHARES
+	T den = 0, num[3] = { 0, 0, 0 };
+#else
 	T den = 0, num[3] = { 0, 0, 0 }, skip[3] = { 0, 0, 0 };
+#endif
 	bool heroIn = false;		// the hero's own term counted (its Jacobian can fail near a rim)
+#ifdef OPT_PIXEL_SHARES
+	const bool box = psf && sat;
+#endif
+#ifdef OPT_STAR_SHARES
+#ifndef OPT_PIXEL_SHARES
+	const bool box = false;
+#endif
+	const bool tails = tail && psf && rhoCore > T( 0 );
+	T heroTail = 0;				// the tail's share of the hero's density
+	if( tails ){
+		tail->x = box ? T( 0.5 ) * ( rect[0] + rect[2] ) : fx0;
+		tail->y = box ? T( 0.5 ) * ( rect[1] + rect[3] ) : fy0;
+	}
+#endif
 	for( int k = 0; k < HERO_N; k++ ){
 		T q[4], F, A, sk2 = 0;
 		if( k == 0 ){
 			q[0] = fx;  q[1] = fy;  q[2] = pR.x;  q[3] = pR.y;  A = area;
+#ifdef OPT_PIXEL_SHARES
+			if( box ) F = psfPixelDensity<T>( *psf, sat, lambda[0] * kPsf, rect, fx, fy );
+			else
+#endif
 			if( psf ){
 				const T s = lambda[0] * kPsf;
 				F = psfDensity<T>( *psf, sx, sy ) / ( s * s );
@@ -561,6 +656,10 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 			V3<T> qF, qR;
 			if( !traceToFilm<T>( L, o + d, d * T( -1 ), lambda[k], qF, qR ) ) continue;
 			q[0] = qF.x;  q[1] = qF.y;  q[2] = qR.x;  q[3] = qR.y;
+#ifdef OPT_PIXEL_SHARES
+			if( box ) F = psfPixelDensity<T>( *psf, sat, lambda[k] * kPsf, rect, q[0], q[1] );
+			else
+#endif
 			if( psf ){
 				const T s = lambda[k] * kPsf, ax = ( q[0] - fx0 ) / s, ay = ( q[1] - fy0 ) / s;
 				F = psfDensity<T>( *psf, ax, ay ) / ( s * s );
@@ -572,32 +671,65 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 			if( !( A > T( 0 ) ) ) continue;
 		}
 		if( !( F > T( 0 ) ) ) continue;
+#ifdef OPT_STAR_SHARES
+		T part = 0;
+		if( tails ){
+#ifdef OPT_PIXEL_SHARES
+			if( box ){
+				part = T( 1 ) - psfPixelDensity<T>( *psf, sat, lambda[k] * kPsf, rect, q[0], q[1], rhoCore ) / F;
+				if( part < T( 0 ) ) part = T( 0 );
+			}
+			else
+#endif
+			part = sk2 > rhoCore * rhoCore ? T( 1 ) : T( 0 );
+			if( k == 0 ) heroTail = part;
+			tail->lambda[k] = lambda[k];
+			tail->pc[k] = F / A;
+			for( int c = 0; c < 4; c++ ) tail->q[4 * k + c] = q[c];
+		}
+#endif
 		// mrt-115: |J| in closed form (rayJacobianExact): exact, and no traces
 		const T J = rayJacobianExact<T>( L, q[0], q[1], q[2], q[3] );
 		if( !( J > T( 0 ) ) ) continue;
-		den += F / ( A * J );
+		den += often ? often[k] * F / ( A * J ) : F / ( A * J );
 		if( k == 0 ) heroIn = true;
 		const T g = F * (T)L.weightNorm;		// F x filmWeight / J: filmWeight is J x weightNorm
 		if( wLane ) wLane[k] = g;
+#ifdef OPT_LENS_LAND
+		if( land ){ land[2 * k] = q[0];  land[2 * k + 1] = q[1]; }
+#endif
 		for( int c = 0; c < 3; c++ ) num[c] += g * lbeta[3 * k + c];
+#ifdef OPT_STAR_SHARES
+		if( tails ) for( int c = 0; c < 3; c++ ) tail->w[3 * k + c] = g * part * lbeta[3 * k + c];
+#else
 		if( wSkip && rhoCore > T( 0 ) && sk2 > rhoCore * rhoCore && pupilArea<T>( L, fx0, fy0, q[2], q[3] ) > T( 0 ) )
 			for( int c = 0; c < 3; c++ ) skip[c] += g * lbeta[3 * k + c];
+#endif
 	}
 	// without the hero's term the others alone would drop its share: the hero alone
 	if( den > T( 0 ) && heroIn ){
 		for( int c = 0; c < 3; c++ ){
 			wMis[c] = num[c] / den;
+#ifndef OPT_STAR_SHARES
 			if( wSkip ) wSkip[c] = skip[c] / den;
+#endif
 		}
+#ifdef OPT_STAR_SHARES
+		if( tails ) for( int k = 0; k < 3 * HERO_N; k++ ) tail->w[k] /= den;
+#endif
 		if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] /= den;
 	}
 	else if( wLane ){		// the hero alone: wLane[0] = weight, the others 0
 		for( int k = 1; k < HERO_N; k++ ) wLane[k] = T( 0 );
-		wLane[0] = weight;
+		wLane[0] = often ? weight / often[0] : weight;
 	}
+#ifdef OPT_STAR_SHARES
+	if( tails && !( den > T( 0 ) && heroIn ) ) for( int k = 0; k < 3 * HERO_N; k++ ) tail->w[k] = k < 3 ? heroTail * wHero[k] : T( 0 );
+#else
 	else if( wSkip && rhoCore > T( 0 ) && psf && sx * sx + sy * sy > rhoCore * rhoCore
 			&& pupilArea<T>( L, fx0, fy0, pR.x, pR.y ) > T( 0 ) )
 		for( int c = 0; c < 3; c++ ) wSkip[c] = wHero[c];
+#endif
 	return true;
 }
 
@@ -605,20 +737,30 @@ template<class T> OPT_HD bool heroLens( const LensSystem& L, const PsfView* psf,
 //  wavelength, only the PSF's scale differs. The film offset (dx, dy) is drawn at
 //  the hero's scale (kPsf: film units per (lambda / D) per nm); the weights are the
 //  balance heuristic over the four scales. wHero = lbeta[0]; wLane (mrt-102) as heroLens's.
+//  sat, rect, (x0, y0) (mrt-186): by the pattern averaged over the pixel rect, as heroLens;
+//  (x0, y0) the point drawn in it.
 template<class T> OPT_HD void heroPsf( const PsfView& P, T kPsf, const T* lambda, const T* lbeta, T su, T sv,
-		T& dx, T& dy, T* wHero, T* wMis, T* wLane = nullptr ){
+		T& dx, T& dy, T* wHero, T* wMis, T* wLane = nullptr
+#ifdef OPT_PIXEL_SHARES
+		, const double* sat = nullptr, const T* rect = nullptr, T x0 = T( 0 ), T y0 = T( 0 )
+#endif
+		, const T* often = nullptr ){
 	T sx, sy;
 	samplePsf<T>( P.row, P.col, P.n, P.perUnit, su, sv, sx, sy );
 	dx = sx * lambda[0] * kPsf;  dy = sy * lambda[0] * kPsf;
 	T den = 0, num[3] = { 0, 0, 0 };
 	for( int k = 0; k < HERO_N; k++ ){
 		const T s = lambda[k] * kPsf;
+#ifdef OPT_PIXEL_SHARES
+		const T F = sat ? psfPixelDensity<T>( P, sat, s, rect, x0 + dx, y0 + dy ) : psfDensity<T>( P, dx / s, dy / s ) / ( s * s );
+#else
 		const T F = psfDensity<T>( P, dx / s, dy / s ) / ( s * s );
-		den += F;
+#endif
+		den += often ? often[k] * F : F;
 		if( wLane ) wLane[k] = F;
 		for( int c = 0; c < 3; c++ ) num[c] += F * lbeta[3 * k + c];
 	}
-	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = den > T( 0 ) ? wLane[k] / den : T( k == 0 );
+	if( wLane ) for( int k = 0; k < HERO_N; k++ ) wLane[k] = den > T( 0 ) ? wLane[k] / den : T( k == 0 );		// (often as heroLens's)
 	for( int c = 0; c < 3; c++ ){
 		wHero[c] = lbeta[c];
 		wMis[c] = den > T( 0 ) ? num[c] / den : lbeta[c];
@@ -637,9 +779,14 @@ template<class T> OPT_HD void heroPsf( const PsfView& P, T kPsf, const T* lambda
 // offset is pf' - pf0, its density PSF(pf' - pf0) on the film. Over (film offset,
 // rear-plane point) the draw's density is pdfA(y) x |d y / d pf'| / area(bounds(pf0)),
 // |d y / d pf'| the Jacobian from the film to the plane tangent to the emitter at y.
-// The two techniques split the integral without overlap: starNee takes the tail of
-// the PSF (beyond rhoCore lambda / D), for a lamp seen directly, with pr inside the
-// pixel point's bounds; the camera ray (heroLens's wSkip) takes everything else.
+// The camera ray takes the PSF's core and what is no lamp seen directly alone. In the tail
+// (beyond rhoCore lambda / D) both find the lamp, and the balance heuristic (Veach ch. 9)
+// shares the light, wavelength by wavelength (mrt-206): with pn the density above and
+// pc = F / A that of a camera ray drawn at the wavelength (F the PSF's on the film, A the
+// bounds' area at the film point), starNee's point has pn / ( pn + pc ) of it and the camera
+// ray, where it meets the lamp itself, pc / ( pn + pc ) (starSkip takes the rest out). Until
+// then starNee had all of the tail: next to a lamp that fills many pixels it draws a near point
+// so rarely (pn far under pc) that one sample came to thousands of times the lamp's own light.
 
 template<class T> struct LensFrame { V3<T> eye, U, V, W; T unitsPerMm, pupilZ; };
 
@@ -701,13 +848,57 @@ template<class T> OPT_HD bool solveFilmFor( const LensSystem& L, const LensFrame
 	return false;
 }
 
-// The PSF tail's weight for one wavelength once solveFilmFor has found (fx, fy):
-//  PSF density on the film (per mm^2) if the offset from (fx0, fy0) is in the tail, else 0
-template<class T> OPT_HD T psfTail( const PsfView& P, T kPsf, T lambda, T rhoCore, T fx0, T fy0, T fx, T fy ){
-	const T s = lambda * kPsf, ax = ( fx - fx0 ) / s, ay = ( fy - fy0 ) / s;
-	if( ax * ax + ay * ay <= rhoCore * rhoCore ) return T( 0 );
-	return psfDensity<T>( P, ax, ay ) / ( s * s );
+#ifdef OPT_STAR_SHARES
+// starNee's weight for wavelength lambda once solveFilmFor has found (fx, fy) from (fx0, fy0): the light
+//  F filmWeight in the PSF's tail over pn + pc (above), 0 in the core. (rx, ry): the rear-plane point, drawn from
+//  bounds of the area area0; pA: the point's density on the emitters; jac: solveFilmFor's.
+//  sat, rect (mrt-186): F averaged over the pixel, (fx0, fy0) its middle, the core a square
+template<class T> OPT_HD T starWeight( const LensSystem& L, const PsfView& P, T kPsf, T lambda, T rhoCore, T fx0, T fy0,
+		T fx, T fy, T rx, T ry, T pA, T jac, T area0
+#ifdef OPT_PIXEL_SHARES
+		, const double* sat = nullptr, const T* rect = nullptr
+#endif
+		){
+	const T s = lambda * kPsf;
+	T F, tail;
+#ifdef OPT_PIXEL_SHARES
+	if( sat ){
+		F = psfPixelDensity<T>( P, sat, s, rect, fx, fy );
+		tail = F - psfPixelDensity<T>( P, sat, s, rect, fx, fy, rhoCore );
+	}
+	else
+#endif
+	{
+		const T ax = ( fx - fx0 ) / s, ay = ( fy - fy0 ) / s;
+		if( ax * ax + ay * ay <= rhoCore * rhoCore ) return T( 0 );
+		F = tail = psfDensity<T>( P, ax, ay ) / ( s * s );
+	}
+	if( !( tail > T( 0 ) ) ) return T( 0 );
+	const T A = pupilArea<T>( L, fx, fy, rx, ry );		// 0: no camera ray comes this way
+	return tail * filmWeight<T>( L, fx, fy, rx, ry ) / ( pA * jac / area0 + ( A > T( 0 ) ? F / A : T( 0 ) ) ) / (T)HERO_N;
 }
+
+// The camera ray sees an emitter directly at y (normal ny; relative to F.eye's origin), which starNee draws with
+//  density pA per area: the RGB share of its radiance that is starNee's, out of the ray's wMis. The density is worked out
+//  as starNee would come to this point, by its own search from the same start: what that does not find is all the camera's.
+template<class T> OPT_HD void starSkip( const LensSystem& L, const LensFrame<T>& F, const StarTail<T>& S, V3<T> y, V3<T> ny, T pA, T* wSkip ){
+	wSkip[0] = wSkip[1] = wSkip[2] = T( 0 );
+	if( !( pA > T( 0 ) ) ) return;
+	for( int k = 0; k < HERO_N; k++ ){
+		const T* w = S.w + 3 * k;
+		if( w[0] == T( 0 ) && w[1] == T( 0 ) && w[2] == T( 0 ) ) continue;
+		const T* q = S.q + 4 * k;
+		const T area0 = pupilArea<T>( L, S.x, S.y, q[2], q[3] );
+		if( !( area0 > T( 0 ) ) ) continue;
+		T fx, fy, jac;
+		V3<T> ow, dw;
+		if( !solveFilmFor<T>( L, F, y, ny, q[2], q[3], S.lambda[k], S.x, S.y, fx, fy, ow, dw, jac ) ) continue;
+		if( ofabs( fx - q[0] ) + ofabs( fy - q[1] ) > T( 1e-3 ) * (T)L.filmHalfDiag ) continue;		// another ray through the same point
+		const T pn = pA * jac / area0, share = pn / ( pn + S.pc[k] );
+		for( int c = 0; c < 3; c++ ) wSkip[c] += w[c] * share;
+	}
+}
+#endif
 
 ///////////// mrt-92: veiling glare, the scatter PSF on the camera ray /////////////////
 //

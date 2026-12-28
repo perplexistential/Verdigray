@@ -32,6 +32,7 @@
 #ifndef TEXFILTER_H
 #define TEXFILTER_H
 
+#include <algorithm>
 #include <cmath>
 #include <gmVec3.h>
 #include "ray.h"
@@ -92,6 +93,29 @@ RayDiff transfer( const RayDiff& in, const gmVector3& p, const Footprint& fp, co
 	out.valid = true;
 	return out;
 }
+
+// the same, all of it from the ray's differentials `in` at the hit; dN oriented as N by sgn
+template<class NewDir>
+RayDiff bounced( const RayDiff& in, hit_t& hit, const gmVector3& p, const gmVector3& N, double sgn, NewDir newDir ){
+	if( !in.valid ) return RayDiff();
+	const Footprint fp = footprint( in, hit, p );
+	gmVector3 dndx, dndy;
+	normalDerivs( hit, p, fp, dndx, dndy );
+	return transfer( in, p, fp, N, dndx * sgn, dndy * sgn, newDir );
+}
+// ... whose rules are these: off a mirror share, off glass, into or out of glass (eta: the index before over the one after)
+struct OffMirror { bool operator()( const gmVector3& d, const gmVector3& n, gmVector3& out ) const { out = d - n * ( 2.0 * dot( d, n ) );  return true; } };
+struct OffGlass { bool operator()( const gmVector3& d, const gmVector3& n, gmVector3& out ) const { out = d + n * ( 2.0 * std::min( 1.0, -dot( d, n ) ) );  return true; } };
+struct IntoGlass {
+	double eta;
+	bool operator()( const gmVector3& d, const gmVector3& n, gmVector3& out ) const {
+		const double ci = std::min( 1.0, -dot( d, n ) );
+		const double s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
+		if( s2 >= 1.0 ) return false;
+		out = d * eta + n * ( eta * ci - sqrt( 1.0 - s2 ) );
+		return true;
+	}
+};
 
 // the object-space footprint (objectPoint(p + dp) - objectPoint(p)) of a solid texture
 template<class ToObject>

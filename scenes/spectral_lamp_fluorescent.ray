@@ -2,9 +2,7 @@
 # a lime) lit by one fluorescent lamp (spectrum fluorescent, colour scaled to equal brightness) so only the hues change. Sodium is one orange line: every hue collapses.
 begin_frame
   integrator path
-  max_bounces 6
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

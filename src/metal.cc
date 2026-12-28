@@ -104,6 +104,17 @@ double Light::solidAngle( const gmVector3& p ){
 	return std::min( 2.0 * M_PI, std::max( 1e-6, sampleArea() * c / d2 ) );
 }
 
+void Light::lampLeaves( const gmVector3& p, const gmVector3& wi, gmVector3& y, gmVector3& ny ){
+	if( shape != SPHERE || !standsIn() ) return;
+	ny = gmVector3();
+	const gmVector3 o = p - position;
+	const double b = dot( o, wi ), c = dot( o, o ) - radius * radius, disc = b * b - c;
+	if( !( c > 0.0 && b < 0.0 && disc > 0.0 ) ) return;
+	const double t = -b - sqrt( disc );
+	y = p + wi * t;
+	ny = ( o + wi * t ) / radius;
+}
+
 ///////////// Scene::calcMetalColor /////////////////////////////////////////
 
 gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
@@ -200,16 +211,25 @@ gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
 		double tLight = inf;
 		for( list<Light*>::iterator it = lightsInScene.begin(); it != lightsInScene.end(); it++ ){
 			double tl;
+			if( material::lampsPass && !(*it)->isTraced() ) continue;		// (below)
 			if( (*it)->hitBy( p, wi, tl ) && tl < tLight ){ tLight = tl; hitLight = *it; }
 		}
 		shadowRay.set_dir( wi );
-		if( hitLight && !occluded( shadowRay, gmEPSILON, tLight - gmEPSILON, time ) ){
-			int nL = hitLight->gridN() * hitLight->gridN();
-			double pl = hitLight->pdfToward( p, wi, tLight ),
+		auto lit = [&]( Light* l, double t ){
+			int nL = l->gridN() * l->gridN();
+			double pl = l->pdfToward( p, wi, t ),
 			       pb = ggx::pdfVNDF( woL, wiL, ax, ay );
 			double w = nB * pb / ( nL * pl + nB * pb );
-			gmVector3 Le = hitLight->getColor() * ( M_PI / hitLight->solidAngle( p ) );
+			gmVector3 Le = l->getColor() * ( M_PI / l->solidAngle( p ) );
 			refl += mul( weight, Le ) * w;
+		};
+		// mrt-206, `--lamps-pass`: it takes the light of each `geometry off` lamp on its way and goes on, as in tracePath
+		if( material::lampsPass ) for( Light* l : lightsInScene ){
+			double t;
+			if( !l->isTraced() && l->hitBy( p, wi, t ) && t < tLight && !occluded( shadowRay, gmEPSILON, t - gmEPSILON, time ) ) lit( l, t );
+		}
+		if( hitLight && !occluded( shadowRay, gmEPSILON, tLight - gmEPSILON, time ) ){
+			lit( hitLight, tLight );
 			continue;
 		}
 

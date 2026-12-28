@@ -8,7 +8,7 @@
   spectral_paints
 
 Units: 1 = 10 cm, y up. Run from anywhere:  python3 scenes/make_spectral.py [--draft]
-  --draft   laptop settings: xres 320, n 4 (n 8 for the glass panels); default is xres 640, n 12 (n 16 glass)
+  --draft   quick settings: xres 320, n 4 (n 8 for the glass panels); default is xres 640, n 12 (n 16 glass)
 Render the sheet:  tools/spectral_sheet.sh [threads] [--draft]
 """
 import os, sys
@@ -98,9 +98,9 @@ GLASS = ("        color .02 .02 .02\n        ambient 0 0 0\n        phong 200\n 
          "        reflectivity .04 .04 .04\n        refract_extinct 1 1 1\n        refract_index %s\n        absorption %s\n")
 
 
-def write(name, header, body, eye, coi, focal=.8, aspect=1.5, bounces=6, n=None, bg="0 0 0", exposure=None):
+def write(name, header, body, eye, coi, focal=.8, aspect=1.5, n=None, bg="0 0 0", exposure=None):
     text = "".join("# %s\n" % l for l in header.strip().split("\n"))
-    text += "begin_frame\n  integrator path\n  max_bounces %d\n  tonemap agx\n  denoise on\n" % bounces
+    text += "begin_frame\n  integrator path\n  tonemap agx\n"
     if exposure is not None:
         text += "  exposure %s\n" % exposure
     text += "\n  begin_scene\n    background %s\n\n%s\n  end_scene\n" % (bg, body)
@@ -116,16 +116,17 @@ def fluor(uv):
     b = ""
     if uv:
         b += ("    # the blacklight tube: a long glowing bar (dim violet to the eye), and the UV-A lamp under it\n"
-              "    begin_light\n      position 0 1.7 -2.6\n      size 6 .5\n      normal 0 -1 .35\n      shadow_samples 16\n"
+              # (`size`: along the slope, then along x, scene.cc: a rectangle's edges by its normal)
+              "    begin_light\n      position 0 1.45 -2.6\n      size .5 6\n      normal 0 -1 .35\n      shadow_samples 16\n"
               "      spectrum blacklight\n      color 5 5 5\n      falloff 4.52\n    end_light\n"
               "    begin_light\n      position -2 5 5\n      size 3 3\n      normal 0 -.6 -1\n      shadow_samples 4\n"
               "      spectrum daylight\n      color .012 .012 .012\n      falloff 13.3\n    end_light\n")
-        tube = "        color .6 .55 .75\n        ambient 0 0 0\n        emission .9 .35 2.2\n"
+        tube = "        color .6 .55 .75\n        ambient 0 0 0\n        phong 1\n        emission .9 .35 2.2\n"
     else:
         b += ("    # ordinary light: a big soft daylight lamp (the tube is off)\n"
               "    begin_light\n      position 0 5 2\n      size 5 4\n      normal 0 -1 -.25\n      shadow_samples 16\n"
               "      spectrum daylight\n      color 1.2 1.2 1.2\n      falloff 7.27\n    end_light\n")
-        tube = "        color .75 .75 .78\n        ambient .1 .1 .1\n"
+        tube = "        color .75 .75 .78\n        ambient .1 .1 .1\n        phong 1\n"
     b += box((-3, 1.55, -2.95), (3, 1.85, -2.65), tube, "the tube fitting (lit violet when the blacklight is on)")
     b += floor(-1, mat(".16 .1 .07", phong=10, spec=.1)).replace("floor", "dark wooden desk")
     b += wall(-4, mat(".12 .12 .14"), -1, 8)
@@ -205,7 +206,7 @@ def water():
     b += sphere("-2.3 -.35 .7", .65, mat(".95 .8 .05", phong=30, spec=.1), "a yellow ball beside it")
     head = ("scenes/spectral_water.ray: row 4, light absorbed by wavelength. A tall tank, 2 x 4 x 2 units of pure water (absorption water 8: 8 m per\n"
             "unit, refract_index 1.33), on white. Red goes first: the red ball behind it dims, and the water turns blue-green with the path length.")
-    write("spectral_water", head, b, "0 1.3 11", "0 .9 0", focal=1.3, bounces=8, n=N_GLASS)
+    write("spectral_water", head, b, "0 1.3 11", "0 .9 0", focal=1.3, n=N_GLASS)
 
 
 def didymium(lamp):
@@ -216,7 +217,7 @@ def didymium(lamp):
     b += block((0, -.049, 0), (1.3, .95, .75), 30, GLASS % ("1.55", "didymium 3"), "a thick block of didymium glass (absorption didymium 3), turned 30 degrees, 1 mm above the floor")
     head = ("scenes/spectral_didy_%s.ray: row 4, didymium glass. A thick glass block (refract_index 1.55, absorption didymium 3) on white under one %s\n"
             "lamp, a large soft light. Didymium absorbs a narrow yellow band: lavender in daylight, pinker under tungsten, nearly black under sodium." % (lamp, lamp))
-    write("spectral_didy_" + lamp, head, b, "0 1.4 8.5", "0 .2 0", focal=1.5, bounces=8, n=N_GLASS)
+    write("spectral_didy_" + lamp, head, b, "0 1.4 8.5", "0 .2 0", focal=1.5, n=N_GLASS)
 
 
 water()

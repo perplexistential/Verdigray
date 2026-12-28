@@ -7,7 +7,7 @@ under the studio HDRI, the bubbles under the sky HDRI (make fetch-hdri).
   scenes/iridescence_oil.ray       (2) an oil slick on a dark wet floor, tempered steel, anodised titanium
   scenes/iridescence_coat.ray      (3) a film on the clearcoat: chameleon car paint, a beetle shell
 
-Path traced, AgX, denoised. Run from anywhere:  python3 scenes/make_iridescence.py
+Path traced, AgX. Run from anywhere:  python3 scenes/make_iridescence.py
 Render the sheet:  tools/iridescence_sheet.sh
 """
 import os
@@ -15,10 +15,7 @@ import os
 here = os.path.dirname(os.path.abspath(__file__))
 
 STUDIO = """  integrator path
-  max_bounces 8
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure %(exposure)s
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate %(rotate)s
@@ -129,6 +126,7 @@ def write(name, text):
 
 MATTE = """        color %(g)s
         ambient .1 .1 .1
+        phong 1
         specular 0"""
 
 # (1) soap bubbles: one sphere each, thin-walled, the sheet is a ~400 nm water film whose
@@ -149,13 +147,14 @@ bubbles = [("-0.55 0.35 0.3", 0.95, 420, 1.3, 0.65),
 # Real bubble photos are bright: the partly cloudy sky HDRI (kloofendal, CC0) is the
 #  visible backdrop, and a big softbox behind the camera puts a window in each bubble,
 #  so the swirls read as colour over light. No floor: they float in the sky.
+# The sun is mirrored in every wall, images far smaller than a pixel: `bloom eye` spreads each into a soft glow, as an eye does.
 SKY = STUDIO.replace("studio_small_09_2k.hdr", "kloofendal_48d_partly_cloudy_puresky_2k.hdr")
 scene1 = panel(-5, 5, -2, 5, 7.5, 2.5, "a softbox behind the camera: a window in each bubble", back=True)
 for i, (pos, r, d, s, a) in enumerate(bubbles):
     scene1 += sphere(pos, r, BUBBLE % {"d": d, "s": s, "a": a}, "bubble %d: %s nm film" % (i + 1, d))
 write("iridescence_bubbles", frame(
     "scenes/iridescence_bubbles.ray: soap bubbles against the sky (thin_walled on, thin_film 350-600 1.33, thin_film_noise)",
-    SKY % {"exposure": -0.3, "rotate": 40, "visible": "on"},
+    SKY % {"exposure": -0.3, "rotate": 40, "visible": "on"} + "  bloom eye\n",
     scene1, eye="0 -0.4 5.4", coi="0 0.45 0"))
 
 # (2) an oil slick: a ~450 nm oil film (1.47) on a dark wet patch (water, plastic_ior 1.33),

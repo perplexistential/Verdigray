@@ -2,7 +2,7 @@
 # 12 m wide (x -6..6), 10 m high, 24 m long (z 0..24). Stone floor, walls and columns; a timber ceiling;
 # an open archway (6 m wide x 7 m high) in the far wall, with daylight showing through. Two rows of five
 # 1 m square stone columns run down the hall at x = -4.5..-3.5 and 3.5..4.5.
-# Retuned: the lead heard 12 s at 125 Hz (all stone, closed) as rumble. The open archway (rays escape, so
+# Retuned: 12 s at 125 Hz (all stone, closed) sounded like rumble. The open archway (rays escape, so
 # it absorbs fully) and the `acoustic wood` ceiling bring it to about 3.3 s at 1 kHz (3.6 s at 125 Hz).
 # The camera and the listener stand at one end (z = 1, head height 1.7 m) looking down the hall; the warm
 # sphere at z = 13, 1.4 m up, marks the clap. The source sits 0.4 m in front of it (z = 12.6), because a

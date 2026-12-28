@@ -25,14 +25,15 @@ The converter links `third_party/meshoptimizer` (MIT, Arseny Kapoulkine); the me
 **Not in the repo** (git-ignored): both are over 5 MB, so they are fetched rather than committed. `make fetch-hdri` (`models/fetch-hdri.sh`) downloads them one at a time from Poly Haven's file server, with an honest client name, and checks their MD5s against Poly Haven's API (`api.polyhaven.com/files/<asset>`). Used by `scenes/metals_studio.ray`, `metals_sky.ray` and `caustics_studio.ray` (`scenes/make_hdr_env.py`).
 The `.hdr` reader in `mray` is `third_party/stb/stb_image.h` (v2.34, Sean Barrett; public domain or MIT, your choice).
 
-## textures/: two PBR texture sets (surface relief)
+## textures/: three PBR texture sets (surface relief)
 
 | Files | Source | Licence |
 |---|---|---|
 | `textures/red_brick_03_{diff,nor_gl,disp}_1k.png` | [Red Brick 03](https://polyhaven.com/a/red_brick_03) by Rob Tuytel, Poly Haven, 1k PNG (about 2 MB each): colour, OpenGL normal map, displacement; 1 x 1 m | **CC0** ([polyhaven.com/license](https://polyhaven.com/license)) |
 | `textures/bark_brown_02_{diff,nor_gl,disp}_1k.png` | [Bark Brown 02](https://polyhaven.com/a/bark_brown_02) by Rob Tuytel, Poly Haven, 1k PNG: the same three maps; 1 x 1 m | **CC0** |
+| `textures/tree_bark_03_diff_2k.jpg` (3.8 MB), `textures/tree_bark_03_disp_2k.png` (6.3 MB) | [Tree Bark 03](https://polyhaven.com/a/tree_bark_03) by Rob Tuytel, Poly Haven, 2k: colour and displacement; 1 x 1 m; the full height range is 4.6 cm by our own estimate from its normal map (the files do not say); for `scenes/wiki/make_bark.py` | **CC0** |
 
-**Not in the repo** (git-ignored): about 13 MB in all. `make fetch-textures` (`models/fetch-textures.sh`) downloads them one at a time from Poly Haven's file server, with an honest client name, and checks their MD5s against Poly Haven's API. Used by the `scenes/relief_*.ray` scenes (`scenes/make_surface_relief.py`). PNG and JPEG are read by the same `third_party/stb/stb_image.h`.
+**Not in the repo** (git-ignored): about 23 MB in all. `make fetch-textures` (`models/fetch-textures.sh`) downloads them one at a time from Poly Haven's file server, with an honest client name, and checks their MD5s against Poly Haven's API. Used by the `scenes/relief_*.ray` scenes (`scenes/make_surface_relief.py`). PNG and JPEG are read by the same `third_party/stb/stb_image.h`.
 
 ## relief/: two small meshes with UVs
 

@@ -5,6 +5,7 @@
 // *****************************************************************************
 
 #include "env.h"
+#include "file_stamp.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -45,12 +46,17 @@ static double sampleCdf( const double* cdf, int n, double u, int& cell ){
 	return ( o + du ) / n;
 }
 
+void EnvMap::look( const std::string& path ){
+	int w = 0, h = 0, n = 0;
+	if( !stbi_info( path.c_str(), &w, &h, &n ) )
+		filestamp::miss( path, std::string( "environment: " ) + stbi_failure_reason() + " (a Radiance .hdr is needed; `make fetch-hdri` downloads two)" );
+}
+
 bool EnvMap::load( const std::string& path ){
 	int n = 0;
 	float* data = stbi_loadf( path.c_str(), &w, &h, &n, 3 );
 	if( !data ){
-		cerr << "environment: cannot read '" << path << "': " << stbi_failure_reason()
-			<< " (a Radiance .hdr is needed; `make fetch-hdri` downloads two)" << endl;
+		filestamp::miss( path, std::string( "environment: " ) + stbi_failure_reason() + " (a Radiance .hdr is needed; `make fetch-hdri` downloads two)" );
 		w = h = 0;
 		return false;
 	}
@@ -167,6 +173,10 @@ gmVector3 EnvMap::sample( double u0, double u1, gmVector3& wi, double& pdf ) con
 	return Le( wi );
 }
 
+double EnvMap::top( void ) const {
+	return rgb.empty() ? 0.0 : (double)*std::max_element( rgb.begin(), rgb.end() ) * intensity;
+}
+
 double EnvMap::pdf( const gmVector3& dir ) const {
 	if( w == 0 ) return 0.0;
 	const double sinT = sqrt( std::max( 0.0, 1.0 - dir[1] * dir[1] ) );
@@ -174,4 +184,44 @@ double EnvMap::pdf( const gmVector3& dir ) const {
 	double u, v;
 	toUV( dir, u, v );
 	return texelPdfUV( u, v ) / ( 2.0 * M_PI * M_PI * sinT );
+}
+
+int EnvMap::brightSpots( double least, double wide, std::vector<lampthin::Light>& out ) const {
+	const double PART = 1.0 / 50.0;
+	auto top = [&]( int x, int y ){ const gmVector3 c = texel( x, y );  return std::max( c[0], std::max( c[1], c[2] ) ) * intensity; };
+	auto toDir = [&]( double x, double y ){		// of map place (x, y), texels: the way back of toUV
+		const double theta = y / h * M_PI, phi = ( x / w - 0.5 ) * 2.0 * M_PI, a = sin( theta ) * cos( phi ), b = sin( theta ) * sin( phi );
+		return gmVector3( cosR * a + sinR * b, cos( theta ), -sinR * a + cosR * b );
+	};
+	std::vector<std::pair<double, int>> peaks;
+	for( int y = 0; y < h; y++ ) for( int x = 0; x < w; x++ ) if( top( x, y ) > least ) peaks.push_back( { -top( x, y ), y * w + x } );
+	std::sort( peaks.begin(), peaks.end() );
+	std::vector<char> had( peaks.empty() ? 0 : (size_t)w * h, 0 );
+	std::vector<int> spot;
+	int tooWide = 0;
+	for( const std::pair<double, int>& p : peaks ){
+		if( had[p.second] ) continue;
+		const double over = std::max( least, -p.first * PART );
+		spot.assign( 1, p.second );
+		had[p.second] = 1;
+		gmVector3 sum;
+		for( size_t i = 0; i < spot.size(); i++ ){
+			const int x = spot[i] % w, y = spot[i] / w;
+			sum += toDir( x + 0.5, y + 0.5 ) * ( top( x, y ) * sin( ( y + 0.5 ) / h * M_PI ) );
+			for( int dy = -1; dy <= 1; dy++ ) for( int dx = -1; dx <= 1; dx++ ){
+				const int a = ( x + dx + w ) % w, b = y + dy;
+				if( b < 0 || b >= h || had[(size_t)b * w + a] || !( top( a, b ) > over ) ) continue;
+				had[(size_t)b * w + a] = 1;
+				spot.push_back( b * w + a );
+			}
+		}
+		if( !( sum.length() > 0.0 ) ) continue;
+		sum.normalize();
+		double r = 0.0;		// to the far corners of its texels (a lookup is bilinear: half a texel more at the edge is dim)
+		for( int i : spot ) for( int q = 0; q < 4; q++ )
+			r = std::max( r, acos( std::max( -1.0, std::min( 1.0, dot( sum, toDir( i % w + ( q & 1 ), i / w + ( q >> 1 ) ) ) ) ) ) );
+		if( r > wide ) tooWide++;
+		else out.push_back( { true, sum, r, -p.first } );
+	}
+	return tooWide;
 }

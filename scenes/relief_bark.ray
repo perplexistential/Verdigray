@@ -4,15 +4,12 @@
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure 0
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100
   environment_intensity 0.08
   environment_visible off
-  denoise on
 
   begin_scene
     background .05 .05 .055

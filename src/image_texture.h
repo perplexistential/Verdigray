@@ -34,6 +34,7 @@ class image_texture{
 		//  file has changed on disk (file_stamp.h), and endFrame() lets go of the files not
 		//  asked for since the last call (a material that has one keeps its own hold)
 		static std::shared_ptr<image_texture> load( const std::string& path );
+		static void uses( const std::string& path );		// a surface kept from the last frame has it (surface_pool.h)
 		static void endFrame( void );
 		// this image's own number: never used again, as a freed image's address may be
 		const uint64_t id = nextId();
@@ -58,8 +59,18 @@ class image_texture{
 		// n channel values of level l from value `first` on (3 a texel, row 0 at v = 1),
 		//  as 0..1 floats (mray --gpu uploads the levels with it, a piece at a time)
 		void copyLevel( int l, size_t first, size_t n, float* out ) const;
+		// the least value of the first channel, which no lookup goes below (a roughness map's: lamp_paths.cc lampImageBody). Found once
+		double least( void ) const;
 		// the first channel only (height maps)
 		double height( double u, double v ) const { return sample( u, v )[0]; }
+
+		// mrt-194 (skin.h, bump_roughness): from a tangent-space normal map, the map of
+		//  its slopes and their squares: (sx, sy, sx^2 + sy^2), s = -n.xy / max(0.1, n.z)
+		//  (the tilt Scene::surfaceAlbedo gives the normal, at strength 1). Filtered
+		//  over a footprint (filter()) it gives the mean slope and the mean square, so
+		//  the variance the footprint averaged away (Hery, Kass, Ling 2014; LEAN).
+		//  One per normal map, kept while a material holds it
+		static std::shared_ptr<image_texture> slopeMoments( const std::shared_ptr<image_texture>& normal );
 
 		int width( void ) const { return w; }
 		int heightPx( void ) const { return h; }
@@ -73,12 +84,15 @@ class image_texture{
 		struct StbFree{ void operator()( void* p ) const; };
 		std::unique_ptr<uint8_t[], StbFree>  px8;
 		std::unique_ptr<uint16_t[], StbFree> px16;
+		std::vector<float> pxf;		// or floats as they are (slopeMoments)
 		std::string file;
 		gmVector3 texel( int x, int y ) const;
 
 		struct Level{ int w, h; std::vector<float> rgb; };
 		mutable std::vector<Level> mips;	// levels 1.. (see buildPyramid)
 		mutable std::once_flag mipsOnce;
+		mutable double leastValue = 0.0;
+		mutable std::once_flag leastOnce;
 		gmVector3 texelAt( int level, int x, int y ) const;
 		gmVector3 ewa( int level, double s, double t, double ds0, double dt0, double ds1, double dt1 ) const;
 };

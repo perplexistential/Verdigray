@@ -39,6 +39,19 @@
 //                      pupil's diameter (the thin lens: 2 x aperture x lens_units).
 //                      Stars around bright lights and the halo come from the light.
 //                      Needs `lens` or an `aperture`.
+//   film_diffraction on|off  mrt-198 (film_psf.h): the lens's diffraction pattern
+//                      spread over the finished linear picture, each pixel's light
+//                      to its neighbours (the glow a real lens gives a reflection far
+//                      over white, in place of a clipped stair-step edge), at the
+//                      view's f-number: a `lens` (or the traced stand-in for the thin
+//                      lens) its own; `lens_model thin` with an `aperture` f / D; a
+//                      pinhole `lens_fstop`, else f/8 on a `lens_film` (else 36 mm)
+//                      wide film (a pinhole with image-space lens words gets the
+//                      traced stand-in lens, autoTracedLens: f/16 unless lens_fstop). Default: off, for
+//                      every scene (a step over the finished
+//                      picture may hide what the tracer gets wrong). Never with `diffraction on` or traced `glare`,
+//                      which trace the same pattern, nor with `glare_image`. CLI: --film-diffraction on|off.
+//                      Off: the picture is the same, byte for byte, as without it.
 // *****************************************************************************
 
 #ifndef TRACED_CAMERA_H
@@ -47,6 +60,7 @@
 #include <string>
 #include <vector>
 #include "camera_optics.h"
+#include "glare_aim.h"
 
 struct TracedCameraSettings {
 	std::string lens;			// "" = off
@@ -54,6 +68,7 @@ struct TracedCameraSettings {
 	double filmWidth = 0.0;		// mm; 0 = from the view
 	double mmPerUnit = 1000.0;
 	bool   diffraction = false;
+	int    filmDiffraction = -1;	// film_diffraction: 1 on, 0 off, -1 not said (off, mray.cc)
 	int    model = 0;			// lens_model: 0 traced (default), 1 thin; the CLI's wins
 	// set by mray.cc, not by words:
 	double fitTanX = 0.0;		// tan of the view's horizontal half-angle: the film's fit (filmWidth 0)
@@ -88,11 +103,23 @@ struct TracedLens {
 	double focusShift = 0;		// mm the best focus moved the film from the paraxial focus (mrt-113)
 };
 
+// notes a lens that is neither built in nor a readable file (file_stamp.h miss)
+void lookForLens( const std::string& lens );
+
 // Builds the lens: prescription, aperture, film (at the view's aspect), focus at
 //  focusDist scene units (<= 0: infinity), exit pupil bounds and the exposure
 //  normalisation. false + a message on error.
 bool buildTracedLens( const TracedCameraSettings& s, double focusDist,
 		double aspect, int blades, double bladeRot, TracedLens& out, std::string& err );
+
+// For the lamp paths (gpu/shared/lamp_lens.h): the disc on the entrance pupil's plane that the
+//  lens's rays cross (radius, mm), and for film points spread over pixelMm2 the light a pixel
+//  gets (gain) and the camera's density at the film's centre (dens), both over cos / area.
+//  A very wide lens has rays that run nearly along the plane, and no disc holds those: they are left out, and
+//  `least` (lamp.h LensCam) is raised to LAMP_LEAST, so that such light stays the camera's (mrt-211). Else it is
+//  not touched. false: nothing gets through
+const double LAMP_LEAST = 0.1;		// a cosine to the axis: 84 degrees
+bool lampLensSetup( const optics::LensSystem& L, double pixelMm2, double& radius, double& gain, double& dens, double& least );
 
 // The aperture's Fraunhofer PSF as a sampling table (camera_optics.h samplePsf).
 struct PsfTable {
@@ -102,6 +129,8 @@ struct PsfTable {
 };
 // blades < 3: a round aperture
 void buildPsfTable( int blades, double bladeRot, PsfTable& t );
+// mrt-186: its running sums over rows and columns, (n + 1)^2, for psfPixelDensity
+void buildPsfSums( const PsfTable& t, std::vector<double>& sums );
 
 // mrt-92: the veiling glare's scatter PSF as a sampling table (camera_optics.h
 //  GlareView, glareScatter, glarePdf): the wings of the eye's PSF (Vos 1984, as
@@ -116,5 +145,18 @@ struct GlareTable {
 	optics::GlareView view( void ) const { return { cdf.data(), h.data(), dens.data(), n, a, ds }; }
 };
 void buildGlareTable( GlareTable& t );
+
+// mrt-186: glare_aim.h's map, from the first pass's rays: start, add them, build
+struct AimMap {
+	std::vector<float> sum, own;		// AimView's; empty: off
+	size_t rays = 0;
+	bool on( void ) const { return !sum.empty(); }
+	optics::AimView view( void ) const { return { sum.data(), own.data() }; }
+	void start( void );
+	void add( const optics::AimHit* h, size_t n );
+	void build( void );
+private:
+	std::vector<double> cnt, sq, sqOwn;	// per node: rays, and the sums of their squares
+};
 
 #endif

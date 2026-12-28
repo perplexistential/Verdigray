@@ -77,6 +77,27 @@ def project(p, eye=EYE, coi=COI):
 
 
 # ---------------------------------------------------------------- OBJ writing
+def bends(pts, widest, step=10.0):
+    """The polyline with each bend over 15 degrees turned into an arc in steps of at most `step` degrees; it starts at
+    most `widest` from the bend, and never past 0.45 of the shorter side (the next bend has its arc too)."""
+    out = [pts[0]]
+    for a, b, c in zip(pts, pts[1:], pts[2:]):
+        u, v = norm(vsub(b, a)), norm(vsub(c, b))
+        t = math.acos(max(-1.0, min(1.0, dot(u, v))))
+        if t <= math.radians(15):
+            out.append(b)
+            continue
+        d = min(widest, 0.45 * math.dist(a, b), 0.45 * math.dist(b, c))
+        r = d / math.tan(t / 2)
+        w = norm(vsub(v, vmul(u, dot(u, v))))              # square to u, toward the bend's inside
+        p = vsub(b, vmul(u, d))
+        n = math.ceil(math.degrees(t) / step)
+        for k in range(n + 1):
+            x = t * k / n
+            out.append(vadd(p, vadd(vmul(u, r * math.sin(x)), vmul(w, r * (1 - math.cos(x))))))
+    return out + [pts[-1]]
+
+
 class Mesh:
     def __init__(self):
         self.v, self.vt, self.f = [], [], []
@@ -106,8 +127,9 @@ class Mesh:
         if "Z" in faces: self.quad(P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1))
         if "z" in faces: self.quad(P(x1, y0, z0), P(x0, y0, z0), P(x0, y1, z0), P(x1, y1, z0))
 
-    def tube(self, pts, r, segs=12, cap=True):
-        """A round tube along a polyline (ring frames by parallel transport)."""
+    def tube(self, pts, r, segs=24, cap=True):
+        """A round tube along a polyline, its bends rounded (ring frames by parallel transport)."""
+        pts = bends(pts, 6 * r)
         rings = []
         t0 = norm(vsub(pts[1], pts[0]))
         ref = (0, 0, 1) if abs(t0[2]) < 0.9 else (1, 0, 0)
@@ -430,7 +452,7 @@ def brick_mat(variant):
                "texture_map %s" % tex, "normal_map %s_nor_gl_1k.png strength 1.2" % BRICK)
 
 
-GARAGE_DARK = mat("color .012 .012 .011", "specular 0")
+GARAGE_DARK = mat("color .012 .012 .011", "ambient 0 0 0", "phong 1", "specular 0")
 GARAGE_FLOOR = mat("color .03 .03 .029", "plastic", "roughness 0.45")
 PEEL_PAINT = mat(
     "color .5 .48 .42", "plastic", "roughness 0.5",
@@ -471,7 +493,7 @@ BUTT = mat("color .55 .5 .4", "plastic", "roughness 0.6")
 LEAF = mat("color .16 .08 .03", "plastic", "plastic_ior 1.33", "roughness 0.15")
 # a film of water running down the bricks: a clear sheet, so the brick shows through and the
 #  sheet adds a wet sheen (thin_walled: no inside, rays go straight through)
-WET_SHEET = mat("color 1 1 1", "reflectivity .04 .04 .04", "refract_extinct 1 1 1", "refract_index 1.33",
+WET_SHEET = mat("color 1 1 1", "ambient 0 0 0", "phong 1", "reflectivity .04 .04 .04", "refract_extinct 1 1 1", "refract_index 1.33",
                 "thin_walled on", "specular 0")
 CAR_PARTS = [
     ("car_body", mat(
@@ -487,9 +509,9 @@ CAR_PARTS = [
     ("car_lens", mat("color .5 .03 .02", "plastic", "plastic_ior 1.5", "roughness 0.1"), "red tail-light lenses"),
     ("car_plate", mat("color .35 .33 .25", "plastic", "roughness 0.55"), "faded licence plate"),
     ("car_rubber", mat("color .02 .02 .02", "plastic", "roughness 0.75"), "tyres"),
-    ("car_trim", mat("color .01 .01 .01", "specular 0"), "seams, recess, exhaust"),
+    ("car_trim", mat("color .01 .01 .01", "ambient 0 0 0", "phong 1", "specular 0"), "seams, recess, exhaust"),
 ]
-RAIN = mat("color 1 1 1", "reflectivity .04 .04 .04", "refract_extinct 1 1 1", "refract_index 1.33", "specular 0")
+RAIN = mat("color 1 1 1", "ambient 0 0 0", "phong 1", "reflectivity .04 .04 .04", "refract_extinct 1 1 1", "refract_index 1.33", "specular 0")
 
 
 def glow(r, g, b):
@@ -907,20 +929,20 @@ def build_props(rnd):
     m = Mesh()
     for px, pz in ((LW + 0.12, -3.4), (LW + 0.12, -13.3)):
         m.tube([(px, LW_H, pz), (px, 0.75, pz), (px + 0.06, 0.5, pz), (px + 0.28, 0.32, pz), (px + 0.42, 0.27, pz)],
-               0.055, segs=16)
+               0.055, segs=24)
         for y in (1.2, 3.4, 5.6, 7.8, 10.0):
-            m.tube([(px - 0.02, y, pz), (px + 0.005, y, pz)], 0.07, segs=16)       # brackets
+            m.tube([(px - 0.02, y, pz), (px + 0.005, y, pz)], 0.07, segs=24)       # brackets
     # pipes along the right wall: a run at 3.2 m and risers, and a gas pipe low on the left
     for y, za, zb, r in ((3.25, -9.6, -40.0, 0.05), (4.1, -21.5, -48.0, 0.035)):
-        m.tube([(RW - 0.09, y, za), (RW - 0.09, y, zb)], r, segs=14)
+        m.tube([(RW - 0.09, y, za), (RW - 0.09, y, zb)], r, segs=24)
         z = za
         while z > zb:
-            m.tube([(RW - 0.09, y, z), (RW, y, z)], r * 1.4, segs=12)
+            m.tube([(RW - 0.09, y, z), (RW, y, z)], r * 1.4, segs=24)
             z -= 2.2
     for z in (-13.4, -18.2, -27.0):
-        m.tube([(RW - 0.08, 0.05, z), (RW - 0.08, 3.25, z), (RW - 0.03, 3.25 + 0.05, z)], 0.04, segs=12)
+        m.tube([(RW - 0.08, 0.05, z), (RW - 0.08, 3.25, z), (RW - 0.03, 3.25 + 0.05, z)], 0.04, segs=24)
     m.tube([(LW + 0.08, CURB_H + 0.45, 2.0), (LW + 0.08, CURB_H + 0.45, -12.6), (LW + 0.08, 2.4, -12.9),
-            (LW + 0.08, 2.4, -26.0)], 0.03, segs=10)
+            (LW + 0.08, 2.4, -26.0)], 0.03, segs=24)
     out.append(mesh_block_smooth(m.write("pipes"), RUST_PIPE, "downspouts, pipe runs and risers"))
     # the back door on the left wall with its wall-pack light (it lights the car's tail
     #  through the gap under the garage door)
@@ -1054,7 +1076,7 @@ def build_props(rnd):
         z = rnd.uniform(-6, 0.8) if k < 6 else rnd.uniform(-3, 0.5)
         a = rnd.uniform(0, math.pi)
         e = (x + 0.03 * math.cos(a), 0.008, z + 0.03 * math.sin(a))
-        m.tube([(x, 0.008, z), e], 0.0042, segs=8)
+        m.tube([(x, 0.008, z), e], 0.0042, segs=24)
     out.append(mesh_block_smooth(m.write("butts"), BUTT, "cigarette butts"))
     # wet leaves: along the curb, the puddle's edge and the wall
     m = Mesh()
@@ -1141,7 +1163,7 @@ def build_lamps():
         wall = LW if x < 0.5 else RW
         sgn = 1 if wall == LW else -1
         arm.tube([(wall, y - 0.6, z), (wall + sgn * 0.15, y - 0.2, z), (wall + sgn * 0.35, y + 0.35, z),
-                  (x - sgn * 0.35, y + 0.42, z), (x, y + 0.3, z), (x, y + 0.2, z)], 0.025, segs=10)
+                  (x - sgn * 0.35, y + 0.42, z), (x, y + 0.3, z), (x, y + 0.2, z)], 0.025, segs=24)
         segs = 28
         top = [shade.add_v((x + 0.06 * math.cos(2 * math.pi * k / segs), y + 0.2, z + 0.06 * math.sin(2 * math.pi * k / segs))) for k in range(segs)]
         rim = [shade.add_v((x + 0.3 * math.cos(2 * math.pi * k / segs), y - 0.02, z + 0.3 * math.sin(2 * math.pi * k / segs))) for k in range(segs)]
@@ -1192,7 +1214,7 @@ def build_lamps():
         "      spectrum fluorescent\n      color .7 .7 .7\n      shadow_samples 4\n    end_light\n"
         % (RW - 0.09, ty, (tz0 + tz1) / 2, tz0 - tz1))
     m = Mesh()
-    m.tube([(RW - 0.07, ty, tz0), (RW - 0.07, ty, tz1)], 0.017, segs=12)
+    m.tube([(RW - 0.07, ty, tz0), (RW - 0.07, ty, tz1)], 0.017, segs=24)
     out.append(mesh_block_smooth(m.write("side_tube"), glow(2.2, 2.6, 2.8),
                                  "the tube's glow"))
     m = Mesh()
@@ -1300,11 +1322,8 @@ def scene(xres=1280, n=8, rain=1400, seed=66, movie=None):
 %s
 
   integrator path
-  max_bounces 6
-  clamp_indirect 6
   tonemap agx
   exposure 1.7
-  denoise on
   fog density 0.006
   fog_color .85 .84 .82
   fog_g 0.6

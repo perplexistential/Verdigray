@@ -204,14 +204,20 @@ inline double albedoAt( const double* E, double mu ){
 // normal incidence bends the tilt theta_m by (1 - 1/n) theta_m (small angles), so
 // blur's alpha = tan(atan(0.365 b) / (1 - 1/n)).
 
+// Under SMOOTH a surface is perfectly smooth, as in pbrt-v4 (util/scattering.h EffectivelySmooth, there 1e-3), and
+//  material::read says so once for everyone: gloss or blur is then 0. In floats the lobe holds down to there: against
+//  doubles, on the card at alpha 1e-4, reflection and density are off by 0.001% on average and 1.6% rms, which grows
+//  as 1 / alpha, both by the same factor; the mask term is exact.
+const double SMOOTH = 1e-4;
+
 inline double glossAlpha( double g ){
-	return std::min( 1.0, std::max( 1e-3, std::tan( 0.5 * std::atan( 0.365 * g ) ) ) );
+	return std::min( 1.0, std::tan( 0.5 * std::atan( 0.365 * g ) ) );
 }
 inline double blurAlpha( double b, double ior ){
 	const double k = 1.0 - 1.0 / std::max( ior, 1.0001 );
 	const double th = std::atan( 0.365 * b ) / k;
 	if( th >= 1.0 ) return 1.0;		// atan(alpha) past ~57 degrees: as rough as it goes
-	return std::min( 1.0, std::max( 1e-3, std::tan( th ) ) );
+	return std::min( 1.0, std::tan( th ) );
 }
 
 // the local frame about nf: x, y any orthonormal pair (isotropic), z = nf
@@ -252,6 +258,15 @@ inline double roughWeight( const gmVector3& d, const gmVector3& wi, const gmVect
 	w = w / len;
 	if( transmitted ? w[2] >= 0.0 : w[2] <= 0.0 ) return 0.0;
 	return G2( wo, w, alpha, alpha ) / G1( wo, alpha, alpha );
+}
+
+// mrt-207: where a path goes on from rough glass, either way: ( the camera's density toward the light over its cosine ) over ( a
+//  lamp path's toward the camera over its own ), but for the index's square. Normals, half vector and Fresnel's pick are the same
+//  both ways, only the masking differs. eye, light: from the surface, on either side of nf
+inline double roughWay( const gmVector3& eye, const gmVector3& light, const gmVector3& nf, double alpha ){
+	const RoughFrame fr( nf );
+	auto seen = [&]( gmVector3 w ){ w = fr.toLocal( w );  w.normalize();  return G1( w, alpha, alpha ); };
+	return seen( eye ) / seen( light );
 }
 
 } // namespace ggx

@@ -6,7 +6,7 @@
   metals_sky.ray        the same, lit by an outdoor sky with the sun (Poly Haven kloofendal_48d_partly_cloudy_puresky)
   caustics_studio.ray   caustics_wine.ray (lamps and photon map kept) with the studio map around it
 
-All four path trace with the same settings (AgX, denoised), so only the light differs. The HDRIs are not in the
+All four path trace with the same settings (AgX), so only the light differs. The HDRIs are not in the
 repo: `make fetch-hdri` downloads them into models/hdri/. The scenes name them relative to scenes/, where
 render.sh runs. Run from anywhere:  python3 scenes/make_hdr_env.py
 """
@@ -47,7 +47,7 @@ def env_lines(path, intensity=1.0):
     return [f"environment {path}", f"environment_rotate {ROTATE}", f"environment_intensity {intensity:g}"]
 
 
-PATH = ["integrator path", "max_bounces 4", "clamp_indirect 10", "tonemap agx", "denoise on"]
+PATH = ["integrator path", "tonemap agx"]
 GEN = "Written by scenes/make_hdr_env.py from {src}; edit that, not this."
 
 
@@ -60,7 +60,11 @@ def write(name, text):
 metals = read("metals.ray")
 assert "begin_light" in metals
 
-write("metals_path.ray", header(frame_settings(metals, PATH + ["exposure 0"]), [
+# the box light's watts: metals.ray (Whitted) states none
+lit = metals.replace("    end_light", "      power 820.189\n    end_light")
+assert lit.count("power 820.189") == 1
+
+write("metals_path.ray", header(frame_settings(lit, PATH + ["exposure 0"]), [
     "scenes/metals_path.ray: metals.ray path traced with its own soft box light: the \"before\" of",
     "docs/notes/hdr-env.png (metals_studio.ray and metals_sky.ray are the after).",
     GEN.format(src="metals.ray"),
@@ -82,7 +86,7 @@ caustics = re.sub(r"\n  exposure [^\n]*", "\n  exposure -1.0\n" + "".join(f"  {l
 write("caustics_studio.ray", header(caustics, [
     "scenes/caustics_studio.ray: caustics_wine.ray (its two lamps and caustic photon map kept) inside the photo",
     "studio HDRI, so the glass and the wine reflect and refract the soft boxes. The map lights by path tracing",
-    "only: its caustics are not in the photon map (src/env.h).",
+    "and lamp paths: its caustics are not in the photon map (src/env.h).",
     GEN.format(src="caustics_wine.ray"),
     "Needs the map: make fetch-hdri.  Render: ./render.sh scenes/caustics_studio.ray out.png",
 ]))

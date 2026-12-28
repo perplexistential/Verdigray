@@ -11,6 +11,7 @@
 #include "mesh.h"
 #include "hair.h"
 #include "displace.h"
+#include "surface_pool.h"
 #include "env.h"		// whole types: freeContents() deletes them
 #include "photon.h"
 #include "functions.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 //#include <math.h>
 
 using namespace std;
@@ -132,8 +134,16 @@ void Light::read( std::istream& ins ){
 		else if( cmd == "normal" ){
 			ins >> normal;
 		}
-		// a sphere or rectangle light whose light falls off as 1 / d^2: `color` is
-		//  what it gives D away (by default every distance gets the same)
+		// the light's strength in the path tracer (scene.h): watts, or ...
+		else if( cmd == "power" ){
+			ins >> power;
+			if( ins.fail() ) power = -1.0;		// (>> leaves 0 after a word: not a strength)
+			else if( !( power >= 0.0 ) ){
+				warnLight( "power must not be negative; ignored" );
+				power = -1.0;
+			}
+		}
+		//  ... `color` is what it gives D away, falling off as 1 / d^2
 		else if( cmd == "falloff" ){
 			ins >> falloffDist;
 			falloffDist = std::max( 0.0, falloffDist );
@@ -174,19 +184,25 @@ void Light::read( std::istream& ins ){
 		}
 	}
 
+	line = sceneInputLine();
 	base = color;
 	if( spd ){
 		const gmVector3 rgb = spectral::rgbOf( *spd );
 		color = gmVector3( base[0] * rgb[0], base[1] * rgb[1], base[2] * rgb[2] );
 	}
-	if( falloffDist > 0.0 && shape == POINT ){
-		warnLight( "falloff needs a radius or size; ignored" );
+	if( identity == DIR_LIGHT && ( power >= 0.0 || falloffDist > 0.0 ) ){
+		warnLight( "a directional light has no power or falloff; ignored" );
+		power = -1.0;
 		falloffDist = 0.0;
 	}
+	if( power >= 0.0 && falloffDist > 0.0 )
+		warnLight( "power and falloff both given; the path tracer uses power" );
 	if( shape != POINT && identity != POS_LIGHT ){
 		warnLight( "radius/size need a position light; ignored" );
 		shape = POINT;
 	}
+	if( shape == RECT && !( width > 0.0 && height > 0.0 ) )
+		warnLight( "size needs two positive numbers; this light has no area and gives no light" );
 	if( shape == RECT ){
 		if( normal.length() <= gmEPSILON )
 			normal = gmVector3( 0, -1, 0 );
@@ -225,17 +241,53 @@ void Light::read( std::istream& ins ){
 	}
 }
 
-// traced geometry or not, and the reference distance (scene.h, mrt-86)
-void Light::prepare( const gmVector3& coi ){
+// traced geometry or not, and the light's strength (scene.h, mrt-86, mrt-164)
+bool Light::prepare( const gmVector3& coi, bool path, double& oldPower ){
 	traced = isArea() && geometryOpt != 0 && sampleArea() > 1e-12;
-	if( !traced ) return;
-	if( falloffDist > 0.0 )
-		refD2 = falloffDist * falloffDist;
-	else{
-		gmVector3 w = coi - position;
-		refD2 = dot( w, w );
-		if( refD2 <= 1e-12 ) refD2 = 1.0;		// the light sits on the coi: 1 unit
+	gmVector3 w = coi - position;
+	double coiD2 = dot( w, w );
+	if( coiD2 <= 1e-12 ) coiD2 = 1.0;		// the light sits on the coi: 1 unit
+	refD2 = falloffDist > 0.0 ? falloffDist * falloffDist : coiD2;
+	if( !path || identity == DIR_LIGHT ) return true;
+	if( isArea() && geometryOpt == 0 ) return true;		// the old invisible light, as it was
+	if( power >= 0.0 )
+		refD2 = std::max( 1e-20, power * refFromPower() );	// (0 would divide by 0)
+	else if( !( falloffDist > 0.0 ) ){
+		oldPower = coiD2 / refFromPower();
+		return false;
 	}
+	return true;
+}
+
+// The flux of a light with refD2 = 1 and colour 1 is pi K: K = 4 pi for a point or a
+//  sphere (every direction gets the same intensity pi), pi for a rectangle (its cosine),
+//  and for a spot the integral of its share of the light over the directions, times the
+//  cosine for a rectangle.
+double Light::refFromPower( void ){
+	const bool rect = shape == RECT;
+	double K = rect ? M_PI : 4.0 * M_PI;
+	if( isSpot && !rect )
+		// the edge is a smoothstep in the cosine, 1/2 on average (as pbrt-v4's spot)
+		K = 2.0 * M_PI * ( ( 1.0 - spotCosInner ) + 0.5 * ( spotCosInner - spotCosOuter ) );
+	else if( isSpot ){
+		// the cone may lean away from the normal: a midpoint sum over its directions
+		const int NC = 512, NP = 256;
+		gmVector3 a = cross( spotDir, fabs( spotDir[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ) );
+		a.normalize();
+		const gmVector3 b = cross( spotDir, a );
+		K = 0.0;
+		for( int i = 0; i < NC; i++ ){
+			const double c = spotCosOuter + ( 1.0 - spotCosOuter ) * ( i + 0.5 ) / NC, s = sqrt( std::max( 0.0, 1.0 - c * c ) );
+			const double x = std::min( 1.0, ( c - spotCosOuter ) / ( spotCosInner - spotCosOuter ) );
+			for( int j = 0; j < NP; j++ ){
+				const double ph = 2.0 * M_PI * ( j + 0.5 ) / NP;
+				const double cn = dot( normal, spotDir * c + a * ( s * cos( ph ) ) + b * ( s * sin( ph ) ) );
+				if( cn > 0.0 ) K += cn * x * x * ( 3.0 - 2.0 * x );
+			}
+		}
+		K *= 2.0 * M_PI * ( 1.0 - spotCosOuter ) / ( (double)NC * NP );
+	}
+	return 1.0 / ( M_PI * std::max( K, 1e-12 ) );
 }
 
 gmVector3 Light::surfacePoint( double u, double v, gmVector3& n, double& area ){
@@ -337,13 +389,23 @@ gmVector3 Light::pointAt( const gmVector3& p, double u, double v ){
 //////////////////// Scene //////////////////////
 Scene::Scene(){ hasTwoBGColors = false; }
 
-// which lights are traced geometry (mrt-86); called once the view is read
-void Scene::prepareLights( const gmVector3& coi, const gmVector3& eye ){
+// which lights are traced geometry (mrt-86) and how strong they are; called once the
+//  view and the integrator are known
+bool Scene::prepareLights( const gmVector3& coi, const gmVector3& eye, bool picture ){
 	tracedLights.clear();
+	bool ok = true;
 	int i = 0;
 	for( Light* l : lightsInScene ){
 		i++;
-		l->prepare( coi );
+		double oldPower = 0.0;
+		if( !l->prepare( coi, picture && settings.integrator == INTEGRATOR_PATH, oldPower ) ){
+			ok = false;
+			char num[32];
+			snprintf( num, sizeof num, "%.6g", oldPower );
+			cerr << "error: light " << i << " (the block ending at scene line " << l->inputLine() << ") does not say how"
+				" strong it is, and the path tracer needs that. To keep the light it used to give at the view's coi, add:\n"
+				"      power " << num << endl;
+		}
 		if( !l->isTraced() ) continue;
 		tracedLights.push_back( l );
 		// a big soft "fill" sphere around the camera: now it is seen from inside (black)
@@ -351,6 +413,7 @@ void Scene::prepareLights( const gmVector3& coi, const gmVector3& eye ){
 			cerr << "warning: light " << i << ": the camera is inside this sphere light, which is now"
 				" traced geometry (its inside is black); `geometry off` keeps the old invisible light" << endl;
 	}
+	return ok;
 }
 
 bool Scene::lightBlocks( ray_t& ray, double t0, double t1 ){
@@ -561,29 +624,85 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.lightSampling = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": light_sampling: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "glass_join" ){
-		ins >> v;
-		if( v == "on" )			rs.glassJoin = true;
-		else if( v == "off" )	rs.glassJoin = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": glass_join: on or off, not '" << v << "'" << endl;
-	}
 	else if( cmd == "lamp_paths" ){
 		ins >> v;
 		if( v == "on" )			rs.lampPaths = true;
 		else if( v == "off" )	rs.lampPaths = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_paths: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "glass_split" ){
+	else if( cmd == "lamp_lens" ){
 		ins >> v;
-		if( v == "on" )			rs.glassSplit = true;
-		else if( v == "off" )	rs.glassSplit = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": glass_split: on or off, not '" << v << "'" << endl;
+		if( v == "on" )			rs.lampLens = true;
+		else if( v == "off" )	rs.lampLens = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_lens: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "wax_lamp_paths" ){
+	else if( cmd == "gloss_light_samples" ){
 		ins >> v;
-		if( v == "on" )			rs.waxLampPaths = true;
-		else if( v == "off" )	rs.waxLampPaths = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": wax_lamp_paths: on or off, not '" << v << "'" << endl;
+		if( v == "on" )			rs.glossLightSamples = true;
+		else if( v == "off" )	rs.glossLightSamples = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_light_samples: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glare_wavelengths" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareWavelengths = true;
+		else if( v == "off" )	rs.glareWavelengths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_wavelengths: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glare_lamp_paths" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareLampPaths = true;
+		else if( v == "off" )	rs.glareLampPaths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_lamp_paths: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glare_aimed" ){
+		string v;  ins >> v;
+		if( v == "on" )			rs.glareAimed = true;
+		else if( v == "off" )	rs.glareAimed = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glare_aimed: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "even_light_samples" ){
+		ins >> v;
+		if( v == "on" )			rs.evenLightSamples = true;
+		else if( v == "off" )	rs.evenLightSamples = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "wax_lamp_paths" || cmd == "gloss_lamp_paths" || cmd == "lamp_paths_everywhere" || cmd == "glass_split" ){		// always on now
+		ins >> v;
+		if( v != "on" ) cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is always on; '" << v << "' ignored" << endl;
+	}
+	else if( cmd == "lamp_aim" || cmd == "glass_join" || cmd == "mesh_join" || cmd == "mesh_join_fill" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
+		ins >> v;
+		cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone (mrt-193); ignored" << endl;
+	}
+	else if( cmd == "lamp_images" ){
+		ins >> v;
+		if( v == "on" )			rs.lampImages = true;
+		else if( v == "off" )	rs.lampImages = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_images: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "lens_lamps" ){
+		ins >> v;
+		if( v == "on" )			rs.lensLamps = true;
+		else if( v == "off" )	rs.lensLamps = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lens_lamps: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "glow_along_ray" ){
+		ins >> v;
+		if( v == "on" )			rs.glowAlongRay = true;
+		else if( v == "off" )	rs.glowAlongRay = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": glow_along_ray: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "aim_at_glow" ){
+		ins >> v;
+		if( v == "on" )			rs.aimAtGlow = true;
+		else if( v == "off" )	rs.aimAtGlow = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": aim_at_glow: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "lamp_wavelengths" ){
+		ins >> v;
+		if( v == "on" )			rs.lampWavelengths = true;
+		else if( v == "off" )	rs.lampWavelengths = false;
+		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_wavelengths: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "guiding" ){
 		ins >> v;
@@ -633,10 +752,18 @@ void Scene::freeContents( void ){
 //  GPU see the scene. The source is kept (replacedSurfaces): a hair block read
 //  after it may point at it (on_previous)
 void Scene::applyRelief( void ){
-	if( settings.reliefBump ) return;
+	if( settings.reliefBump ){
+		if( pool ) pool->noCopies();
+		return;
+	}
 	for( auto it = surfacesInScene.begin(); it != surfacesInScene.end(); ++it ){
 		surface_t* s = *it;
 		if( s->getMaterial()->getProcTexture()->getBump() == 0.0 ) continue;
+		if( surface_t* had = pool ? pool->copyOf( s ) : NULL ){
+			replacedSurfaces.push_back( s );
+			*it = had;
+			continue;
+		}
 		string why;
 		displacedSurface* d = displacedSurface::make( s, why );
 		if( !d ){
@@ -645,6 +772,7 @@ void Scene::applyRelief( void ){
 		}
 		replacedSurfaces.push_back( s );
 		*it = d;
+		if( pool ) pool->copied( s, d );
 	}
 }
 
@@ -653,8 +781,30 @@ void Scene::read( istream& ins ){
     bool   seen_end_tag = false;  // Stop reading at end of view block
     bool   seen_bg      = false;  // Must see each command
 	bool   seen_a_surface = false;
-	surface_t* surface = NULL;
 	Light* light = NULL;
+
+	// the surface a hair block may stand on, "the surface listed before": hair blocks between are passed over, so several
+	//  blocks (a groom, a fuzz) can grow on or be tied to the same mesh (mrt-194)
+	auto lastSolid = [&]( void ) -> surface_t* {
+		for( auto it = surfacesInScene.rbegin(); it != surfacesInScene.rend(); ++it )
+			if( !dynamic_cast<hairSurface*>( *it ) ) return *it;
+		return NULL;
+	};
+	// this block's surface as the last picture had it (--sequence)
+	auto taken = [&]( void ){
+		surface_t* s = pool ? pool->take( cmd, ins ) : NULL;
+		if( !s ) return false;
+		surfacesInScene.push_back( s );
+		seen_a_surface = true;
+		return true;
+	};
+	auto put = [&]( surface_t* s, surface_t* before ){		// s, just read; NULL: nothing came of the block
+		if( s ){
+			surfacesInScene.push_back( s );
+			seen_a_surface = true;
+		}
+		if( pool ) pool->done( s, before );
+	};
 
     // Loop and read until we reach the end of the view construct
 	
@@ -679,53 +829,28 @@ void Scene::read( istream& ins ){
 			ins >> background2;
 			hasTwoBGColors = true;
 		}
-		else if( cmd == "begin_sphere" ){
-			surface = new sphere();
-
-			// call the sphere's parsing func.
-			surface->read( ins );
-
-			// push the new sphere into the surface list
-			surfacesInScene.push_back(surface);
-
-			seen_a_surface = true;
-			surface = NULL;
-		}
-		else if( cmd == "begin_poly" ){
-			surface = new polygon();
-
-			// parse the polygon
-			surface->read( ins );
-
-			// push the new poly into the list
-			surfacesInScene.push_back(surface);
-
-			seen_a_surface = true;
-			surface = NULL;
+		else if( ( cmd == "begin_sphere" || cmd == "begin_poly" || cmd == "begin_mesh" || cmd == "begin_hair" ) && taken() ){}
+		else if( cmd == "begin_sphere" || cmd == "begin_poly" ){
+			surface_t* s = cmd == "begin_sphere" ? (surface_t*)new sphere() : new polygon();
+			s->read( ins );
+			put( s, NULL );
 		}
 		else if( cmd == "begin_mesh" ){
 			// an OBJ mesh: its triangles go in as one polygon (see mesh.h)
-			surface = new meshSurface();
-			surface->read( ins );
-			if( ((polygon*)surface)->getNumFaces() > 0 ){
-				surfacesInScene.push_back(surface);
-				seen_a_surface = true;
-			}
-			else
-				delete surface;
-			surface = NULL;
+			meshSurface* m = pool ? pool->again() : NULL;
+			if( !m ) m = new meshSurface();
+			m->read( ins );
+			if( m->getNumFaces() == 0 ){ delete m;  m = NULL; }
+			put( m, NULL );
 		}
 		else if( cmd == "begin_hair" ){
 			// strands as Embree curves, grown on a sphere, a rectangle or the
 			//  surface listed before (hair.h)
 			hairSurface* h = new hairSurface();
-			h->read( ins, surfacesInScene.empty() ? NULL : surfacesInScene.back() );
-			if( h->numStrands() > 0 ){
-				surfacesInScene.push_back( h );
-				seen_a_surface = true;
-			}
-			else
-				delete h;
+			surface_t* before = lastSolid();
+			h->read( ins, before );
+			if( h->numStrands() == 0 ){ delete h;  h = NULL; }
+			put( h, before );
 		}
 		else if( cmd == "begin_volume" ){
 			Volume vol;
@@ -773,7 +898,8 @@ void Scene::calcNextBGColor( int y, int numYPixels ){
 	currentBG = currentBG / 2;
 }
 
-gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit){
+// time: a moving object takes its picture along (surface_t::restPoint), as the solid textures and the card's half do
+gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit, double time){
 
 	gmVector3 matColor;
 	material* surfaceMat = surface->getMaterial();
@@ -784,10 +910,10 @@ gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit){
 	if( ! strcmp( surfaceType, "sphere" ) ){
 		
 		gmVector3 center = ((sphere*)surface)->getCenter();
-		gmVector3 p = ray.get_p();
+		gmVector3 p = surface->restPoint( ray.get_p(), time );
 
 		// do some shit here ( map the (x,y,z) of hit to (u,v) of image )
-		double theta = acos( (p[2]-center[2]) / ((sphere*)surface)->getRadius() ),
+		double theta = acos( std::max( -1.0, std::min( 1.0, (p[2]-center[2]) / ((sphere*)surface)->getRadius() ) ) ),
 			   phi = atan2( p[1]-center[1], p[0]-center[0] );
 
 		if( theta < 0 )
@@ -823,7 +949,7 @@ gmVector3 Scene::calcTexColor(surface_t* surface, ray_t& ray, hit_t& hit){
 					  oneMinusZero = hitFace.getVertex(1) - p0,
 					  threeMinusZero = hitFace.getVertex(3) - p0;
 
-			gmVector3 p = ray.get_p(),
+			gmVector3 p = surface->restPoint( ray.get_p(), time ),
 					  M = p - FourToThree( &p0 ),
 					  U = FourToThree( &oneMinusZero ),
 					  V = FourToThree( &threeMinusZero );
@@ -1147,7 +1273,7 @@ static inline double cbSampleR( double d, double u ){
 static inline double cbRMax( double d ){ return 3.0 * d * log( 750.0 ); }
 
 gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
-		double time, int stratum){
+		double time, int stratum, surface_t* in, double lambda){
 	gmVector3 E( 0.0, 0.0, 0.0 );
 	ray_t shadowRay;
 	shadowRay.set_origin( p );
@@ -1155,8 +1281,8 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 			it != lightsInScene.end(); it++ ){
 		Light* light = *it;
 		gmVector3 l;
-		double tMax = std::numeric_limits<double>::infinity();
-		double scale = 1.0;		// a traced light falls off (Light::colorScale)
+		double tMax = std::numeric_limits<double>::infinity(), far = tMax;
+		double scale = 1.0;		// path mode: a light falls off (Light::colorScale, fade)
 		if( light->getIdentity() == DIR_LIGHT )
 			l = light->getVector();
 		else{
@@ -1169,6 +1295,7 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 			double dist = l.length();
 			if( dist <= gmEPSILON ) continue;
 			l = l / dist;
+			far = dist;
 			// the ray ends at the lamp (Whitted's point lights: the whole ray, as ever)
 			if( light->isArea() || settings.integrator == INTEGRATOR_PATH ) tMax = dist - gmEPSILON;
 			// path mode: a traced light falls off; Whitted keeps its no-falloff
@@ -1177,6 +1304,8 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 				if( !light->emitsToward( p ) ) continue;
 				scale = light->colorScale( p, l, dist );
 			}
+			else if( !light->isArea() && settings.integrator == INTEGRATOR_PATH )
+				scale = light->fade( dist );		// a point light (mrt-164)
 		}
 		double ndotl = dot( n, l );
 		if( ndotl <= 0.0 )
@@ -1184,8 +1313,14 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 		shadowRay.set_dir( l );
 		if( occluded( shadowRay, gmEPSILON, tMax, time ) )
 			continue;
-		if( light->isTraced() && settings.integrator == INTEGRATOR_PATH )
-			E += light->getColor() * ( ndotl * scale );
+		if( settings.integrator == INTEGRATOR_PATH ){
+			gmVector3 c = light->getColor();
+			if( in ){		// mrt-203: Beer's law (GlassList)
+				const gmVector3 B = beer( in, far, lambda );
+				for( int a = 0; a < 3; a++ ) c[a] *= B[a];
+			}
+			E += c * ( ndotl * scale );
+		}
 		else
 			E += light->getColor() * ndotl;
 	}
@@ -1197,43 +1332,51 @@ gmVector3 Scene::directIrradiance(const gmVector3& p, const gmVector3& n,
 // default; gpu/shared/sss_walk.h has the maths and its sources). The light
 // enters at po, cosine-weighted into the surface, and walks through a
 // homogeneous, isotropic medium (sigma_t and alpha per channel from the
-// material's colour and profile width) until it meets the same surface again.
+// material's colour and profile width) until it meets the same surface again
+// (there a share of it may be sent back inside: material::getSubsurfaceTurn).
 // Only that surface bounds it (Scene::checkIntersectionsOn, as Cycles' local
 // intersection): other surfaces inside, or coincident with its faces (a box
 // standing on a floor), are not its boundary. Unlike the
 // profile, the light really crosses the inside: a thin part glows through, and a
 // thick one hides what is behind it.
 bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nOut,
-		const gmVector3& albedo, const gmVector3& d, double time,
+		const gmVector3& albedo, const gmVector3& d, const gmVector3& start, double time,
 		gmVector3& pi, gmVector3& ni, gmVector3& T, SssEnds* ends){
+	const double turn = surface->getMaterial()->getSubsurfaceTurn();		// (mrt-209, `subsurface_ior`)
 	double sigT[3], alpha[3], Tc[3];
 	for( int c = 0; c < 3; c++ )
-		sssw::coefficients( albedo[c], d[c], sigT[c], alpha[c], Tc[c] );
+		sssw::coefficients( albedo[c], d[c], sigT[c], alpha[c], Tc[c], turn );
+	const double from[3] = { start[0], start[1], start[2] };
+	double v[3];
+	sssw::startWeights( from, v, Tc );
 	const double dMin = std::min( d[0], std::min( d[1], d[2] ) );
 	// off the entry point, into the medium (as the profile probe's restart)
 	const double step = std::max( 1e-6, 1e-4 * dMin );
 
-	// in: cosine-weighted about -nOut, from just below po
-	const gmVector3 in = -nOut;
-	gmVector3 ref = fabs( in[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
-	gmVector3 a = cross( ref, in );
-	a.normalize();
-	gmVector3 b = cross( in, a );
 	double x, y, z;
-	{
+	gmVector3 dir, pos;
+	// in: cosine-weighted about -out, from just below `at`
+	auto goIn = [&]( const gmVector3& at, const gmVector3& out ){
+		const gmVector3 in = -out;
+		gmVector3 ref = fabs( in[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 );
+		gmVector3 a = cross( ref, in );
+		a.normalize();
+		gmVector3 b = cross( in, a );
 		const double u = randDouble(), v = randDouble();
 		sssw::cosineHemisphere( u, v, x, y, z );
-	}
-	gmVector3 dir = a * x + b * y + in * z;
-	dir.normalize();
-	gmVector3 pos = po + in * step;
+		dir = a * x + b * y + in * z;
+		dir.normalize();
+		pos = at + in * step;
+	};
+	goIn( po, nOut );
 	if( ends ) ends->in = dir;
 
 	ray_t r;
 	hit_t h;
-	for( int i = 0; i < sssw::MAX_STEPS; i++ ){
+	const int most = turn > 0.0 ? sssw::MAX_STEPS_TURNED : sssw::MAX_STEPS;
+	for( int i = 0; i < most; i++ ){
 		double w[3];
-		const int ch = sssw::pickChannel( Tc, randDouble(), w );
+		const int ch = sssw::pickWeighted( Tc, v, randDouble(), w );
 		if( ch < 0 )
 			return false;
 		const double t = sssw::distance( sigT[ch], randDouble() );
@@ -1254,9 +1397,16 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 			ni.normalize();
 			if( dot( ni, dir ) < 0.0 )
 				ni = -ni;
+			if( turn > 0.0 && randDouble() < turn ){		// mirrored back inside, about the true face
+				gmVector3 face;
+				lampFace( surface, h, ni, face );
+				goIn( pi, dot( face, dir ) < 0.0 ? -face : face );
+				continue;
+			}
 			if( ends ){
 				ends->out = dir;
 				ends->ok = lampFace( surface, h, ni, ends->face );
+				ends->hit = h;
 			}
 			T = gmVector3( Tc[0], Tc[1], Tc[2] );
 			return Tc[0] + Tc[1] + Tc[2] > 0.0;
@@ -1273,7 +1423,7 @@ bool Scene::sssWalk(surface_t* surface, const gmVector3& po, const gmVector3& nO
 }
 
 gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
-		ray_t& ray, hit_t& hit, gmVector3 albedo, double time){
+		ray_t& ray, hit_t& hit, gmVector3 albedo, double time, surface_t* in, double lambda){
 
 	const gmVector3 po = ray.get_p();
 	gmVector3 ns = hit.getNormal();
@@ -1329,10 +1479,10 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 			nOut = -nOut;		// the side the light comes in from
 		for( int k = 0; k < N; k++ ){
 			gmVector3 pi, ni, T;
-			if( !sssWalk( surface, po, nOut, albedo, d, time, pi, ni, T ) )
+			if( !sssWalk( surface, po, nOut, albedo, d, gmVector3( 1, 1, 1 ), time, pi, ni, T ) )
 				continue;
 			gmVector3 E = directIrradiance( pi, ni, time,
-					lightOff >= 0 ? lightOff + s * N + k : -1 );
+					lightOff >= 0 ? lightOff + s * N + k : -1, in, lambda );
 			for( int c = 0; c < 3; c++ )
 				sum[c] += T[c] * E[c];
 		}
@@ -1411,7 +1561,7 @@ gmVector3 Scene::calcSubsurface(surface_t* surface, material* surfaceMat,
 			continue;
 
 		gmVector3 E = directIrradiance( pi, ni, time,
-				lightOff >= 0 ? lightOff + s * N + k : -1 );
+				lightOff >= 0 ? lightOff + s * N + k : -1, in, lambda );
 		if( E[0] + E[1] + E[2] <= 0.0 )
 			continue;
 
@@ -2070,7 +2220,7 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	// if the material has a texture map,
 	if( surfaceMat->isTextureMapped() ){
 		// get the color from the texture map
-		matColor = calcTexColor( surface, ray, hit );
+		matColor = calcTexColor( surface, ray, hit, time );
 	}
 	else{
 		matColor  = surfaceMat->getColor();
@@ -2080,6 +2230,7 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 	// texture filtering (texfilter.h): the footprint of this ray's pixel here; none
 	//  (point samples, as before) when it is off or the ray has no differentials
 	const texfilter::Footprint fp = texfilter::footprint( ray.diff, hit, ray.get_p() );
+	hit.mapRough = -1.0;  hit.mapSpec = 1.0;  hit.bumpVar = 0.0;		// mrt-194 (hit.h)
 	if( surfaceMat->usesUVs() && hit.hasUV() ){
 		const double u = hit.getU() * surfaceMat->getUScale(), v = hit.getV() * surfaceMat->getVScale();
 		double dudx = 0, dvdx = 0, dudy = 0, dvdy = 0;
@@ -2093,6 +2244,20 @@ gmVector3 Scene::surfaceAlbedo( surface_t* surface, ray_t& ray, hit_t& hit, doub
 		};
 		if( image_texture* cm = surfaceMat->getColorMap() )
 			matColor = lookup( cm );
+		// mrt-194: the highlight's maps (material.h), and the slope variance the footprint
+		//  averaged out of the normal map (skin.h): mean of the squares less the square
+		//  of the mean, the two axes' mean, at the normal map's strength
+		if( image_texture* rm = surfaceMat->getRoughMap() )
+			hit.mapRough = std::min( 1.0, std::max( 0.0, lookup( rm )[0] ) );
+		if( image_texture* sm = surfaceMat->getSpecMap() )
+			hit.mapSpec = std::min( 1.0, std::max( 0.0, lookup( sm )[0] ) );
+		if( image_texture* sl = surfaceMat->getSlopeMap() ){
+			if( filt && hit.hasTangent() ){
+				const gmVector3 mo = sl->filter( u, v, dudx, dvdx, dudy, dvdy );
+				const double S = surfaceMat->getNormalStrength();
+				hit.bumpVar = 0.5 * S * S * std::max( 0.0, mo[2] - mo[0] * mo[0] - mo[1] * mo[1] );
+			}
+		}
 		image_texture* nm = surfaceMat->getNormalMap();
 		if( nm && hit.hasTangent() ){
 			gmVector3 n = hit.getNormal();

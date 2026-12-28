@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include "image_texture.h"
+#include "clock_log.h"
 #include "file_stamp.h"
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,12 @@ void image_texture::endFrame( void ){
 	cacheFrame++;
 }
 
+void image_texture::uses( const std::string& path ){
+	std::lock_guard<std::mutex> g( cacheLock );
+	const auto it = cache.find( path );
+	if( it != cache.end() ) it->second.frame = cacheFrame;
+}
+
 std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	std::lock_guard<std::mutex> g( cacheLock );
 	const filestamp::Stamp stamp = filestamp::of( path );
@@ -48,6 +55,7 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 		return it->second.image;
 	}
 
+	clocklog::In timed( clocklog::pictures );
 	int w = 0, h = 0, comp = 0;
 	auto t = std::make_shared<image_texture>();
 	// 16 bits per channel when the file has them (displacement maps do), else 8
@@ -56,8 +64,7 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	else
 		t->px8.reset( stbi_load( path.c_str(), &w, &h, &comp, 3 ) );
 	if( !t->px8 && !t->px16 ){
-		std::cerr << "image texture '" << path << "': " << stbi_failure_reason()
-				  << "; not used" << std::endl;
+		filestamp::miss( path, std::string( "picture: " ) + stbi_failure_reason() );
 		return nullptr;
 	}
 	t->w = w;
@@ -69,10 +76,35 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	return t;
 }
 
+std::shared_ptr<image_texture> image_texture::slopeMoments( const std::shared_ptr<image_texture>& normal ){
+	if( !normal ) return nullptr;
+	static std::map<uint64_t, std::weak_ptr<image_texture>> made;
+	static std::mutex lock;
+	std::lock_guard<std::mutex> g( lock );
+	for( auto it = made.begin(); it != made.end(); ) it = it->second.expired() ? made.erase( it ) : std::next( it );
+	auto it = made.find( normal->id );
+	if( it != made.end() ) if( auto t = it->second.lock() ) return t;
+	auto t = std::make_shared<image_texture>();
+	t->w = normal->w;  t->h = normal->h;
+	t->file = normal->file + " (slopes)";
+	t->pxf.resize( (size_t)t->w * t->h * 3 );
+	for( int y = 0; y < t->h; y++ )
+		for( int x = 0; x < t->w; x++ ){
+			const gmVector3 c = normal->texel( x, y );
+			const double z = std::max( 0.1, 2.0 * c[2] - 1.0 );
+			const double sx = -( 2.0 * c[0] - 1.0 ) / z, sy = -( 2.0 * c[1] - 1.0 ) / z;
+			float* o = &t->pxf[( (size_t)y * t->w + x ) * 3];
+			o[0] = (float)sx;  o[1] = (float)sy;  o[2] = (float)( sx * sx + sy * sy );
+		}
+	made[normal->id] = t;
+	return t;
+}
+
 gmVector3 image_texture::texel( int x, int y ) const {
 	x %= w; if( x < 0 ) x += w;
 	y %= h; if( y < 0 ) y += h;
 	const size_t i = ( (size_t)y * w + x ) * 3;
+	if( !pxf.empty() ) return gmVector3( pxf[i], pxf[i + 1], pxf[i + 2] );
 	if( px8 ){
 		const uint8_t* p = &px8[i];
 		return gmVector3( unit( p[0] ), unit( p[1] ), unit( p[2] ) );
@@ -86,6 +118,8 @@ void image_texture::copyLevel( int l, size_t first, size_t n, float* out ) const
 		const float* p = mips[l - 1].rgb.data() + first;
 		std::copy( p, p + n, out );
 	}
+	else if( !pxf.empty() )
+		std::copy( pxf.begin() + first, pxf.begin() + first + n, out );
 	else if( px8 )
 		for( size_t i = 0; i < n; i++ ) out[i] = unit( px8[first + i] );
 	else
@@ -174,6 +208,15 @@ void image_texture::buildPyramid( void ) const {
 			sw = dw;  sh = dh;
 		}
 	} );
+}
+
+double image_texture::least( void ) const {
+	std::call_once( leastOnce, [this]{
+		double v = 1.0;
+		for( int y = 0; y < h; y++ ) for( int x = 0; x < w; x++ ) v = std::min( v, texel( x, y )[0] );
+		leastValue = v;
+	} );
+	return leastValue;
 }
 
 gmVector3 image_texture::texelAt( int level, int x, int y ) const {

@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """lathe.py: revolve a profile curve about the y axis into a Wavefront OBJ with smooth normals.
 
-  tools/lathe.py profile.txt out.obj [--segments 64]
+  tools/lathe.py profile.txt out.obj [--segments 64] [--crease 30]
 
 profile.txt: one "r y" pair per line (r = distance from the axis, y = height); '#' starts a comment.
 Walk the profile so the SOLID is on your LEFT: up the outside of a vase, down its inside. Then the
 outward normal at a point is (dy, -dr) in the profile plane, and the faces are wound to match
 (the loader's convention: face normal = (p2-p1) x (p0-p1); see src/mesh.h).
   * A point written twice in a row is a hard edge (a rim, a foot): the normals do not blend across it.
+  * So is every corner of the profile that turns by more than 30 degrees (--crease DEG; 180: only the
+    points written twice). Blended over a sharp edge, the normals lean far from both faces.
   * r = 0 on the axis is fine (the ring collapses to a point, no degenerate faces are written).
 Used from Python:  import lathe; lathe.revolve(profile, "out.obj", segments=64)
 """
 import math, sys
 
-def revolve(profile, path, segments=64):
+def revolve(profile, path, segments=64, crease=30.0):
     # split into smooth runs at duplicated points
     runs, cur = [], [profile[0]]
     for p in profile[1:]:
@@ -24,10 +26,23 @@ def revolve(profile, path, segments=64):
     runs.append(cur)
     runs = [r for r in runs if len(r) > 1]
 
+    def turn(a, b, c):                          # degrees the profile turns by at b
+        x, y = seg_normal(a, b), seg_normal(b, c)
+        return math.degrees(abs(math.atan2(x[0]*y[1]-x[1]*y[0], x[0]*y[0]+x[1]*y[1])))
+
     def seg_normal(a, b):                       # unit outward normal of one profile segment
         dr, dy = b[0]-a[0], b[1]-a[1]
         l = math.hypot(dr, dy)
         return (dy/l, -dr/l)
+
+    cut = []
+    for r in runs:
+        at = 0
+        for i in range(1, len(r)-1):
+            if turn(r[i-1], r[i], r[i+1]) > crease + 0.01:
+                cut.append(r[at:i+1]); at = i
+        cut.append(r[at:])
+    runs = cut
 
     V, VN, F = [], [], []
     for run in runs:
@@ -69,6 +84,41 @@ def revolve(profile, path, segments=64):
         for t in F: f.write("f " + " ".join("%d//%d" % (i+1, i+1) for i in t) + "\n")
     return len(V), len(F)
 
+def rounded(profile, step=10.0, least=15.0, widest=1e9, close=1e-3):
+    """The profile with every corner over `least` degrees turned into an arc, as wide as its shorter side allows (it
+    starts at most `widest` from the corner), in steps of at most `step` degrees. Points written twice stay sharp, and so do those on the axis.
+    Points nearer than `close` to the one before are left out first: a spline's end crowds them, and the file's five
+    decimals would turn faces that small."""
+    fixed = [i in (0, len(profile)-1) or b in (profile[i-1], profile[i+1]) for i, b in enumerate(profile)]
+    kept = []                                    # (point, is it fixed)
+    for b, fix in zip(profile, fixed):
+        while fix and kept and not kept[-1][1] and math.dist(kept[-1][0], b) < close:
+            kept.pop()
+        if fix or math.dist(kept[-1][0], b) >= close:
+            kept.append((b, fix))
+    profile = [b for b, _ in kept]
+    out = []
+    for i, b in enumerate(profile):
+        if i in (0, len(profile)-1) or b in (profile[i-1], profile[i+1]) or b[0] == 0:
+            out.append(b); continue
+        a, c = profile[i-1], profile[i+1]
+        la, lc = math.dist(a, b), math.dist(b, c)
+        u, v = ((b[0]-a[0])/la, (b[1]-a[1])/la), ((c[0]-b[0])/lc, (c[1]-b[1])/lc)
+        t = math.atan2(u[0]*v[1]-u[1]*v[0], u[0]*v[0]+u[1]*v[1])
+        if abs(t) <= math.radians(least):
+            out.append(b); continue
+        d = min(widest, 0.45*min(la, lc))                    # (under half: the next corner has its arc too) the arc starts and ends this far from the corner
+        r = d/math.tan(abs(t)/2)
+        s = 1 if t > 0 else -1
+        p = (b[0]-d*u[0], b[1]-d*u[1])
+        o = (p[0]-s*r*u[1], p[1]+s*r*u[0])      # its centre
+        n = math.ceil(abs(math.degrees(t))/step)
+        for k in range(n+1):
+            w = t*k/n
+            x, y = p[0]-o[0], p[1]-o[1]
+            out.append((o[0]+x*math.cos(w)-y*math.sin(w), o[1]+x*math.sin(w)+y*math.cos(w)))
+    return out
+
 def read_profile(path):
     pts = []
     for line in open(path):
@@ -80,6 +130,8 @@ if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     seg = 64
     if "--segments" in sys.argv: seg = int(sys.argv[sys.argv.index("--segments")+1]); args = [a for a in args if a != str(seg)]
+    crease = 30.0
+    if "--crease" in sys.argv: c = sys.argv[sys.argv.index("--crease")+1]; crease = float(c); args = [a for a in args if a != c]
     if len(args) != 2: sys.exit(__doc__)
-    nv, nf = revolve(read_profile(args[0]), args[1], seg)
+    nv, nf = revolve(read_profile(args[0]), args[1], seg, crease)
     print("%s: %d vertices, %d triangles" % (args[1], nv, nf))

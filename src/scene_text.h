@@ -17,8 +17,10 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <vector>
 
-inline bool splitSceneText( const std::string& t, std::string& surfaces, std::string& rest ){
+inline bool splitSceneText( const std::string& t, std::string& surfaces, std::string& rest, std::vector<std::string>* blocks = nullptr ){
+	if( blocks ) blocks->clear();		// (each surface's words on their own)
 	surfaces.clear();
 	rest.clear();
 	size_t at = 0, a = 0, b = 0, copied = 0;
@@ -47,6 +49,7 @@ inline bool splitSceneText( const std::string& t, std::string& surfaces, std::st
 		rest.append( t, copied, from - copied );
 		rest.append( std::count( t.begin() + from, t.begin() + b, '\n' ), '\n' );
 		surfaces.append( t, from, b - from );
+		if( blocks ) blocks->push_back( t.substr( from, b - from ) );
 		surfaces += '\n';
 		copied = b;
 	}

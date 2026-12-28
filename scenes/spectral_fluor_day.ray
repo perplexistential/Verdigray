@@ -3,9 +3,7 @@
 # Lit by ordinary daylight: the dyes are pale, the paper white, the mineral grey. Same scene as spectral_fluor_uv.
 begin_frame
   integrator path
-  max_bounces 6
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0
@@ -40,6 +38,7 @@ begin_frame
       begin_material
         color .75 .75 .78
         ambient .1 .1 .1
+        phong 1
       end_material
     end_poly
     # dark wooden desk

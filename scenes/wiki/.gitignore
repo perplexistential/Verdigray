@@ -1,0 +1,9 @@
+# written by the generators beside this file
+*.obj
+*.png
+*.ppm
+*.pfm
+*.log
+__pycache__/
+*.ray
+*.curves

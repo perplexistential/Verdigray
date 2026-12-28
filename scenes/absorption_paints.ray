@@ -4,9 +4,7 @@
 # mixed as paint (pigment lines, Kubelka-Munk: green) and the two RGB colours averaged (beige).
 begin_frame
   integrator path
-  max_bounces 8
   tonemap agx
-  denoise on
 
   begin_scene
     background .3 .3 .32

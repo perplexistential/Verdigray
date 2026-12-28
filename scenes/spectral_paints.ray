@@ -3,9 +3,7 @@
 # average of the two (colour .72 .69 .52: beige).
 begin_frame
   integrator path
-  max_bounces 6
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0

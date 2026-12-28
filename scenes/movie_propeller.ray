@@ -14,11 +14,8 @@ end_animation
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 8
   tonemap agx
   exposure 0.3
-  denoise on
 
   begin_scene
     background .55 .65 .8
@@ -30,6 +27,7 @@ begin_frame
       normal .5 -.55 -.66
       shadow_samples 4
       color 2.4 2.2 1.9
+      power 1470.57
     end_light
 
     # floor

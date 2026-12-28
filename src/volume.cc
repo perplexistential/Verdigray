@@ -10,6 +10,7 @@
 #include "procedural_texture.h"
 #include "input_line.h"
 #include "spectrum.h"
+#include "spectral.h"
 
 using std::cerr;
 using std::endl;
@@ -76,7 +77,25 @@ bool Volume::read( std::istream& ins ){
 			tBase = std::max( 0.0, tBase );  tTop = std::max( 0.0, tTop );
 		}
 		else if( cmd == "temperature_noise" ){ ins >> tNoise;  tNoise = std::max( 0.0, tNoise ); }
+		else if( cmd == "temperature_law" ){
+			std::string law;
+			ins >> law;
+			if( law == "planck" )		planck = true;
+			else if( law == "heat" )	planck = false;
+			else if( !ins.fail() )		warnVolume( "temperature_law '" + law + "': planck or heat; ignored" );
+		}
 		else if( cmd == "light_proxy" )		lightProxy = true;
+		else if( cmd == "spectrum" ){
+			std::string name, err;
+			double K = 0.0;
+			ins >> name;
+			if( name == "blackbody" ) ins >> K;
+			if( name == "temperature" ) ownSpectrum = true;
+			else if( !ins.fail() ){
+				spd = spectral::lamp( name, K, err );
+				if( !spd ) warnVolume( err + ", or temperature; ignored" );
+			}
+		}
 		else if( cmd == "density_noise" ){
 			ins >> noiseScale >> octaves >> turbulence;
 			noiseScale = std::max( 1e-6, noiseScale );
@@ -123,8 +142,19 @@ bool Volume::read( std::istream& ins ){
 		if( !haveEmission ){ emission = gmVector3( 1, 1, 1 );  emits = true; }
 		if( tBase < 1000.0 ) warnVolume( "temperature: a base under 1000 K hardly glows" );
 	}
-	else if( lightProxy && !emits )
+	else if( lightProxy && !emits && !spd )
 		warnVolume( "light_proxy without temperature or emission does nothing" );
+	planck |= ownSpectrum;
+	if( planck && tBase <= 0.0 ){ warnVolume( "temperature_law and spectrum temperature need `temperature BASE TOP`; ignored" );  planck = ownSpectrum = false; }
+	if( tBase > 0.0 && spd ){ warnVolume( "with temperature a lamp's spectrum is ignored (`spectrum temperature`: the fire's own)" );  spd.reset(); }
+	if( spd && !haveEmission ){ emission = gmVector3( 1, 1, 1 );  emits = true; }
+	if( planck ){
+		planckScale = 1.0;
+		const gmVector3 c = spectral::rgbOf( curve() );
+		const double most = std::max( c[0], std::max( c[1], c[2] ) );
+		planckScale = most > 0.0 ? 1.0 / most : 0.0;
+	}
+	if( spd ) spdRGB = spectral::rgbOf( *spd );
 	if( tBase > 0.0 && !glowStops.empty() )
 		warnVolume( "glow and rim are ignored with temperature (it sets the colour)" );
 	if( shape != TEARDROP && ( !glowStops.empty() || shell > 0.0 || coneDim > 0.0 ) )
@@ -263,11 +293,62 @@ double Volume::field( const gmVector3& p, double& h, double& nRaw, double& edgeO
 double Volume::temperature( const gmVector3& p ) const {
 	double h, n, e;
 	field( p, h, n, e );
+	return temperatureOf( h, n, e );
+}
+
+double Volume::temperatureOf( double h, double n, double e ) const {
 	const double heat = std::max( 0.0, std::min( 1.0, e * ( 1.0 - h ) + tNoise * ( 2.0 * n - 1.0 ) ) );
 	return tTop + ( tBase - tTop ) * heat;
 }
 
-gmVector3 Volume::emissionAt( const gmVector3& p ) const {
+double Volume::sigmaGlow( const gmVector3& p, gmVector3& Le ) const {
+	double h, n, e;
+	const double s = field( p, h, n, e );
+	if( s > 0.0 ) Le = emissionAt( p, tBase > 0.0 ? temperatureOf( h, n, e ) : 0.0 );
+	return s;
+}
+
+double Volume::sigmaGlow( const gmVector3& p, gmVector3& Le, double& T ) const {
+	double h, n, e;
+	const double s = field( p, h, n, e );
+	T = 0.0;
+	if( s > 0.0 ){
+		if( tBase > 0.0 ) T = temperatureOf( h, n, e );
+		Le = planck ? emission : emissionAt( p, T );
+	}
+	return s;
+}
+
+double Volume::overWhite( double l, double T ) const {
+	const double W = spectral::white( l );
+	if( !( W > 0.0 ) ) return 0.0;		// (past the curves' ends)
+	if( planck ) return T > 0.0 ? planckScale * spectral::planck( l, T ) / W : 0.0;
+	return spd ? spd->at( l ) / W : 1.0;
+}
+
+gmVector3 Volume::seenRGB( const gmVector3& Le, double T ) const {
+	if( planck ) return gmVector3( Le[0] * overWhite( 610.0, T ), Le[1] * overWhite( 545.0, T ), Le[2] * overWhite( 450.0, T ) );
+	return spd ? gmVector3( Le[0] * spdRGB[0], Le[1] * spdRGB[1], Le[2] * spdRGB[2] ) : Le;
+}
+
+spectral::Curve Volume::curve( void ) const {
+	if( spd ) return *spd;
+	spectral::Curve c;
+	for( int i = 0; i < spectral::N; i++ ) c.v[i] = (float)( planckScale * spectral::planck( spectral::LMIN + i, tBase ) );
+	return c;
+}
+
+// 32 steps through it; for flame sheets no step longer than a sheet is thick:
+//  exp(-((n - T) / W)^2) is as wide as a slab of sqrt(pi) W, and the noise n changes by
+//  about 1 over 1 / (scale x stretch)
+double Volume::glowStep( double length ) const {
+	double step = length / 32.0;
+	if( noise && sheetW > 0.0 )
+		step = std::min( step, 1.77 * sheetW / ( noiseScale * std::max( 1e-6, std::max( stretch[0], std::max( stretch[1], stretch[2] ) ) ) ) );
+	return step;
+}
+
+gmVector3 Volume::emissionAt( const gmVector3& p, double known ) const {
 	if( tBase <= 0.0 ){
 		if( shape != TEARDROP )
 			return emission;
@@ -290,11 +371,16 @@ gmVector3 Volume::emissionAt( const gmVector3& p ) const {
 		const gmVector3 tint = gmVector3( 1, 1, 1 ) * ( 1.0 - q ) + rim * q;
 		return gmVector3( emission[0] * k[0] * tint[0], emission[1] * k[1] * tint[1], emission[2] * k[2] * tint[2] );
 	}
-	const double T = temperature( p );
-	const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
-	if( glow <= 0.0 )
-		return gmVector3();
-	const double r = T / tBase;
-	const gmVector3 c = spectrum::blackbodyRGB( T ) * ( r * r * r * r * glow );
+	const double T = known > 0.0 ? known : temperature( p );
+	double bright;
+	if( planck ) bright = spectrum::blackbodyRelative( T, tBase );
+	else{
+		const double glow = smooth01( ( T - 700.0 ) / 300.0 );		// Draper's point, about 800 K
+		if( glow <= 0.0 )
+			return gmVector3();
+		const double r = T / tBase;
+		bright = r * r * r * r * glow;
+	}
+	const gmVector3 c = spectrum::blackbodyRGB( T ) * bright;
 	return gmVector3( emission[0] * c[0], emission[1] * c[1], emission[2] * c[2] );
 }

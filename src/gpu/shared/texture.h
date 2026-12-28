@@ -129,17 +129,17 @@ MRT_HD float procValue( const GpuProcTex& T, float3 objPt ){
 	}
 	return 0;
 }
-MRT_HD float3 procColor( const GpuProcTex& T, float3 objPt ){
-	const float t = procValue( T, objPt );
-	if( t <= T.stopT[0] ) return T.stopC[0];
+MRT_HD float3 procRamp( const GpuProcTex& T, float t ){
+	if( t <= T.stops[0].t ) return T.stops[0].c;
 	for( int i = 1; i < T.nStops; i++ )
-		if( t <= T.stopT[i] ){
-			const float span = T.stopT[i] - T.stopT[i - 1];
-			const float u = span > 0 ? ( t - T.stopT[i - 1] ) / span : 1.0f;
-			return T.stopC[i - 1] * ( 1.0f - u ) + T.stopC[i] * u;
+		if( t <= T.stops[i].t ){
+			const float span = T.stops[i].t - T.stops[i - 1].t;
+			const float u = span > 0 ? ( t - T.stops[i - 1].t ) / span : 1.0f;
+			return T.stops[i - 1].c * ( 1.0f - u ) + T.stops[i].c * u;
 		}
-	return T.stopC[T.nStops - 1];
+	return T.stops[T.nStops - 1].c;
 }
+MRT_HD float3 procColor( const GpuProcTex& T, float3 objPt ){ return procRamp( T, procValue( T, objPt ) ); }
 
 // texture filtering (texfilter.h; procedural_texture::valueFiltered): the pattern
 //  filtered over the object-space footprint ox, oy
@@ -221,16 +221,6 @@ MRT_HD float procValueF( const GpuProcTex& T, float3 objPt, float3 ox, float3 oy
 	}
 	return 0;
 }
-MRT_HD float3 procRamp( const GpuProcTex& T, float t ){
-	if( t <= T.stopT[0] ) return T.stopC[0];
-	for( int i = 1; i < T.nStops; i++ )
-		if( t <= T.stopT[i] ){
-			const float span = T.stopT[i] - T.stopT[i - 1];
-			const float u = span > 0 ? ( t - T.stopT[i - 1] ) / span : 1.0f;
-			return T.stopC[i - 1] * ( 1.0f - u ) + T.stopC[i] * u;
-		}
-	return T.stopC[T.nStops - 1];
-}
 
 // surface_t::objectPoint at t = 0: the object frame's 3 x 4 rows
 MRT_HD float3 objectPoint( const float* M, float3 p ){
@@ -239,14 +229,16 @@ MRT_HD float3 objectPoint( const float* M, float3 p ){
 	           M[8] * p.x + M[9] * p.y + M[10] * p.z + M[11] );
 }
 
-// procedural_texture::bumpNormal: n tilted by the pattern's slope at world point p
-MRT_HD float3 procBumpNormal( const GpuProcTex& T, const float* M, float3 n, float3 p ){
+// procedural_texture::bumpNormal: n tilted by the pattern's slope at world point p, along the world's axes: what a step along each is at p,
+//  which a moving thing has at t = 0 (TexHit::atRest)
+struct AxisSteps { float3 u0, u1, u2; };
+MRT_HD float3 procBumpNormal( const GpuProcTex& T, const float* M, float3 n, float3 p, const AxisSteps& a ){
 	n = normalize( n );
 	const float h = 0.25f / ( T.scale * (float)( 1 << T.octaves ) );
 	float3 g;
-	g.x = ( procValue( T, objectPoint( M, p + f3( h, 0, 0 ) ) ) - procValue( T, objectPoint( M, p - f3( h, 0, 0 ) ) ) ) / ( 2 * h );
-	g.y = ( procValue( T, objectPoint( M, p + f3( 0, h, 0 ) ) ) - procValue( T, objectPoint( M, p - f3( 0, h, 0 ) ) ) ) / ( 2 * h );
-	g.z = ( procValue( T, objectPoint( M, p + f3( 0, 0, h ) ) ) - procValue( T, objectPoint( M, p - f3( 0, 0, h ) ) ) ) / ( 2 * h );
+	g.x = ( procValue( T, objectPoint( M, p + a.u0 * h ) ) - procValue( T, objectPoint( M, p - a.u0 * h ) ) ) / ( 2 * h );
+	g.y = ( procValue( T, objectPoint( M, p + a.u1 * h ) ) - procValue( T, objectPoint( M, p - a.u1 * h ) ) ) / ( 2 * h );
+	g.z = ( procValue( T, objectPoint( M, p + a.u2 * h ) ) - procValue( T, objectPoint( M, p - a.u2 * h ) ) ) / ( 2 * h );
 	g = g / T.scale;
 	const float3 gt = g - n * dot( g, n );
 	float3 tilt = gt * T.bump;
@@ -258,15 +250,15 @@ MRT_HD float3 procBumpNormal( const GpuProcTex& T, const float* M, float3 n, flo
 }
 
 // procedural_texture::bumpNormalFiltered: the step widened to the footprint (fpWorld)
-MRT_HD float3 procBumpNormalF( const GpuProcTex& T, const float* M, float3 n, float3 p,
+MRT_HD float3 procBumpNormalF( const GpuProcTex& T, const float* M, float3 n, float3 p, const AxisSteps& a,
 		float fpWorld, float3 ox, float3 oy ){
 	n = normalize( n );
 	float h = 0.25f / ( T.scale * (float)( 1 << T.octaves ) );
 	if( fpWorld > h ) h = fpWorld;
 	float3 g;
-	g.x = ( procValueF( T, objectPoint( M, p + f3( h, 0, 0 ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( h, 0, 0 ) ), ox, oy ) ) / ( 2 * h );
-	g.y = ( procValueF( T, objectPoint( M, p + f3( 0, h, 0 ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( 0, h, 0 ) ), ox, oy ) ) / ( 2 * h );
-	g.z = ( procValueF( T, objectPoint( M, p + f3( 0, 0, h ) ), ox, oy ) - procValueF( T, objectPoint( M, p - f3( 0, 0, h ) ), ox, oy ) ) / ( 2 * h );
+	g.x = ( procValueF( T, objectPoint( M, p + a.u0 * h ), ox, oy ) - procValueF( T, objectPoint( M, p - a.u0 * h ), ox, oy ) ) / ( 2 * h );
+	g.y = ( procValueF( T, objectPoint( M, p + a.u1 * h ), ox, oy ) - procValueF( T, objectPoint( M, p - a.u1 * h ), ox, oy ) ) / ( 2 * h );
+	g.z = ( procValueF( T, objectPoint( M, p + a.u2 * h ), ox, oy ) - procValueF( T, objectPoint( M, p - a.u2 * h ), ox, oy ) ) / ( 2 * h );
 	g = g / T.scale;
 	const float3 gt = g - n * dot( g, n );
 	float3 tilt = gt * T.bump;
@@ -373,13 +365,14 @@ MRT_HD float3 legacyTexel( const GpuImage& I, float x, float y ){
 
 // what a hit needs for its textures (programs.cu fills it)
 struct TexHit {
-	float3 p;					// the world point
+	float3 p;					// the world point, atRest: moved back to where it was at t = 0
 	float3 n;					// the hit's normal (smooth if the mesh is), before relief
 	bool   sphere;  float3 center;  float radius;	// a sphere hit
 	const GpuTriTex* tri;		// a triangle hit's texture data (or NULL)
 	float  b1, b2;				// its barycentrics (corners 1, 2)
 	const GpuTriangle* T;		// a triangle hit (texture filtering's corners), or NULL
 	bool   moved;				// moved by its motion (time > 0): no UV derivatives (the CPU's doTransform)
+	bool   atRest;				// ... by a matrix; a mesh with vertex keys has none, and its solid texture stays in the world (surface_t::objectPoint)
 	float3 fc;  float fr;		// a sphere's centre and radius where it is (moved), for filtering
 	float3 u0, u1, u2;			// moved: the motion's inverse, linear part (columns), world -> t = 0
 	// texture filtering (texfilter.h): the footprint here (valid 0: point samples)
@@ -388,10 +381,6 @@ struct TexHit {
 
 //////////// texture filtering: ray differentials and footprints (texfilter.h / .cc) ////////////
 
-struct RayDiffG {
-	int    valid;
-	float3 ox, dx, oy, dy;
-};
 MRT_HD RayDiffG noDiff( void ){ RayDiffG r;  r.valid = 0;  r.ox = r.dx = r.oy = r.dy = f3( 0 );  return r; }
 
 // texfilter::planeNormal: the face's, the sphere's, else the hit's
@@ -476,12 +465,35 @@ MRT_HD RayDiffG tfTransfer( const RayDiffG& in, const TexHit& h, float3 pw, floa
 	return out;
 }
 
+// ... on from a mirror share, or (eta over 0: the index before over the one after) into or out of glass
+struct TfMirror { MRT_HD bool operator()( float3 d, float3 n, float3& out ) const { out = d - n * ( 2.0f * dot( d, n ) );  return true; } };
+struct TfInto {
+	float eta;
+	MRT_HD bool operator()( float3 d, float3 n, float3& out ) const {
+		const float ci = fminf_( 1.0f, -dot( d, n ) );
+		const float s2 = eta * eta * fmaxf_( 0.0f, 1.0f - ci * ci );
+		if( s2 >= 1.0f ) return false;
+		out = d * eta + n * ( eta * ci - sqrtf( 1.0f - s2 ) );
+		return true;
+	}
+};
+
 // Scene::surfaceAlbedo: the colour (as written: sRGB when tone mapped), and n
 //  tilted by the normal map and the bump
+// mrt-194 (hit.h's mapRough, mapSpec, bumpVar): what the highlight's maps say at the hit
+struct MapOut { float rough, spec, bumpVar; };
+// one image there, filtered over the footprint or not. Its own function, not inlined: the
+//  highlight's three maps would else put three more copies of the filter into every copy
+//  of tracePath (topics/verdigray-light-method, the trap of OptiX's first compile)
+MRT_HD_CALL float3 imageLook( const GpuImage& I, float u, float v, float dudx, float dvdx, float dudy, float dvdy, bool filt ){
+	return filt ? imageFilter( I, u, v, dudx, dvdx, dudy, dvdy ) : imageSample( I, u, v );
+}
+
 MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const GpuProcTex* procs,
-		const TexHit& h, float3& n ){
+		const TexHit& h, float3& n, MapOut* mo = nullptr ){
 	const GpuSurfTex& T = m.tex;
 	float3 c = m.color;
+	if( mo ){ mo->rough = -1.0f;  mo->spec = 1.0f;  mo->bumpVar = 0.0f; }
 	if( T.legacy >= 0 ){
 		const GpuImage& I = images[T.legacy];
 		if( h.sphere ){
@@ -499,7 +511,7 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 		}
 		// a face that is not a quad keeps its colour, as on the CPU
 	}
-	if( ( T.colorMap >= 0 || T.normalMap >= 0 ) && h.tri && h.tri->hasUV ){
+	if( ( T.colorMap >= 0 || T.normalMap >= 0 || T.roughMap >= 0 || T.specMap >= 0 ) && h.tri && h.tri->hasUV ){
 		const GpuTriTex& t = *h.tri;
 		const float b0 = 1.0f - h.b1 - h.b2;
 		const float u = ( t.uv0.x * b0 + t.uv1.x * h.b1 + t.uv2.x * h.b2 ) * T.uScale;
@@ -511,6 +523,16 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 		}
 		if( T.colorMap >= 0 )
 			c = filt ? imageFilter( images[T.colorMap], u, v, dudx, dvdx, dudy, dvdy ) : imageSample( images[T.colorMap], u, v );
+		if( mo ){
+			if( T.roughMap >= 0 )
+				mo->rough = clampf( imageLook( images[T.roughMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
+			if( T.specMap >= 0 )
+				mo->spec = clampf( imageLook( images[T.specMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
+			if( T.slopeMap >= 0 && filt && t.hasTangent ){
+				const float3 s2 = imageLook( images[T.slopeMap], u, v, dudx, dvdx, dudy, dvdy, true );
+				mo->bumpVar = 0.5f * T.normalStrength * T.normalStrength * fmaxf_( 0.0f, s2.z - s2.x * s2.x - s2.y * s2.y );
+			}
+		}
 		if( T.normalMap >= 0 && t.hasTangent ){
 			float3 nn = n;
 			const float nl = length( nn );
@@ -545,12 +567,13 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 	}
 	if( T.proc >= 0 ){
 		const GpuProcTex& P = procs[T.proc];
+		const AxisSteps steps = { h.atRest ? h.u0 : f3( 1, 0, 0 ), h.atRest ? h.u1 : f3( 0, 1, 0 ), h.atRest ? h.u2 : f3( 0, 0, 1 ) };
 		if( h.fpValid ){
 			// the object-space footprint: objectPoint (and a motion's inverse) is affine, so
 			//  its linear part
 			const float* M = T.objFrame;
 			float3 wx = h.dpdx, wy = h.dpdy;
-			if( h.moved ){
+			if( h.atRest ){
 				wx = h.u0 * wx.x + h.u1 * wx.y + h.u2 * wx.z;
 				wy = h.u0 * wy.x + h.u1 * wy.y + h.u2 * wy.z;
 			}
@@ -562,24 +585,15 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 			                      M[8] * wy.x + M[9] * wy.y + M[10] * wy.z );
 			c = procRamp( P, procValueF( P, objectPoint( M, h.p ), ox, oy ) );
 			if( P.bump != 0.0f )
-				n = procBumpNormalF( P, M, n, h.p, 0.5f * ( length( h.dpdx ) + length( h.dpdy ) ), ox, oy );
+				n = procBumpNormalF( P, M, n, h.p, steps, 0.5f * ( length( h.dpdx ) + length( h.dpdy ) ), ox, oy );
 		}
 		else{
 			c = procColor( P, objectPoint( T.objFrame, h.p ) );
 			if( P.bump != 0.0f )
-				n = procBumpNormal( P, T.objFrame, n, h.p );
+				n = procBumpNormal( P, T.objFrame, n, h.p, steps );
 		}
 	}
 	return c;
-}
-
-// path.cc's relief terminator (Chiang, Li & Burley 2019): ngs the true normal and
-//  ns the relief's, both on the viewer's side; 1 without relief
-MRT_HD float reliefTerminator( float3 ngs, float3 ns, float cosNgNs, float3 wi ){
-	const float cg = dot( ngs, wi ), cs = dot( ns, wi );
-	if( cg <= 0.0f || cs <= 0.0f ) return 0.0f;
-	const float g = fminf_( 1.0f, cg / ( cs * cosNgNs ) );
-	return g * ( 1.0f + g - g * g );
 }
 
 } // namespace mrt

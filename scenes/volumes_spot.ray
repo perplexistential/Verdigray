@@ -5,10 +5,7 @@ begin_frame
 
   integrator path
   tonemap agx
-  denoise on
 
-  max_bounces 4
-  clamp_indirect 3
   exposure 0.9
   fog density 0.16
   fog_g 0.4

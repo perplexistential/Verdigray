@@ -4,10 +4,7 @@
 begin_frame
 
   integrator path
-  max_bounces 8
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure 0.5
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -60
@@ -32,6 +29,7 @@ begin_frame
       begin_material
         color .22 .21 .2
         ambient .1 .1 .1
+        phong 1
         specular 0
       end_material
     end_poly

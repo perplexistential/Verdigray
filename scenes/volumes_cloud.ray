@@ -5,10 +5,7 @@ begin_frame
 
   integrator path
   tonemap agx
-  denoise on
 
-  max_bounces 12
-  clamp_indirect 20
   exposure -0.6
   environment ../models/hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr
   environment_intensity 0.15

@@ -63,8 +63,8 @@ struct PhotonHeap {
 	}
 };
 
-// CausticMap::irradiance at p, on the side ns faces (multiply by albedo / pi)
-MRT_HD float3 causticIrradiance( const GpuPhotonMap& M, float3 p, float3 ns ){
+// CausticMap::irradiance at p, on the side ns and the true face look to (multiply by albedo / pi)
+MRT_HD float3 causticIrradiance( const GpuPhotonMap& M, float3 p, float3 ns, float3 face ){
 	if( M.n <= 0 ) return f3( 0 );
 	PhotonHeap heap;
 	heap.n = 0;
@@ -107,7 +107,8 @@ MRT_HD float3 causticIrradiance( const GpuPhotonMap& M, float3 p, float3 ns ){
 	float3 sum = f3( 0 );
 	for( int i = 0; i < heap.n; i++ ){
 		const GpuPhoton& ph = M.photons[heap.idx[i]];
-		if( ph.dir[0] * ns.x + ph.dir[1] * ns.y + ph.dir[2] * ns.z >= 0.0f ) continue;
+		if( ph.dir[0] * ns.x + ph.dir[1] * ns.y + ph.dir[2] * ns.z >= 0.0f
+				|| ph.dir[0] * face.x + ph.dir[1] * face.y + ph.dir[2] * face.z >= 0.0f ) continue;
 		const float w = 1.0f - sqrtf( heap.d2[i] ) / r;
 		sum += f3( ph.power[0], ph.power[1], ph.power[2] ) * w;
 	}

@@ -16,7 +16,7 @@ MRAY_FLAGS="--sampling fixed --seed 1" ./render.sh scenes/cheetah_hero.ray "$tmp
 secs=$(( $(date +%s) - t0 ))
 cp "$tmp/hero.png" out/cheetah-hero.png
 magick "$tmp/hero.png" -background '#140c08' -fill '#e8c9a0' -pointsize 24 \
-	label:"The cheetah: path traced, $strands strands of fur and grass, 1920 x 1080, 36 samples a pixel, denoised, rendered in $secs s on $(nproc) threads" \
+	label:"The cheetah: path traced, $strands strands of fur and grass, 1920 x 1080, 36 samples a pixel, rendered in $secs s on $(nproc) threads" \
 	-gravity center -append -depth 8 docs/notes/cheetah.png
 echo "wrote docs/notes/cheetah.png ($secs s)"
 rm -rf "$tmp"

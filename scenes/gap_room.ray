@@ -3,7 +3,6 @@
 #  in through the slit, so no light sample ever reaches the room's lit patch directly.
 begin_frame
   integrator path
-  max_bounces 8
   begin_scene
     background 0 0 0
     begin_light
@@ -12,6 +11,7 @@ begin_frame
       normal 1 0 0
       shadow_samples 1
       color 6 5.6 5
+      power 150.511
     end_light
     # floor (glossy)
     begin_poly

@@ -61,6 +61,11 @@
 //   plastic                 dielectric base: `color`/texture is the diffuse, under a
 //                           GGX specular of `roughness` (the metal keyword's)
 //   plastic_ior N           its index of refraction (default 1.5 -> F0 = 0.04)
+//   seen_color              `color` and `texture_map` are the colour seen THROUGH the clear skin
+//                           (plastic, clearcoat), as in Blender's Principled. Without it they are
+//                           the matt body's under the skin, which traps light: a dark one looks
+//                           less than half as bright, white stays white. (layered_walk.h underSkin;
+//                           nothing on a metal; `layers weighted` shows the seen colour anyway)
 //   clearcoat W             0..1 coat strength (default 0 = none)
 //   clearcoat_roughness R   0..1 (default 0.03)
 //   sheen W                 0..1 sheen strength (default 0 = none)
@@ -113,7 +118,7 @@ inline double sheenCos( const gmVector3& wo, const gmVector3& wi, double a ){
 // its arguments; it returns false for words it does not know. finish() after the
 // material is read.
 struct layer_params {
-	bool plastic = false;
+	bool plastic = false, seen = false;
 	double ior = 1.5;
 	double coat = 0.0, coatAlpha = 0.03 * 0.03;
 	double sheen = 0.0, sheenTint = 0.5, sheenAlpha = 0.5;
@@ -137,6 +142,8 @@ struct layer_params {
 	bool read( const std::string& cmd, std::istream& ins ){
 		if( cmd == "plastic" )
 			plastic = true;
+		else if( cmd == "seen_color" )
+			seen = true;
 		else if( cmd == "plastic_ior" ){
 			ins >> ior;
 			if( ins.fail() || ior < 1.0 ){
@@ -213,10 +220,12 @@ struct Layered {
 
 	// film: the thin film at this point (its base index set for the layer it is
 	//  on: coat 1.5, plastic_ior, or the metal's), or NULL
+	// fuzz: the sheen's colour, white to the base colour's hue (Burley 2012; surface_look.h: a lane's in a spectral scene);
+	//  fuzzTop: the largest of its RGB, for the sheen's albedo
 	Layered( const layer_params& L, bool isMetal, const gmVector3& metalF0, double ax_, double ay_,
-			const gmVector3& albedo, const gmVector3& woL, const thinfilm::Film* film = nullptr )
+			const gmVector3& albedo, const gmVector3& fuzz, double fuzzTop, const gmVector3& woL, const thinfilm::Film* film = nullptr )
 		: metal( isMetal ), plastic( !isMetal && L.plastic ), ax( ax_ ), ay( ay_ ),
-		  coat( L.coat ), coatA( L.coatAlpha ), sheen( L.sheen ), sheenA( L.sheenAlpha ), wo( woL ){
+		  coat( L.coat ), coatA( L.coatAlpha ), sheen( L.sheen ), sheenA( L.sheenAlpha ), csheen( fuzz ), wo( woL ){
 		if( film ){
 			fl = *film;
 			filmCoat = coat > 0.0;
@@ -225,11 +234,6 @@ struct Layered {
 		double F0p = L.plasticF0();
 		f0 = metal ? metalF0 : gmVector3( F0p, F0p, F0p );
 		kd = metal ? gmVector3() : albedo;
-		// the sheen's colour: white to the base colour's hue (Burley 2012)
-		double lum = 0.3 * albedo[0] + 0.6 * albedo[1] + 0.1 * albedo[2];
-		gmVector3 tint = lum > 0.0 ? albedo / lum : gmVector3( 1, 1, 1 );
-		csheen = gmVector3( 1, 1, 1 ) * ( 1.0 - L.sheenTint ) + tint * L.sheenTint;
-		for( int c = 0; c < 3; c++ ) csheen[c] = std::max( 0.0, csheen[c] );
 		const double co = wo[2];
 		double Fc = coat * schlick1( 0.04, co );
 		gmVector3 FcV;
@@ -237,7 +241,7 @@ struct Layered {
 			FcV = fl.R( co ) * coat;
 			Fc = thinfilm::Film::mean( FcV );
 		}
-		double Es = sheen > 0.0 ? sheen * std::min( 1.0, std::max( csheen[0], std::max( csheen[1], csheen[2] ) ) )
+		double Es = sheen > 0.0 ? sheen * std::min( 1.0, fuzzTop )
 			* L.sheenAlbedo( co ) : 0.0;
 		above = ( 1.0 - Fc ) * ( 1.0 - Es );
 		if( filmCoat )

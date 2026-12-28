@@ -27,5 +27,5 @@ panel relief_copper_plain "(2a) copper, no bump"
 panel relief_copper_hammered "(2b) hammered copper: procedural noise bump"
 panel relief_bark "(3) bark on a mesh: colour, normal map, displacement"
 eval magick montage $args -tile 3x2 -geometry +6+6 -pointsize 18 -background white docs/notes/surface-relief.png
-echo "wrote docs/notes/surface-relief.png ($(nproc) threads, ${1:-all}; 560 x 560 each, denoised; raking light from the left)"
+echo "wrote docs/notes/surface-relief.png ($(nproc) threads, ${1:-all}; 560 x 560 each; raking light from the left)"
 rm -rf "$tmp"

@@ -22,7 +22,6 @@ quad -1.5 > wall.obj;  png red wall.png;  ppm '255 0 0  0 255 0  0 0 255  255 25
 scene(){ cat > "$1" <<END
 begin_frame
   integrator path
-  max_bounces 4
   tonemap agx
   $8
   begin_view
@@ -131,7 +130,7 @@ end_frame
 END
 }
 E="0 1.4 6"; C="0 .7 0"; B=".9 .6 .5"
-L1="begin_light position 2 4 3 color 2 2 1.8 end_light"; L2="begin_light position -2 3 4 size 1 1 normal 1 -2 -2 color 1 1.6 2 end_light"
+L1="begin_light position 2 4 3 color 2 2 1.8 falloff 4.9 end_light"; L2="begin_light position -2 3 4 size 1 1 normal 1 -2 -2 color 1 1.6 2 falloff 5 end_light"
 # name, K (kept) or R (read again), LIST words, then what changes on disk just before
 scene first.ray "$E" "$C" 120 2 "$L1" "$B" "";        all="first:R:"
 scene view.ray  "2 2 5" "$C" 120 2 "$L1" "$B" "";     all+=" view:K:"

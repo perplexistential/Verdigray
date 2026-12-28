@@ -8,7 +8,7 @@
   layered_5_velvet.ray           a dark diffuse with a Charlie sheen
 
 One ball each, same camera and floor, lit only by the photo-studio HDRI of mrt-39 (`make fetch-hdri`), path
-traced with AgX and the denoiser, so only the material differs. tools/layered_sheet.sh renders them and makes
+traced with AgX, so only the material differs. tools/layered_sheet.sh renders them and makes
 docs/notes/layered-materials.png. Each material also has `ambient`/`phong`, so Whitted (which ignores the
 layers) still shades it. Run from anywhere:  python3 scenes/make_layered.py
 """
@@ -63,10 +63,7 @@ SCENE = """# scenes/layered_{key}.ray: {title} ({desc}), a principled layer (src
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure 0.5
   environment {env}
   environment_rotate -100

@@ -96,7 +96,7 @@ class CausticMap{
 		// irradiance at p on a surface whose normal ns faces the viewer: the k
 		//  nearest photons within rMax that arrived on ns's side, cone filtered
 		//  (Jensen 2001, eq. 7.6, filter constant 1). Multiply by albedo / pi.
-		gmVector3 irradiance( const gmVector3& p, const gmVector3& ns ) const;
+		gmVector3 irradiance( const gmVector3& p, const gmVector3& ns, const gmVector3& face ) const;		// face: the true one, on ns's side of things (ns where it is the same)
 
 		int k;
 		double rMax;

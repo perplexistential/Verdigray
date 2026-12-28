@@ -8,6 +8,7 @@
 
 #include "surface.h"
 #include <algorithm>
+#include <cmath>
 
 using namespace std;
 
@@ -57,12 +58,20 @@ gmVector3 surface_t::getNormal( gmVector3 rt )
     return normal;
 }
 /*****************************************************************************/
+gmVector3 surface_t::restPoint( gmVector3 p, double time )
+{
+  // the same time_xform the intersectors apply (sphere, polygon)
+  if( !( changesWithTime && time > 0 ) )
+    return p;
+  gmVector4 q( p[0], p[1], p[2], 1.0 );
+  q = matrixAtTime( time ).inverse() * q;
+  return gmVector3( q[0], q[1], q[2] );
+}
+/*****************************************************************************/
 gmVector3 surface_t::objectPoint( gmVector3 p, double time )
 {
+  p = restPoint( p, time );
   gmVector4 q( p[0], p[1], p[2], 1.0 );
-  // the same time_xform the intersectors apply (sphere, polygon)
-  if( changesWithTime && time > 0 )
-    q = matrixAtTime( time ).inverse() * q;
   q = objectFrame * q;
   return gmVector3( q[0], q[1], q[2] );
 }
@@ -76,6 +85,16 @@ gmMatrix4 surface_t::matrixAtTime( double time )
   const int i = std::max( 0, std::min( (int)s, segments - 1 ) );
   const double f = s - i;
   return ( f * motion[i] ) + ( 1.0 - f ) * timeKey( i );
+}
+/*****************************************************************************/
+// a multiple of the identity (and a shift): every normal stays as it was, at every time on the way there too
+static bool keepsNormals( const gmMatrix4& M ){
+  const double a = M[0][0], tol = 1e-9 * fabs( a );
+  if( !( a > 0.0 ) ) return false;
+  for( int i = 0; i < 3; i++ )
+    for( int j = 0; j < 3; j++ )
+      if( !( fabs( M[i][j] - ( i == j ? a : 0.0 ) ) <= tol ) ) return false;
+  return true;
 }
 /*****************************************************************************/
 void surface_t::setMotion( const std::vector<gmMatrix4>& keys )
@@ -92,6 +111,10 @@ void surface_t::setMotion( const std::vector<gmMatrix4>& keys )
     changesWithTime = true;
     motionTurns = true;
   }
-  else if( changesWithTime )
+  else if( changesWithTime ){
     motion.push_back( timeTransform );
+    // mrt-206: one that turns or stretches turns the normals too, as the keys do. (Until then a face kept its
+    //  first normal, and the CPU met it in a plane it was not in. A shift keeps that code, and its rounding)
+    motionTurns = !keepsNormals( timeTransform );
+  }
 }

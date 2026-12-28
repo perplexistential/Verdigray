@@ -5,7 +5,7 @@
 //          a WAV file (mray --impulse-response). Convolving a dry recording with
 //          that file gives the recording as heard in the room.
 //
-// Method (sources: the mrt-58 task note and topics/verdigray-acoustics):
+// Method:
 //  - early reflections: image sources up to order K (Allen & Berkley 1979;
 //    Borish 1984), with each path checked against the scene by ray casts;
 //  - late tail: stochastic ray tracing into a receiver sphere, giving one energy

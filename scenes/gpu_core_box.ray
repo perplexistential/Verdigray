@@ -13,8 +13,6 @@ begin_frame
   begin_scene
     background 0 0 0
     integrator path
-    max_bounces 4
-    clamp_indirect 10
 
     begin_light
       position 0 1.9 0

@@ -38,11 +38,15 @@
 #define SPECTRAL_H
 
 #include "spectrum.h"
+#include "gpu/shared/lamp_draw.h"
 #include <gmVec3.h>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <vector>
 
 namespace spectral {
 
@@ -174,6 +178,8 @@ struct Upsampler {
 				Minv[i][j] = ( M[r0][c0] * M[r1][c1] - M[r0][c1] * M[r1][c0] ) / det;
 			}
 	}
+	// the bands with A's own numbers, not fitted to the white: a coefficient, not a reflectance (no upper bound)
+	double bands( const gmVector3& A, double l ) const { return A[0] * b[0].at( l ) + A[1] * b[1].at( l ) + A[2] * b[2].at( l ); }
 	double at( const gmVector3& A, double l ) const {
 		double rho = 0.0;
 		for( int c = 0; c < 3; c++ ){
@@ -184,11 +190,26 @@ struct Upsampler {
 	}
 };
 // an RGB colour's reflectance at lambda, as a grey (the throughput is mul()'d by it)
+inline const Upsampler& upsampler( void ){ static const Upsampler u;  return u; }
 inline gmVector3 reflectance( const gmVector3& A, double l ){
-	static const Upsampler u;
-	const double r = u.at( A, l );
+	const double r = upsampler().at( A, l );
 	return gmVector3( r, r, r );
 }
+// The three bands' shares of a film's reflectance R, each 0 to 1. With the curves' sum 1 everywhere, byBands() of them is reflectance() and
+//  of 1 less them 1 less it, and it is linear: products and sums over many facets may be taken in these numbers and turned to a wavelength
+//  last, and whoever sums differently (a bounce, a light sample, a lamp path) has the same light. reflectance() cuts colours past the
+//  bands' reach, so of such sums it gave each of them another. For such a colour (a share past 1, very strong films alone) byBands() is a
+//  little less than reflectance(): each share is cut at 1 here, there only their sum
+inline gmVector3 bandShares( const gmVector3& R ){
+	const Upsampler& u = upsampler();
+	gmVector3 a;
+	for( int c = 0; c < 3; c++ ) a[c] = std::min( 1.0, std::max( 0.0, u.Minv[c][0] * R[0] + u.Minv[c][1] * R[1] + u.Minv[c][2] * R[2] ) );
+	return a;
+}
+inline double byBands( const gmVector3& a, double l ){ return upsampler().bands( a, l ); }
+// an RGB extinction (refract_extinct, per unit length) at lambda: the three bands' mix of its numbers, so that
+//  Beer's law holds over any way cut in pieces, and a grey one is itself
+inline double extinction( const gmVector3& e, double l ){ return upsampler().bands( e, l ); }
 
 // a spectrum through points (nm, value), nm increasing: linear between them,
 //  held flat before the first and after the last (a measured reflectance, or one
@@ -412,6 +433,305 @@ struct Fluorescence {
 		while( j > 0 && seg[j] <= 0.0 ) j--;
 		const double l = seg[j] > 0.0 ? LMIN + j + ( t - cum[j] ) / seg[j] : LMIN + j + 0.5;
 		return std::min( l, lo );
+	}
+};
+
+// mrt-202: a measuring switch of the dyes, on unless the environment has NAME=0 (CPU and card, read once)
+inline bool dyeSwitch( const char* name ){
+	const char* e = getenv( name );
+	return !( e && e[0] == '0' );
+}
+// MRT_DYE_LANES: past a dye's re-emission each of the path's wavelengths goes on, from a source wavelength of
+//  its own (the way the light goes and every density on it hold no wavelength). 0: the hero alone, as mrt-102 had it
+inline bool dyeLanes( void ){ static const bool on = dyeSwitch( "MRT_DYE_LANES" );  return on; }
+// MRT_DYE_KINDS: what a dye's incoming wavelength is drawn from (LampDraw::build). 0: every dye in an equal part
+inline bool dyeKinds( void ){ static const bool on = dyeSwitch( "MRT_DYE_KINDS" );  return on; }
+
+///////////// the wavelengths drawn from the lamps (`lamp_wavelengths`, mrt-185) //
+
+// Drawn from the eye's curves alone, a wavelength misses a sodium lamp's lines 19 times in 20
+// and is then 134 times too bright: a dot. Here it is drawn in proportion to the eye times
+// what the scene's lights send,
+//     p(l) = e(l) G(l) / M,   G = sum over the M sources of S_j / I_j,   I_j = integral of e S_j,
+// e the camera's three curves added up, so one wavelength brings at most M times a source's
+// mean, whatever its shape and its power. A source: each different lamp spectrum; the
+// reference white, if anything gives RGB light; the dyes together, each by what it gives out.
+// A dye's incoming wavelength is drawn the same way, a(l) l in place of e. Every source has to
+// be in: where G is 0, light is lost.
+// mrt-202: at a dye the dyes' part is shared out by what this one can take in. An equal part for each gave the
+// paper's blue, which feeds a yellow marker, 1 draw in 40 and 40 times the weight, and most of the rest to bands
+// that the yellow lets pass. So each different emission band counts once, by the share of it that is taken in
+// (at most 1 for all of them); and FLAT of a source goes to a(l) l alone, so that every wavelength this dye takes
+// in has a chance, whatever sends it
+// mrt-202, `--even-sets`: the camera's draw shaped so that the wavelengths a path carries, together, are nearly white. A path's four stand a
+//  quarter of the draw apart. By p above every single one is worth the same in R + G + B, but the four of a set are not white together: on
+//  grey their colour was off by .40 of the brightness, so that whatever noise a pixel had in brightness it had in colour too, as a haze of
+//  coloured grain. Any p > 0 gives the same mean. So p s / Z is drawn, with s smooth and found for the scene's own lamps (evenShape): on
+//  grey under daylight .05 is left, for no more work a path. Which p is no matter of this switch: without `lamp_wavelengths` it is the eye's
+//  curves' own (LampDraw::eye), and the dyes and what judges a path stay as they are there. s is part of g in the table, so the draw, its density and plain() all have it,
+//  on the card too; the dyes' own tables are as they were. EVEN_LEAST of p stays everywhere: no wavelength's worth grows by more than 1 over it.
+//  A path that must go on with one of its four does so with one drawn as if there were no s: lamp_draw.h loneLane
+inline bool evenSets = false;
+inline bool topLane = false;		// `--top-lane`: a lamp path goes on past a surface by its strongest wavelength (lamp.h lanesTop)
+struct LampDraw {
+	typedef std::vector<float> Table;		// lamp_draw.h
+	Table camera;
+	bool eye = false;						// mrt-202, --even-sets without lamp_wavelengths: p is the eye's own (cameraWavelength's), no tables for the dyes
+	Table shape;							// evenShape's, at the ends of the steps (lamp_draw.h loneLane); empty: none
+	std::vector<std::pair<const Fluorescence*, Table>> dyes;
+	int sources = 0;						// M, at the camera
+	double most = 0.0;						// the most a wavelength is worth over its light's mean: M, or with evenShape more
+	double evenWas[2] = {}, evenIs[2] = {};	// evenShape: a set on grey, off the mean's colour and brightness, rms over the latter, under the light where it is least and where most: before, after
+	double evenPart = 0.0;					//  how much of the shape found is taken (0: none)
+
+	// h per step, then the sources (each of integral 1 with h) added up
+	struct Builder {
+		std::vector<double> h, g;
+		int n = 0;
+		Builder( void ): h( N, 0.0 ), g( N, 0.0 ){}
+		double integral( const Curve& s ) const {
+			double a = 0.0;
+			for( int i = 0; i + 1 < N; i++ ) a += h[i] * 0.5 * ( s.v[i] + s.v[i + 1] );
+			return a;
+		}
+		bool add( const Curve& s, double share ){
+			const double a = integral( s );
+			if( !( a > 1e-20 ) ) return false;
+			for( int i = 0; i < N; i++ ) g[i] += share * s.v[i] / a;
+			return true;
+		}
+		Table table( void ) const {
+			Table t( mrt::lampdraw::SIZE );
+			double c = 0.0;
+			for( int i = 0; i < N; i++ ){
+				t[i] = (float)h[i];  t[N + i] = (float)g[i];  t[2 * N + i] = (float)c;
+				if( i + 1 < N ) c += h[i] * 0.5 * ( g[i] + g[i + 1] );
+			}
+			t[3 * N] = (float)c;
+			return t;
+		}
+	};
+
+	static constexpr double EVEN_LEAST = 0.25;
+	// s, into b.g: a random search over its logarithm at KNOTS wavelengths. What is made small: over SETS sets, evenly spread, the squares of
+	//  what a set's colour is off the mean's, for a grey, a red, a yellow, a green and a blue surface, over its brightness and the grey's (a
+	//  coloured one's counts FAINT of it); of each of the lights over what it is by the plain draw, so that none is served at another's cost.
+	//  The sets move now and then, or s would fit those alone; and with 16 times as many, no light may be the worse for it, nor its grey, or less
+	//  of s is taken. LONE: of what a single wavelength's worth then spreads by, for the paths that go on with one (dispersive glass, wax)
+	void evenShape( Builder& b, const std::vector<const Curve*>& lights, int lanes ){
+		enum { KNOTS = 34, SETS = 256, TRIES = 5000, TONES = 5 };
+		const double lo = 385.0, hi = 715.0, FAINT = 0.25, LONE = 0.3;
+		static const double tone[TONES][3] = { { 1, 1, 1 }, { .75, .05, .04 }, { .9, .75, .06 }, { .2, .6, .08 }, { .06, .15, .7 } };
+		const spectrum::Table& T = spectrum::table();
+		const int first = (int)( spectrum::LAMBDA_MIN - LMIN ), B = spectrum::BINS, lines = (int)lights.size() * TONES;
+		std::vector<double> p0( B ), p( B ), s( B ), f( (size_t)B * lines * 3 ), mean( lines * 3 ), heavy( lines ), plain, now;
+		double all = 0.0;
+		for( int i = 0; i < B; i++ ) all += p0[i] = b.h[first + i] * 0.5 * ( b.g[first + i] + b.g[first + i + 1] );
+		if( !( all > 0.0 ) ) return;
+		for( double& q : p0 ) q /= all;
+		for( int j = 0; j < lines; j++ ){
+			const Curve& c = *lights[j / TONES];
+			double m[3] = {};
+			for( int i = 0; i < B; i++ ){
+				const double l = spectrum::LAMBDA_MIN + i + 0.5, v = upsampler().bands( gmVector3( tone[j % TONES][0], tone[j % TONES][1], tone[j % TONES][2] ), l ) * c.at( l );
+				for( int k = 0; k < 3; k++ ) m[k] += f[( (size_t)i * lines + j ) * 3 + k] = T.w[i][k] * reference().k[k] * v;
+			}
+			const double y = std::max( 1e-300, 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2] );
+			for( int k = 0; k < 3; k++ ) mean[j * 3 + k] = m[k] / y;
+			heavy[j] = j % TONES ? FAINT * std::min( 1.0, y / heavy[j - j % TONES] ) : y;		// (a grey's: its y, till its tones have read it)
+			if( j % TONES == TONES - 1 ) heavy[j - j % TONES] = 1.0;
+			for( int i = 0; i < B; i++ ) for( int k = 0; k < 3; k++ ) f[( (size_t)i * lines + j ) * 3 + k] /= y;
+		}
+		std::vector<double> sum;
+		double lone = 0.0;
+		auto shaped = [&]( const double* x ){
+			double z = 0.0;
+			for( int i = 0; i < B; i++ ){
+				const double at = std::min( KNOTS - 1.0, std::max( 0.0, ( spectrum::LAMBDA_MIN + i + 0.5 - lo ) / ( hi - lo ) * ( KNOTS - 1 ) ) );
+				const int a = std::min( (int)at, KNOTS - 2 );
+				z += p0[i] * ( s[i] = exp( x[a] + ( x[a + 1] - x[a] ) * ( at - a ) ) );
+			}
+			lone = -1.0;
+			for( int i = 0; i < B; i++ ){ p[i] = p0[i] * ( s[i] = EVEN_LEAST + ( 1.0 - EVEN_LEAST ) * s[i] / z );  lone += p0[i] / s[i]; }
+		};
+		// of each light, to e, and behind them of its grey alone; at: where in its part a set stands
+		auto off = [&]( std::vector<double>& e, int sets, double at ){
+			sum.assign( (size_t)sets * lines * 3, 0.0 );
+			e.assign( 2 * lights.size(), 0.0 );
+			double c = p[0];
+			int i = 0;
+			for( int n = 0; n < sets * lanes; n++ ){
+				const double u = ( n % sets + at ) / ( (double)sets * lanes ) + n / sets / (double)lanes;
+				while( i < B - 1 && c <= u ) c += p[++i];
+				double* to = &sum[(size_t)( n % sets ) * lines * 3];
+				const double* from = &f[(size_t)i * lines * 3];
+				if( p[i] > 0.0 ) for( int k = 0; k < lines * 3; k++ ) to[k] += from[k] / p[i];
+			}
+			for( int n = 0; n < sets; n++ ) for( int j = 0; j < lines; j++ ){
+				double d[3];
+				for( int k = 0; k < 3; k++ ) d[k] = sum[( (size_t)n * lines + j ) * 3 + k] / lanes - mean[j * 3 + k];
+				const double d2 = ( d[0] * d[0] + d[1] * d[1] + d[2] * d[2] ) * heavy[j] / sets;
+				e[j / TONES] += d2;
+				if( j % TONES == 0 ) e[lights.size() + j / TONES] += d2;
+			}
+		};
+		auto cost = [&]( double at ){
+			off( now, SETS, at );
+			double c = LONE * lone * lights.size();
+			for( size_t j = 0; j < now.size(); j++ ) c += ( j < lights.size() ? now[j] / ( plain[j] + 1e-3 ) : 0.0 ) + 10.0 * std::max( 0.0, now[j] - plain[j] ) / ( plain[j] + 1e-3 );
+			return c;
+		};
+		double x[KNOTS] = {}, was[KNOTS], step = 0.3;
+		uint64_t r = 0x9E3779B97F4A7C15ULL;		// (its own numbers: the same shape for the same lamps, whatever the seed)
+		auto rnd = [&](){ r ^= r << 13;  r ^= r >> 7;  r ^= r << 17;  return (double)( r >> 11 ) * 0x1p-53; };
+		shaped( x );
+		off( plain, 16 * SETS, 0.5 );
+		auto greys = [&]( const std::vector<double>& e, double* to ){
+			to[0] = sqrt( *std::min_element( e.begin() + lights.size(), e.end() ) );  to[1] = sqrt( *std::max_element( e.begin() + lights.size(), e.end() ) ); };
+		greys( plain, evenWas );  greys( plain, evenIs );
+		double at = 0.5, best = cost( at );
+		for( int t = 0; t < TRIES; t++ ){
+			if( t % 100 == 99 ){ at = rnd();  shaped( x );  best = cost( at ); }
+			std::copy( x, x + KNOTS, was );
+			for( double& v : x ) if( rnd() < 0.25 ) v += step * ( rnd() + rnd() + rnd() + rnd() - 2.0 ) * 1.7;
+			shaped( x );
+			const double e = cost( at );
+			if( e < best ){ best = e;  step = std::min( 0.6, step * 1.1 ); }
+			else{ std::copy( was, was + KNOTS, x );  step = std::max( 0.01, step * 0.995 ); }
+		}
+		shaped( x );
+		const std::vector<double> g( b.g ), whole( s );
+		for( double part : { 1.0, 0.7, 0.5, 0.3, 0.15 } ){
+			// g holds values at the ends of the steps, s is a step's: the mean of its neighbours'. The check is of what the table will hold
+			double least = 1e300, sum1 = 0.0, gain = 0.0;
+			for( int i = 0; i <= B; i++ ){
+				const double at = i == 0 ? whole[0] : i == B ? whole[B - 1] : 0.5 * ( whole[i - 1] + whole[i] ), f = 1.0 + part * ( at - 1.0 );
+				b.g[first + i] = g[first + i] * f;
+				if( g[first + i] > 0.0 ) least = std::min( least, f );
+			}
+			for( int i = 0; i < B; i++ ) sum1 += p[i] = b.h[first + i] * 0.5 * ( b.g[first + i] + b.g[first + i + 1] );
+			for( double& q : p ) q /= sum1;
+			off( now, 16 * SETS, 0.5 );
+			bool worse = false;
+			for( size_t j = 0; j < now.size(); j++ ){
+				worse = worse || now[j] > plain[j] * 1.02 + 1e-4;
+				gain = std::max( gain, 1.0 - now[j] / ( plain[j] + 1e-3 ) );
+			}
+			if( worse || !( gain > 0.1 ) ) continue;		// (gain: a lamp of one line: its sets have one colour as they are)
+			greys( now, evenIs );
+			evenPart = part;
+			shape.assign( N, 1.0f );
+			for( int i = 0; i <= B; i++ ) shape[first + i] = (float)( 1.0 + part * ( ( i == 0 ? whole[0] : i == B ? whole[B - 1] : 0.5 * ( whole[i - 1] + whole[i] ) ) - 1.0 ) );
+			most *= sum1 / all / least;
+			return;
+		}
+		b.g = g;
+	}
+
+	// false: no source reaches the camera's wavelengths
+	static constexpr double FLAT = 0.05;
+	bool build( const std::vector<const Curve*>& lamps, bool rgb, const std::vector<const Fluorescence*>& fl, int lanes = 1, bool byEye = false, bool kinds = dyeKinds() ){
+		eye = byEye;
+		static_assert( mrt::lampdraw::N == N, "lamp_draw.h's tables are as long as a Curve" );
+		std::vector<const Curve*> all( lamps ), src;
+		if( rgb ) all.push_back( &reference().white );
+		auto once = []( std::vector<const Curve*>& in, const Curve* c ){			// each different spectrum once
+			bool had = false;
+			for( const Curve* o : in )
+				had |= std::equal( c->v, c->v + N, o->v, []( float a, float b ){ return fabsf( a - b ) <= 1e-4f * ( a + b ); } );
+			if( !had ) in.push_back( c );
+		};
+		for( const Curve* c : all ) once( src, c );
+		std::vector<const Curve*> bands;		// what the dyes give out
+		if( kinds ) for( const Fluorescence* f : fl ) once( bands, &f->e );
+		Curve flat;
+		std::fill( flat.v, flat.v + N, 1.0f );
+		std::vector<Curve> glow;				// what each dye gives out, seen by the camera
+		for( const Fluorescence* f : fl ){
+			Builder b;
+			for( int i = 0; i + 1 < N; i++ ) b.h[i] = f->seg[i];
+			for( const Curve* c : src ) b.add( *c, 1.0 );
+			if( kinds ){
+				std::vector<double> taken;
+				double sum = 0.0;
+				for( const Curve* e : bands ){
+					double t = 0.0;
+					for( int i = 0; i + 1 < N; i++ ) t += 0.5 * ( f->a.v[i] * e->v[i] + f->a.v[i + 1] * e->v[i + 1] );		// (e: of area 1)
+					taken.push_back( t );
+					sum += t;
+				}
+				for( size_t k = 0; k < bands.size(); k++ ) if( taken[k] > 0.0 ) b.add( *bands[k], taken[k] / std::max( 1.0, sum ) );
+				b.add( flat, FLAT );
+			}
+			else for( const Fluorescence* o : fl ) b.add( o->e, 1.0 / fl.size() );
+			dyes.push_back( { f, b.table() } );
+			Curve out;
+			for( int i = 0; i < N; i++ )
+				out.v[i] = (float)( f->e.v[i] * mrt::lampdraw::upTo<double>( dyes.back().second.data(), LMIN + i ) / ( LMIN + i ) );
+			glow.push_back( out );
+		}
+		Builder b;
+		const spectrum::Table& t = spectrum::table();
+		const int first = (int)( spectrum::LAMBDA_MIN - LMIN );
+		for( int i = 0; i < spectrum::BINS; i++ )
+			for( int c = 0; c < 3; c++ ) b.h[first + i] += t.w[i][c] * reference().k[c];
+		if( eye ){		// (so that h g adds up to 1: plain)
+			for( int i = 0; i < spectrum::BINS; i++ ) b.h[first + i] = ( t.w[i][0] + t.w[i][1] + t.w[i][2] ) / ( 3.0 * spectrum::BINS );
+			std::fill( b.g.begin(), b.g.end(), 1.0 );
+			sources = 1;
+			dyes.clear();
+		}
+		else{
+			for( const Curve* c : src ) sources += b.add( *c, 1.0 );
+			bool some = false;
+			for( const Curve& c : glow ) some |= b.add( c, 1.0 / glow.size() );
+			sources += some;
+		}
+		most = sources;
+		if( evenSets && lanes > 1 ){
+			std::vector<const Curve*> lights( src );
+			for( const Curve& c : glow ) lights.push_back( &c );
+			lights.erase( std::remove_if( lights.begin(), lights.end(), [&]( const Curve* c ){ return !( b.integral( *c ) > 1e-20 ); } ), lights.end() );
+			if( !lights.empty() ) evenShape( b, lights, lanes );
+		}
+		camera = b.table();
+		return camera[3 * N] > 0.0f;
+	}
+	const float* dye( const Fluorescence* f ) const {
+		for( const auto& d : dyes ) if( d.first == f ) return d.second.data();
+		return nullptr;
+	}
+
+	// cameraWavelength, drawn so
+	double wavelength( double u, gmVector3& beta ) const {
+		const float* t = camera.data();
+		const double l = mrt::lampdraw::draw<double>( t, u, LMAX );
+		double f;
+		const int i = mrt::lampdraw::stepOf( l, f ), b = i - (int)( spectrum::LAMBDA_MIN - LMIN );
+		const double p = t[i] * mrt::lampdraw::lineAt( t, l ) / t[3 * N];
+		beta = gmVector3();
+		if( b >= 0 && b < spectrum::BINS && p > 0.0 )
+			for( int c = 0; c < 3; c++ )
+				beta[c] = spectrum::table().w[b][c] * reference().k[c] * white( l ) / p / spectrum::BINS;
+		return l;
+	}
+	// what takes that wavelength's own factor out of a throughput again (R + G + B = 3): the
+	//  roulette must see what the surfaces left. Under a sodium line W / p is far below 1, and
+	//  it would end nearly every path that the lamp makes up for at its end
+	double plain( double l ) const {
+		const float* t = camera.data();
+		if( eye ) return mrt::lampdraw::lineAt( t, l ) / t[3 * N];		// (the shape alone: the rest is judged as without it)
+		const double w = white( l );
+		return w > 0.0 ? 3.0 * spectrum::BINS * mrt::lampdraw::lineAt( t, l ) / ( w * t[3 * N] ) : 0.0;
+	}
+	// Fluorescence::sampleSource, drawn so, and the weight that makes up for it
+	static double source( const float* t, const Fluorescence& f, double u, double lo, double& r ){
+		r = 0.0;
+		const double l = mrt::lampdraw::draw<double>( t, std::min( std::max( u, 0.0 ), 1.0 - 1e-12 ), lo );
+		const double a = f.cumAt( lo ), g = l > 0.0 ? mrt::lampdraw::lineAt( t, l ) : 0.0;
+		if( !( a > 0.0 && g > 0.0 ) ) return 0.0;
+		r = mrt::lampdraw::upTo( t, lo ) / ( a * g );
+		return l;
 	}
 };
 

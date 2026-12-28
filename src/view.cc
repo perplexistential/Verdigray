@@ -39,6 +39,7 @@ void view_t::read( istream& ins )
 	lens = LensSettings();
 	traced = TracedCameraSettings();
 	grains = FilmGrainSettings();
+	later.clear();
 
     // Loop and read until we reach the end of the view construct
     while( !ins.eof() && !seen_end_tag ) 
@@ -62,6 +63,12 @@ void view_t::read( istream& ins )
 	else if( cmd == "focus_distance" )    { ins >> focus_distance; }
 	else if( cmd == "aperture_blades" )   { ins >> aperture_blades; }
 	else if( cmd == "aperture_rotation" ) { ins >> aperture_rotation; }
+	else if( cmd == "motion_view" ) {		// mrt-209 (view.h)
+		Key k;
+		ins >> k.eye >> k.coi >> k.up >> k.focal >> k.vwidth >> k.focus >> k.aperture;
+		if( ins && k.focal > 0.0 && k.vwidth > 0.0 && ( k.coi - k.eye ).length() > 0.0 ) later.push_back( k );
+		else cerr << "motion_view: ignored (13 numbers: eye, coi, up, focal, vwidth, focus_distance, aperture)" << endl;
+	}
 	else if( cmd == "bokeh_cat_eye" )        { ins >> lens.catEye; }
 	else if( cmd == "lens_distortion" )      { ins >> lens.distortion; }
 	else if( cmd == "chromatic_aberration" ) { ins >> lens.chromatic; }
@@ -89,6 +96,12 @@ void view_t::read( istream& ins )
 		if( v == "on" || v == "1" )        traced.diffraction = true;
 		else if( v == "off" || v == "0" )  traced.diffraction = false;
 		else cerr << "diffraction: on or off, not '" << v << "'" << endl;
+	}
+	else if( cmd == "film_diffraction" ) {
+		string v;  ins >> v;
+		if( v == "on" || v == "1" )        traced.filmDiffraction = 1;
+		else if( v == "off" || v == "0" )  traced.filmDiffraction = 0;
+		else cerr << "film_diffraction: on or off, not '" << v << "'" << endl;
 	}
 	else if( cmd == "film_grains" ) {
 		ins >> grains.radius;
@@ -126,8 +139,33 @@ void view_t::read( istream& ins )
     grains.spread = std::max( grains.spread, 0.0 );
 
     // Calculate the private parameters that depend on what was read in above
-    viewport_v = viewport_u / aspect_ratio;
     num_y_pixels = (unsigned)gmRound( num_x_pixels / aspect_ratio );
+    // mrt-209: a lens that opens from nothing, or closes to it, is another kind of camera: key 0's is kept
+    bool kept = false;
+    for( const Key& k : later ) kept |= ( k.aperture > 0.0 ) != ( aperture > 0.0 ) || ( aperture > 0.0 && ( k.focus <= 0.0 || focus_distance <= 0.0 ) );
+    if( kept ) cerr << "motion_view: an aperture that goes to or from 0, or has no focus_distance: the block's own are kept" << endl;
+    if( kept ) for( Key& k : later ) k.aperture = aperture, k.focus = focus_distance;
+    first = { eye, coi, up, focal_length, viewport_u, focus_distance, aperture };
+    frame();
+}
+/*****************************************************************************/
+void view_t::setKey( size_t k )
+{
+    const Key& a = k ? later[k - 1] : first;
+    eye = a.eye;  coi = a.coi;  up = a.up;
+    focal_length = a.focal;  viewport_u = a.vwidth;  focus_distance = a.focus;  aperture = a.aperture;
+    frame();
+}
+/*****************************************************************************/
+void view_t::setLens( double focal, double vwidth, double focus, double open )
+{
+    focal_length = focal;  viewport_u = vwidth;  focus_distance = focus;  aperture = open;
+    frame();
+}
+/*****************************************************************************/
+void view_t::frame( void )
+{
+    viewport_v = viewport_u / aspect_ratio;
     up.normalize();
     // Calculate u,v,w coordinate frame
     w = -( coi - eye );

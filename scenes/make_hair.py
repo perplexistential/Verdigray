@@ -6,7 +6,7 @@ writes the three scenes of docs/notes/hair.png, all under the studio HDRI (make 
   scenes/hair_swatches.ray  (2) three hanging swatches, blonde, brown and black, by melanin only
   scenes/hair_rug.ray       (3) a shag rug: a patch of short coloured fibres (hair_color)
 
-Path traced, AgX, denoised. Run from anywhere:  python3 scenes/make_hair.py
+Path traced, AgX. Run from anywhere:  python3 scenes/make_hair.py
 Render the sheet:  tools/hair_sheet.sh
 """
 import os
@@ -14,10 +14,7 @@ import os
 here = os.path.dirname(os.path.abspath(__file__))
 
 STUDIO = """  integrator path
-  max_bounces 12
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure %(exposure)s
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate %(rotate)s
@@ -70,6 +67,7 @@ def floor(y, grey=0.35):
       begin_material
         color %(g)s %(g)s %(g)s
         ambient .1 .1 .1
+        phong 1
         specular 0
       end_material
     end_poly
@@ -94,6 +92,7 @@ write("hair_furball", frame(
       begin_material
         color .3 .2 .12
         ambient .05 .05 .05
+        phong 1
         specular 0
       end_material
     end_sphere
@@ -150,6 +149,7 @@ bar = """    # the bar they hang from (they leave it forward, and fall over in a
       begin_material
         color .08 .08 .09
         ambient .05 .05 .05
+        phong 1
         specular 0
       end_material
     end_poly
@@ -209,6 +209,7 @@ write("hair_rug", frame(
       begin_material
         color .3 .06 .05
         ambient .1 .1 .1
+        phong 1
         specular 0
       end_material
     end_poly

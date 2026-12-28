@@ -36,7 +36,6 @@ void sphere::read( std::istream& ins ){
 	mat = material();
 	timeTransform = gmMatrix4::identity();
 	sphereRadius = 0.0;
-	sphereRadiusSqrd = 0.0;
 	sphereCenter = gmVector3();
 
 	// Oh, this is just some boolshit over here
@@ -61,7 +60,6 @@ void sphere::read( std::istream& ins ){
 		}
 		else if( cmd == "radius" ){				// radius
 			ins >> sphereRadius;
-			sphereRadiusSqrd = pow(sphereRadius, 2);  // radius squared
 			seen_radius = true;
 		}
 		else if( cmd == "begin_material" ){		// material
@@ -103,14 +101,7 @@ void sphere::read( std::istream& ins ){
 	objectFrame = gmMatrix4::translate( -sphereCenter[0], -sphereCenter[1], -sphereCenter[2] );
 }
 
-surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time ){
-
-	double radiusAtT,
-		   radiusSqrd;
-	gmVector3 center;
-	gmVector4 tempCenter;
-
-
+void sphere::at( double time, gmVector3& center, double& radiusAtT ){
 	// if we aren't at t=0 and this sphere has a time_xform specified ...
 	// 	...move the sphere ...
 	if( changesWithTime && time > 0 ){
@@ -120,18 +111,24 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 		// Apply the time transformation
 		// to the radius
 		radiusAtT = transAtTime[0][0] * sphereRadius;
-		radiusSqrd = radiusAtT * radiusAtT;
 
 		// to the center of the sphere
-		tempCenter = transAtTime * ThreeToFour(&sphereCenter);
+		gmVector4 tempCenter = transAtTime * ThreeToFour(&sphereCenter);
 		center = FourToThree(&tempCenter);
 	}
 	// ...otherwise use the usual radius and center
 	else{
 		radiusAtT = sphereRadius;
-		radiusSqrd = sphereRadiusSqrd;
 		center = sphereCenter;
 	}
+}
+
+surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, double time ){
+
+	double radiusAtT,
+		   radiusSqrd;
+	gmVector3 center;
+	at( time, center, radiusAtT );
 
 	//
 	// I - Is r.origin inside/outside the sphere//
@@ -174,7 +171,12 @@ surface_t* sphere::intersect( ray_t& ray, double t0, double t1, hit_t& hit, doub
 	///////
 
 	// thc -> halfcord distance
-	double thcSqrd = radiusSqrd - ocLenSqrd + tca*tca;
+	// The closest approach as a vector, not as r^2 - |oc|^2 + tca^2 (Haines et al. 2019, "Precision Improvements for
+	//  Ray/Sphere Intersection", Ray Tracing Gems ch. 7; as the card's sphere test): that difference of two large squares
+	//  put a hit from 600 units away inside a ball of 0.6 by more than gmEPSILON, and the ray a mirror sent on met the same
+	//  ball again: up to half of the paths lost (mrt-203)
+	const gmVector3 off = oc - ray.get_dir_norm() * tca;
+	double thcSqrd = radiusSqrd - dot( off, off );
 
 	if( bRayOriginOutsideSphere && thcSqrd < 0 ){
 		//hit.setT( numeric_limits<double>::infinity() );
@@ -229,11 +231,13 @@ void sphere::print( std::ostream& os ){
 plane::plane( void ){}
 plane::~plane( void ){}
 
-// the normal of the face moved by T, computed as polygon::read() does
+// the normal of the face moved by T, computed as polygon::read() does. (mrt-206: a T that flattens the face to a
+//  line or a point leaves it none: then the one at rest. No ray meets such a face, but accel.cc's boxes ask)
 gmVector3 plane::normalAt( const gmMatrix4& T ){
 	gmVector4 q0 = T * (*(vertices[0])), q1 = T * (*(vertices[1])), q2 = T * (*(vertices[2]));
 	gmVector3 p0 = FourToThree( &q0 ), p1 = FourToThree( &q1 ), p2 = FourToThree( &q2 );
 	gmVector3 n = cross( (p2 - p1), (p0 - p1) );
+	if( !( n.length() > 0.0 ) ) return normal;
 	n.normalize();
 	return n;
 }
@@ -394,6 +398,7 @@ bool plane::intersect(ray_t& ray, double t0, double t1, hit_t& hit, bool doTrans
 					if( dot( sn, normal ) < 0 )		// keep the face's side
 						sn = -sn;
 					hit.setNormal( sn );
+					hit.setTrueNormal( normal );		// mrt-193: glass's side
 					return true;
 				}
 			}
@@ -468,6 +473,7 @@ bool plane::intersectAt( ray_t& ray, double t0, double t1, hit_t& hit, const gmV
 		if( len > 1e-12 ){
 			sn = sn * ( 1.0 / len );
 			hit.setNormal( dot( sn, n ) < 0 ? -sn : sn );		// keep the face's side
+			hit.setTrueNormal( n );		// mrt-193: glass's side
 			return true;
 		}
 	}

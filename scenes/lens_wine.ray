@@ -5,11 +5,8 @@
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure 1.0
-  denoise on
 
   begin_scene
     background 0.02 0.02 0.025
@@ -25,13 +22,13 @@ begin_frame
       falloff 13.5
     end_light
 
-    # weak cool fill
+    # weak cool fill: a glowing ball behind the camera, on its right
     begin_light
       position 6 3.5 9
-      radius 3
+      radius 2
       shadow_samples 9
       color 0.12 0.15 0.22
-      geometry off   # a stand-in, not a lamp: the old invisible light (mrt-86)
+      power 4658.85
     end_light
 
     # table top, glossy wood
@@ -68,7 +65,7 @@ begin_frame
 
     # wine glass (lathe, tools/make_wine_models.py)
     begin_mesh
-      file "../models/wine/glass.obj"
+      file "../models/wine_fine/glass.obj"
       translate -1.3 0 0.7
       smooth 1
       begin_material
@@ -84,7 +81,7 @@ begin_frame
 
     # the wine: a separate lathe inside the glass
     begin_mesh
-      file "../models/wine/wine.obj"
+      file "../models/wine_fine/wine.obj"
       translate -1.3 0 0.7
       smooth 1
       begin_material
@@ -101,7 +98,7 @@ begin_frame
     # wine bottle, dark green glass; 1 mm off the cloth (a closed glass mesh resting exactly
     #  on its plane is decided differently by Embree and OptiX)
     begin_mesh
-      file "../models/wine/bottle.obj"
+      file "../models/wine_fine/bottle.obj"
       translate 0.5 0.01 -1.3
       smooth 1
       begin_material
@@ -117,7 +114,7 @@ begin_frame
 
     # cork, lying on its side
     begin_mesh
-      file "../models/wine/cork.obj"
+      file "../models/wine_fine/cork.obj"
       rotate 90 35 0
       recenter
       translate 1.15 0.18 1

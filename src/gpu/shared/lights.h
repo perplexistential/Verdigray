@@ -162,6 +162,28 @@ MRT_HD float lightSolidAngle( const GpuLight& L, float3 p ){
 	return fminf_( 2.0f * PI, fmaxf_( 1e-6f, lightSampleArea( L ) * c / d2 ) );
 }
 
+// mrt-206 (scene.h standsIn): Light::nominalAngle, seenFrom, lampLeaves
+MRT_HD float lightNominalAngle( const GpuLight& L ){ return lightSampleArea( L ) / L.refD2; }
+MRT_HD float lightSeenFrom( const GpuLight& L, float3 p ){ return lightNominalAngle( L ) / lightSolidAngle( L, p ); }
+MRT_HD void lightLeaves( const GpuLight& L, float3 p, float3 wi, float3& y, float3& ny ){
+	if( L.shape != LIGHT_SPHERE || !L.stands ) return;
+	ny = f3( 0 );
+	const float3 o = p - L.position;
+	// (the root by what is square to the way, as in lightIntersect's kind of float: a far lamp's c and b^2 are large)
+	const float b = dot( o, wi ), r2 = L.radius * L.radius;
+	const float3 h = o - wi * b;
+	const float disc = r2 - dot( h, h );
+	if( !( dot( o, o ) > r2 && b < 0.0f && disc > 0.0f ) ) return;
+	const float3 at = h - wi * sqrtf( disc );		// (from the centre)
+	y = L.position + at;
+	ny = at / L.radius;
+}
+
+// Light::fade (path tracing): a point light's, dist away
+MRT_HD float lightFade( const GpuLight& L, float dist ){ return L.refD2 / ( dist * dist ); }
+// Light::strength: a light without a size, its light over pi C: a point's intensity, a sun's irradiance
+MRT_HD float lightStrength( const GpuLight& L ){ return L.directional ? 1.0f : L.refD2; }
+
 // Light::holds: q on the traced shape within tol (a shadow ray's end on its own light)
 MRT_HD bool lightHolds( const GpuLight& L, float3 q, float tol ){
 	const float3 w = q - L.position;
@@ -204,11 +226,45 @@ MRT_HD int nearestTracedLight( const LaunchParams& P, float3 o, float3 d, float 
 
 //////////// emissive surfaces (path.cc sampleEmitter) ////////////
 
+#ifdef MRT_MESH_KEYS
+// a moving sphere (centre c, radius r at t = 0) at time, by its keys [s I | T c - s c] (GpuMotion; programs.cu
+//  motionAt's blend): c and r become what they are then. Returns r's square at t = 0 over the one then, what
+//  a point's density takes (path.cc areaRatio; 0: it has no size then)
+MRT_HD float movedSphere( const LaunchParams& P, int mo, float time, float3& c, float& r ){
+	if( !( time > 0.0f ) ) return r > 0.0f ? 1.0f : 0.0f;
+	const GpuMotion& g = P.motions[mo];
+	const int seg = g.nKeys - 1;
+	const float s = time * seg;
+	int i = (int)s;
+	if( i > seg - 1 ) i = seg - 1;
+	if( i < 0 ) i = 0;
+	const float f = s - i;
+	const float* A = P.motionKeys + 12 * ( g.first + i );
+	auto at = [&]( int k ){ return f * A[12 + k] + ( 1.0f - f ) * A[k]; };
+	const float k = fabsf( at( 0 ) );
+	c = f3( at( 0 ) * c.x + at( 3 ), at( 0 ) * c.y + at( 7 ), at( 0 ) * c.z + at( 11 ) );
+	r *= k;
+	return r > 0.0f && k > 1e-15f ? 1.0f / ( k * k ) : 0.0f;
+}
+// Scene::emitterPdfArea( s, time ) for a sphere that moves (GpuMaterial::emitPdfA is 0 for it: only what has a
+//  time samples it); r0: its radius at t = 0
+MRT_HD float movedPdfA( const LaunchParams& P, int mo, float pdfA0, float r0, float time ){
+	if( P.numEmitters <= 0 || !( r0 > 0.0f ) ) return 0.0f;
+	float3 c = f3( 0 );
+	return pdfA0 * movedSphere( P, mo, time, c, r0 );
+}
+#endif
+
 // a point y (normal ny) on the emitters, chosen by power then uniformly by area;
 //  returns its emission, pdfA its density per unit area
-//  (picked: which emitter, if wanted)
+//  (picked: which emitter, if wanted). The motion IRs: time, the path's; none given: an emitter that moves is
+//  not for the caller, and pdfA is 0 (Scene::NO_TIME)
 MRT_HD float3 sampleEmitter( const LaunchParams& P, float u0, float u1, float u2,
-		float3& y, float3& ny, float& pdfA, int* picked = nullptr ){
+		float3& y, float3& ny, float& pdfA, int* picked = nullptr
+#ifdef MRT_MESH_KEYS
+		, float time = -1.0f
+#endif
+		){
 	const float target = u0 * P.emitterPower;
 	int lo = 0, hi = P.numEmitters;		// first cdf >= target (std::lower_bound)
 	while( lo < hi ){
@@ -221,6 +277,18 @@ MRT_HD float3 sampleEmitter( const LaunchParams& P, float u0, float u1, float u2
 	if( e.sphere ){
 		float z = 1.0f - 2.0f * u1, r = sqrtf( fmaxf_( 0.0f, 1.0f - z * z ) ), phi = 2.0f * PI * u2;
 		ny = f3( r * cosf( phi ), r * sinf( phi ), z );
+#ifdef MRT_MESH_KEYS
+		if( e.b.y > 0.0f ){
+			float3 c = e.a;
+			float r = e.b.x;
+			const float k = time < 0.0f ? 0.0f : movedSphere( P, (int)e.b.y - 1, time, c, r );
+			y = c + ny * r;
+			pdfA = e.pdfA * k;
+			if( time < 0.0f || k > 0.0f ) return e.emission;
+			pdfA = 1.0f;		// no size at that time: no light from it, and a density to divide by
+			return f3( 0 );
+		}
+#endif
 		y = e.a + ny * e.b.x;
 	}
 	else{
@@ -228,7 +296,7 @@ MRT_HD float3 sampleEmitter( const LaunchParams& P, float u0, float u1, float u2
 		y = e.a * ( 1.0f - su ) + e.b * ( su * ( 1.0f - u2 ) ) + e.c * ( su * u2 );
 		ny = normalize( cross( e.b - e.a, e.c - e.a ) );
 	}
-	pdfA = mean3( e.emission ) / P.emitterPower;
+	pdfA = e.pdfA;
 	return e.emission;
 }
 

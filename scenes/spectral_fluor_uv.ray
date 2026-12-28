@@ -4,17 +4,15 @@
 # ink and bare desk stay dark.
 begin_frame
   integrator path
-  max_bounces 6
   tonemap agx
-  denoise on
 
   begin_scene
     background 0 0 0
 
     # the blacklight tube: a long glowing bar (dim violet to the eye), and the UV-A lamp under it
     begin_light
-      position 0 1.7 -2.6
-      size 6 .5
+      position 0 1.45 -2.6
+      size .5 6
       normal 0 -1 .35
       shadow_samples 16
       spectrum blacklight
@@ -50,6 +48,7 @@ begin_frame
       begin_material
         color .6 .55 .75
         ambient 0 0 0
+        phong 1
         emission .9 .35 2.2
       end_material
     end_poly

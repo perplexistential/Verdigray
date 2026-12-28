@@ -97,6 +97,36 @@ MRT_HD float3 offsetRay( float3 p, float3 n ){
 	           fabsf( p.z ) < origin ? p.z + floatScale * n.z : pz );
 }
 
+// mrt-207: a ray's start on a triangle. One that lies in the face to a float's rounding is off by what the corners' size
+//  and place make it, and so is the card's own test of the next ray against that face: offsetRay's step knows neither.
+//  400 units wide it is 6 times too short (a level floor lost 5 % of its light, 28 % at 2000), and at 10 units from
+//  the origin it jumps 2.4e-4 (over a hem 1e-4 in front). The bound per axis: NVIDIA's optix-toolkit,
+//  SelfIntersectionAvoidanceImpl.h, getTrianglePointAndError. e1, e2: the edges from v0
+//  (ulps: of the corners themselves, in half steps of a float: 1 as they are stored, more where they were blended)
+MRT_HD float3 faceBound( float3 v0, float3 e1, float3 e2, float ulps = 1.0f ){
+	const float c0 = 5.9604648328104529e-08f * ulps, c1 = 1.1920930376163769e-07f;
+	const float ex = fabsf( e1.x ) + fabsf( e2.x ) + fabsf( e1.x - e2.x );
+	const float ey = fabsf( e1.y ) + fabsf( e2.y ) + fabsf( e1.y - e2.y );
+	const float ez = fabsf( e1.z ) + fabsf( e2.z ) + fabsf( e1.z - e2.z );
+	const float e = c1 * fmaxf_( fmaxf_( ex, ey ), ez );
+	return f3( c0 * fabsf( v0.x ) + e, c0 * fabsf( v0.y ) + e, c0 * fabsf( v0.z ) + e );
+}
+// the bound along the unit normal n (a few of a float's steps over, for its own sum)
+MRT_HD float alongNormal( float3 bound, float3 n ){
+	return ( bound.x * fabsf( n.x ) + bound.y * fabsf( n.y ) + bound.z * fabsf( n.z ) ) * ( 1.0f + 1e-6f );
+}
+// p moved by off along n, each axis rounded away from the face
+MRT_HD float awayFrom( float p, float n, float off ){
+#if defined( __CUDA_ARCH__ )
+	return n > 0.0f ? __fmaf_ru( n, off, p ) : __fmaf_rd( n, off, p );
+#else
+	return n == 0.0f ? p : nextafterf( fmaf( n, off, p ), n > 0.0f ? INFINITY : -INFINITY );
+#endif
+}
+MRT_HD float3 faceStart( float3 p, float3 n, float off ){
+	return f3( awayFrom( p.x, n.x, off ), awayFrom( p.y, n.y, off ), awayFrom( p.z, n.z, off ) );
+}
+
 } // namespace mrt
 
 #endif

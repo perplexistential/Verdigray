@@ -26,11 +26,19 @@ class BruteAccel : public Accel{
 
 		surface_t* closest( ray_t& ray, double t0, double t1, hit_t& hit, double time ){
 			surface_t* nearest = NULL;
+			const double end = t1;
+			bool faces = false, clear = false;	// what `nearest` is: a polygon, one of glass
 			for( surface_t* s : surfaces ){
-				surface_t* hitObject = s->intersect(ray, t0, t1, hit, time);
+				const bool f = dynamic_cast<polygon*>( s ) != NULL, c = f && isClear( s );
+				double limit = t1;
+				if( nearest && f && faces && c != clear )	// (SAME_PLACE)
+					limit = c ? t1 - SAME_PLACE : std::min( end, t1 + SAME_PLACE );
+				surface_t* hitObject = s->intersect(ray, t0, limit, hit, time);
 				if( hitObject != NULL ){
 					t1 = hit.getT();
 					nearest = hitObject;
+					faces = f;
+					clear = c;
 				}
 			}
 			// intersect() sets p on every hit; leave it at the nearest one
@@ -230,7 +238,17 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 			p.face = -1;
 			p.order = order++;
 			p.keyBox.clear();
-			for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
+			if( hs->numVertexKeys() > 1 ){
+				// moving strands (hair.h): the block's box at each shutter key
+				initBox( p );
+				for( int k = 0; k < hs->numVertexKeys(); k++ ){
+					AccelPrim box;
+					hs->keyBounds( k, box.lo, box.hi );
+					addKeyBox( p, box );
+				}
+			}
+			else
+				for( int a=0; a < 3; a++ ){ p.lo[a] = hs->boundsLo()[a];  p.hi[a] = hs->boundsHi()[a]; }
 			padBox( p );
 			mainPrims.push_back( p );
 			continue;
@@ -238,10 +256,12 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 		polygon* poly = dynamic_cast<polygon*>( s );
 		if( !poly )
 			continue;
+		const bool clear = isClear( poly );
 		for( int f=0; f < poly->getNumFaces(); f++ ){
 			p.surf = poly;
 			p.owner = poly;
 			p.face = f;
+			p.clear = clear;
 			p.order = order++;
 			faceBounds( poly, f, p );
 			mainPrims.push_back( p );
@@ -253,6 +273,7 @@ void gatherAccelPrims( std::list<surface_t*>& surfaces,
 				p.surf = shell;
 				p.owner = poly;
 				p.face = f;
+				p.clear = false;
 				p.order = shellOrder++;
 				faceBounds( shell, f, p );
 				shellPrims.push_back( p );
@@ -270,15 +291,14 @@ bool considerPrim( const AccelPrim& p, ray_t& ray, double t0, double t1,
 {
 	if( !f.passes( p ) )
 		return false;
-	// let a hit at exactly the best t through, for the tie rule
-	double limit = best.prim ? nextafter( best.t(), numeric_limits<double>::infinity() ) : t1;
+	double limit = best.limitFor( p, t1 );
 	hit_t h;
 	surface_t* s = intersectPrim( p, ray, t0, limit, h, time );
 	if( !s )
 		return false;
 	if( occludedOnly )
 		return true;
-	if( best.prim ){
+	if( best.prim && p.clear == best.prim->clear ){
 		double t = h.getT(), bt = best.t();
 		if( t > bt || ( t == bt && !tieBreakWins( p, *best.prim ) ) )
 			return false;

@@ -99,19 +99,20 @@ inline double safeSqrt( double x ){ return sqrt( std::max( 0.0, x ) ); }
 inline double safeASin( double x ){ return asin( std::min( 1.0, std::max( -1.0, x ) ) ); }
 
 inline double I0( double x ){
-	double val = 0, x2i = 1;
-	double ifact = 1, i4 = 1;
-	for( int i = 0; i < 10; ++i ){
-		if( i > 1 ) ifact *= i;
-		val += x2i / ( i4 * ifact * ifact );
-		x2i *= x * x;
-		i4 *= 4;
+	// mrt-207: as many terms as it takes (pbrt stops at 10: 2% low at x = 12)
+	double val = 1, term = 1;
+	const double q = 0.25 * x * x;
+	for( int i = 1; i < 30 && term > 1e-9 * val; ++i ){
+		term *= q / ( i * i );
+		val += term;
 	}
 	return val;
 }
 inline double logI0( double x ){
+	// ln of e^x / sqrt( 2 pi x ) ( 1 + 1 / (8x) + 9 / (128 x^2) + ... ), Abramowitz & Stegun 9.7.1
+	//  (mrt-207: pbrt halves the 1 / (8x): up to 0.5% low)
 	if( x > 12 )
-		return x + 0.5 * ( -log( 2 * M_PI ) + log( 1 / x ) + 1 / ( 8 * x ) );
+		return x + 0.5 * ( -log( 2 * M_PI ) + log( 1 / x ) ) + 1 / ( 8 * x ) + 1 / ( 16 * x * x );
 	return log( I0( x ) );
 }
 inline double logistic( double x, double s ){
@@ -206,6 +207,9 @@ class BSDF {
 				if( !std::isfinite( fsum[c] ) ) return gmVector3();
 			return fsum;
 		}
+
+		// the same fibre struck at another offset
+		void setH( double at ){ h = std::min( 1.0, std::max( -1.0, at ) );  gammaO = safeASin( h ); }
 
 		double pdf( const gmVector3& wo, const gmVector3& wi ) const {
 			const double sinTo = wo[0], cosTo = safeSqrt( 1 - sqr( sinTo ) );
@@ -315,6 +319,51 @@ class BSDF {
 			double sum = 0;
 			for( int i = 0; i <= pMax; ++i ) sum += avg( ap[i] );
 			for( int i = 0; i <= pMax; ++i ) apPdf[i] = sum > 0 ? avg( ap[i] ) / sum : ( i == 0 ? 1.0 : 0.0 );
+		}
+};
+
+// A point of a strand as seen along unit wo, asked in the world's directions: T along the strand (any length), n the
+//  tube's normal. The local frame: X along it, Z = wo across it, h = where across the fibre's width the ray struck (n on Y)
+class At {
+	public:
+		At( const gmVector3& T, const gmVector3& n, const gmVector3& wo, const hair_params& hp ) : b( 0.0, hp ) {
+			X = T;
+			if( X.length() <= 0.0 ) X = cross( n, wo );
+			X.normalize();
+			nPerp = n - X * dot( n, X );
+			look( wo );
+		}
+		// the same point seen from elsewhere
+		At seenFrom( const gmVector3& wo ) const { At a = *this;  a.look( wo );  return a; }
+
+		const gmVector3& along( void ) const { return X; }
+		gmVector3 toLocal( const gmVector3& v ) const { return gmVector3( dot( v, X ), dot( v, Y ), dot( v, Z ) ); }
+		gmVector3 evalCos( const gmVector3& wi ) const { return b.evalCos( wol, toLocal( wi ) ); }		// f |cos theta_i|
+		double pdf( const gmVector3& wi ) const { return b.pdf( wol, toLocal( wi ) ); }
+		// a way wi on: its density (0: none) and f |cos theta_i|
+		double sample( double c, double u, double v, gmVector3& wi, gmVector3& f ) const {
+			gmVector3 w;
+			if( !b.sample( wol, c, u, v, w ) ) return 0.0;
+			const double p = b.pdf( wol, w );
+			if( !( p > 0.0 ) ) return 0.0;
+			f = b.evalCos( wol, w );
+			wi = X * w[0] + Y * w[1] + Z * w[2];
+			return p;
+		}
+
+	private:
+		BSDF b;
+		gmVector3 X, Y, Z, nPerp, wol;
+
+		void look( const gmVector3& wo ){
+			Z = wo - X * dot( wo, X );
+			if( Z.length() < 1e-9 ){		// (it looks along the strand)
+				Z = cross( fabs( X[0] ) < 0.9 ? gmVector3( 1, 0, 0 ) : gmVector3( 0, 1, 0 ), X );
+			}
+			Z.normalize();
+			Y = cross( Z, X );
+			b.setH( nPerp.length() > 0.0 ? dot( nPerp, Y ) / nPerp.length() : 0.0 );
+			wol = toLocal( wo );
 		}
 };
 

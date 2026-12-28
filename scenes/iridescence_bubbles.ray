@@ -4,15 +4,13 @@
 begin_frame
 
   integrator path
-  max_bounces 8
-  clamp_indirect 10
   tonemap agx
-  denoise on
   exposure -0.3
   environment ../models/hdri/kloofendal_48d_partly_cloudy_puresky_2k.hdr
   environment_rotate 40
   environment_intensity 1
   environment_visible on
+  bloom eye
 
   begin_scene
     background .05 .05 .06

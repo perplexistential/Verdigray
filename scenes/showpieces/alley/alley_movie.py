@@ -297,8 +297,8 @@ class Movie:
                 "      position {car-2.35} 0.82 %.2f\n      radius 0.05\n      falloff 2\n"
                 "      color .5 .02 .01\n      shadow_samples 1\n    end_light\n" % (CAR_Z + dz))
         # the cigarette: paper and filter (square tubes; 8 mm across), and its ember
-        for name, x0, x1, m in (("paper", -CIG_L / 2 + FILTER, CIG_L / 2, M.mat("color .82 .8 .74", "specular .04")),
-                                ("filter", -CIG_L / 2, -CIG_L / 2 + FILTER, M.mat("color .72 .42 .18", "specular .05"))):
+        for name, x0, x1, m in (("paper", -CIG_L / 2 + FILTER, CIG_L / 2, M.mat("color .82 .8 .74", "ambient 0 0 0", "phong 1", "specular .04")),
+                                ("filter", -CIG_L / 2, -CIG_L / 2 + FILTER, M.mat("color .72 .42 .18", "ambient 0 0 0", "phong 1", "specular .05"))):
             r = CIG_R
             vs = [(x, y, z) for x in (x0, x1) for y in (-r, r) for z in (-r, r)]
             out.append("    # the cigarette's %s\n    begin_poly\n" % name)

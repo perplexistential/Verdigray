@@ -15,6 +15,7 @@
 #include "hd.h"
 #include "types.h"
 #include "sampling.h"		// Rng
+#include "spectral_gpu.h"	// a glow by wavelength
 #include "texture.h"		// perlin::noise (procedural_texture.cc's)
 
 namespace mrt {
@@ -189,12 +190,26 @@ MRT_HD float3 blackbodyRGB( const float* tab, float T ){
 	int i = (int)x;
 	i = i < BLACKBODY_N - 2 ? i : BLACKBODY_N - 2;
 	const float f = x - i;
-	const float* a = tab + 3 * i;
-	return f3( a[0] * ( 1 - f ) + a[3] * f, a[1] * ( 1 - f ) + a[4] * f, a[2] * ( 1 - f ) + a[5] * f );
+	const float* a = tab + 4 * i;
+	return f3( a[0] * ( 1 - f ) + a[4] * f, a[1] * ( 1 - f ) + a[5] * f, a[2] * ( 1 - f ) + a[6] * f );
+}
+// spectrum.h blackbodyRelative's ln: the brightest channel at T, before rgb's scaling
+MRT_HD float blackbodyLn( const float* tab, float T ){
+	const float x = clampf( ( T - BLACKBODY_T0 ) / BLACKBODY_DT, 0.0f, (float)( BLACKBODY_N - 1 ) );
+	int i = (int)x;
+	i = i < BLACKBODY_N - 2 ? i : BLACKBODY_N - 2;
+	const float* a = tab + 4 * i + 3;
+	return a[0] + ( a[4] - a[0] ) * ( x - i );
 }
 
-// Volume::emissionAt: the glow at p per unit of sigma_t
-MRT_HD float3 volEmissionAt( const GpuVolume& V, const float* blackbody, float3 p ){
+// Volume::temperatureOf: a fire's, from volField's h, n and e
+MRT_HD float volTemperatureOf( const GpuVolume& V, float h, float n, float e ){
+	const float heat = clampf( e * ( 1.0f - h ) + V.tNoise * ( 2.0f * n - 1.0f ), 0.0f, 1.0f );
+	return V.tTop + ( V.tBase - V.tTop ) * heat;
+}
+
+// Volume::emissionAt: the glow at p per unit of sigma_t (known > 0: a fire's temperature there)
+MRT_HD float3 volEmissionAt( const GpuVolume& V, const float* blackbody, float3 p, float known = 0.0f ){
 	if( V.tBase <= 0.0f ){
 		if( V.shape != VOL_TEARDROP )
 			return V.emission;
@@ -202,12 +217,12 @@ MRT_HD float3 volEmissionAt( const GpuVolume& V, const float* blackbody, float3 
 		float3 k = f3( 1 );
 		if( V.nGlow > 0 ){
 			int i = 0;
-			while( i < V.nGlow && V.glowT[i] <= h ) i++;
-			if( i == 0 )				k = V.glowC[0];
-			else if( i == V.nGlow )		k = V.glowC[V.nGlow - 1];
+			while( i < V.nGlow && V.glow[i].t <= h ) i++;
+			if( i == 0 )				k = V.glow[0].c;
+			else if( i == V.nGlow )		k = V.glow[V.nGlow - 1].c;
 			else{
-				const float a = ( h - V.glowT[i - 1] ) / ( V.glowT[i] - V.glowT[i - 1] );
-				k = V.glowC[i - 1] * ( 1.0f - a ) + V.glowC[i] * a;
+				const float a = ( h - V.glow[i - 1].t ) / ( V.glow[i].t - V.glow[i - 1].t );
+				k = V.glow[i - 1].c * ( 1.0f - a ) + V.glow[i].c * a;
 			}
 		}
 		const float w = V.radius * dropWidth( h );
@@ -216,10 +231,13 @@ MRT_HD float3 volEmissionAt( const GpuVolume& V, const float* blackbody, float3 
 		const float3 tint = f3( 1 ) * ( 1.0f - q ) + V.rim * q;
 		return mul( mul( V.emission, k ), tint );
 	}
-	float h, n, e;
-	volField( V, p, h, n, e );
-	const float heat = clampf( e * ( 1.0f - h ) + V.tNoise * ( 2.0f * n - 1.0f ), 0.0f, 1.0f );
-	const float T = V.tTop + ( V.tBase - V.tTop ) * heat;
+	float T = known;
+	if( !( T > 0.0f ) ){
+		float h, n, e;
+		volField( V, p, h, n, e );
+		T = volTemperatureOf( V, h, n, e );
+	}
+	if( V.planck ) return mul( V.emission, blackbodyRGB( blackbody, T ) * expf( blackbodyLn( blackbody, T ) - blackbodyLn( blackbody, V.tBase ) ) );
 	const float glow = volSmooth01( ( T - 700.0f ) / 300.0f );
 	if( glow <= 0.0f )
 		return f3( 0 );
@@ -267,6 +285,125 @@ MRT_HD float mediaTr( const GpuMedia& M, float3 o, float3 d, float tMax, Rng& rn
 	return tr;
 }
 
+// Volume::sigmaGlow: sigma_t, and the glow Le where it is not 0
+MRT_HD float volSigmaGlow( const GpuVolume& V, const float* blackbody, float3 p, float3& Le ){
+	float h, n, e;
+	const float s = volField( V, p, h, n, e );
+	if( s > 0.0f ) Le = volEmissionAt( V, blackbody, p, V.tBase > 0.0f ? volTemperatureOf( V, h, n, e ) : 0.0f );
+	return s;
+}
+
+// mrt-201: ... of a spectral scene (its second one): Le without a fire's temperature, that in T
+MRT_HD float volSigmaGlowT( const GpuVolume& V, const float* blackbody, float3 p, float3& Le, float& T ){
+	float h, n, e;
+	const float s = volField( V, p, h, n, e );
+	T = 0.0f;
+	if( s > 0.0f ){
+		if( V.tBase > 0.0f ) T = volTemperatureOf( V, h, n, e );
+		Le = V.planck ? V.emission : volEmissionAt( V, blackbody, p, T );
+	}
+	return s;
+}
+// Volume::overWhite: the glow's light at l over the reference white. A fire's from its curve at tBase, by
+//  Planck's law's ratio of T to that
+MRT_HD float volOverWhite( const GpuVolume& V, const GpuSpectral& S, float l, float T ){
+	const float W = specWhite( S, l );
+	if( !( W > 0.0f ) ) return 0.0f;
+	const float c = curveAt( S.pool + V.spd, l ) / W;
+	if( !V.planck ) return c;
+	if( !( T > 0.0f ) ) return 0.0f;
+	const float x = 1.4387769e7f / l, x0 = x / V.tBase, x1 = x / T;
+	return c * expf( x0 - x1 ) * ( 1.0f - expf( -x0 ) ) / ( 1.0f - expf( -x1 ) );
+}
+// ... and what the camera gets of a glow Le there by all the lanes, `to` far through glass that takes by.ext
+MRT_HD float3 volGlowSeen( const GpuVolume& V, const GpuSpectral& S, const GpuGlowLanes& by, float3 Le, float T, float to ){
+	float3 w = f3( 0 );
+	for( int k = 0; k < by.n; k++ ) w += by.w[k] * ( ( V.spd >= 0 ? volOverWhite( V, S, by.lam[k], T ) : 1.0f ) * ( by.ext[k] > 0.0f ? expf( -by.ext[k] * to ) : 1.0f ) );
+	return mul( w, Le );
+}
+
+// Volume::glowStep
+MRT_HD float volGlowStep( const GpuVolume& V, float length ){
+	float step = length / 32.0f;
+	if( V.noise && V.sheetW > 0.0f )
+		step = fminf_( step, 1.77f * V.sheetW / ( V.noiseScale * fmaxf_( 1e-6f, max3( V.stretch ) ) ) );
+	return step;
+}
+
+// what gets through [a, a + len] of the ray (path.cc volumeGlow's `through`); X: a guess of
+//  its optical depth, q: the most that can be
+MRT_HD float volThrough( const GpuMedia& M, float3 o, float3 d, float a, float len, float X, float q, Rng& rng ){
+	float sum = 1.0f, term = 1.0f;
+	for( int i = 1; rng.uniform() * i < q; i++ ){
+		const float3 p = o + d * ( a + rng.uniform() * len );
+		float s = 0.0f;
+		for( int vi = 0; vi < M.numVolumes; vi++ ) s += volSigmaT( M.volumes[vi], p );
+		term *= ( X - s * len ) / q;
+		sum += term;
+	}
+	return expf( -X ) * sum;
+}
+
+// Scene::volumeGlow (path.cc, with the explanation): the volumes' glow from o to o + tMax d,
+//  as it reaches o; proxied: also of those with a light_proxy. ext: Beer's law on the way, inside
+//  glass (mrt-203; programs.cu glowSeen; 0: none). by (with S; its own ext): each lane's, as the camera gets it: the sum of
+//  them, each times its w
+MRT_HD float3 volumeGlow( const GpuMedia& M, float3 o, float3 d, float tMax, bool proxied, Rng& rng, float3 ext, const GpuGlowLanes* by = nullptr, const GpuSpectral* S = nullptr ){
+	float3 G = f3( 0 );
+	float end = 0.0f;
+	for( int vi = 0; vi < M.numVolumes; vi++ ){
+		const GpuVolume& V = M.volumes[vi];
+		float v0, v1;
+		if( V.emits && ( proxied || !V.lightProxy ) && volSpan( V, o, d, tMax, v0, v1 ) ) end = fmaxf_( end, v1 );
+	}
+	float P = 1.0f;
+	for( float a = 0.0f; a < end; ){
+		float b = end, mu = 0.0f, step = end;
+		for( int vi = 0; vi < M.numVolumes; vi++ ){
+			const GpuVolume& V = M.volumes[vi];
+			float v0, v1;
+			if( !volSpan( V, o, d, tMax, v0, v1 ) || v1 <= a ) continue;
+			if( v0 > a ){ b = fminf_( b, v0 );  continue; }
+			b = fminf_( b, v1 );
+			mu += V.density;
+			if( V.emits && ( proxied || !V.lightProxy ) ) step = fminf_( step, volGlowStep( V, v1 - v0 ) );
+		}
+		if( mu > 0.0f ){
+			step = fminf_( step, 0.5f / mu );
+			const int n = (int)fminf_( 1e7f, fmaxf_( 1.0f, ceilf( ( b - a ) / step ) ) );
+			const float len = ( b - a ) / n, q = mu * len;
+			for( int i = 0; i < n; i++ ){
+				const float t = a + i * len, u = rng.uniform();
+				const float3 p = o + d * ( t + u * len );
+				float s = 0.0f;
+				float3 g = f3( 0 );
+				for( int vi = 0; vi < M.numVolumes; vi++ ){
+					const GpuVolume& V = M.volumes[vi];
+					float3 Le = f3( 0 );
+					float T = 0.0f;
+					const float sv = by ? volSigmaGlowT( V, M.blackbody, p, Le, T ) : volSigmaGlow( V, M.blackbody, p, Le );
+					if( sv <= 0.0f ) continue;
+					s += sv;
+					if( V.emits && ( proxied || !V.lightProxy ) ) g += ( by ? volGlowSeen( V, *S, *by, Le, T, t + u * len ) : Le ) * sv;
+				}
+				if( ext.x + ext.y + ext.z > 0.0f ){
+					const float to = t + u * len;
+					g = f3( g.x * expf( -ext.x * to ), g.y * expf( -ext.y * to ), g.z * expf( -ext.z * to ) );
+				}
+				if( g.x != 0.0f || g.y != 0.0f || g.z != 0.0f )		// (by: w holds the wavelengths' colours, which have channels below 0: all of them, where the light lacks a colour)
+					G += g * ( len * P * volThrough( M, o, d, t, u * len, u * s * len, u * q, rng ) * fogTr( M, o, d, t + u * len ) );
+				P *= volThrough( M, o, d, t, len, s * len, q, rng );
+				if( fabsf( P ) < 0.05f ){
+					if( rng.uniform() < 0.75f ) return G;
+					P /= 0.25f;
+				}
+			}
+		}
+		a = b;
+	}
+	return G;
+}
+
 // delta (Woodcock) tracking in volume V along o + t d for t in its span below tMax:
 //  the first real collision, if any
 MRT_HD bool volCollide( const GpuVolume& V, float3 o, float3 d, float tMax, Rng& rng, float& tc ){
@@ -279,6 +416,59 @@ MRT_HD bool volCollide( const GpuVolume& V, float3 o, float3 d, float tMax, Rng&
 		if( !( t < v1 ) ) return false;	// NaN-safe
 		if( rng.uniform() * V.density < volSigmaT( V, o + d * t ) ){ tc = t;  return true; }
 	}
+}
+
+// mrt-203, lamps in the volumes (scene.h mediaPd, with the paper). volCollide with the same draws, and: sigma, where it
+//  collides; all: times 1 - sigma / density of the points it skips before upTo; far: the farthest of them
+MRT_HD bool volCollideSkips( const GpuVolume& V, float3 o, float3 d, float tMax, Rng& rng, float& tc, float& sigma, float upTo, float& all, float& far ){
+	float v0, v1;
+	if( !volSpan( V, o, d, tMax, v0, v1 ) ) return false;
+	const float inv = 1.0f / V.density;
+	float t = v0;
+	for( ;; ){
+		t -= logf( 1.0f - rng.uniform() ) * inv;
+		if( !( t < v1 ) ) return false;	// NaN-safe
+		const float u = rng.uniform(), here = volSigmaT( V, o + d * t );
+		if( u * V.density < here ){ tc = t;  sigma = here;  return true; }
+		if( t < upTo ) all *= 1.0f - here * inv;
+		if( t > far ) far = t;
+	}
+}
+// the first collision with any of them before tl and tc (the fog's), as tracePath finds it: tc and med change if there is one.
+//  pd: Scene::mediaPd there. (path.cc keeps the skipped points; here the product, and where a nearer volume cut the way short
+//  after an earlier one had skipped points beyond, the same draws once more)
+MRT_HD void volumesCollide( const GpuMedia& M, float3 o, float3 d, float tl, Rng& rng, float& tc, int& med, float& pd ){
+	const Rng was = rng;
+	const float fog = tc;
+	float all = 1.0f, far = 0.0f, sigma = 0.0f, t, s;
+	for( int vi = 0; vi < M.numVolumes; vi++ )
+		if( volCollideSkips( M.volumes[vi], o, d, fminf_( tl, tc ), rng, t, s, INFINITY, all, far ) ){ tc = t;  med = vi;  sigma = s; }
+	if( med < 0 ) return;
+	if( far > tc ){
+		Rng again = was;
+		float to = fog;
+		all = 1.0f;
+		for( int vi = 0; vi < M.numVolumes; vi++ )
+			if( volCollideSkips( M.volumes[vi], o, d, fminf_( tl, to ), again, t, s, tc, all, far ) ) to = t;
+	}
+	pd = sigma * fogTr( M, o, d, tc ) * all;
+}
+// Scene::volumesSkipped: ratio tracking as volumesTr, but it may not end early: the weights read the product
+MRT_HD float volumesSkipped( const GpuMedia& M, float3 o, float3 d, float tMax, Rng& rng ){
+	float all = 1.0f;
+	for( int vi = 0; vi < M.numVolumes; vi++ ){
+		const GpuVolume& V = M.volumes[vi];
+		float t0, t1;
+		if( !volSpan( V, o, d, tMax, t0, t1 ) ) continue;
+		const float inv = 1.0f / V.density;
+		for( float t = t0; ; ){
+			t -= logf( 1.0f - rng.uniform() ) * inv;
+			if( !( t < t1 ) ) break;		// NaN-safe
+			all *= 1.0f - volSigmaT( V, o + d * t ) * inv;
+			if( all <= 0.0f ) return 0.0f;
+		}
+	}
+	return all;
 }
 
 } // namespace mrt

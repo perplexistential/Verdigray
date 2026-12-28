@@ -14,7 +14,7 @@
 // (power heuristic) between the bottom's sampled direction and the exit through
 // the top. The layer is clear: no medium, Tr = 1 (pbrt's CoatedDiffuse defaults to
 // thickness 0.01, i.e. a little absorption; ours has none, so a white base under a
-// coat reflects all the light, see the furnace numbers in docs/traced-audit.md).
+// coat reflects all the light).
 // Deviations: MAX_DEPTH is 32, not 10 (see there); f's exit-through-the-top MIS
 // weight uses the density of the inside direction given wi (see there), which
 // makes f and Sample_f agree; PDF's single-reflection term is the pdf with which Sample_f
@@ -38,6 +38,9 @@
 // metal (microfacet.h, its film if any). A sheen (principled.h's Charlie lobe)
 // sits on top, scaling what is under it by 1 - its albedo (KHR_materials_sheen):
 // it has no interface to refract through.
+//
+// A matt body under a clear skin needs no walk (mrt-209): what it gives back is worked out, the walk's own mean without its noise (Through,
+// below). The walk is for a metal under a coat, a film on the skin and a skin brushed in one direction.
 //
 // Random numbers inside a walk come from a PCG32 seeded by hashing the directions
 // (and Sample_f's sample point), as pbrt-v4 seeds its RNG, so an image does not
@@ -133,21 +136,6 @@ template< class R > MRT_LW R ggxDw( V3<R> w, V3<R> wm, R ax, R ay ){
 	if( c <= R( 0 ) ) return R( 0 );
 	return ggxG1( w, ax, ay ) / c * ggxD( wm, ax, ay ) * absr( dotv( w, wm ) );
 }
-// Heitz 2018 listing 1 for w on either side (pbrt-v4 Sample_wm: the upper hemisphere's)
-template< class R > MRT_LW V3<R> ggxSampleWm( V3<R> w, R ax, R ay, R u1, R u2 ){
-	if( w.z < R( 0 ) ) w = -w;
-	V3<R> vh = normalizev( v3( ax * w.x, ay * w.y, w.z ) );
-	const R lensq = sqr( vh.x ) + sqr( vh.y );
-	const V3<R> t1 = lensq > R( 0 ) ? v3( -vh.y, vh.x, R( 0 ) ) * ( R( 1 ) / sqrt( lensq ) ) : v3( R( 1 ), R( 0 ), R( 0 ) );
-	const V3<R> t2 = v3( vh.y * t1.z - vh.z * t1.y, vh.z * t1.x - vh.x * t1.z, vh.x * t1.y - vh.y * t1.x );
-	const R r = sqrt( u1 ), phi = R( 2 ) * pi<R>() * u2;
-	const R p1 = r * cos( phi );
-	R p2 = r * sin( phi );
-	const R s = R( 0.5 ) * ( R( 1 ) + vh.z );
-	p2 = ( R( 1 ) - s ) * sqrt( maxr( R( 0 ), R( 1 ) - p1 * p1 ) ) + s * p2;
-	const V3<R> nh = t1 * p1 + t2 * p2 + vh * sqrt( maxr( R( 0 ), R( 1 ) - p1 * p1 - p2 * p2 ) );
-	return normalizev( v3( ax * nh.x, ay * nh.y, maxr( R( 1e-6 ), nh.z ) ) );
-}
 template< class R > MRT_LW V3<R> schlickV( V3<R> f0, R c ){
 	R m = R( 1 ) - c;
 	m = m < R( 0 ) ? R( 0 ) : m;
@@ -179,108 +167,169 @@ template< class R > MRT_LW R frDielectric( R cosI, R eta ){
 	return ( rPa * rPa + rPe * rPe ) / R( 2 );
 }
 
-// what a direction sample returned
+} // namespace lw
+} // namespace mrt
+#include "facets.h"
+namespace mrt {
+namespace lw {
+
+// a metal's Fresnel as facets.h takes it: Schlick's, or a film's
+template< class R > struct SchlickTint {
+	typedef V3<R> C;
+	V3<R> f0;
+	MRT_LW C one( void ) const { return v3s( R( 1 ) ); }
+	MRT_LW void take( C& b, R c ) const { b = mulv( b, schlickV( f0, c ) ); }
+	MRT_LW void add( C& sum, const C& b, R k ) const { sum = sum + b * k; }
+};
+template< class R, class Film > struct MetalTint {
+	typedef V3<R> C;
+	V3<R> f0;
+	const Film* film;
+	MRT_LW C one( void ) const { return v3s( R( 1 ) ); }
+	MRT_LW void take( C& b, R c ) const { b = mulv( b, film ? film->rgb( minv( R( 1 ), c ) ) : schlickV( f0, c ) ); }
+	MRT_LW void add( C& sum, const C& b, R k ) const { sum = sum + b * k; }
+};
+
+// what a direction sample returned: w = f |cos wi| / the density it was drawn with; pdf: the one for weights
 template< class R > struct BSample {
-	V3<R> f, wi;
+	V3<R> w, wi;
 	R pdf;
 	bool ok, reflect;
+	int facets;		// the skin's: how many it met
 };
 template< class R > MRT_LW BSample<R> noSample( void ){
 	BSample<R> b;
-	b.f = v3s( R( 0 ) );  b.wi = v3s( R( 0 ) );  b.pdf = R( 0 );  b.ok = false;  b.reflect = false;
+	b.w = v3s( R( 0 ) );  b.wi = v3s( R( 0 ) );  b.pdf = R( 0 );  b.ok = false;  b.reflect = false;  b.facets = 0;
 	return b;
 }
 
 enum { ALL = 3, REFL = 1, TRANS = 2 };
 
-//////////// the top: pbrt-v4's rough DielectricBxDF ////////////
+//////////// the top: a rough dielectric, one facet's as pbrt-v4's DielectricBxDF, and all that follow (facets.h, mrt-209) ////////////
 // Film: a class with `V3<R> rgb( R cosOutside ) const`, the film's reflectance
 template< class R, class Film > struct Dielectric {
 	R eta, ax, ay;
 	const Film* film;		// NULL: the plain dielectric Fresnel
+	bool weighed;			// sample(): a way without a density is none (`--matt-worked off`, before mrt-209; Stack's alone, goes with that switch)
 
 	// Fresnel per channel for wo.wm = cosI (signed)
 	MRT_LW V3<R> fresnel( R cosI ) const {
 		if( !film ) return v3s( frDielectric( cosI, eta ) );
-		if( cosI >= R( 0 ) ) return film->rgb( cosI > R( 1 ) ? R( 1 ) : cosI );
+		if( cosI >= R( 0 ) ){
+			if( eta < R( 1 ) && R( 1 ) - cosI * cosI >= eta * eta ) return v3s( R( 1 ) );		// (glass seen from inside, RoughGlass: total reflection)
+			return film->rgb( cosI > R( 1 ) ? R( 1 ) : cosI );
+		}
 		const R sin2O = ( R( 1 ) - cosI * cosI ) * eta * eta;		// out into the air
 		if( sin2O >= R( 1 ) ) return v3s( R( 1 ) );
 		return film->rgb( sqrt( R( 1 ) - sin2O ) );
 	}
-	// the generalized half vector; false for a back-facing microfacet
-	MRT_LW bool half( V3<R> wo, V3<R> wi, V3<R>& wm, R& etap, bool& reflect ) const {
-		const R co = wo.z, ci = wi.z;
-		reflect = ci * co > R( 0 );
-		etap = R( 1 );
-		if( !reflect ) etap = co > R( 0 ) ? eta : R( 1 ) / eta;
-		wm = wi * etap + wo;
-		if( ci == R( 0 ) || co == R( 0 ) || dotv( wm, wm ) == R( 0 ) ) return false;
-		wm = normalizev( wm );
-		if( wm.z < R( 0 ) ) wm = -wm;
-		return !( dotv( wm, wi ) * ci < R( 0 ) || dotv( wm, wo ) * co < R( 0 ) );
+	// f(wo, wi) |cos wi| of one facet, and of two and more (one random walk)
+	MRT_LW V3<R> evalOne( V3<R> wo, V3<R> wi, bool radiance ) const {
+		if( wo.z == R( 0 ) || wi.z == R( 0 ) ) return v3s( R( 0 ) );
+		const V3<R> f = skinOne( wo, wi, ax, ay, *this );
+		return radiance && wo.z * wi.z < R( 0 ) ? f * scaled( wo ) : f;
 	}
-	MRT_LW V3<R> f( V3<R> wo, V3<R> wi, bool radiance ) const {
-		V3<R> wm;  R etap;  bool reflect;
-		if( !half( wo, wi, wm, etap, reflect ) ) return v3s( R( 0 ) );
-		const V3<R> F = fresnel( dotv( wo, wm ) );
-		const R dg = ggxD( wm, ax, ay ) * ggxG2( wo, wi, ax, ay );
-		if( reflect )
-			return F * ( dg / absr( R( 4 ) * wi.z * wo.z ) );
-		const R denom = sqr( dotv( wi, wm ) + dotv( wo, wm ) / etap ) * wi.z * wo.z;
-		R ft = dg * absr( dotv( wi, wm ) * dotv( wo, wm ) / denom );
-		if( radiance ) ft /= sqr( etap );
-		return ( v3s( R( 1 ) ) - F ) * ft;
+	MRT_LW V3<R> evalMore( V3<R> wo, V3<R> wi, bool radiance, Rng& rng ) const {
+		if( wo.z == R( 0 ) || wi.z == R( 0 ) || !facetsGoOn( ax, ay ) ) return v3s( R( 0 ) );
+		const V3<R> f = bothEnds() ? skinEnds( wo, wi, ax, ay, *this, rng ) : skinMore( wo, wi, ax, ay, *this, rng );
+		return radiance && wo.z * wi.z < R( 0 ) ? f * scaled( wo ) : f;
 	}
-	MRT_LW R pdf( V3<R> wo, V3<R> wi, int flags ) const {
-		V3<R> wm;  R etap;  bool reflect;
-		if( !half( wo, wi, wm, etap, reflect ) ) return R( 0 );
-		const R Rm = meanc( fresnel( dotv( wo, wm ) ) );
-		const R pr = ( flags & REFL ) ? Rm : R( 0 ), pt = ( flags & TRANS ) ? R( 1 ) - Rm : R( 0 );
-		if( pr + pt <= R( 0 ) ) return R( 0 );
-		if( reflect )
-			return ggxDw( wo, wm, ax, ay ) / ( R( 4 ) * absr( dotv( wo, wm ) ) ) * pr / ( pr + pt );
-		const R denom = sqr( dotv( wi, wm ) + dotv( wo, wm ) / etap );
-		return ggxDw( wo, wm, ax, ay ) * absr( dotv( wi, wm ) ) / denom * pt / ( pr + pt );
+	MRT_LW V3<R> evalCos( V3<R> wo, V3<R> wi, bool radiance, Rng& rng ) const { return evalOne( wo, wi, radiance ) + evalMore( wo, wi, radiance, rng ); }
+	// radiance over the index's square, for light that goes through
+	MRT_LW R scaled( V3<R> wo ) const { return wo.z > R( 0 ) ? R( 1 ) / sqr( eta ) : sqr( eta ); }
+	// the chances of the two ways where the reflectance is Rm. least (mrt-212; 0: none): the reflection is taken at least so often,
+	//  where both ways are open. pbrt-v4 follows a coat by its Fresnel, one path in 25, and what it finds then counts 25 times
+	MRT_LW static void chances( R Rm, int flags, R least, R& pr, R& pt ){
+		pr = Rm;
+		pt = R( 1 ) - Rm;
+		if( flags == REFL ){ pr = R( 1 );  pt = R( 0 ); }
+		else if( flags == TRANS ){ pr = R( 0 );  pt = R( 1 ); }
+		else if( pr < least && pt > R( 0 ) ){ pr = least;  pt = R( 1 ) - least; }
 	}
-	MRT_LW BSample<R> sample( V3<R> wo, R uc, R u1, R u2, bool radiance, int flags ) const {
+	// the ways open at the first facet, for a sample that is wanted on one side (flags). On a smooth skin the other way is left
+	//  out; on a rough one it can still end on the wanted side, by a later facet. Drawn seldom there it weighs much, once from
+	//  each end: MEASURED, dots of 50 x the mean at a quarter of its chance, 9 x at its full chance (the old code: 16 x)
+	MRT_LW int atFirst( int flags ) const { return facetsGoOn( ax, ay ) ? int( ALL ) : flags; }
+	// the densities of a sample through the skin ( flags TRANS ): with one facet, exact; with more, about
+	MRT_LW R throughOnePdf( V3<R> wo, V3<R> wi ) const {
+		const int so = wo.z < R( 0 ), si = wi.z < R( 0 );
+		if( so == si || wo.z == R( 0 ) || wi.z == R( 0 ) ) return R( 0 );
+		const V3<R> v = ownFrame( wo, so ), out = ownFrame( wi, si );
+		const Turn<R> t = skinTurn( v, so, out, si, eta, ax, ay );
+		if( !( t.g > R( 0 ) ) ) return R( 0 );
+		R pr, pt;
+		chances( meanc( fresnel( signedCos( so, t.c ) ) ), atFirst( TRANS ), R( 0 ), pr, pt );
+		return t.g * pt * throughBoth( lambdaV( v, ax, ay ), lambdaV( out, ax, ay ) );
+	}
+	//  (about: even over the side it ends on. MEASURED at index 1.5: of the light that meets more facets, .8 to .99 ends under the
+	//  skin, the denser side, from wherever it came, but from outside at alphas under .1, where it is little)
+	MRT_LW R morePdf( V3<R> wo, V3<R> wi ) const {
+		return facetsGoOn( ax, ay ) ? restOf( wo, ax, ay ) * ( ( wi.z < R( 0 ) ) == ( eta >= R( 1 ) ) ? R( 0.9 ) : R( 0.1 ) ) * absr( wi.z ) / pi<R>() : R( 0 );
+	}
+	MRT_LW R pdf( V3<R> wo, V3<R> wi, int flags, R least = R( 0 ) ) const {
+		if( wo.z == R( 0 ) || wi.z == R( 0 ) ) return R( 0 );
+		const int so = wo.z < R( 0 ), si = wi.z < R( 0 );
+		if( !( flags & ( so == si ? REFL : TRANS ) ) ) return R( 0 );
+		const V3<R> v = ownFrame( wo, so ), out = ownFrame( wi, si );
+		const Turn<R> t = skinTurn( v, so, out, si, eta, ax, ay );
+		R p = R( 0 ), pr, pt;
+		if( t.g > R( 0 ) ){
+			const R Lo = lambdaV( v, ax, ay );
+			chances( meanc( fresnel( signedCos( so, t.c ) ) ), atFirst( flags ), least, pr, pt );
+			p = t.g * ( so == si ? pr : pt ) * ( R( 1 ) + Lo ) / ( R( 1 ) + Lo + lambdaV( out, ax, ay ) );
+		}
+		return p + morePdf( wo, wi );
+	}
+	// the first facet by uc, u1, u2, the others by rng. Not ok: total loss, or out on a side that flags leaves out. No pdf: ask pdf()
+	MRT_LW BSample<R> sample( V3<R> wo, R uc, R u1, R u2, Rng& rng, bool radiance, int flags, R least = R( 0 ) ) const {
 		BSample<R> b = noSample<R>();
 		if( wo.z == R( 0 ) ) return b;
-		const V3<R> wm = ggxSampleWm( wo, ax, ay, u1, u2 );
-		const R cosOm = dotv( wo, wm );
-		const V3<R> F = fresnel( cosOm );
-		const R Rm = meanc( F );
-		const R pr = ( flags & REFL ) ? Rm : R( 0 ), pt = ( flags & TRANS ) ? R( 1 ) - Rm : R( 0 );
-		if( pr + pt <= R( 0 ) ) return b;
-		if( uc < pr / ( pr + pt ) ){
-			const V3<R> wi = wm * ( R( 2 ) * cosOm ) - wo;
-			if( wi.z * wo.z <= R( 0 ) ) return b;
-			b.wi = wi;
-			b.pdf = ggxDw( wo, wm, ax, ay ) / ( R( 4 ) * absr( cosOm ) ) * pr / ( pr + pt );
-			b.f = F * ( ggxD( wm, ax, ay ) * ggxG2( wo, wi, ax, ay ) / absr( R( 4 ) * wi.z * wo.z ) );
-			b.reflect = true;
-		}
-		else{
-			// pbrt-v4 Refract about wm
-			R e = eta, ci = cosOm;
-			V3<R> n = wm;
-			if( ci < R( 0 ) ){ e = R( 1 ) / e;  ci = -ci;  n = -n; }
-			const R sin2T = maxr( R( 0 ), R( 1 ) - ci * ci ) / ( e * e );
-			if( sin2T >= R( 1 ) ) return b;		// total internal reflection
-			const R ct = sqrt( R( 1 ) - sin2T );
-			const V3<R> wi = -wo * ( R( 1 ) / e ) + n * ( ci / e - ct );
-			if( wi.z * wo.z >= R( 0 ) ) return b;
-			const R etap = e;
-			const R denom = sqr( dotv( wi, wm ) + cosOm / etap );
-			b.wi = wi;
-			b.pdf = ggxDw( wo, wm, ax, ay ) * absr( dotv( wi, wm ) ) / denom * pt / ( pr + pt );
-			R ft = ggxD( wm, ax, ay ) * ggxG2( wo, wi, ax, ay )
-				* absr( dotv( wi, wm ) * cosOm / ( wi.z * wo.z * denom ) );
-			if( radiance ) ft /= sqr( etap );
-			b.f = ( v3s( R( 1 ) ) - F ) * ft;
-			b.reflect = false;
-		}
-		b.ok = b.pdf > R( 0 ) && !zero( b.f );
+		const int so = wo.z < R( 0 );
+		const V3<R> v = ownFrame( wo, so );
+		const R tau = way01<R>( rng ) / ( R( 1 ) + lambdaV( v, ax, ay ) );
+		const V3<R> m = facetSeen( v, ax, ay, u1, u2 );
+		const R c = dotv( v, m );
+		if( !( c > R( 0 ) ) ) return b;
+		const V3<R> F = fresnel( signedCos( so, c ) );
+		R pr, pt;
+		chances( meanc( F ), atFirst( flags ), least, pr, pt );
+		const bool th = uc >= pr;
+		V3<R> w;
+		if( !skinWay( v, m, c, so, th, eta, w ) ) return b;		// total internal reflection
+		b = onward( so, th, w, tau, ( th ? v3s( R( 1 ) ) - F : F ) * ( R( 1 ) / ( th ? pt : pr ) ), rng );
+		if( !b.ok || !( flags & ( b.reflect ? REFL : TRANS ) ) ) return noSample<R>();
+		if( radiance && !b.reflect ) b.w = b.w * scaled( wo );
+		b.ok = !zero( b.w ) && ( !weighed || pdf( wo, b.wi, flags, least ) > R( 0 ) );
 		return b;
+	}
+	// from the first facet, met on side so at the depth tau, until it leaves: it went mirrored or through (th), along w (in the frame of the
+	//  side it is on then), with beta of its light. b.w: what the later facets left of that. Not ok: it never left
+	MRT_LW BSample<R> onward( int so, bool th, V3<R> w, R tau, V3<R> beta, Rng& rng ) const {
+		BSample<R> b = noSample<R>();
+		int side = so;
+		for( int k = 1; ; k++ ){
+			if( th ){ side = 1 - side;  tau = turned( tau ); }
+			if( !goOn( w, ax, ay, tau, rng ) ){
+				if( !( w.z > R( 0 ) ) ) return b;
+				b.wi = ownFrame( w, side );
+				b.reflect = side == so;
+				b.facets = k;
+				b.w = beta;
+				b.ok = !zero( b.w );
+				return b;
+			}
+			if( k == MAX_FACETS || !facetsGoOn( ax, ay ) ) return b;
+			const V3<R> v = -w;
+			const R uc = rng.template uniform<R>(), u1 = rng.template uniform<R>(), u2 = rng.template uniform<R>();
+			const V3<R> m = facetSeen( v, ax, ay, u1, u2 );
+			const R c = dotv( v, m );
+			if( !( c > R( 0 ) ) ) return b;
+			const V3<R> F = fresnel( signedCos( side, c ) );
+			const R pr = meanc( F );
+			th = uc >= pr;
+			if( !skinWay( v, m, c, side, th, eta, w ) ) return b;
+			beta = mulv( beta, th ? v3s( R( 1 ) ) - F : F ) * ( R( 1 ) / ( th ? R( 1 ) - pr : pr ) );
+		}
 	}
 };
 
@@ -290,22 +339,16 @@ template< class R > struct Bottom {
 	V3<R> kd, f0;
 	R ax, ay;
 	// both directions above (the layer's inside looks down on it from z > 0)
-	MRT_LW V3<R> f( V3<R> wo, V3<R> wi ) const {
+	MRT_LW V3<R> evalCos( V3<R> wo, V3<R> wi, Rng& rng ) const {
 		if( wo.z <= R( 0 ) || wi.z <= R( 0 ) ) return v3s( R( 0 ) );
-		if( !conductor ) return kd * ( R( 1 ) / pi<R>() );
-		V3<R> wm = wo + wi;
-		if( dotv( wm, wm ) <= R( 0 ) ) return v3s( R( 0 ) );
-		wm = normalizev( wm );
-		return schlickV( f0, dotv( wo, wm ) )
-			* ( ggxD( wm, ax, ay ) * ggxG2( wo, wi, ax, ay ) / ( R( 4 ) * wo.z * wi.z ) );
+		if( !conductor ) return kd * ( wi.z / pi<R>() );
+		SchlickTint<R> T;
+		T.f0 = f0;
+		return metalCos( wo, wi, ax, ay, T, rng );
 	}
 	MRT_LW R pdf( V3<R> wo, V3<R> wi ) const {
 		if( wo.z <= R( 0 ) || wi.z <= R( 0 ) ) return R( 0 );
-		if( !conductor ) return wi.z / pi<R>();
-		V3<R> wm = wo + wi;
-		if( dotv( wm, wm ) <= R( 0 ) ) return R( 0 );
-		wm = normalizev( wm );
-		return ggxDw( wo, wm, ax, ay ) / ( R( 4 ) * absr( dotv( wo, wm ) ) );
+		return conductor ? metalPdf( wo, wi, ax, ay ) : wi.z / pi<R>();
 	}
 	MRT_LW BSample<R> sample( V3<R> wo, R u1, R u2 ) const {
 		BSample<R> b = noSample<R>();
@@ -314,37 +357,140 @@ template< class R > struct Bottom {
 			b.wi = cosineDir( u1, u2 );
 			if( b.wi.z <= R( 0 ) ) return b;
 			b.pdf = b.wi.z / pi<R>();
-			b.f = kd * ( R( 1 ) / pi<R>() );
+			b.w = kd;
 		}
 		else{
-			const V3<R> wm = ggxSampleWm( wo, ax, ay, u1, u2 );
-			b.wi = wm * ( R( 2 ) * dotv( wo, wm ) ) - wo;
-			if( b.wi.z <= R( 0 ) ) return b;
+			SchlickTint<R> T;
+			T.f0 = f0;
+			R c;  int n;
+			b.w = T.one();
+			if( !metalWalk( wo, ax, ay, u1, u2, T, b.wi, b.w, c, n ) ) return b;
 			b.pdf = pdf( wo, b.wi );
-			b.f = f( wo, b.wi );
 		}
 		b.reflect = true;
-		b.ok = b.pdf > R( 0 ) && !zero( b.f );
+		b.ok = b.pdf > R( 0 ) && !zero( b.w );
 		return b;
 	}
 };
+
+//////////// a matt body under a clear skin, worked out (mrt-209) ////////////
+// Light that leaves a matt body is even, whatever way it came, so nothing under the skin has to be walked: of the light from wi the skin lets
+//  t( wi ) in, a body k gives back k, a share `out` of that gets out and the rest comes down on the body again, and by reciprocity it leaves toward
+//  wo as t( wo ). The walk's mean is thus, with tm the mean of t over even light and out = tm / index^2 (a lossless skin lets light through alike both ways),
+//      f cos = t( wo ) t( wi ) cos / ( pi tm ) * K,   K = k out / ( 1 - k ( 1 - out ) )
+//  K is the colour that is SEEN: in even light the surface looks F + ( 1 - F ) K from every side, as Blender's Principled does. `seen_color` gives K itself.
+// t is the skin's own walk again (facets.h, every facet), kept in a table by roughness and angle: one for an index, made when the scene is read.
+//  Its columns go by the root of the cosine, from 0 to 1, for a smooth skin's t falls to 0 along the surface; its rows by alpha's logarithm, from
+//  SMOOTH, .001, to 1. MEASURED against 1.5 million walks a point, indices 1.16, 1.5 and 2.2, on the table's points and between them, cosines .0003
+//  to .97: t is off by .006 at most, by .003 over an alpha of .1, .001 for cosines over .3. An alpha under .001 takes the first row: .01
+enum { THROUGH_N = 32, THROUGH_ROWS = 16 };
+inline double throughAlpha( int row ){ return pow( 10.0, 3.0 * row / ( THROUGH_ROWS - 1 ) - 3.0 ); }
+template< class R > struct Through {
+	const R* a, * b;		// the rows under and over the roughness
+	R s, mean;				// the upper one's share; tm
+	// T: the first row, `row` numbers apart; M: the rows' means, `step` apart
+	MRT_LW void init( const R* T, const R* M, int row, int step, R alpha ){
+		const R x = ( R( 1 ) + R( log10( minv( maxr( alpha, SMOOTH<R>() ), R( 1 ) ) ) ) / R( 3 ) ) * R( THROUGH_ROWS - 1 );
+		int j = (int)x;
+		j = j > THROUGH_ROWS - 2 ? THROUGH_ROWS - 2 : j;
+		s = x - R( j );
+		a = T + j * row;  b = a + row;
+		mean = M[j * step] * ( R( 1 ) - s ) + M[( j + 1 ) * step] * s;
+	}
+	MRT_LW R at( R mu ) const {
+		const R x = sqrt( minv( mu, R( 1 ) ) ) * R( THROUGH_N - 1 );
+		int i = (int)x;
+		i = i > THROUGH_N - 2 ? THROUGH_N - 2 : i;
+		const R u = x - R( i ), l = R( 1 ) - u;
+		return ( a[i] * l + a[i + 1] * u ) * ( R( 1 ) - s ) + ( b[i] * l + b[i + 1] * u ) * s;
+	}
+	MRT_LW R out( R eta ) const { return mean / sqr( eta ); }
+};
+// K of a body k, and back
+template< class R > MRT_LW R seenOf( R k, R out ){ return k * out / ( R( 1 ) - k * ( R( 1 ) - out ) ); }
+template< class R > MRT_LW V3<R> seenOf( V3<R> k, R out ){ return v3( seenOf( k.x, out ), seenOf( k.y, out ), seenOf( k.z, out ) ); }
+template< class R > MRT_LW R bodyOf( R K, R out ){ return K / ( out + K * ( R( 1 ) - out ) ); }
+template< class R > MRT_LW V3<R> bodyOf( V3<R> K, R out ){ return v3( bodyOf( K.x, out ), bodyOf( K.y, out ), bodyOf( K.z, out ) ); }
+
+#if !defined( __CUDACC__ )
+// a row of the table and its mean, the host's alone. From mu both of Fresnel's ways are followed at every facet as far as they leave the surface, and
+//  one goes on: the chance to leave is added up, not drawn. TRIES first facets, spread evenly (Hammersley's points)
+struct NoFilmHere { V3<double> rgb( double ) const { return v3s( 0.0 ); } };
+inline double tabulateThrough( double eta, double alpha, double* t ){
+	enum { TRIES = 1024 };
+	Dielectric<double, NoFilmHere> top;
+	top.eta = eta;  top.ax = top.ay = alpha;  top.film = nullptr;
+	Rng g;
+	g.s = 0x7468726f756768ULL;
+	for( int i = 0; i < THROUGH_N; i++ ){
+		const double x = i / ( THROUGH_N - 1.0 ), mu = std::max( 1e-6, x * x );
+		double back = 0.0;
+		for( int n = 0; n < TRIES; n++ ){
+			double u1 = ( n + 0.5 ) / TRIES, u2 = 0.0, beta = 1.0;
+			for( int b = n, f = TRIES / 2; b; b >>= 1, f >>= 1 ) u2 += double( b & 1 ) * f / TRIES;
+			V3<double> v = v3( sqrt( 1.0 - mu * mu ), 0.0, mu );
+			int side = 0;
+			double tau = way01<double>( g ) / ( 1.0 + lambdaV( v, alpha, alpha ) );
+			for( int k = 0; k < MAX_FACETS && beta > 1e-9; k++ ){
+				const V3<double> m = facetSeen( v, alpha, alpha, u1, u2 );
+				const double c = dotv( v, m ), F = top.fresnel( signedCos( side, c ) ).x;
+				if( !( c > 0.0 ) ) break;
+				// [0]: mirrored, [1]: through; hit: the chance of another facet, at the depth d
+				V3<double> w[2];
+				double hit[2] = { 0.0, 0.0 }, d[2] = { tau, turned( tau ) };
+				for( int q = 0; q < 2; q++ ){
+					if( !skinWay( v, m, c, side, q == 1, eta, w[q] ) ) continue;		// (total reflection: F is 1)
+					hit[q] = toFacet( w[q], alpha, alpha, d[q], g );
+					if( ( q ? 1 - side : side ) == 0 ) back += beta * ( q ? 1.0 - F : F ) * ( 1.0 - hit[q] );
+				}
+				const int q = g.uniform<double>() >= F;
+				beta *= hit[q];
+				if( q ) side = 1 - side;
+				v = -w[q];
+				tau = d[q];
+				u1 = g.uniform<double>();
+				u2 = g.uniform<double>();
+			}
+		}
+		t[i] = 1.0 - back / TRIES;
+	}
+	// 2 mu t dmu over the straight lines between, x the root of mu: 4 x^3 t dx
+	double sum = 0.0;
+	for( int i = 0; i < THROUGH_N - 1; i++ ){
+		const double x0 = i / ( THROUGH_N - 1.0 ), x1 = ( i + 1 ) / ( THROUGH_N - 1.0 ), xm = 0.5 * ( x0 + x1 ), r = 0.5 * ( x1 - x0 ) * sqrt( 0.6 );
+		auto f = [&]( double x ){ const double u = ( x - x0 ) / ( x1 - x0 );  return 4.0 * x * x * x * ( t[i] * ( 1.0 - u ) + t[i + 1] * u ); };
+		sum += ( x1 - x0 ) * ( 5.0 * f( xm - r ) + 8.0 * f( xm ) + 5.0 * f( xm + r ) ) / 18.0;		// (Gauss, 3 points: exact for x^4)
+	}
+	return sum;
+}
+#endif
 
 //////////// the stack: pbrt-v4 LayeredBxDF, top over bottom, wo and wi above ////////////
 template< class R, class Film > struct Stack {
 	Dielectric<R, Film> top;
 	Bottom<R> bottom;
+	R least;		// how often the way in meets the top's own reflection, at least (Dielectric::chances)
+	bool even;		// a matt body, the skin without a film and alike all round: worked out (above), not walked
+	Through<R> through;
+	V3<R> seen;		// its K
+	MRT_LW V3<R> bodyCos( V3<R> wo, V3<R> wi ) const {
+		return seen * ( through.at( wo.z ) * through.at( wi.z ) * wi.z / ( pi<R>() * through.mean ) ); }
 
 	// f(wo, wi) cos(theta_i): pbrt-v4 LayeredBxDF::f, one sample
 	MRT_LW_CALL V3<R> evalCos( V3<R> wo, V3<R> wi ) const {
 		if( wo.z <= R( 0 ) || wi.z <= R( 0 ) ) return v3s( R( 0 ) );
-		V3<R> f = top.f( wo, wi, true );
 		Rng rng;
 		rng.s = hashV( hashV( 0x6c61796572ULL, wo ), wi );
-		const BSample<R> wos = top.sample( wo, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), true, TRANS );
-		if( !wos.ok || wos.wi.z == R( 0 ) ) return f * wi.z;
-		const BSample<R> wis = top.sample( wi, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), false, TRANS );
-		if( !wis.ok || wis.wi.z == R( 0 ) ) return f * wi.z;
-		V3<R> beta = wos.f * ( absr( wos.wi.z ) / wos.pdf );
+		V3<R> f = top.evalCos( wo, wi, true, rng );
+		if( even ) return f + bodyCos( wo, wi );
+		R uc = rng.uniform<R>(), u1 = rng.uniform<R>(), u2 = rng.uniform<R>();
+		const BSample<R> wos = top.sample( wo, uc, u1, u2, rng, true, TRANS );
+		if( !wos.ok || wos.wi.z == R( 0 ) ) return f;
+		uc = rng.uniform<R>();  u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
+		const BSample<R> wis = top.sample( wi, uc, u1, u2, rng, false, TRANS );
+		const bool in = wis.ok && wis.wi.z < R( 0 );
+		const R pIn = !in ? R( 0 ) : wis.facets > 1 ? top.morePdf( wi, wis.wi ) : top.throughOnePdf( wi, wis.wi );
+		V3<R> beta = wos.w;
 		bool atTop = true;
 		V3<R> w = wos.wi;
 		for( int depth = 0; depth < MAX_DEPTH; depth++ ){
@@ -354,54 +500,68 @@ template< class R, class Film > struct Stack {
 				beta = beta * ( R( 1 ) / ( R( 1 ) - q ) );
 			}
 			atTop = !atTop;
+			uc = rng.uniform<R>();  u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
 			if( atTop ){
 				// off the top from inside, back down
-				const BSample<R> bs = top.sample( -w, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), true, REFL );
+				const BSample<R> bs = top.sample( -w, uc, u1, u2, rng, true, REFL );
 				if( !bs.ok || bs.wi.z == R( 0 ) ) break;
-				beta = mulv( beta, bs.f ) * ( absr( bs.wi.z ) / bs.pdf );
+				beta = mulv( beta, bs.w );
 				w = bs.wi;
 			}
 			else{
 				// at the bottom: out through the top toward wi along wis (MIS) ...
-				const V3<R> fb = bottom.f( -w, -wis.wi );
-				if( !zero( fb ) ){
-					const R wt = power( wis.pdf, bottom.pdf( -w, -wis.wi ) );
-					f = f + mulv( mulv( beta, fb ), wis.f ) * ( absr( wis.wi.z ) * wt / wis.pdf );
+				if( in ){
+					const V3<R> fb = bottom.evalCos( -w, -wis.wi, rng );
+					if( !zero( fb ) ){
+						const R wt = wis.facets > 1 && !bottom.conductor ? R( 1 ) : power( pIn, bottom.pdf( -w, -wis.wi ) );
+						f = f + mulv( mulv( beta, fb ), wis.w ) * ( wt * wi.z / -wis.wi.z );
+					}
 				}
 				// ... and a sampled bounce, which also may leave toward wi (MIS)
-				const BSample<R> bs = bottom.sample( -w, rng.uniform<R>(), rng.uniform<R>() );
+				const BSample<R> bs = bottom.sample( -w, u1, u2 );
 				if( !bs.ok || bs.wi.z == R( 0 ) ) break;
-				beta = mulv( beta, bs.f ) * ( absr( bs.wi.z ) / bs.pdf );
+				beta = mulv( beta, bs.w );
 				w = bs.wi;
-				const V3<R> fe = top.f( -w, wi, true );
-				if( !zero( fe ) ){
-					// MIS against the wis strategy: the density with which sampling the top
-					//  from wi gives this inside direction, top.pdf( wi, -w ) (pbrt-v4 uses
-					//  top.pdf( -w, wi ), the density of wi from inside: weights then do not
-					//  sum to 1 and f read 3-6% above Sample_f; with this they agree to 0.5%)
-					const R wt = power( bs.pdf, top.pdf( wi, -w, TRANS ) );
-					f = f + mulv( beta, fe ) * wt;
+				// MIS against wis by the density with which sampling the top from wi gives this inside
+				//  direction (pbrt-v4 uses top.pdf( -w, wi ), the density of wi from inside: weights then
+				//  do not sum to 1 and f read 3-6% above Sample_f). Each number of facets by its own (mrt-209):
+				//  one facet's density is exact; two and more over a matt body come from wis alone, which
+				//  draws them as they are: their value is a random walk's with narrow peaks, a dot now and then
+				const V3<R> one = top.evalOne( -w, wi, true );
+				if( !zero( one ) ) f = f + mulv( beta, one ) * power( bs.pdf, top.throughOnePdf( wi, -w ) );
+				if( bottom.conductor ){
+					const V3<R> more = top.evalMore( -w, wi, true, rng );
+					if( !zero( more ) ) f = f + mulv( beta, more ) * power( bs.pdf, top.morePdf( wi, -w ) );
 				}
 			}
 		}
-		return f * wi.z;
+		return f;
 	}
 
 	// pbrt-v4 LayeredBxDF::PDF (see the top for the one deviation)
 	MRT_LW_CALL R pdf( V3<R> wo, V3<R> wi ) const {
 		if( wo.z <= R( 0 ) || wi.z <= R( 0 ) ) return R( 0 );
-		R sum = top.pdf( wo, wi, ALL );
+		R sum = top.pdf( wo, wi, ALL, least );
+		R in = R( 1 );		// what goes under the top is so much rarer by `least`
+		if( least > R( 0 ) ){
+			const R Rm = meanc( top.fresnel( wo.z ) );
+			if( Rm < least ) in = ( R( 1 ) - least ) / ( R( 1 ) - Rm );
+		}
+		if( even ) return sum + in * through.at( wo.z ) * wi.z / pi<R>();
 		Rng rng;
 		rng.s = hashV( hashV( 0x706466ULL, wi ), wo );
-		const BSample<R> wos = top.sample( wo, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), true, TRANS );
-		const BSample<R> wis = top.sample( wi, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), false, TRANS );
+		R uc = rng.uniform<R>(), u1 = rng.uniform<R>(), u2 = rng.uniform<R>();
+		const BSample<R> wos = top.sample( wo, uc, u1, u2, rng, true, TRANS );
+		uc = rng.uniform<R>();  u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
+		const BSample<R> wis = top.sample( wi, uc, u1, u2, rng, false, TRANS );
 		if( wos.ok && wis.ok ){
-			const BSample<R> rs = bottom.sample( -wos.wi, rng.uniform<R>(), rng.uniform<R>() );
+			u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
+			const BSample<R> rs = bottom.sample( -wos.wi, u1, u2 );
 			if( rs.ok ){
 				const R rPdf = bottom.pdf( -wos.wi, -wis.wi );
-				sum += power( wis.pdf, rPdf ) * rPdf;
+				sum += in * power( top.pdf( wi, wis.wi, TRANS ), rPdf ) * rPdf;
 				const R tPdf = top.pdf( -rs.wi, wi, ALL );
-				sum += power( rs.pdf, tPdf ) * tPdf;
+				sum += in * power( rs.pdf, tPdf ) * tPdf;
 			}
 		}
 		return R( 0.1 ) / ( R( 4 ) * pi<R>() ) + R( 0.9 ) * sum;
@@ -411,44 +571,37 @@ template< class R, class Film > struct Stack {
 	//  (the walk's own pdf, proportional: MIS takes pdf() instead)
 	MRT_LW_CALL bool sample( V3<R> wo, R uc, R u1, R u2, V3<R>& wi, V3<R>& weight ) const {
 		if( wo.z <= R( 0 ) ) return false;
-		BSample<R> bs = top.sample( wo, uc, u1, u2, true, ALL );
-		if( !bs.ok || bs.wi.z == R( 0 ) ) return false;
-		if( bs.reflect ){
-			wi = bs.wi;
-			weight = bs.f * ( absr( bs.wi.z ) / bs.pdf );
-			return true;
-		}
-		// pbrt-v4 carries f and pdf apart; their ratio beta = f / pdf is carried here
-		//  instead (the same numbers in exact arithmetic): near-specular events have f
-		//  and pdf ~ 1 / alpha^2 each, and 32 of them overflow a float
-		V3<R> w = bs.wi;
-		V3<R> beta = bs.f * ( absr( bs.wi.z ) / bs.pdf );
-		bool atTop = true;
 		Rng rng;
 		rng.s = hashR( hashR( hashR( hashV( 0x73616d70ULL, wo ), uc ), u1 ), u2 );
+		BSample<R> bs = top.sample( wo, uc, u1, u2, rng, true, ALL, least );
+		if( !bs.ok || bs.wi.z == R( 0 ) ) return false;
+		wi = bs.wi;
+		weight = bs.w;
+		if( bs.reflect ) return true;
+		if( even ){
+			u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
+			wi = cosineDir( u1, u2 );
+			weight = mulv( weight, seen ) * ( sqr( top.eta ) * through.at( wi.z ) / through.mean );		// (radiance: without the index's square)
+			return wi.z > R( 0 );
+		}
+		// f and pdf are carried as their ratio (near-specular events have both at ~ 1 / alpha^2, and
+		//  32 of them overflow a float)
+		bool atTop = true;
 		for( int depth = 0; depth < MAX_DEPTH; depth++ ){
-			const R rrBeta = maxc( beta );
+			const R rrBeta = maxc( weight );
 			if( depth > 3 && rrBeta < R( 0.25 ) ){
 				const R q = maxr( R( 0 ), R( 1 ) - rrBeta );
 				if( rng.uniform<R>() < q ) return false;
-				beta = beta * ( R( 1 ) / ( R( 1 ) - q ) );
+				weight = weight * ( R( 1 ) / ( R( 1 ) - q ) );
 			}
-			if( w.z == R( 0 ) ) return false;
+			if( wi.z == R( 0 ) ) return false;
 			atTop = !atTop;
-			if( atTop )
-				bs = top.sample( -w, rng.uniform<R>(), rng.uniform<R>(), rng.uniform<R>(), true, ALL );
-			else
-				bs = bottom.sample( -w, rng.uniform<R>(), rng.uniform<R>() );
+			uc = rng.uniform<R>();  u1 = rng.uniform<R>();  u2 = rng.uniform<R>();
+			bs = atTop ? top.sample( -wi, uc, u1, u2, rng, true, ALL ) : bottom.sample( -wi, u1, u2 );
 			if( !bs.ok || bs.wi.z == R( 0 ) ) return false;
-			beta = mulv( beta, bs.f ) * ( absr( bs.wi.z ) / bs.pdf );
-			w = bs.wi;
-			if( !bs.reflect ){
-				// out through the top
-				if( w.z <= R( 0 ) ) return false;
-				wi = w;
-				weight = beta;
-				return true;
-			}
+			weight = mulv( weight, bs.w );
+			wi = bs.wi;
+			if( !bs.reflect ) return wi.z > R( 0 );		// out through the top
 		}
 		return false;
 	}
@@ -493,21 +646,15 @@ template< class R, class Film > struct Coated {
 		if( base == BASE_PLASTIC ) return plastic.evalCos( wo, wi );
 		if( wi.z <= R( 0 ) ) return v3s( R( 0 ) );
 		if( base == BASE_LAMBERT ) return kd * ( wi.z / pi<R>() );
-		V3<R> wm = wo + wi;
-		if( dotv( wm, wm ) <= R( 0 ) ) return v3s( R( 0 ) );
-		wm = normalizev( wm );
-		const R c = dotv( wo, wm );
-		const V3<R> F = metalFilm ? metalFilm->rgb( c ) : schlickV( f0, c );
-		return F * ( ggxD( wm, ax, ay ) * ggxG2( wo, wi, ax, ay ) / ( R( 4 ) * wo.z ) );
+		MetalTint<R, Film> T;
+		T.f0 = f0;  T.film = metalFilm;
+		return metalCos( wo, wi, ax, ay, T );
 	}
 	MRT_LW R basePdf( V3<R> wi ) const {
 		if( base == BASE_PLASTIC ) return plastic.pdf( wo, wi );
 		if( wi.z <= R( 0 ) ) return R( 0 );
 		if( base == BASE_LAMBERT ) return wi.z / pi<R>();
-		V3<R> wm = wo + wi;
-		if( dotv( wm, wm ) <= R( 0 ) ) return R( 0 );
-		wm = normalizev( wm );
-		return ggxDw( wo, wm, ax, ay ) / ( R( 4 ) * absr( dotv( wo, wm ) ) );
+		return metalPdf( wo, wi, ax, ay );
 	}
 
 	MRT_LW V3<R> evalCos( V3<R> wi ) const {
@@ -556,12 +703,11 @@ template< class R, class Film > struct Coated {
 			weight = kd * share;
 			return !zero( weight );
 		}
-		const V3<R> wm = ggxSampleWm( wo, ax, ay, u, v );
-		wi = wm * ( R( 2 ) * dotv( wo, wm ) ) - wo;
-		if( wi.z <= R( 0 ) ) return false;
-		const R c2 = dotv( wo, wm );
-		const V3<R> F = metalFilm ? metalFilm->rgb( c2 ) : schlickV( f0, c2 );
-		weight = F * ( share * ggxG2( wo, wi, ax, ay ) / ggxG1( wo, ax, ay ) );
+		MetalTint<R, Film> T;
+		T.f0 = f0;  T.film = metalFilm;
+		R first;  int n;
+		weight = v3s( share );
+		if( !metalWalk( wo, ax, ay, u, v, T, wi, weight, first, n ) ) return false;
 		return !zero( weight );
 	}
 };

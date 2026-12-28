@@ -31,7 +31,7 @@
 // luminance plus a quarter of its brightest neighbour's: the pdf is never zero where
 // the bilinear radiance is not. (pbrt-v4's MIS-compensated distribution is not done.)
 // Caustic photons are not emitted from the environment (photon.cc): the map lights
-// glass and liquids by path tracing only.
+// glass and liquids by path tracing, and (mrt-202) by the lamp paths (lamp_paths.h).
 // *****************************************************************************
 
 #ifndef ENV_H
@@ -40,11 +40,13 @@
 #include <gm.h>
 #include <string>
 #include <vector>
+#include "lamp_thin.h"
 
 class EnvMap {
 	public:
 		// reads the map and builds the distribution; false (and a message) on error
 		bool load( const std::string& path );
+		static void look( const std::string& path );	// notes it if it cannot be read (file_stamp.h miss)
 		void setRotation( double degrees );
 		void setIntensity( double s ){ intensity = s; }
 
@@ -56,6 +58,13 @@ class EnvMap {
 		gmVector3 sample( double u0, double u1, gmVector3& wi, double& pdf ) const;
 		// the density per solid angle with which sample() picks dir
 		double pdf( const gmVector3& dir ) const;
+
+		// the brightest radiance it can give, in any channel
+		double top( void ) const;
+
+		// mrt-202 (lamp_thin.h): its small bright lights, added to `out`: about each texel over `least`, the brightest first, what is
+		//  joined to it and over a 50th of it. Not those wider than `wide` (radius, radians): their number is returned
+		int brightSpots( double least, double wide, std::vector<lampthin::Light>& out ) const;
 
 		int width( void ) const { return w; }
 		int height( void ) const { return h; }

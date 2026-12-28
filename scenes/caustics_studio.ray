@@ -1,19 +1,16 @@
 # scenes/caustics_studio.ray: caustics_wine.ray (its two lamps and caustic photon map kept) inside the photo
 # studio HDRI, so the glass and the wine reflect and refract the soft boxes. The map lights by path tracing
-# only: its caustics are not in the photon map (src/env.h).
+# and lamp paths: its caustics are not in the photon map (src/env.h).
 # Written by scenes/make_hdr_env.py from caustics_wine.ray; edit that, not this.
 # Needs the map: make fetch-hdri.  Render: ./render.sh scenes/caustics_studio.ray out.png
 begin_frame
 
   integrator path
-  max_bounces 4
-  clamp_indirect 10
   tonemap agx
   exposure -1.0
   environment ../models/hdri/studio_small_09_2k.hdr
   environment_rotate -100
   environment_intensity 0.35
-  denoise on
 
   # the caustic photon map: photons emitted (shared between the lamps), photons per estimate, largest radius
   caustic_photons 12000000
@@ -30,6 +27,7 @@ begin_frame
       radius 0.12
       shadow_samples 16
       color 1.0 0.78 0.5
+      power 4294.1
     end_light
 
     # lamp B: behind and to the right
@@ -38,6 +36,7 @@ begin_frame
       radius 0.12
       shadow_samples 16
       color 1.0 0.78 0.5
+      power 4329.03
     end_light
 
     # pale matte cloth
@@ -58,7 +57,7 @@ begin_frame
 
     # wine glass (lathe, tools/make_wine_models.py)
     begin_mesh
-      file "../models/wine/glass.obj"
+      file "../models/wine_fine/glass.obj"
       smooth 1
       begin_material
         color .01 .01 .01
@@ -73,7 +72,7 @@ begin_frame
 
     # the wine: a separate lathe inside the glass; refract_extinct is what is left per unit (10 cm) of wine
     begin_mesh
-      file "../models/wine/wine_two_thirds.obj"
+      file "../models/wine_fine/wine_two_thirds.obj"
       smooth 1
       begin_material
         color .02 0 0

@@ -59,6 +59,7 @@ public:
   //  normal of any surface in a general context
 
   material* getMaterial( void ){ return &mat; }
+  double reach = 1.0;	// mrt-206 (lamp_reach.cc): a glowing one's chance among the lamps, over its share of their power
   // get the surfaces' material
 
   gmMatrix4* getTimeMatrix( void ){ return &timeTransform; }
@@ -74,6 +75,7 @@ public:
   int numVertexKeys( void ) const { return vertexKeys; }
 
   gmVector3 objectPoint( gmVector3 p, double time );
+  gmVector3 restPoint( gmVector3 p, double time );		// where the point of it that is at p at time was at t = 0
   const gmMatrix4& getObjectFrame( void ) const { return objectFrame; }
 
   // Motion over the shutter [0,1]: a list of "time matrices" at equally spaced
@@ -84,8 +86,8 @@ public:
   int numTimeKeys( void ){ return changesWithTime ? (int)motion.size() + 1 : 1; }
   gmMatrix4 timeKey( int k ){ return k == 0 ? gmMatrix4::identity() : motion[k-1]; }
   gmMatrix4 matrixAtTime( double time );
-  // true for motion_* keys: face normals follow the moved vertices (time_xform
-  //  keeps the t = 0 normal, as it did in 2007)
+  // true for motion_* keys, and a time_xform that turns or stretches: face normals
+  //  follow the moved vertices (else they are the t = 0 ones: they do not change)
   bool turnsNormals( void ){ return motionTurns; }
   // the world point p in this object's own frame, in world units: undoes
   //  the time_xform at 'time', then objectFrame (set by each surface's

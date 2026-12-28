@@ -1,6 +1,6 @@
 # Does our copperplate engraving match Leister's paper?
 
-> **Status: fixed in 5e596e3** (branch mrt-07-leister-fixes, 2026-12-01). Deviations 2-5 in the table below are fixed in `Scene::calcHatching`:
+> **Status: fixed** (2026-12-01). Deviations 2-5 in the table below are fixed in `Scene::calcHatching`:
 > - The ring term r is off unless `ring a0 c0 d0` is given. `legacy_rings` restores the old always-on rings.
 > - The sawtooth is continuous for f < 0.
 > - The union follows Eq.4.
@@ -15,8 +15,8 @@
 > The parameter docs are in the README, under "Copperplate parameters". The text below is the original check, kept as written.
 
 Source: Wolfgang Leister, "Computer Generated Copper Plates", Computer Graphics Forum 13(1), March 1994, pp. 69-77.
-The copy we read is a 2007 printout of Leister's 1997 web reprint (nr.no), 9 pages.
-Page numbers below are pages of that PDF. Two limits of this copy:
+[The paper at its publisher](https://doi.org/10.1111/1467-8659.1310069). The copy read here is a 2007 printout of Leister's 1997 web reprint (nr.no), 9 pages; it is not in this repository.
+Page numbers below are pages of that printout. Two limits of this copy:
 - It omits the appendix with the VERA syntax and parameter values (p.9 note).
 - Its Figure 2 images are substitutes for the originals (p.7-8 note).
 

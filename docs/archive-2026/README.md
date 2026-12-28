@@ -1,6 +1,6 @@
 # 2026 renders, made with approximations
 
-47 images and clips, copied unchanged from how they were posted. All were rendered before Verdigray traced these effects (main 4575c26, pull requests #18 to #20), so read them as approximations. The images posted on the wiki have [their own index](https://github.com/perplexistential/Verdigray/wiki/2026-renders,-made-with-approximations).
+47 images and clips, copied unchanged from how they were posted. All were rendered before Verdigray traced these effects (pull requests #18 to #20), so read them as approximations. The images posted on the wiki have [their own index](https://github.com/perplexistential/Verdigray/wiki/2026-renders,-made-with-approximations).
 
 Source scenes come from the render scripts, the captions and the commit messages. Nothing was re-rendered to confirm them.
 
@@ -25,7 +25,7 @@ Source scenes come from the render scripts, the captions and the commit messages
 | [candle.gif](notes/candle.gif) | scenes/movie_candle.ray (tools/candle_gif.sh) | [wiki: Feature-Fire](https://github.com/perplexistential/Verdigray/wiki/Feature-Fire) |
 | [candle.png](notes/candle.png) | scenes/fire_candle.ray; --sampling fixed | [wiki: Feature-Fire](https://github.com/perplexistential/Verdigray/wiki/Feature-Fire), [wiki: Features](https://github.com/perplexistential/Verdigray/wiki/Features) |
 | [caustics.png](notes/caustics.png) | scenes/caustics_wine.ray (hero, off, on); off panel: caustic_photons 0; 960x720, n 6, 12M photons | [wiki: Feature-Caustics](https://github.com/perplexistential/Verdigray/wiki/Feature-Caustics), [wiki: Features](https://github.com/perplexistential/Verdigray/wiki/Features) |
-| [cheetah-concepts.png](notes/cheetah-concepts.png) | scenes/cheetah_{a,b,c,d}.ray (make_cheetah.py; tools/cheetah_sheet.sh); --sampling fixed | [wiki: Feature-The-cheetah](https://github.com/perplexistential/Verdigray/wiki/Feature-The-cheetah) |
+| [cheetah-concepts.png](notes/cheetah-concepts.png) | scenes/cheetah_{a,b,c,d}.ray (make_cheetah.py; tools/cheetah_sheet.sh); --sampling fixed | [wiki: Feature-Hair-and-fur](https://github.com/perplexistential/Verdigray/wiki/Feature-Hair-and-fur) |
 | [cheetah.png](notes/cheetah.png) | scenes/cheetah_hero.ray (make_cheetah.py hero; tools/cheetah_hero.sh); --sampling fixed --seed 1 | no page links it |
 | [classic-scenes-draft.png](notes/classic-scenes-draft.png) | scenes/cornell_box, whitted_checker, still_life (draft) | no page links it |
 | [copper-looks.png](notes/copper-looks.png) | scenes/make_copper_looks.py looks, 6 looks x 3 scenes | no page links it |
@@ -50,7 +50,7 @@ Source scenes come from the render scripts, the captions and the commit messages
 | [marble-bust-first.png](notes/marble-bust-first.png) | scenes/marble_bust.ray | [wiki: Feature-OBJ-meshes](https://github.com/perplexistential/Verdigray/wiki/Feature-OBJ-meshes), [wiki: Features](https://github.com/perplexistential/Verdigray/wiki/Features) |
 | [metals.png](notes/metals.png) | scenes/metals.ray | no page links it |
 | [motion-blur.png](notes/motion-blur.png) | scenes/movie_propeller.ray, movie_daves_eye.ray (tools/motion_blur_sheet.sh); movie.py --still 0 --shutter 0, 0.5, 12 | [wiki: Feature-Motion-blur](https://github.com/perplexistential/Verdigray/wiki/Feature-Motion-blur) |
-| [path-tracing-agx-before-after.png](notes/path-tracing-agx-before-after.png) | scenes/cornell_box.ray, AgX curve before and after a code change (0b18e59) | no page links it |
+| [path-tracing-agx-before-after.png](notes/path-tracing-agx-before-after.png) | scenes/cornell_box.ray, AgX curve before and after a code change | no page links it |
 | [path-tracing.png](notes/path-tracing.png) | scenes/cornell_box.ray, still_life.ray; whitted \| path, tonemap none \| path, agx; 480 px | [wiki: Feature-Path-tracing-and-filmic-tone](https://github.com/perplexistential/Verdigray/wiki/Feature-Path-tracing-and-filmic-tone), [wiki: Features](https://github.com/perplexistential/Verdigray/wiki/Features) |
 | [penumbra.png](notes/penumbra.png) | scenes/penumbra_wine.ray + light-size strip; point, 0.4x0.25, 1x0.6, 2.5x1.5 | [wiki: Feature-Penumbra-showcase](https://github.com/perplexistential/Verdigray/wiki/Feature-Penumbra-showcase), [wiki: Features](https://github.com/perplexistential/Verdigray/wiki/Features) |
 | [procedural-textures.png](notes/procedural-textures.png) | scenes/procedural_textures.ray | no page links it |

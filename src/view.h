@@ -9,6 +9,7 @@
 #define VIEW_H
 
 #include <iostream>
+#include <vector>
 #include <gmVec3.h>
 #include "lens.h"
 #include "traced_camera.h"
@@ -58,6 +59,13 @@ public:
   // the traced camera and the film (mrt-76; traced_camera.h, film_grains.h)
   const TracedCameraSettings& getTraced( void ){ return traced; }
   const FilmGrainSettings& getFilmGrains( void ){ return grains; }
+  // mrt-209, the camera moves while the shutter is open: its states at the later shutter keys (key 0 is
+  //  the block's own words), evenly spaced over the shutter as motion_transform's (surface.h). In the block:
+  //    motion_view  eye x y z  coi x y z  up x y z  focal  vwidth  focus_distance  aperture
+  //  (13 numbers, no words between them), one line a key
+  size_t numKeys( void ){ return 1 + later.size(); }
+  void   setKey( size_t k );		// the getters above then give key k's
+  void   setLens( double focal, double vwidth, double focus, double aperture );	// ...and these numbers' (the eye and its axes stay)
 
 private:
   // Parameters calculated from public items
@@ -82,6 +90,10 @@ private:
   LensSettings lens;           // cat's-eye bokeh, distortion, colour, vignette, grain
   TracedCameraSettings traced; // lens, lens_fstop, lens_film, lens_units, diffraction
   FilmGrainSettings grains;    // film_grains
+  struct Key { gmVector3 eye, coi, up;  double focal, vwidth, focus, aperture; };
+  Key first;                   // key 0, kept for setKey
+  std::vector<Key> later;      // motion_view
+  void frame( void );          // u, v, w and the viewport's height, from what was read
 
 };
 
