@@ -3525,8 +3525,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			//  camera here, as at a rough mirror, and it is no glass to the look then. frostQ: the density of the camera's paths here
 			gmVector3 frostFace;
 			const bool frostJoin = lamp.everywhere && lt.first && entering && lampFrostWide( s, settings.glossCone ) && lampFace( s, hit, ng, frostFace );
-			const double frostQ = frostJoin ? lampSeenAt( p, dot( d, frostFace ) < 0.0 ? frostFace : -frostFace ) : 0.0;
-			if( frostJoin ) eyeLen = -1;
+			// or wide and seen through clear glass (or by a sharp mirror share), from either side: the lamp paths' hits near here are
+			//  merged, below. frostQ: 1 / ( pi rad^2 ) then
+			const bool frostSeen = !frostJoin && merges.on && lamp.everywhere && eyeLen > 0 && eyeLen < lampimage::FAR && lampFrostKept( s, settings.glossCone ) && lampFace( s, hit, ng, frostFace );
+			const double frostAt[3] = { p[0], p[1], p[2] }, frostRad = frostSeen ? mrt::merge::radius( merges.coef, eyeDist + tHit, merges.fromEye( frostAt ) ) : 0.0;
+			const double frostQ = frostJoin ? lampSeenAt( p, dot( d, frostFace ) < 0.0 ? frostFace : -frostFace ) : frostSeen ? mrt::merge::seen( frostRad ) : 0.0;
+			if( frostJoin || frostSeen ) eyeLen = -1;
+			if( frostSeen ) far.on = false;		// (a surface seen before it, by whose sharp mirror share the path came, was looked at: that look's density is not this path's)
 			if( m->getBlur() > 0.0 && !sheet ) x2.on = false;		// (a sheet has no blur here)
 			// seen through glass first: no lamp path gets to the camera. But through a pane, straight on (mrt-211: goOn, below)
 			if( !pane ) lt.first = false;
@@ -3577,7 +3582,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// LampTrack::q of a path that goes on from here toward unit vector wi. pb: rough glass's density that way
 			auto qPast = [&]( const gmVector3& wi, bool reflected, double pb ) -> double {
 				// mrt-207: the camera's density toward wi
-				if( frostJoin ) return pb > 0.0 ? frostQ * frost.dens( toLw( wi ), pb ) * lamp.tilt( dot( wi, n ), dot( wi, frostFace ) ) : 0.0;
+				if( frostJoin || frostSeen ) return pb > 0.0 ? frostQ * frost.dens( toLw( wi ), pb ) * lamp.tilt( dot( wi, n ), dot( wi, frostFace ) ) : 0.0;
 				if( !( lamp.everywhere && lt.q > 0.0 ) ) return lt.q;
 				// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
 				//  (mrt-207: the face by ng, the normal without relief: a ball or a flat face has no other)
@@ -3635,7 +3640,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 yL = y, nL = ny;
 				if( l ) l->lampLeaves( p, wi, yL, nL );		// mrt-206
 				const double q = qPast( wi, mirrors, pb ) * ( far.on ? farSeen() : 1.0 ), cosL = l || on ? -dot( nL, wi ) : 1.0;
-				bool share = q > 0.0 && ( frostJoin ? lamp.startsAt( s ) : lt.glass ) && pA != 0.0;
+				bool share = q > 0.0 && ( frostJoin ? lamp.startsAt( s ) : lt.glass && !frostSeen ) && pA != 0.0;		// (the lamp straight onto here is no hit)
 				// the caustics solver's: a chain that this glass ends (a bounce through a pane is none). It knows ways of one facet: what
 				//  met more is still this sample's, as it is the bounce's (goOn, mneeTrack)
 				const bool chain = l && mneeTrack && !mirrors && !panes && mneeLen < mn::MAXV && !mneeR && mneeGlass( m, settings.glossCone );
@@ -3672,6 +3677,37 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				mark( finds::Way::S, finds::SAMPLE, share );
 				addLanes( [&]( int k ){ return lane( k ) * w; }, chain ? mneeFrom.rdepth : rdepth );
 			};
+			// every hit within frostRad stands for a lamp path that came here, as at a surface (lampMerged, below), with the glass's f and
+			//  the one density of the bounce and the light samples. The face is met from two sides: a hit counts on the one it came to
+			if( frostSeen && frostQ > 0.0 ){
+				const double norm = frostQ / merges.paths;
+				const int setN = spectralOn ? spectralLanes() : 1;
+				const bool classes = merges.classes(), carved = !reliefFree( m );
+				uint64_t took = 0;
+				merges.each( frostAt, frostRad, [&]( const merge::Hit& h ){
+					if( h.s != s || h.more <= bounces || h.v + depth >= maxVertices ) return;
+					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
+					const double cg = dot( wi, frostFace );
+					if( ( cg > 0.0 ) != h.outer ) return;
+					if( blended && !mrt::lamp::glassWay( dot( wi, nn ) > 0.0, dot( d, gface ), dot( wi, gface ) ) ) return;
+					if( ( classes && frost.narrow( toLw( wi ) ) > h.past ) || ( h.fogged && frost.fogTakes( toLw( wi ) ) ) ) return;		// (a wider surface behind it collects it, or the fog)
+					double pb;
+					const gmVector3 f1 = fromLw( frost.f( toLw( wi ), pb ) );
+					const double dens = pb > 0.0 ? frost.dens( toLw( wi ), pb ) * ( carved ? lamp.tilt( dot( wi, n ), cg ) : 1.0 ) : 0.0;		// (relief: the hit's F is without this surface's tilt)
+					const double r = mrt::merge::ratio( lamp.paths(), fabs( (double)h.kF ), frostQ, dens );
+					if( !( r > 0.0 && max3( f1 ) > 0.0 ) ) return;
+					const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : 1.0 + (double)h.sX );
+					const gmVector3 P = lightOf( h );
+					auto light = [&]( int k ){ return mul( bet[k], mul( facetLane( f1, k ), P ) ) * ( spectralOn ? norm * h.lane[( hero0 + k ) % setN] : norm ); };
+					took++;
+					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( light( 0 ) ) * ( nA > 1 ? lone : 1.0 ) * w * sampleIs, w );
+					if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], light( 0 ) * ( nA > 1 ? lone : 1.0 ) );
+					if( finds::on ) finds::mark( ways.with( finds::Way::S ).to( h.tell ), finds::MERGED, true );
+					addLanes( [&]( int k ){ return light( k ) * w; }, rdepth );
+				} );
+				merges.asked.fetch_add( 1, std::memory_order_relaxed );
+				merges.taken.fetch_add( took, std::memory_order_relaxed );
+			}
 			if( rough ){
 				const double inf = std::numeric_limits<double>::infinity();
 				gmVector3 Lk[PathLanes::N], y, ny, wi;
@@ -3848,8 +3884,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( back == reflected ) pb = p1 * ( reflected ? F : 1.0 - F );
 				}
 				lt.q = qPast( to, reflected, pb );
-				if( frostJoin ){
-					lt.glass = lt.q > 0.0 && lamp.startsAt( s );
+				if( frostJoin || frostSeen ){
+					lt.glass = frostJoin && lt.q > 0.0 && lamp.startsAt( s );
 					lt.cls = lt.q > 0.0 && merges.classes() ? frost.narrow( toLw( to ) ) : 0;		// (mrt-212: a wider surface behind it collects)
 					lt.foggy = lamp.fogRays && lt.q > 0.0 && merges.classes() && frost.fogTakes( toLw( to ) );
 					if( lt.cls > 0 || lt.foggy ) eyeDist += tHit;

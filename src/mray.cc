@@ -2717,6 +2717,12 @@ int main( int argc, char* argv[] )
 			else if( m == "off" )	glareSky = false;
 			else { cerr << "--glare-sky: on or off" << endl; return 1; }
 		}
+		else if( a == "--frost-merged" && i+1 < argc ){		// lamp_paths.h frostMerged
+			string m = argv[++i];
+			if( m == "on" )			frostMerged = true;
+			else if( m == "off" )	frostMerged = false;
+			else { cerr << "--frost-merged: on or off" << endl; return 1; }
+		}
 		else if( a == "--rainbow-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h rainbowLanes
 			string m = argv[++i];
 			if( m == "on" )			rainbowLanes = true;
@@ -2898,7 +2904,7 @@ int main( int argc, char* argv[] )
 		else {
 			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
 				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--second-look on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
+				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--second-look on|off] [--frost-merged on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
 				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--even-sets on|off] [--top-lane on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
 				"            [--tonemap none|aces|agx] [--exposure EV]\n"
 				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"

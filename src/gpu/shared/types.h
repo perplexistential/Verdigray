@@ -380,6 +380,7 @@ enum {
 	LAMP_BIT( LAMP_ROUGH, 11 )		// mrt-207: lampRough(): its mirror share is rough, and lamp paths go on from it (surface.h RoughMirror)
 	LAMP_BIT( LAMP_THIN, 15 )		// mrt-202: lampThinGoes(): the points of lamp_thin.h go through it: a sheet, or clear glass, with a film or without
 	LAMP_BIT( LAMP_FROST, 13 )		// mrt-207: lampFrostWide() (and LAMP_GLASS): wide rough glass, where they are joined to a camera that sees it first
+	LAMP_BIT( LAMP_FROST_KEPT, 22 )	// lampFrostKept() (and LAMP_FROST): their hits are kept there, for a camera that sees it through clear glass
 	LAMP_BIT( LAMP_BODY, 19 )		// mrt-202: lampAnyBody(), in a spectral scene: never taken for one with a black body
 	LAMP_BIT( LAMP_PANE, 10 )		// mrt-211: lampPane(): a thin-walled sheet they pass, as MAT_SHEET (no other bit then)
 	LAMP_BIT( LAMP_HAIR, 17 )		// mrt-206: lampHair(): a hair where lamp paths are joined and go on (strand.h; no other bit then)
@@ -444,7 +445,7 @@ struct GpuMergeHit {			// merge::Hit
 								//  mrt-212), then its level (merge_grid.h, 7 bits), merge::Hit::coloured (1 bit), then merge::Hit::more
 								//  (8 bits): how many bounces the camera's path may make up to here, the one here counted (255: or more)
 	int    next;				// the next hit of its bucket (-1: none)
-	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained; MERGE_DYE for pts: merge::Hit::dye
+	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained (on rough glass: merge::Hit::outer); MERGE_DYE for pts: merge::Hit::dye
 };
 enum { MERGE_DYE = -2 };
 #define MERGE_NO_X2 1e-30f		// GpuMergeHit::sX

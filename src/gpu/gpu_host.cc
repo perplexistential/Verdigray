@@ -1045,7 +1045,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 			GpuLampSurf& o = lampSurf[i++];
 			o.pA = (float)scene.lampDensity( s );
 			if( T.passes( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 ) | ( lampGlass( s ) ? LAMP_CLEAR : 0 ) | ( reliefFree( m ) ? LAMP_EVEN : 0 )
-				| ( T.everywhere && lampFrostWide( s, scene.settings.glossCone ) ? LAMP_FROST : 0 );
+				| ( T.everywhere && lampFrostWide( s, scene.settings.glossCone ) ? LAMP_FROST : 0 ) | ( T.everywhere && lampFrostKept( s, scene.settings.glossCone ) ? LAMP_FROST_KEPT : 0 );
 			else if( g.kind == MAT_SHEET ) o.bits = lampPane( s ) ? LAMP_PANE : 0;		// mrt-211
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() && !lobed( m ) ? LAMP_MATT

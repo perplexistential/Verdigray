@@ -96,6 +96,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 | `--pack-mesh` | turn OBJ files into raw numbers, which load faster ([below](#many-pictures-of-one-scene)) |
 | `--merge-limit X` | how much one gathered lamp path may count (default 25) |
 | `--second-look on\|off` | gather lamp paths one surface further on as well: for things seen in glass or a mirror that are lit by a wall or a ceiling, which has its light from a lamp behind glass (default off). Not with fog, volumes or spectra |
+| `--frost-merged on\|off` | gather lamp paths at rough glass as well, where it is seen through clear glass: for a prism or a block with a frosted side (default off) |
 | `--impulse-response OUT.wav` | trace the scene's **sound** instead of its light: write the room's impulse response, no image |
 | `--ir-rays N` | impulse response: rays per sound source (default 40000) |
 | `--ir-seconds S` | impulse response: longest response (default 0 = up to 8 s, trimmed at -70 dB) |
@@ -112,7 +113,7 @@ cd scenes && ../mray < desert_1.ray > desert_1.ppm && magick desert_1.ppm -flip 
 --lamp-lanes on --even-sets on --top-lane on --rainbow-lanes on --film-lanes on --cloth-dye on --glare-lanes on --lens-lanes on --diffract-lanes on
 ```
 
-In plain words: the lamps' paths learn where they are needed and also work at bumpy surfaces, in fog, from moving lamps and in scenes with spectra (the last line); rough and coated surfaces keep the light that bounces between their tiny facets; paths that still carry light are not ended by chance; hair is closed at its tips. Some pictures have a flag of their own beside these. The soap bubbles have `--glare-sky on`, or the sun in the sky picture leaves bright dots beside it.
+In plain words: the lamps' paths learn where they are needed and also work at bumpy surfaces, in fog, from moving lamps and in scenes with spectra (the last line); rough and coated surfaces keep the light that bounces between their tiny facets; paths that still carry light are not ended by chance; hair is closed at its tips. Some pictures have a flag of their own beside these. The soap bubbles have `--glare-sky on`, or the sun in the sky picture leaves bright dots beside it. The prism on the books has `--lamp-images off --frost-merged on`, or its frosted ends leave bright dots inside the glass.
 
 ## Features
 

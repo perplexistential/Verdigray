@@ -2902,17 +2902,17 @@ static __forceinline__ __device__ float lampTimes( float q, float t ){
 	const float x = q * t;
 	return q == 0.0f || t == 0.0f ? 0.0f : x < 1e-30f ? 1e-30f : x;
 }
-// mrt-207 (surface.h RoughGlass): that glass seen from outside along c: the camera's density toward wi, either side, as the shared weights take it;
+// mrt-207 (surface.h RoughGlass): that glass seen from outside (or from inside: outside) along c: the camera's density toward wi, either side, as the shared weights take it;
 //  cls: the class of the way; fog: the fog along the camera's ray takes it (mrt-212)
-static __device__ __noinline__ float frostedDens( const GpuMaterial& m, float3 at, float time, float3 n, float3 c, float3 wi, float ior, int& cls, bool* fog = nullptr ){
-	const FrostLook k( m, at, time, n, c, ior, true );
+static __device__ __noinline__ float frostedDens( const GpuMaterial& m, float3 at, float time, float3 n, float3 c, float3 wi, float ior, int& cls, bool* fog = nullptr, bool outside = true ){
+	const FrostLook k( m, at, time, n, c, ior, outside );
 	cls = params.merge.widest ? k.x.narrow( toLw( wi ) ) : 0;
 	if( fog ) *fog = params.fogRays.on && k.x.fogTakes( toLw( wi ) );
 	if( frostFacets( m ) ) return k.x.dens( toLw( wi ), k.x.pdf( toLw( wi ) ) );
 	float p, chance;
 	bool mirrored;
 	float3 R;
-	frostOne( k, m, at, time, wi, ior, true, p, chance, mirrored, R );
+	frostOne( k, m, at, time, wi, ior, outside, p, chance, mirrored, R );
 	return k.x.dens( toLw( wi ), p, chance );
 }
 // mrt-207 (path.cc roughWay): where a path goes on from a rough mirror share toward wi, lamp::tilt and what its two densities differ by
@@ -4399,6 +4399,94 @@ static __device__ __noinline__ unsigned mergeLook( const Bsdf& bs, const MergeAt
 	}
 	return taken;
 }
+// (path.cc frostSeen) the same look at wide rough glass that the camera sees through clear glass: every hit within `rad` on the side of the
+//  face that its light came to, with the glass's f and the one density of the bounce and the light samples (frostToward, frostedDens). sum and the
+//  two rounds: as mergeLook's
+struct FrostSeen {
+	float3 p, n, gn, d;			// gn: the true face, outward; d: the camera's ray
+	float rad, seen, ior, time, lambda, lamX[3];
+	int surf, room, nS, bounces, hero0;
+	bool entering, coloured;
+};
+static __device__ __noinline__ unsigned frostLook( const FrostSeen& a, float3* sum ){
+	const GpuMerge& MG = params.merge;
+	const GpuMaterial& m = params.materials[a.surf];
+	const bool blends = blendedOver( a.n, a.gn ), carved = !( params.lamp.surf[a.surf].bits & LAMP_EVEN );
+	int lo, hi;
+	merge::levelsNear( length( a.p - MG.eye ), a.rad, MG.ref, lo, hi );
+	long long whole[4][3] = { { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 0 } };
+	float top = 0.0f, steps = 0.0f;
+	unsigned taken = 0, cells = 0, tried = 0;
+	for( int j = 0; j < 4; j++ ) sum[j] = f3( 0 );
+	for( int round = 0; round < 2; round++ ){
+		for( int l = lo; l <= hi; l++ ){
+			const float inv = merge::levelInv( MG.inv0, l );
+			const long long ax = merge::cellAt( a.p.x - a.rad, inv ), bx = merge::cellAt( a.p.x + a.rad, inv ),
+				ay = merge::cellAt( a.p.y - a.rad, inv ), by = merge::cellAt( a.p.y + a.rad, inv ),
+				az = merge::cellAt( a.p.z - a.rad, inv ), bz = merge::cellAt( a.p.z + a.rad, inv );
+			for( long long z = az; z <= bz; z++ ) for( long long y = ay; y <= by; y++ ) for( long long x = ax; x <= bx; x++ ){
+				if( round == 0 ) cells++;
+				for( int i = MG.head[merge::bucketOf( x, y, z, l, MG.mask )]; i >= 0; ){
+					const GpuMergeHit& h = MG.hits[i];
+#ifdef MRT_LAMP_SPECTRAL
+					const int at = i;
+#endif
+					i = h.next;
+					if( round == 0 ) tried++;
+					if( (int)( h.bits >> MERGE_LEVEL_AT & MERGE_LEVEL ) != l || merge::cellAt( h.p.x, inv ) != x || merge::cellAt( h.p.y, inv ) != y || merge::cellAt( h.p.z, inv ) != z ) continue;
+					const float3 to = h.p - a.p;
+					if( dot( to, to ) > a.rad * a.rad ) continue;
+					if( h.surf != a.surf || (int)( h.bits & MERGE_V ) >= a.room || (int)( h.bits >> MERGE_MORE_AT ) <= a.bounces ) continue;
+					const float cg = dot( h.wi, a.gn );
+					if( ( cg > 0.0f ) != ( ( h.pts & 1 ) != 0 ) ) continue;
+					int cls;
+					bool fog, mirrored;
+					const float dens = frostedDens( m, a.p, a.time, a.n, -a.d, h.wi, a.ior, cls, &fog, a.entering );
+					if( cls > (int)( h.bits >> MERGE_PAST_AT & 31u ) || ( ( h.pts & 2 ) && fog ) || !( dens > 0.0f ) ) continue;		// (a wider surface behind it collects it, or the fog)
+					float pb;
+					float3 coat;
+					const float f = frostToward( m, a.p, a.time, a.n, -a.d, h.wi, a.ior, a.entering, pb, mirrored, m.film ? &coat : nullptr );
+					if( !( f > 0.0f ) || ( blends && !lamp::glassWay( mirrored, dot( a.d, a.gn ), cg ) ) ) continue;
+					const float r = merge::ratio( lampPaths(), fabsf( h.kF ), a.seen, dens * ( carved ? lampTilt( dot( h.wi, a.n ), cg ) : 1.0f ) );
+					if( !( r > 0.0f ) ) continue;
+					const float w = lamp::share( r, h.kF < 0.0f ? h.sX : 1.0f + h.sX );
+					float3 e[4];
+					bool whole3 = true;
+					for( int j = 0; j <= a.nS; j++ ){
+						e[j] = hitLight( h, a.coloured ) * ( f * w );
+						if( m.film ) e[j] = mul( e[j], frostPart( m, coat, mirrored, j ? a.lamX[j - 1] : a.lambda ) );
+#ifdef MRT_LAMP_SPECTRAL
+						const float4 L4 = params.lampSpec.hitLanes[at];
+						const float hl[4] = { L4.x, L4.y, L4.z, L4.w };
+						e[j] = e[j] * hl[( a.hero0 + j ) % min( params.spectralLanes, 4 )];
+#endif
+						if( !finite3( e[j] ) ) whole3 = false;
+					}
+					if( !whole3 ) continue;
+					if( round == 0 ){
+						taken++;
+						for( int j = 0; j <= a.nS; j++ ){ sum[j] += e[j];  top = fmaxf_( top, max3( e[j] ) ); }
+					}
+					else
+						for( int j = 0; j <= a.nS; j++ ) for( int k = 0; k < 3; k++ )
+							whole[j][k] += (long long)( comp( e[j], k ) * steps + 0.5f );
+				}
+			}
+		}
+		if( round == 1 || taken < 3 || !( top > 0.0f && top < 1e30f ) ) break;
+		steps = 1099511627776.0f / top;		// 2^40 steps to the largest term
+		if( steps > 1e30f ) steps = 1e30f;
+	}
+	if( steps > 0.0f )
+		for( int j = 0; j <= a.nS; j++ ) sum[j] = f3( (float)whole[j][0], (float)whole[j][1], (float)whole[j][2] ) / steps;
+	if( MG.counts ){
+		atomicAdd( MG.counts + MERGE_ASKED, 1ull );
+		atomicAdd( MG.counts + MERGE_TAKEN, (unsigned long long)taken );
+		atomicAdd( MG.counts + MERGE_CELLS, (unsigned long long)cells );
+		atomicAdd( MG.counts + MERGE_TRIED, (unsigned long long)tried );
+	}
+	return taken;
+}
 #ifdef MRT_FOG_RAYS
 // mrt-212 (fogRayLook, above; merge_grid.h raySeen). The box is as wide as any ray's radius there: is this hit within that of this ray?
 //  Payload 0, 1: the FogLook's address, 2: FogRays::before
@@ -5868,12 +5956,20 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				frostQ = lamp::seenFrom( LAMP_CAM( ps.time ), lampO, p, gn );
 				if( params.media.fog ) frostQ *= lampFogTr( lampO, d, tShell + tHit );
 			}
+#ifdef MRT_MESH_JOIN
+			// or wide and seen through clear glass, from either side: the lamp paths' hits near here are merged (frostLook). frostQ: 1 / ( pi rad^2 ) then
+			const bool frostSeen = !frostJoin && params.merge.hits && eyeLen > 0 && ( eyeLen & ( EYE_MIRROR - 1 ) ) < IMAGE_FAR && ( params.lamp.surf[surf].bits & LAMP_FROST_KEPT );
+			const float frostRad = frostSeen ? merge::radius( params.merge.coef, eyeDist + tHit, length( p - params.merge.eye ) ) : 0.0f;
+			if( frostSeen ) frostQ = merge::seen( frostRad );
+#else
+			const bool frostSeen = false;
+#endif
 #endif
 			lampFirst = false;
 #ifdef MRT_MESH_JOIN
 			if( ( eyeLen & ( EYE_MIRROR - 1 ) ) >= IMAGE_FAR || !( params.lamp.surf[surf].bits & LAMP_GLASS ) ) eyeLen = -1;		// (-1: stays)
 #ifdef MRT_LAMP_ALL
-			if( frostJoin ) eyeLen = -1;
+			if( frostJoin || frostSeen ) eyeLen = -1;
 #endif
 #endif
 #ifdef MRT_IMAGE_BODIES
@@ -5923,10 +6019,31 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				at.mneeSurf = mneeLen ? mneeSurf : surf;  at.from = mneeFrom;
 				at.inside = inside;
 #ifdef MRT_LAMP_ALL
-				at.join = frostJoin;  at.q = frostJoin ? frostQ : lampGl ? lampQ : 0.0f;
+				at.join = frostJoin;  at.q = frostJoin ? frostQ : lampGl && !frostSeen ? lampQ : 0.0f;		// (seen so, the lamp straight onto here is no hit)
 #endif
 				L = frostLights( at, L );
 			}
+#if defined( MRT_LAMP_ALL ) && defined( MRT_MESH_JOIN )
+			if( frostSeen && frostQ > 0.0f ){
+				FrostSeen a;
+				a.p = p;  a.n = n;  a.gn = gn;  a.d = d;
+				a.rad = frostRad;  a.seen = frostQ;  a.ior = ior;  a.time = ps.time;  a.lambda = lambda;
+				for( int j = 0; j < 3; j++ ) a.lamX[j] = lamX[j];
+				a.surf = surf;  a.room = maxVertices - depth;  a.nS = nS;  a.bounces = bounces;
+				a.entering = entering;  a.coloured = lambda > 0.0f;
+#ifdef MRT_LAMP_SPECTRAL
+				a.hero0 = hero0;
+#else
+				a.hero0 = 0;
+#endif
+				float3 sum[4];
+				if( frostLook( a, sum ) ){
+					float3 c = nS == 0 ? mul( beta, sum[0] ) : mul( beta, sum[0] ) * cw0;
+					for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], sum[j + 1] ) * cwX[j];
+					addRadiance( L, c * ( frostQ / params.merge.paths ), rdepth );
+				}
+			}
+#endif
 			// ... the density that the bounce along wi and those samples are weighed by, with Fresnel's chance (not what glass_split kept)
 			auto frostDens = [&]( float3 wi, bool reflected ) -> float { return roughGlass ? frostPdf( m, p, ps.time, n, -d, normalize( wi ), ior, entering, reflected ) : 0.0f; };
 			float u, v, c, c2;
@@ -6021,15 +6138,15 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 #endif
 #ifdef MRT_LAMP_ALL
 				else if( lampCls > 0 || lampFoggy ) eyeDist += tHit;		// (mrt-212)
-				if( frostJoin ){		// (path.cc: with Fresnel's chance, not what glass_split kept)
+				if( frostJoin || frostSeen ){		// (path.cc: with Fresnel's chance, not what glass_split kept)
 					const float3 to = normalize( wi );
 					int cls;
 					bool fog;
-					const float dens = frostedDens( m, p, ps.time, n, -d, to, ior, cls, &fog );
+					const float dens = frostedDens( m, p, ps.time, n, -d, to, ior, cls, &fog, entering );
 					lampQ = lampTimes( frostQ, dens * lampTilt( dot( to, n ), dot( to, gn ) ) );
-					lampGl = lampQ > 0.0f;
-					lampCls = lampGl ? cls : 0;		// (mrt-212: a wider surface behind it collects)
-					lampFoggy = params.fogRays.on && lampGl && fog;
+					lampGl = frostJoin && lampQ > 0.0f;
+					lampCls = lampQ > 0.0f ? cls : 0;		// (mrt-212: a wider surface behind it collects)
+					lampFoggy = params.fogRays.on && lampQ > 0.0f && fog;
 					if( lampCls > 0 || lampFoggy ) eyeDist += tHit;
 				}
 				else if( lampQ > 0.0f ){
@@ -9525,6 +9642,22 @@ extern "C" __global__ void __raygen__lamps(){
 			//  three. It costs no bounce, so none need be left (lampAll.spare)
 			const bool sampled = firstHere && !fromBare && !fromGas && m.glass.blur > 0.0f;
 			const float xPl = sampled ? straightPl( p, d, way ) : 0.0f;
+			// (Scene::lampPath) kept for the camera's paths that see this rough glass through clear glass (tracePath's frostSeen)
+			if( ( bits & LAMP_FROST_KEPT ) && params.merge.hits && ( !firstHere || fromBare ) && matt <= most ){
+				const float keptF = bits & LAMP_EVEN ? Fs : F;		// (relief: without this surface's own lamp::tilt)
+#ifdef MRT_LAMP_SPECTRAL
+				if( keptF > 0.0f && ( !srcs || eyeLit() ) )
+#else
+				if( keptF > 0.0f )
+#endif
+				mergeKeep( p, -d, beta / gi, ( fromBare ? -pA : pA ) * pw * PI / ( cosL * keptF ), sX, surf, v, most - matt + 1, past		// (glass costs no bounce)
+#ifdef MRT_LAMP_SPECTRAL
+					, false, -1, dot( d, face ) < 0.0f, fogged, lane
+#else
+					, lambda > 0.0f, -1, dot( d, face ) < 0.0f, fogged
+#endif
+					);
+			}
 #ifdef MRT_LAMP_SPECTRAL
 			float ior = m.glass.ior;
 			if( m.glass.abbe > 0.0f ){		// mrt-202: at one of its wavelengths from here on (behind a dye it has more again)

@@ -42,7 +42,7 @@ static bool whittedShades( material* m ){
 		|| !( m->isMetal() || m->hasShadingOn() || m->isLayered() );
 }
 
-bool lampDisperses = false, rainbowLanes = false, filmLanes = false, clothDye = false, glareLanes = false, lensLanes = false, diffractLanes = false, fogRays = false, nearAll = false, nearMirror = false, secondLook = false, eyeFog = false;
+bool lampDisperses = false, rainbowLanes = false, filmLanes = false, clothDye = false, glareLanes = false, lensLanes = false, diffractLanes = false, fogRays = false, nearAll = false, nearMirror = false, secondLook = false, eyeFog = false, frostMerged = false;
 
 void Scene::setPassU( double u ){
 	passU = u;
@@ -69,6 +69,7 @@ bool lampFrostWide( surface_t* s, bool glossCone ){
 	material* m = s->getMaterial();
 	return lampFrosted( s, glossCone ) && !mrt::surf::looksPast( ggx::blurAlpha( m->getBlur(), m->getRefractIndex() ) );
 }
+bool lampFrostKept( surface_t* s, bool glossCone ){ return frostMerged && material::blurFacets && lampFrostWide( s, glossCone ); }
 bool mapsOnly( surface_t* s, bool glossCone ){
 	return photonFallbackCaster( s->getMaterial(), glossCone ) && !lampThrough( s ) && !lampFrosted( s, glossCone ) && !lampReliefMirror( s ); }
 
@@ -1111,6 +1112,7 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 		h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
 		h.chained = h.deep = false;
 		h.back = 0.0f;
+		h.outer = true;
 		h.kind = w.kind() < 0 ? (uint8_t)merge::Hit::NONE : (uint8_t)w.kind();
 		merge::sink->push_back( h );
 	}
@@ -1830,6 +1832,30 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			const bool entering = dot( d, gface ) < 0.0;
 			if( !entering ) beerIn( s, tHit );
 			else beerAll( tHit );		// (a glass in another)
+			// kept for the camera's paths that see this rough glass through clear glass (path.cc frostSeen), as at a surface below
+			const double keptF = reliefFree( m ) ? Fx : F;		// (relief: without this surface's own lamp::tilt, whose normal is the look's)
+			if( merge::sink && lamp.everywhere && ( !firstHere || fromBare ) && matt <= most && keptF > 0.0 && ( !srcs || eyeLit() ) && lampFrostKept( s, settings.glossCone ) ){
+				merge::Hit h;
+				for( int c = 0; c < 3; c++ ){ h.p[c] = p[c];  h.wi[c] = (float)-d[c];  h.power[c] = (float)( beta[c] / gi ); }
+				if constexpr( SPEC ) for( int k = 0; k < PathLanes::N; k++ ) h.lane[k] = (float)lane[k];
+				h.kF = (float)( ( fromBare ? -pA : pA ) * pw * M_PI / ( cosL * keptF ) );
+				h.sX = (float)sX;
+				h.s = s;
+				h.v = (uint16_t)std::min( v, 65535 );
+				h.glass = onlyGlass;
+				h.more = (uint8_t)std::min( 255, most - matt + 1 );		// (glass costs no bounce)
+				h.past = (uint8_t)past;
+				h.fogged = fogged;
+				h.pts = -1;
+				h.chained = false;		// (no light sample here goes by a mirror)
+				h.deep = false;  h.back = 0.0f;		// (the second look is for matt surfaces)
+				h.outer = dot( d, face ) < 0.0;
+				h.coloured = lambda > 0.0;
+				h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
+				h.kind = (uint8_t)( fromBare && !( sX > 0.0 ) ? (int)merge::Hit::NONE : checkKind() );
+				h.dye = false;
+				merge::sink->push_back( h );
+			}
 			double at = lambda;		// (nm)
 			if constexpr( SPEC ){		// mrt-202: at one of its wavelengths from here on (behind a dye it has more again)
 				if( m->isDispersive() ){
@@ -2453,6 +2479,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			h.fogged = fogged;
 			h.pts = (int16_t)std::min( pts, 32767 );
 			h.chained = chained;
+			h.outer = true;
 			h.coloured = lambda > 0.0;
 			h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
 			h.kind = (uint8_t)( fromBare && !( sX > 0.0 ) ? (int)merge::Hit::NONE : checkKind() );

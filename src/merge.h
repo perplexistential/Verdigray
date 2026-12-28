@@ -33,6 +33,10 @@
 // they lit (Place), and the camera's sample joins x1 to one of them (gpu/shared/near_join.h).
 // (Where a walk comes out is matt, the widest there is: it collects whatever comes.)
 //
+// `--frost-merged` (off by default): wide rough glass seen through clear glass is such an x1 too, from inside it or from outside. Its f is the glass's
+//  (surface.h RoughGlass), light from either side counts, and a hit is taken on the side of the face its light came to. The lamp straight onto it
+//  is no hit, as at a surface: the camera's light samples there are good at it; but one without a size is, for they leave it out.
+//
 // Merging blurs the light over rad. rad = coef x the length of the camera's path to x1 (at most
 // coef x 4 x x1's straight distance from the eye: merge_grid.h radius()), and coef
 // falls with the pass as pass^(-1/6) (the paper's alpha = 2/3, its appendix B), so the blur goes
@@ -102,6 +106,7 @@ struct Hit {
 	int16_t pts;			// under 0: no way of the lamp images' points (lamp_image.h) leads from here to the light; else the bounces it has behind here
 	bool fogged;			// mrt-212: it scattered in the fog or a volume, and every surface since lets that collect (surface.h fogTakes)
 	bool dye;				// mrt-202: what the dye here gives out: `lane` has it at each of the pass's wavelengths, x the body alone, without a colour
+	bool outer;				// on rough glass: its light came to the face's outer side (its two sides lie at one place)
 	bool chained;			// from a lamp by one flat mirror: not the hits' where the surface is wide (lamp_paths.h lampChainAt)
 	bool deep;				// the second look: it may be an x2's, as far as the light's way to it says
 	float back;				// ... and how far behind this one its last matt surface lies, if that was such an x2 (else 0)
