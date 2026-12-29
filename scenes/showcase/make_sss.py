@@ -158,6 +158,22 @@ def lithophane():
     W, H = 3.0, 2.0                                      # units of 5 cm
     THIN, THICK = 0.012, 0.20
 
+    # the ridges: middle height, how rough, how thick, how fine, seed
+    RIDGES = ((.92, .62, .36, 1.15, 11), (.70, .50, .52, 1.6, 23), (.47, .34, .72, 2.3, 37), (.22, .22, 1.0, 3.4, 51))
+    EDGE = .006                                          # half the width of a ridge's edge, measured across its slope
+
+    @functools.lru_cache(maxsize=None)
+    def lines(x):
+        """Each ridge's height at x and half its edge's height there. The edge is as wide on a steep slope as on a flat one, so
+        that some four cells of the mesh lie across it: with less it breaks into small stairs."""
+        def height(base, rough, freq, seed, x):
+            return base + rough * (fbm(x * freq, seed, 5, seed) - 0.5) * 2
+        out = []
+        for base, rough, depth, freq, seed in RIDGES:
+            slope = (height(base, rough, freq, seed, x + .01) - height(base, rough, freq, seed, x - .01)) / .02
+            out.append((height(base, rough, freq, seed, x), EDGE * math.sqrt(1 + slope * slope), depth))
+        return out
+
     def thickness(u, v_):
         x, y = u * W, v_ * H
         t = 0.30 - 0.16 * smooth(0.45, 1.0, v_)          # the sky, clearer toward the top
@@ -165,16 +181,14 @@ def lithophane():
         t -= 0.10 * math.exp(-(halo / 0.34) ** 2)
         t += 0.10 * smooth(.55, .8, fbm(x * 1.4, y * 6.0, 4, 3)) * smooth(.5, .62, v_) * smooth(.2, .0, v_ - .78)
         t = t + (0.02 - t) * smooth(0.165, 0.150, halo)  # the moon
-        for base, rough, depth, freq, seed in ((.92, .62, .36, 1.15, 11), (.70, .50, .52, 1.6, 23),
-                                               (.47, .34, .72, 2.3, 37), (.22, .22, 1.0, 3.4, 51)):
-            ridge = base + rough * (fbm(x * freq, seed, 5, seed) - 0.5) * 2
-            if y < ridge + .004:
+        for ridge, edge, depth in lines(x):
+            if y < ridge + edge:
                 mist = smooth(0.0, 0.34, ridge - y)      # each ridge pales toward its foot
-                t += (depth * (1 - 0.45 * mist) - t) * smooth(ridge + .004, ridge - .004, y)
+                t += (depth * (1 - 0.45 * mist) - t) * smooth(ridge + edge, ridge - edge, y)
         return THIN + (THICK - THIN) * min(1.0, max(0.0, t))
 
     plate("lithophane.obj", lambda u, v_: ((u - .5) * W, v_ * H, thickness(u, v_)),
-          lambda u, v_: ((u - .5) * W, v_ * H, 0.0), 360, 240)
+          lambda u, v_: ((u - .5) * W, v_ * H, 0.0), 1080, 720)
     body = mesh("lithophane.obj", material((.93, .89, .82), phong=60, specular=.15,
                                            extra=["subsurface 1 .82 .62  .022  1.0"]))
     wood = material((.16, .07, .03), phong=60, specular=.2)
