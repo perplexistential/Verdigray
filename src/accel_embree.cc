@@ -246,7 +246,7 @@ vector<gmVector3> movingTriangleKeys( const AccelPrim& p ){
 ////////////////////////////////////////////////////////////////////////
 class EmbreeAccel : public PrimAccel{
 	public:
-		EmbreeAccel( std::list<surface_t*>& surfaces ){
+		EmbreeAccel( const FaceList& faces ){
 			device = rtcNewDevice( NULL );
 			if( !device ){
 				cerr << "embree: rtcNewDevice failed (error " << (int)rtcGetDeviceError(NULL) << ")" << endl;
@@ -254,11 +254,9 @@ class EmbreeAccel : public PrimAccel{
 			}
 			rtcSetDeviceErrorFunction( device, deviceError, NULL );
 
-			vector<AccelPrim> mainPrims, shellPrims;
-			gatherAccelPrims( surfaces, mainPrims, shellPrims );
-			mainScene = buildScene( mainPrims, mainGeoms );
-			shellScene = buildScene( shellPrims, shellGeoms );
-			hasShells = !shellPrims.empty();
+			mainScene = buildScene( faces.prims, mainGeoms );
+			shellScene = buildScene( faces.shells, shellGeoms );
+			hasShells = !faces.shells.empty();
 		}
 
 		~EmbreeAccel(){
@@ -277,7 +275,7 @@ class EmbreeAccel : public PrimAccel{
 		RTCScene mainScene = NULL, shellScene = NULL;
 		vector< unique_ptr<Geom> > mainGeoms, shellGeoms;	// by geomID
 
-		RTCScene buildScene( vector<AccelPrim>& prims, vector< unique_ptr<Geom> >& geoms ){
+		RTCScene buildScene( const vector<AccelPrim>& prims, vector< unique_ptr<Geom> >& geoms ){
 			RTCScene scene = rtcNewScene( device );
 			rtcSetSceneFlags( scene, RTC_SCENE_FLAG_ROBUST );
 			rtcSetSceneBuildQuality( scene, RTC_BUILD_QUALITY_HIGH );
@@ -489,8 +487,8 @@ class EmbreeAccel : public PrimAccel{
 
 }	// namespace
 
-Accel* makeEmbreeAccel( std::list<surface_t*>& surfaces ){
-	EmbreeAccel* a = new EmbreeAccel( surfaces );
+Accel* makeEmbreeAccel( const FaceList& faces ){
+	EmbreeAccel* a = new EmbreeAccel( faces );
 	if( !a->ok() ){
 		delete a;
 		return NULL;

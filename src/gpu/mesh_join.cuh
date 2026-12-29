@@ -51,12 +51,6 @@ static __forceinline__ __device__ bool imageFilmOf( float3 o, const mn::D3& d, f
 	if( seen ) *seen = by;
 	return by > 0.0f;
 }
-// the differentials of a camera ray that leaves the lens at o along d (unit) from film point (fx, fy): lamp_image.cc lampFilmDiff
-static __device__ __noinline__ void imageFilmDiff( float3 o, float3 d, double fx, double fy, float time, RayDiffG& r ){
-	r.valid = 1;
-	r.ox = r.oy = o;
-	lamp::lensRays( LAMP_CAM( time ), (float)fx, (float)fy, o, d, r.dx, r.dy );
-}
 // the cell of a camera sample behind a lens (Scene::lampImageWeight): its film point's, or the turned ray's under glare
 static __forceinline__ __device__ int imageCellOf( double x, double y, float3 o, float3 dRaw, float time ){
 	const GpuImages& G = params.lampSeen;
@@ -243,7 +237,7 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 
 // mrt-202 (Scene::lampThinWeight): the camera's part of what it found by way `code` through sheets and films; (x, y): the sample's film point
 //  light: the lamp's number, or -1: the sky, along d; -2: a glowing surface. e: what it brings the sample at weight 1; after: past a dispersive glass
-static __device__ __noinline__ float thinWeight( float3 camD, double x, double y, thin::Code code, int light, float3 d, float3 e, bool after, bool deep, float time ){
+static __device__ __noinline__ float thinWeight( float3 camD, double x, double y, thin::Code code, int light, float3 d, float3 e, bool after, float time ){
 	const GpuImages& G = params.lampSeen;
 	if( G.thinFinds ){		// (Table::views: the CPU gives the share)
 		bool listed = false;
@@ -268,7 +262,7 @@ static __device__ __noinline__ float thinWeight( float3 camD, double x, double y
 			f.by[k][0] = by.x;  f.by[k][1] = by.y;  f.by[k][2] = by.z;
 			f.pixel[k] = r.pixel[k];
 		}
-		f.time = time;  f.x = x;  f.y = y;  f.code = code;  f.deep = deep;
+		f.time = time;  f.x = x;  f.y = y;  f.code = code;
 		return 0.0f;
 	}
 	const lamp::Cam<float3, float>& C = params.lamp.cam;		// (none that moves: Scene::buildLampThin)
@@ -482,31 +476,16 @@ static __forceinline__ __device__ float emitPdfAt( const Hit& h, const GpuMateri
 #endif
 	return m.emitPdfA;
 }
-// a lane's differentials (GpuImages::diffs)
-static __forceinline__ __device__ RayDiffG* imageDiffs( void ){ return params.lampSeen.diffs ? params.lampSeen.diffs + (size_t)optixGetLaunchIndex().x * ( 1 + IMAGE_WAITING ) : nullptr; }
-// ... on from the hit h at p, there by d from `from`, by its mirror share or (eta over 0) through glass: texfilter::bounced. nn: the normal it goes
-//  by, front: that is the surface's own side
-static __device__ __noinline__ void imageDiffOn( const RayDiffG in, const Hit& h, float3 from, float3 d, float3 p, float3 nn, bool front, float eta, RayDiffG& out ){
-	out.valid = 0;
-	if( !in.valid ) return;
-	Shade sh = decodeHit( h, from, d );
-	tfFootprint( sh.th, in, p );
-	out = eta > 0.0f ? tfTransfer( in, sh.th, p, nn, front ? 1.0f : -1.0f, TfInto{ eta } ) : tfTransfer( in, sh.th, p, nn, front ? 1.0f : -1.0f, TfMirror() );
-}
-// Scene::pointSide: the surface where a point goes on, as the camera's bounce has it. nn: its smooth normal on the point's side; rd: the point's
-//  differentials there, or null
-struct ImageSide { float3 n, bare, color;  MapOut maps;  bool relief; };
-static __device__ __noinline__ void imageSide( const Hit& h, const GpuMaterial& m, float3 from, float3 d, float3 p, float3 nn, const RayDiffG* rd, ImageSide& a ){
-	a.n = a.bare = nn;  a.color = m.color;
+// Scene::pointSide: the surface where a point goes on: its normal on the point's side (nn), its colour and what its maps say there. (Such a surface
+//  has no relief: lamp_paths.h lampImageBody)
+struct ImageSide { float3 n, color;  MapOut maps; };
+static __device__ __noinline__ void imageSide( const Hit& h, const GpuMaterial& m, float3 from, float3 d, float3 nn, ImageSide& a ){
+	a.n = nn;  a.color = m.color;
 	a.maps.rough = -1.0f;  a.maps.spec = 1.0f;  a.maps.bumpVar = 0.0f;
-	a.relief = false;
 	if( !hasTexture( m ) ) return;
-	Shade sh = decodeHit( h, from, d );
-	if( rd ) tfFootprint( sh.th, *rd, p );
+	const Shade sh = decodeHit( h, from, d );
 	float3 n = sh.n;
 	a.color = surfaceAlbedo( m, params.images, params.procTex, sh.th, n, &a.maps );
-	a.relief = params.lampSeen.maps && ( n.x != sh.n.x || n.y != sh.n.y || n.z != sh.n.z );
-	if( a.relief ) a.n = normalize( dot( sh.n, d ) <= 0.0f ? n : -n );		// (the side by the one without: path.cc ngFront)
 }
 #ifdef MRT_IMAGE_BODIES
 // Scene::bodyOn: a point goes on from a body by a narrow lobe (surface.h passDraw). d: its way there, p; side: the surface there, g: the
@@ -526,7 +505,7 @@ static __device__ __noinline__ bool imageBodyOn( int s, float3 d, float3 p, cons
 	const float3 fuzz = surfFuzz( m, look, albedo );
 	surfColours( col, look, kd, left, toLinear( m.f0 ), fuzz, stack && surfFilm( m, p, time, film ) ? &lw : nullptr );
 	Surf x;
-	surfInit( x, look, surfSide( p, -d, side.n, side.bare, side.n, side.relief, false, false ), 0.0f, surfMeans( mean3( kd ), mean3( left ) * look.ks, max3( fuzz ) ), col );
+	surfInit( x, look, surfSide( p, -d, side.n, side.n, side.n, false, false, false ), 0.0f, surfMeans( mean3( kd ), mean3( left ) * look.ks, max3( fuzz ) ), col );
 	x.weighIn( surfPlain( m, look, left, toLinear( m.color ) ), surfTextured( m ) );
 	Surf::Sampled o;
 	Surf::Pass to;
@@ -559,10 +538,6 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 	bool front = false;
 	const int hl = params.numTraced <= 0 ? -1 : nearestTracedLight( params, o, dir, 0.0f, t, tl, front );
 	if( hl >= 0 ) t = tl;
-	for( int k = 0; a.len && k < params.numStops; k++ ){
-		const GpuLight& Lt = params.lights[k];
-		if( !Lt.traced && !( params.fireOnce && Lt.forFire && !a.bounces ) && lightHitBy( Lt, o, dir, tl ) && tl < t && lightEmitsToward( Lt, o ) ) return;
-	}
 	tLights = clock64();
 	if( params.media.on ){		// mrt-211 (a copy of the numbers: only what is called by address lies in memory)
 		Rng r = L.rng;
@@ -650,20 +625,15 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 	const bool mirrors = params.lampSeen.mirror && ( bits & LAMP_IMAGE_MIRROR ), body = L.bodies && ( bits & LAMP_IMAGE_BODY );
 	if( mirrors || body ){
 		if( a.len >= most || a.bounces >= min( params.maxBounces, (int)IMAGE_LOBES ) ) return;
-		const bool front = mn::dot( nn, a.d ) <= 0.0;
-		if( !front ) nn = nn * -1.0;
+		if( !( mn::dot( nn, a.d ) <= 0.0 ) ) nn = nn * -1.0;
 		const GpuMaterial& m = params.materials[s];
-		RayDiffG* const rd = imageDiffs();
 		ImageSide side;
-		side.color = m.color;  side.relief = false;
-		if( body || ( params.lampSeen.maps && hasTexture( m ) ) ){
-			imageSide( h, m, o, dir, mnF( p ), normalize( mnF( nn ) ), rd, side );
-			if( side.relief ) nn = mnD( side.n );
-		}
+		side.color = m.color;
+		if( body ) imageSide( h, m, o, dir, normalize( mnF( nn ) ), side );
 		const float3 R = clamp01( m.reflect );
 		const float aR = mean3( R ), aD = mean3( mul( toLinear( side.color ), f3( 1 ) - R ) );		// (without a narrow lobe the camera's own chance, by the colour it finds there)
 		beerAll();
-		float pick = aR <= 0.0f ? 0.0f : aD <= 0.0f ? 1.0f : clampf( aR / ( aR + aD ), 0.05f, 0.95f ), pm = 1.0f;
+		float pick = split::mirrorPick( aR, aD ), pm = 1.0f;
 #ifdef MRT_IMAGE_BODIES
 		if( body ){		// by a narrow lobe of its body, or by the mirror share if it has one: lampPointPick
 			pick = params.lamp.surf[s].pick;  pm = params.lamp.surf[s].pm;
@@ -676,7 +646,6 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 				if( !on || !( L.rng.uniform() < b.p / a.p ) ) return;
 				a.from = p;  a.d = mnD( b.d );  a.gn = mnF( g );  a.off = onFace( h, mnF( p ), a.gn ).off;  a.T = b.T;  a.W = b.W;  a.k = b.k;  a.p = b.p;  a.e = b.e;
 				a.len++;  a.bounces++;  a.mirror = a.body = true;  a.lobe = false;
-				if( rd ) rd->valid = 0;		// (none after a lobe, the camera's neither)
 				L.going = true;
 				return;
 			}
@@ -690,25 +659,22 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 			float3 to;
 			const float alpha = ggx::glossAlpha( m.gloss );
 			if( !surf::looksPast( alpha ) ) return;		// (asked in floats, as the camera's bounce and the lamp paths do: at .1 the host's doubles may say otherwise)
-			glossInit( x, m, normalize( mnF( nn ) ), normalize( mnF( a.d * -1.0 ) ), alpha );
+			glossInit( x, normalize( mnF( nn ) ), normalize( mnF( a.d * -1.0 ) ), alpha );
 			const float u = L.rng.uniform(), v = L.rng.uniform();
 			left = glossSample( x, u, v, to );
 			if( !( left > 0.0f ) ) return;
 			wi = mnD( to );
 		}
-		// (what the terminator leaves under relief: of the light, and not of what the weights read: path.cc surf.through)
-		const float soft = side.relief ? surf::terminator( toLw( side.bare ), toLw( side.n ), surf::cosBend( toLw( side.bare ), toLw( side.n ) ), toLw( normalize( mnF( wi ) ) ) ) : 1.0f;
-		const float3 T = mul( a.T, R ) * ( left * soft / pm ), W = mul( a.W, R ) * left;
+		const float3 T = mul( a.T, R ) * ( left / pm ), W = mul( a.W, R ) * left;
 #ifdef MRT_LAMP_SPECTRAL
-		for( int k = 0; k < 4; k++ ) a.lane[k] *= specReflectance( params.spectral, R, L.lam[k] ) * ( left * soft / pm );
+		for( int k = 0; k < 4; k++ ) a.lane[k] *= specReflectance( params.spectral, R, L.lam[k] ) * ( left / pm );
 #endif
 		const float p2 = imageShare( imageLitP( L, W ) );
 		// (the camera's throughput after the share, T R / ( k pick ), is what its end rule reads; split: it has met glass)
 		const float k = split::alongMirror( a.k, pick / pm, imageLitK( L, W ) * pm / ( a.k * pick ), a.len, a.glass && !a.bounces && !lobe );
 		const double l = mn::len( wi );
-		if( !( L.rng.uniform() < p2 / a.p ) || !( k > 0.0f ) || !( l > 1e-10 ) || !( mn::dot( wi, nn ) > 0.0 ) || !( soft > 0.0f ) ) return;
+		if( !( L.rng.uniform() < p2 / a.p ) || !( k > 0.0f ) || !( l > 1e-10 ) || !( mn::dot( wi, nn ) > 0.0 ) ) return;
 		if( !( mn::dot( a.d, g ) * mn::dot( wi, g ) < 0.0 ) ) return;		// mrt-202 (lamp_image.cc): and by the true face
-		if( rd ){ if( lobe ) rd->valid = 0;  else imageDiffOn( *rd, h, o, dir, mnF( p ), normalize( mnF( nn ) ), front, 0.0f, *rd ); }
 		a.from = p;  a.d = wi * ( 1.0 / l );  a.gn = mnF( g );  a.off = onFace( h, mnF( p ), a.gn ).off;  a.T = T;  a.W = W;  a.k = k;  a.p = p2;  a.e = 0.0f;  a.len++;  a.mirror = true;  a.lobe = lobe;  a.bounces += lobe;
 		L.going = true;
 		return;
@@ -717,8 +683,7 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 	const GpuMaterial& m = params.materials[s];
 	// mrt-193: the side by the true face, the way by the normal turned to the ray (lamp::glassWay; lamp_image.cc)
 	const bool entering = mn::dot( a.d, g ) < 0.0, blended = mn::blendedOver( nn, g );
-	const bool facing = mn::dot( a.d, nn ) < 0.0;
-	if( !facing ) nn = nn * -1.0;
+	if( !( mn::dot( a.d, nn ) < 0.0 ) ) nn = nn * -1.0;
 	if( !entering ){
 		beerOf( beer( m.glass.ext, (float)mn::len( p - a.from ) ) );
 		beerLanes( s, (float)mn::len( p - a.from ) );
@@ -731,24 +696,18 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 		a.coloured = true;
 	}
 	const double ior = m.glass.abbe > 0.0f ? cauchyIOR( m.glass.ior, m.glass.abbe, L.lambda ) : m.glass.ior, eta = entering ? 1.0 / ior : ior;
-	const double ci = fmin( 1.0, -mn::dot( a.d, nn ) ), s2 = eta * eta * fmax( 0.0, 1.0 - ci * ci );
-	double F = 1.0, ct = 0.0;
-	if( s2 < 1.0 ){
-		ct = sqrt( 1.0 - s2 );
-		const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
-		F = 0.5 * ( rs * rs + rp * rp );
-	}
+	const Bend<double> bend( fmin( 1.0, -mn::dot( a.d, nn ) ), eta );
+	const double F = bend.F;
 	const float w = imageLitK( L, a.W ) / a.k, u = L.rng.uniform();
 	const ImageAt was = a;
 	const float off = onFace( h, mnF( p ), mnF( g ) ).off;
-	RayDiffG* const rd = imageDiffs();
 	for( int q = 1; q >= 0; q-- ){		// 0: the weaker way, followed now; 1: the other, which waits
 		const bool reflected = ( q == 0 ) == ( F <= 0.5 );
 		const float share = (float)( reflected ? F : 1.0 - F );
 		const float3 T = was.T * share, W = was.W * share;
 		const float p2 = imageShare( imageLitP( L, W ) );
 		if( !( q ? 1.0f - u < p2 / was.p : u < p2 / was.p ) ) continue;
-		const mn::D3 wi = reflected ? was.d + nn * ( 2.0 * ci ) : was.d * eta + nn * ( eta * ci - ct );
+		const mn::D3 wi = bend.way( was.d, nn, reflected );
 		const double l = mn::len( wi );
 		const float k = was.bounces ? split::alongOne( was.k, share, w, was.len ) : split::along( was.k, share, w, was.len );		// (after a bounce the camera takes one way)
 		if( !( l > 1e-10 ) || !( k > 0.0f ) || ( q && L.waiting >= IMAGE_WAITING ) ) continue;
@@ -756,7 +715,6 @@ static __forceinline__ __device__ void imageRay( ImageHot& L, ImageAt* wait, con
 		ImageAt to;
 		to.from = p;  to.d = wi * ( 1.0 / l );  to.gn = mnF( g );  to.off = off;  to.T = T;  to.W = W;  to.k = k;  to.p = p2;  to.e = 0.0f;  to.len = was.len + 1;
 		to.glass = true;  to.mirror = was.mirror;  to.coloured = was.coloured;  to.lobe = false;  to.body = was.body;  to.bounces = was.bounces;  to.in = reflected ? was.in : beerThrough( was.in, s, entering );
-		if( rd ) imageDiffOn( *rd, h, o, dir, mnF( p ), normalize( mnF( nn ) ), facing, reflected ? 0.0f : (float)eta, rd[q ? 1 + L.waiting : 0] );		// (the one that waits is first)
 #ifdef MRT_LAMP_SPECTRAL
 		for( int j = 0; j < 4; j++ ) to.lane[j] = was.lane[j] * share;
 #endif
@@ -837,7 +795,6 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 		const int j = L.job - 1;
 		if( !L.going && L.waiting ){
 			L.at = lane->wait[--L.waiting];  L.going = true;
-			if( RayDiffG* rd = imageDiffs() ) rd[0] = rd[1 + L.waiting];
 		}
 		if( !L.going ){
 			if( L.pointRays ) pointEnds();
@@ -892,7 +849,6 @@ static __forceinline__ __device__ void imageRun( ImageLane* lane ){
 			a.d = mnD( C.U ) * ( C.llu + u * C.ru ) + mnD( C.Vv ) * ( C.llv + v * C.rv ) + mnD( C.W ) * (double)C.wr;
 			if( G.lens ) a.d = mnD( lane->lens.d );
 			a.d = a.d * ( 1.0 / mn::len( a.d ) );
-			if( RayDiffG* rd = imageDiffs() ) imageFilmDiff( mnF( a.from ), mnF( a.d ), u, v, L.time, *rd );
 			a.gn = f3( 0 );  a.off = 0.0f;  a.T = a.W = f3( 1 );  a.k = a.p = 1.0f;  a.e = 0.0f;  a.in = glassAround( mnF( a.from ), L.time );  a.len = 0;  a.glass = a.mirror = a.coloured = a.lobe = a.body = false;  a.bounces = 0;
 #ifdef MRT_LAMP_SPECTRAL
 			for( int k = 0; k < 4; k++ ) a.lane[k] = 1.0f;

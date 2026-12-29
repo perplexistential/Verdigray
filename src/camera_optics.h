@@ -29,6 +29,7 @@
 #  define OPT_HD inline
 #  include <cmath>
 #endif
+#include "gpu/shared/lamp.h"		// share()
 
 namespace optics {
 
@@ -374,7 +375,7 @@ template<class T> OPT_HD T psfDensity( const PsfView& P, T sx, T sy ){
 #endif
 #if !defined( __CUDACC__ ) || defined( MRT_CAMERA_AIM )
 #define OPT_PIXEL_SHARES 1
-// mrt-186 `glare_wavelengths`: the same density averaged over the film points x0 of the pixel
+// mrt-186: the same density averaged over the film points x0 of the pixel
 //  (rect: x0, y0, x1, y1), the density of landing at (qx, qy) when x0 is drawn evenly in the
 //  pixel: the pattern's mass in a box, over the pixel's area. s: film units per (lambda / D).
 //  sat: the pattern summed over rows and columns (n + 1)^2, as samplePsf draws it (traced_camera.cc
@@ -576,7 +577,7 @@ template<class T> struct StarTail { T x, y, lambda[HERO_N], q[4 * HERO_N], pc[HE
 //  part of a directly seen emitter's light with starNee.
 //  wLane (mrt-102, a spectral scene's path lanes): each wavelength's scalar share,
 //  wMis = sum_k wLane[k] x lbeta[k]; the hero alone: wLane = { weight, 0, 0, 0 }.
-//  sat (mrt-186, `glare_wavelengths`): the wavelengths compared by the pattern averaged over
+//  sat (mrt-186; mray.cc psfSums): the wavelengths compared by the pattern averaged over
 //  the pixel (psfPixelDensity) and not about the one point (fx0, fy0): the exact density of the
 //  same draw, since that point is even in the pixel. About the point, the glass's spread of
 //  colour, much wider than the pattern, leaves the hero alone. The tail then is an average too,
@@ -894,7 +895,7 @@ template<class T> OPT_HD void starSkip( const LensSystem& L, const LensFrame<T>&
 		V3<T> ow, dw;
 		if( !solveFilmFor<T>( L, F, y, ny, q[2], q[3], S.lambda[k], S.x, S.y, fx, fy, ow, dw, jac ) ) continue;
 		if( ofabs( fx - q[0] ) + ofabs( fy - q[1] ) > T( 1e-3 ) * (T)L.filmHalfDiag ) continue;		// another ray through the same point
-		const T pn = pA * jac / area0, share = pn / ( pn + S.pc[k] );
+		const T share = mrt::lamp::share( pA * jac / area0, S.pc[k] );
 		for( int c = 0; c < 3; c++ ) wSkip[c] += w[c] * share;
 	}
 }

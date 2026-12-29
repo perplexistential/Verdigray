@@ -273,8 +273,9 @@ class Bvh{
 ////////////////////////////////////////////////////////////////////////
 class BvhAccel : public PrimAccel{
 	public:
-		BvhAccel( std::list<surface_t*>& surfaces ){
-			gatherAccelPrims( surfaces, trees[MAIN].prims, trees[SHELL].prims );
+		BvhAccel( const FaceList& faces ){
+			trees[MAIN].prims = faces.prims;
+			trees[SHELL].prims = faces.shells;
 			trees[MAIN].build();
 			trees[SHELL].build();
 			hasShells = !trees[SHELL].prims.empty();
@@ -299,8 +300,8 @@ class BvhAccel : public PrimAccel{
 
 }	// namespace
 
-Accel* makeBvhAccel( std::list<surface_t*>& surfaces ){
-	BvhAccel* a = new BvhAccel( surfaces );
+Accel* makeBvhAccel( const FaceList& faces ){
+	BvhAccel* a = new BvhAccel( faces );
 	cerr << "bvh: " << a->numPrims() << " prims, " << a->numNodes() << " nodes" << endl;
 	return a;
 }

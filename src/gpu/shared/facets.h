@@ -18,7 +18,7 @@
 //
 // Value and bounce. A bounce is that walk: it always leaves, and its weight is Fresnel's alone. The value toward a given
 // direction is one facet's, exact as ever (for light that goes through with Smith's own joint masking, a Beta function,
-// Heitz 2016), and a random walk's for two and more. With `--facets-both-ends on` it is walked from both ends, from the eye's side and from the way
+// Heitz 2016), and a random walk's for two and more. It is walked from both ends, from the eye's side and from the way
 // out, and joined at every facet that the two can share, all weighed (Veach 1997), or a steep facet met by chance gives
 // a bright dot. (Off, the default until it is proven: joined at the last facet and at the one before it alone. MEASURED on
 // copper, alpha .04: 2 values in a million over 1, up to 76, where the mean is .0014; all of three facets, the first steep.)
@@ -119,14 +119,6 @@ template< class R > MRT_LW R throughBoth( R Lo, R Li ){
 //  one always open. The two walks do not walk along the direction that joins them: no chance for that one.
 // Weights: the squares of Veach's power heuristic, over the ways that exist: REACH facets at most come from the way out.
 
-// the switch `--facets-both-ends`, off: metalMore and skinMore, as before; mray.cc reads it, material.cc holds it, on the card LaunchParams::facetsBothEnds. It goes when that is proven
-#ifdef MRT_FACETS_SWITCH
-MRT_LW bool bothEnds( void );			// (programs.cu, after its params)
-#else
-extern bool facetsBothEnds;
-MRT_LW bool bothEnds( void ){ return facetsBothEnds; }
-#endif
-
 // So many facets are drawn from the way out, at most. A chain is safe with its steep facet anywhere but before its last REACH + 1,
 //  and each facet more is rarer by about alpha squared on a narrow lobe; on a wide one no facet is steep
 constexpr int REACH = 3;
@@ -192,45 +184,6 @@ template< class R > MRT_LW R mirrorTurn( V3<R> v, V3<R> w, R ax, R ay, R& c ){
 	return ggxD( h, ax, ay ) / ( R( 4 ) * areaSeen( v, ax, ay ) );
 }
 // f cos of two facets and more, added to sum
-template< class R, class Tint > MRT_LW_CALL void metalMore( V3<R> wo, V3<R> wi, R ax, R ay, const Tint& T, typename Tint::C& sum, Rng& g ){
-	if( !( wo.z > R( 0 ) && wi.z > R( 0 ) ) ) return;
-	const R Li = lambdaV( wi, ax, ay ), ai = areaSeen( wi, ax, ay );
-	// from the way out: the last facet, and where the light came to it from
-	const R b1 = g.uniform<R>(), b2 = g.uniform<R>();
-	const V3<R> mb = facetSeen( wi, ax, ay, b1, b2 );
-	const R cb = dotv( wi, mb );
-	const V3<R> db = mb * ( R( 2 ) * cb ) - wi;
-	const R pB = ggxD( mb, ax, ay ) / ( R( 4 ) * ai ), kB = ai / areaSeen( db, ax, ay );
-	V3<R> v = wo;
-	typename Tint::C beta = T.one();
-	R tau = way01<R>( g ) / ( R( 1 ) + lambdaV( wo, ax, ay ) );
-	for( int k = 0; k < MAX_FACETS; k++ ){
-		R c;
-		const R pa = mirrorTurn( v, -db, ax, ay, c );
-		if( pa > R( 0 ) ){
-			typename Tint::C b = beta;
-			T.take( b, c );
-			T.take( b, cb );
-			T.add( sum, b, pa * kB * toAndOut( -db, ax, ay, tau, Li ) * power( pB, pa ) );
-		}
-		const R u1 = g.uniform<R>(), u2 = g.uniform<R>();
-		const V3<R> m = facetSeen( v, ax, ay, u1, u2 );
-		const R cm = dotv( v, m );
-		if( !( cm > R( 0 ) ) ) return;
-		const V3<R> w = m * ( R( 2 ) * cm ) - v;
-		const R pF = ggxD( m, ax, ay ) / ( R( 4 ) * areaSeen( v, ax, ay ) );
-		T.take( beta, cm );
-		// the next facet by its chance, not by a draw: on a narrow lobe there is one in 500 times, and then a bright dot
-		v = -w;
-		const R q = mirrorTurn( v, wi, ax, ay, c );
-		if( q > R( 0 ) ){
-			typename Tint::C b = beta;
-			T.take( b, c );
-			T.add( sum, b, q * toAndOut( w, ax, ay, tau, Li ) * power( pF, q * areaSeen( v, ax, ay ) / ai ) );
-		}
-		if( !goOn( w, ax, ay, tau, g ) ) return;
-	}
-}
 // ... walked from both ends
 template< class R, class Tint > MRT_LW_CALL void metalEnds( V3<R> wo, V3<R> wi, R ax, R ay, const Tint& T, typename Tint::C& sum, Rng& g ){
 	if( !( wo.z > R( 0 ) && wi.z > R( 0 ) ) ) return;
@@ -346,8 +299,7 @@ template< class R, class Tint > MRT_LW typename Tint::C metalCos( V3<R> wo, V3<R
 		T.add( sum, one, k * ( R( 1 ) + Lo ) / ( R( 1 ) + Lo + lambdaV( wi, ax, ay ) ) );
 	}
 	if( !facetsGoOn( ax, ay ) ) return sum;
-	if( bothEnds() ) metalEnds( wo, wi, ax, ay, T, sum, g );
-	else metalMore( wo, wi, ax, ay, T, sum, g );
+	metalEnds( wo, wi, ax, ay, T, sum, g );
 	return sum;
 }
 // ... of a bare metal: seeded by the two directions, so who asks again gets the same
@@ -398,75 +350,6 @@ template< class R > MRT_LW bool skinWay( V3<R> v, V3<R> m, R c, int side, bool t
 template< class R > MRT_LW V3<R> ownFrame( V3<R> w, int side ){ return side ? -w : w; }
 
 // f |cos wi| of two facets and more (importance: no index's square)
-template< class R, class Optics > MRT_LW_CALL V3<R> skinMore( V3<R> wo, V3<R> wi, R ax, R ay, const Optics& O, Rng& g ){
-	V3<R> sum = v3s( R( 0 ) );
-	const int so = wo.z < R( 0 ), si = wi.z < R( 0 );
-	const V3<R> out = ownFrame( wi, si );
-	const R Li = lambdaV( out, ax, ay ), eta = O.eta;
-	// from the way out: the last facet, and where the light came to it from (db, on side sb)
-	const R b1 = g.uniform<R>(), b2 = g.uniform<R>(), b3 = g.uniform<R>();
-	const V3<R> mb = facetSeen( out, ax, ay, b1, b2 );
-	const R cb = dotv( out, mb );
-	const V3<R> Fb = O.fresnel( signedCos( si, cb ) );
-	const R Rb = meanc( Fb );
-	const bool thB = b3 >= Rb;
-	const int sb = thB ? 1 - si : si;
-	V3<R> db, tB = v3s( R( 0 ) );
-	R kB = R( 0 );
-	const bool back = cb > R( 0 ) && skinWay( out, mb, cb, si, thB, eta, db );
-	if( back ){
-		kB = areaSeen( out, ax, ay ) / areaSeen( db, ax, ay );
-		if( thB ) kB = kB * sqr( si ? eta : R( 1 ) / eta );		// (the index on wi's side over the one before it, squared)
-		tB = thB ? ( v3s( R( 1 ) ) - Fb ) * ( R( 1 ) / ( R( 1 ) - Rb ) ) : Fb * ( R( 1 ) / Rb );
-	}
-	const R pB = back ? skinTurn( out, si, db, sb, eta, ax, ay ).g * ( thB ? R( 1 ) - Rb : Rb ) : R( 0 );
-	V3<R> v = ownFrame( wo, so ), beta = v3s( R( 1 ) );
-	int side = so;
-	R tau = way01<R>( g ) / ( R( 1 ) + lambdaV( v, ax, ay ) );
-	for( int k = 0; k < MAX_FACETS; k++ ){
-		if( pB > R( 0 ) ){
-			const Turn<R> a = skinTurn( v, side, -db, sb, eta, ax, ay );
-			if( a.g > R( 0 ) ){
-				const V3<R> F = O.fresnel( signedCos( side, a.c ) ), f = sb == side ? F : v3s( R( 1 ) ) - F;
-				R t = sb == side ? tau : turned( tau ), T;
-				if( sb == si ) T = toAndOut( -db, ax, ay, t, Li );
-				else{
-					T = toFacet( -db, ax, ay, t, g );
-					T = T * outOf( turned( t ), Li );
-				}
-				sum = sum + mulv( mulv( beta, f ), tB ) * ( a.g * kB * T * power( pB, a.g * meanc( f ) ) );
-			}
-		}
-		const R u1 = g.uniform<R>(), u2 = g.uniform<R>(), u3 = g.uniform<R>();
-		const V3<R> m = facetSeen( v, ax, ay, u1, u2 );
-		const R c = dotv( v, m );
-		if( !( c > R( 0 ) ) ) return sum;
-		const V3<R> F = O.fresnel( signedCos( side, c ) );
-		const R Rm = meanc( F );
-		const bool th = u3 >= Rm;
-		V3<R> w;
-		if( !skinWay( v, m, c, side, th, eta, w ) ) return sum;
-		const int to = th ? 1 - side : side;
-		const R ch = th ? R( 1 ) - Rm : Rm, pF = skinTurn( v, side, w, to, eta, ax, ay ).g * ch;
-		beta = mulv( beta, th ? v3s( R( 1 ) ) - F : F ) * ( R( 1 ) / ch );
-		if( th ) tau = turned( tau );
-		side = to;
-		// the next facet by its chance (see metalMore)
-		v = -w;
-		R t = tau, hit = R( 0 ), T;
-		if( side == si ) T = toAndOut( w, ax, ay, tau, Li );
-		else{ hit = toFacet( w, ax, ay, t, g );  T = hit * outOf( turned( t ), Li ); }
-		const Turn<R> q = skinTurn( v, side, out, si, eta, ax, ay );
-		if( q.g > R( 0 ) ){
-			const V3<R> Fq = O.fresnel( signedCos( side, q.c ) ), f = side == si ? Fq : v3s( R( 1 ) ) - Fq;
-			const R back2 = skinTurn( out, si, v, side, eta, ax, ay ).g * meanc( f );
-			sum = sum + mulv( beta, f ) * ( q.g * T * power( pF, back2 ) );
-		}
-		if( side == si ){ if( !goOn( w, ax, ay, tau, g ) ) return sum; }
-		else{ if( !( g.uniform<R>() < hit ) ) return sum;  tau = t; }
-	}
-	return sum;
-}
 // ... walked from both ends
 // v on `side` turned to w on `to`: that density over the one of w turned to v is areaSeen( w ) / areaSeen( v ) times this, the indices' part
 template< class R > MRT_LW R skinOver( int side, int to, R eta ){ return side == to ? R( 1 ) : sqr( side ? R( 1 ) / eta : eta ); }

@@ -19,6 +19,7 @@
 //  construction of photon maps"; paths shared among the lamps by use: Grittmann et al. 2018, "Efficient Caustic Rendering with
 //  Lightweight Photon Mapping" (5.2). The depth picture and the balls are a simpler way to it than theirs, which learn from
 //  paths. All of it is a choice of noise, not of light: the densities are read by every weight.
+#include "pieces.h"
 #include "scene.h"
 #include "accel.h"
 #include "surfaces.h"
@@ -31,13 +32,6 @@
 
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline gmVector3 toG( const mrt::mnee::D3& v ){ return gmVector3( v.x, v.y, v.z ); }
-
-// MRT_LAMP_REACH (environment, for proofs only): 0: by power and over the whole scene, as before; 2: a fault: the points are
-//  picked by the table, and the densities do not know; 3: points on metals and mirrors count as any other
-int lampReachAsked( void ){
-	const char* e = getenv( "MRT_LAMP_REACH" );
-	return e && *e ? atoi( e ) : 1;
-}
 
 namespace {
 enum { CELLS = 64, MOST_BALLS = 16, POINTS_ON = 16, MOST_PROBES = 256 };
@@ -103,8 +97,7 @@ struct Look {
 
 void Scene::lookForLamps( const LampCam& cam ){
 	reach = LampReach();
-	reach.asked = lampReachAsked();
-	if( settings.integrator != INTEGRATOR_PATH || reach.asked == 0 || cam.w < 1 || cam.h < 1 ) return;
+	if( settings.integrator != INTEGRATOR_PATH || cam.w < 1 || cam.h < 1 ) return;
 	Look L;
 	L.eye = toG( cam.eye );  L.U = toG( cam.U );  L.V = toG( cam.Vv );  L.W = toG( cam.W );
 	L.w = std::min( (int)CELLS, cam.w );
@@ -121,11 +114,9 @@ void Scene::lookForLamps( const LampCam& cam ){
 	L.solid.assign( (size_t)L.w * L.h, 1e300 );
 	L.clear = L.solid;
 	L.own.assign( L.solid.size(), 1.0 );
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( surfacesInScene, prims, shells );
-	for( const AccelPrim& p : prims ){
+	for( const AccelPrim& p : faces().prims ){
 		const bool through = isClear( p.surf ) || p.surf->getMaterial()->isThinWalled();
-		L.now = reach.asked == 3 || through ? 1.0 : lampOwnPart( p.surf, settings.shadingPhong );
+		L.now = through ? 1.0 : lampOwnPart( p.surf );
 		if( p.face < 0 ){
 			sphere* s = dynamic_cast<sphere*>( p.surf );		// (a block of strands has no face either)
 			if( !s ) continue;
@@ -183,7 +174,7 @@ void Scene::lookForLamps( const LampCam& cam ){
 	cerr << "lamp paths: a look through the camera: " << reach.points.size() << " points, " << least << " to " << most << " away, in "
 		<< reach.balls.size() << " ball(s)";
 	if( counted < (double)far.size() ) cerr << "; " << 100.0 * ( 1.0 - counted / (double)far.size() ) << "% of what they show is mirrored from elsewhere (bare metals, mirrors): " << 100.0 * reach.share << "% of the paths that go nowhere in particular are aimed";
-	cerr << ( reach.asked == 2 ? " (MRT_LAMP_REACH=2: a fault)" : "" ) << endl;
+	cerr << endl;
 }
 
 double Scene::lampPathsFrom( learn::From of ) const {
@@ -192,7 +183,7 @@ double Scene::lampPathsFrom( learn::From of ) const {
 	double far = 0.0;
 	for( size_t i = 0; i < lamp.bare.size(); i++ ) if( lamp.bare[i]->far() ) far += lamp.bareUpTo[i] - ( i ? lamp.bareUpTo[i - 1] : 0.0 );
 	far *= lamp.bareShare;
-	return lamp.paths() * ( of == learn::SUN ? far : lamp.everywhere && learn::near ? std::max( 0.0, 1.0 - lamp.envShare - far ) : 0.0 );
+	return lamp.paths() * ( of == learn::SUN ? far : learn::near ? std::max( 0.0, 1.0 - lamp.envShare - far ) : 0.0 );
 }
 std::string Scene::lampAimsSay( learn::From of ) const {
 	const LampAims& a = lamp.aims[of];
@@ -206,6 +197,30 @@ void Scene::lampAims( const learn::Learner& by, double more ){
 	one( learn::SKY );
 	suns.join();
 	near.join();
+}
+void Scene::lampAims( const LampAims* taught ){
+	learn::Learner own;
+	lampLearnFrom( own );
+	for( int k = 0; k < learn::KINDS; k++ ) lamp.aims[k] = lampPathsFrom( (learn::From)k ) > 0.0 ? own.again( taught[k], lamp.envR ) : LampAims();
+}
+std::string Scene::lampList( uint64_t& where ){
+	std::ostringstream o;
+	pieces::Key k;
+	auto add = [&]( const gmVector3& v ){ const double c[3] = { v[0], v[1], v[2] };  k.bytes( c, sizeof c ); };
+	o << lightsInScene.size() << " lights";
+	const char* sep = " ";
+	for( Light* l : lightsInScene ){
+		o << sep << ( l->far() ? 'd' : l->getIsSpot() ? 's' : l->isArea() ? 'a' : 'p' );
+		sep = "";
+		add( l->getVector() );
+		add( lampRadianceOf( l ) );
+	}
+	o << ", " << ( env ? "a sky map" : "no sky map" );
+	// (what glows is no part of the list: a surface that flickers to black, or a flame that cools, drops out of these)
+	for( const Emitter& e : emitters ){ add( e.a );  add( e.emission ); }
+	k.add( (long long)lamp.gas.size() );
+	where = k.h;
+	return o.str();
 }
 void Scene::lampLearnFrom( learn::Learner& by ) const { by.start( reach.points, lamp.things ); }
 

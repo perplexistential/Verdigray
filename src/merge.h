@@ -33,29 +33,10 @@
 // they lit (Place), and the camera's sample joins x1 to one of them (gpu/shared/near_join.h).
 // (Where a walk comes out is matt, the widest there is: it collects whatever comes.)
 //
-// `--frost-merged` (off by default): wide rough glass seen through clear glass is such an x1 too, from inside it or from outside. Its f is the glass's
-//  (surface.h RoughGlass), light from either side counts, and a hit is taken on the side of the face its light came to. The lamp straight onto it
-//  is no hit, as at a surface: the camera's light samples there are good at it; but one without a size is, for they leave it out.
-//
 // Merging blurs the light over rad. rad = coef x the length of the camera's path to x1 (at most
 // coef x 4 x x1's straight distance from the eye: merge_grid.h radius()), and coef
 // falls with the pass as pass^(-1/6) (the paper's alpha = 2/3, its appendix B), so the blur goes
 // to nothing. Each pass has its own lamp paths; their hits are thrown away after it.
-//
-// The second look (`--second-look`, off by default). A lamp in glass lights a ceiling, the ceiling a page, and the
-// page is seen in a ring. No lamp path is joined to the camera by way of a mirror, and of the hits, aimed as far as the ceiling,
-// hardly one lies on the page beside the ring; the one that does is a bright dot. So the camera's path goes on from the page, x1, to
-// the ceiling, x2, and looks for the hits there, where they lie close. Who brings a path is a rule on the path alone, as with the
-// narrow surfaces above. It is the second look's if
-//   - x1, seen through glass or by a mirror, sends it on wide (class 0), and x2, the next surface that is no glass or mirror, is matt;
-//   - the light got to its first surface after the lamp through glass or by a sharp mirror, so that no light sample can bring it
-//     (Hit::deep), and it left a surface of a size, no sun, sky or glowing gas;
-//   - the way from x1 to x2, mirrors and glass between them counted in, is at least FAR_LOOK times x1's distance from the eye
-//     (the short ways stay the look's at x1, which is good there).
-// Of such a path x1 merges no hit any more. Left are the hits about x2 and the bounce that meets the lamp by luck, which share it by
-// the balance heuristic with 1 / (pi rad^2) of the look at x2. Every other path keeps its makers and their weights. The blur at x2 is
-// out of sight behind a matt bounce, so rad is WIDE_LOOK times as wide there, within radius()'s limit. An x1 that the camera sees
-// straight keeps its joined lamp paths. Not with fog, volumes or spectra. The card takes it by the same rule (programs.cu MRT_SECOND).
 //
 // The hits are found in a hashed grid whose cells grow with the distance from the eye, as the
 // radius does (gpu/shared/merge_grid.h, the card's too).
@@ -81,9 +62,6 @@ class surface_t;
 
 namespace merge {
 
-const double FAR_LOOK = 2.0, WIDE_LOOK = 4.0;		// the second look; both tried out, any value gives the same light. FAR_LOOK .5 made dots in a mirror
-												//  ball beside a lampshade: a near x2 may be a small bright patch, which the bounce meets seldom
-
 // a lamp path's hit
 struct Hit {
 	enum { NONE = 255 };
@@ -106,10 +84,7 @@ struct Hit {
 	int16_t pts;			// under 0: no way of the lamp images' points (lamp_image.h) leads from here to the light; else the bounces it has behind here
 	bool fogged;			// mrt-212: it scattered in the fog or a volume, and every surface since lets that collect (surface.h fogTakes)
 	bool dye;				// mrt-202: what the dye here gives out: `lane` has it at each of the pass's wavelengths, x the body alone, without a colour
-	bool outer;				// on rough glass: its light came to the face's outer side (its two sides lie at one place)
 	bool chained;			// from a lamp by one flat mirror: not the hits' where the surface is wide (lamp_paths.h lampChainAt)
-	bool deep;				// the second look: it may be an x2's, as far as the light's way to it says
-	float back;				// ... and how far behind this one its last matt surface lies, if that was such an x2 (else 0)
 	uint32_t tell;			// --heavy-check: its surfaces from the lamp to here (finds.h Way)
 	bool coloured;			// mrt-203: it came through dispersive glass, at the pass's wavelength; `power` is without that one's
 							//  colour weight (merge_grid.h owesColour)
@@ -147,16 +122,6 @@ struct Place {
 	int list( void ) const { return s ? mrt::nearjoin::OTHER : mrt::nearjoin::EVEN; }
 };
 extern thread_local std::vector<Place>* places;		// as sink
-
-// (--merge-tags) a picture's light of TAGS kinds, a pixel's mean (TAGS floats a pixel, no header)
-enum { TAG_BOUNCE = 0,		// camera: eye, glass, first surface, glass, lamp, by its bounce
-	TAG_MERGED,				// the same, merged
-	TAG_MERGED_MORE,		// merged, other surfaces on the lamp's way too
-	TAG_MESH,				// joined through glass by the table (mrt-174's mesh join, gone with mrt-193: always 0)
-	TAG_MIRROR_BOUNCE,		// camera: eye, a sharp mirror share (glass too), first surface, glass, lamp, by its bounce
-	TAG_MIRROR_MERGED,		// the same, merged
-	TAG_MIRROR_MERGED_MORE,	// merged behind a sharp mirror share, other surfaces on the lamp's way too
-	TAGS };
 
 // mrt-212: the hits in the fog and the volumes, for looks along a whole ray: a tree of boxes over their points, as the paper's
 //  (merge_grid.h raySeen) for the same look. The points are halved at the middle of their longest side until `each` part has LEAF or
@@ -241,16 +206,12 @@ struct Store {
 	double coef = 0.0;			// this pass: rad = coef x the camera path's length to x1
 	double paths = 0.0;			// lamp paths whose hits are kept this pass
 	std::vector<std::vector<Hit> > byChunk;		// as the lamp paths left them
-	// mrt-212: the places, and near_join.h's numbers for this pass. ask 0: no join (no lamp paths everywhere, or a spectral scene with `--lamp-lanes off`)
+	// mrt-212: the places, and near_join.h's numbers for this pass. ask 0: no join (no lamp paths everywhere)
 	std::vector<std::vector<Place> > placesBy;
 	std::vector<Place> lit[mrt::nearjoin::LISTS];
 	double ask = 0.0, K[mrt::nearjoin::LISTS] = {}, placePaths = 0.0;		// placePaths: the lamp paths that leave places, a pass
 	std::atomic<uint64_t> joined{ 0 }, joinedLit{ 0 };	// joins tried over the picture; and those that brought light
 	uint64_t placesKept[mrt::nearjoin::LISTS] = {};
-	bool nearAll = false;		// at every surface, not from matt to matt alone (`--near-all`)
-	bool second = false;		// the second look is taken
-	std::atomic<uint64_t> looks2{ 0 }, took2{ 0 };
-	bool nearMirror = false;	// ... and by its rough mirror share where a lamp path left a place (`--near-mirror`, with nearAll)
 	double nearChance( double seen ) const { return on && ( K[0] > 0.0 || K[1] > 0.0 ) ? mrt::nearjoin::chance( seen, ask ) : 0.0; }
 	bool nearList( int l ) const { return K[l] > 0.0 && !lit[l].empty(); }		// (else no draw from it, and no shadow ray)
 	std::vector<Hit> hits;		// in the order of their buckets
@@ -278,15 +239,10 @@ struct Store {
 	std::atomic<double> byBounceN{ 0.0 }, byMergeN{ 0.0 };
 	std::atomic<uint64_t> looksN{ 0 };
 	std::atomic<uint64_t> raysN{ 0 }, raysTook{ 0 };		// ... of them those along a ray (fogTree), and the hits they took
-	// --merge-tags
-	std::vector<std::atomic<double> > tags;
-	size_t tagPixels = 0;
-
 	static void add( std::atomic<double>& a, double v ){
 		double o = a.load( std::memory_order_relaxed );
 		while( !a.compare_exchange_weak( o, o + v, std::memory_order_relaxed ) );
 	}
-	void tag( size_t pixel, int kind, double v ){ if( pixel < tagPixels ) add( tags[pixel * TAGS + kind], v ); }
 
 	double fromEye( const double p[3] ) const {
 		const double x = p[0] - eye[0], y = p[1] - eye[1], z = p[2] - eye[2];

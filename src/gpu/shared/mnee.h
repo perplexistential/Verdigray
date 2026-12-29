@@ -195,14 +195,14 @@ MRT_MN double roughLambda( double z, double alpha ){
 
 // a rough vertex's weight W / (1 - F(wo.m)) (see the top): G2 (wo.m) / ((wo.n) (m.n)),
 //  wo / wi the unit directions to the previous / next vertex; 0 unless wo is above
-//  m and the macro surface and wi below both (a refraction through m). facets: `--blur-facets on`, the masking of all the other
-//  makers there (facets.h throughBoth, its 1 + Lo taken out again); off: Walter's, as before (it goes with the switch)
-MRT_MN double roughG( const Vtx& v, const D3& wo, const D3& wi, bool facets ){
+//  m and the macro surface and wi below both (a refraction through m). The masking of all the other
+//  makers there (facets.h throughBoth, its 1 + Lo taken out again)
+MRT_MN double roughG( const Vtx& v, const D3& wo, const D3& wi ){
 	const D3 nn = v.facing ? v.n : v.n * -1.0, m = roughM( v );
 	const double om = dot( wo, m ), on = dot( wo, nn ), mnn = dot( m, nn );
 	if( !( om > 0.0 && on > 0.0 && mnn > 0.0 && dot( wi, m ) < 0.0 && dot( wi, nn ) < 0.0 ) ) return 0.0;
 	const double Lo = roughLambda( on, v.alpha ), Li = roughLambda( dot( wi, nn ), v.alpha );
-	const double G2 = facets ? lw::throughBoth( Lo, Li ) / ( 1.0 + Lo ) : 1.0 / ( 1.0 + Lo + Li );
+	const double G2 = lw::throughBoth( Lo, Li ) / ( 1.0 + Lo );
 	return G2 * om / ( on * mnn );
 }
 

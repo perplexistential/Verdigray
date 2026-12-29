@@ -136,6 +136,34 @@ MRT_HD float lightPdfToward( const GpuLight& L, float3 p, float3 wi, float dist 
 	if( a <= 1e-12f || c <= 1e-9f ) return 0.0f;
 	return dist * dist / ( a * c );
 }
+// Light::samplePdf (mrt-203): a light sample's density in the lamp paths' weights, of a light without a size too
+MRT_HD float lightSamplePdf( const GpuLight& L, float3 p, float3 wi, float dist ){
+	return lightIsArea( L ) ? lightPdfToward( L, p, wi, dist ) : L.directional ? 1.0f : dist * dist;
+}
+// Light::normalAt: at its point y, on the side that sends light
+MRT_HD float3 lightNormalAt( const GpuLight& L, float3 y ){ return L.shape == LIGHT_RECT ? L.normal : normalize( y - L.position ); }
+// scene.h LightSample (mrt-203): a point of light as the place p sees it. All light samples are made of it, whoever asks: a surface,
+//  rough glass, the fog, metal, the camera's glare (programs.cu sampleLamp, sampleGlow, sampleSky)
+struct LightSample {
+	int    li, on;		// the lamp, or the glowing surface (LaunchParams::emitters) it is on; both under 0: the environment
+	float3 wi, y, ny;	// the direction to it (unit), the point, the normal there. The environment's: y = p, ny = wi; a sun's: y = p
+	float  dist, reach;	// how far away (INF: the environment, a sun), and how far a shadow ray from p itself goes (one from beside a surface: shadowTo)
+	float  pdf;			// its density over directions; of a lamp without a size: lightSamplePdf
+	float  pA;			// a glowing surface's: its density over the area
+	float  spot, sa;	// a lamp's: the share its cone sends to p; with a size: its colour times sa is its radiance
+	float3 E;			// the radiance of a glowing surface or the environment (a lamp's is each wavelength's: lightAt)
+};
+// Light::seenAt: the point y of a lamp with a size, as p sees it; false: p is on it, or sees it edge-on
+MRT_HD bool lightSeenAt( const GpuLight& L, float3 p, float3 y, LightSample& s ){
+	s.y = y;
+	s.wi = y - p;
+	s.dist = length( s.wi );
+	if( s.dist <= 1e-10f ) return false;
+	s.wi = s.wi / s.dist;
+	s.reach = s.dist * ( 1.0f - 1e-4f );
+	s.pdf = lightPdfToward( L, p, s.wi, s.dist );
+	return s.pdf > 0.0f;
+}
 MRT_HD bool lightHitBy( const GpuLight& L, float3 p, float3 wi, float& t ){
 	if( L.traced ){		// a sphere's outside, both sides of a rectangle (Light::hitBy; t-7c2182)
 		bool front;

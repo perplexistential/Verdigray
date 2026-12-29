@@ -24,7 +24,6 @@
 #include "gpu/shared/glow_grid.h"
 #include "spectral.h"
 #include "acoustics.h"
-#include "guiding.h"
 #include <memory>
 #include <algorithm>
 #include <functional>
@@ -77,6 +76,7 @@ class EnvMap;
 //   geometry off       the old sampled-only light, bit for bit: invisible to
 //                      camera rays, no shadows of its own, the same light at
 //                      every distance (Le = pi C / Omega(p) per receiver)
+struct LightSample;
 class Light{
 	public:
 		Light( );
@@ -92,7 +92,6 @@ class Light{
 		// is it traced geometry (mrt-86; set by prepare(), after the view is read)?
 		bool isTraced( void ){ return traced; }
 		bool forFire = false;		// a `geometry off` lamp whose centre lies in a fire with a light_proxy: it stands for that fire (Scene::markFireLamps)
-		bool stops( void ){ return !traced && !material::lampsPass; }		// does a bounce end at this `geometry off` light? (material.h)
 		bool isRect( void ){ return shape == RECT; }
 		// a lamp with a size that is brighter from nearby (traced, or `falloff D`): the fog draws points for it
 		//  (fog_lamp.h). A point light fades too, but has no draw of its own there. And the ball around getVector() that holds it
@@ -150,6 +149,10 @@ class Light{
 		double sampleArea( void );
 		gmVector3 sampleNormal( const gmVector3& p );
 		double pdfToward( const gmVector3& p, const gmVector3& wi, double dist );
+		// the normal of a lamp with a size at its point y, as p sees it
+		gmVector3 normalAt( const gmVector3& p, const gmVector3& y );
+		// the point y of a lamp with a size, as p sees it (LightSample); false: p is on it, or sees it edge-on
+		bool seenAt( const gmVector3& p, const gmVector3& y, LightSample& s );
 		// mrt-203: a light sample's density in the lamp paths' weights: pdfToward, or, for a light without a size, what
 		//  stands for its certainty (gpu/shared/lamp.h pointPdf). far: a sun: its light comes from beyond everything
 		double samplePdf( const gmVector3& p, const gmVector3& wi, double dist ){
@@ -162,7 +165,7 @@ class Light{
 		//  the ball as a traced lamp's do, with the radiance of nominalAngle(), and what they meet first has it put right by
 		//  seenFrom( p ) (Scene::standInLit). (No path comes to a point inside the ball: the camera's makers have it alone.)
 		//  lampLeaves: where the path that comes to p from the direction wi left it, and the normal there; 0: none does
-		bool standsIn( void ){ return isArea() && !traced && material::lampStandIns; }
+		bool standsIn( void ){ return isArea() && !traced; }
 		double nominalAngle( void ){ return sampleArea() / refD2; }
 		double seenFrom( const gmVector3& p ){ return nominalAngle() / solidAngle( p ); }
 		void lampLeaves( const gmVector3& p, const gmVector3& wi, gmVector3& y, gmVector3& ny );
@@ -246,9 +249,7 @@ class Light{
 typedef list<surface_t*> surfaceList;
 
 // How the image is made (path.cc, tonemap.h). Set by scene/frame tokens
-//   integrator whitted|path   max_bounces N   clamp_indirect X
-//   spectral_lanes 1|4   (path, spectral scenes; mrt-102) wavelengths per path:
-//     4 (default) hero-wavelength sampling (Wilkie et al. 2014), 1 one per path
+//   integrator whitted|path
 //   tonemap none|aces|agx   exposure EV
 //   fog density D   fog_color R G B   fog_g G   (path only; path.cc)
 //   caustics traced|photons   (path only) traced (the default): caustics through
@@ -257,9 +258,7 @@ typedef list<surface_t*> surfaceList;
 //   caustic_photons N   caustic_radius R   caustic_k K   (path only; photon.cc)
 //   environment FILE.hdr|off   environment_rotate DEG   environment_intensity S
 //   environment_visible on|off   (path only; env.h)
-//   bloom S|eye   glare S   (mrt-92: traced in the camera, either integrator;
-//     bloom.h). bloom_image on / glare_image on: the image-space post-process
-//     instead, with bloom_radius R   bloom_threshold T   glare_streaks N
+//   bloom S|eye   glare S   (traced in the camera, either integrator; bloom.h)
 //   light_sampling on|off   (path only) off: traced lights are not sampled by
 //     next-event estimation, only found by BSDF bounces (a brute-force
 //     reference for checking the MIS estimator; slow and noisy). Compare on
@@ -277,35 +276,19 @@ typedef list<surface_t*> surfaceList;
 //     `wax_lamp_paths`, `gloss_lamp_paths` and `lamp_paths_everywhere` are gone; `on` is taken, `off` warned of)
 //   glow_along_ray on|off   (path only; mrt-187, volume.h) on (the default, mrt-206): every ray through
 //     a glowing volume adds up its light; off: found where a ray happens to stop in the gas
-//   aim_at_glow on|off   (path only; mrt-167, gpu/shared/glow_grid.h) off (the default): surfaces lit
-//     by a glowing volume find it by chance; on: they send rays at it. Needs glow_along_ray on
-//   lamp_wavelengths on|off   (path only, scenes with spectra; mrt-185, spectral.h LampDraw) off (the
-//     default): a path's wavelengths are drawn from the eye's curves; on: from those times what the
-//     scene's lamps send, so that a sodium lamp's lines are always met
 //   lamp_images on|off   (path only; mrt-182, lamp_image.h) on (the default): a lamp seen through
 //     glass alone (a spot, a glowing surface or the environment too) is found on purpose, by film
 //     points of its own in every pixel that shows glass, where lamp_paths are on; off: the camera's paths find it by chance
-//   even_light_samples on|off   (mrt-184, sampler.h stratified2D) on: `shadow_samples` that are no power of two
-//     (9, 25) leave no strip of the light out; off (the default): each pixel misses the same strips for good
 //   gloss_light_samples on|off   (path only; mrt-184) on (the default, mrt-206): a rough mirror
 //     (`gloss`) takes light samples as a metal of its roughness does, weighted against its own bounce, so a lamp in the
 //     edge of its blur is not left to rare hits, and one without a size shows in it; off: neither
-//   glare_wavelengths on|off   (with diffraction or traced `glare`; mrt-186, camera_optics.h psfPixelDensity)
-//     off (the default); on: a camera ray's four wavelengths share it by the pattern averaged over
-//     the pixel, so nearly all rays carry all four, where most carried one: less coloured noise
 //   glare_lamp_paths on|off   (path only; mrt-189, gpu/shared/lamp_glare.h) on (the default, mrt-206): with traced
 //     `bloom`, `glare` or `diffraction` they are spread by the same patterns as the camera's rays; off: no lamp paths there
 //   glare_aimed on|off   (path only, with traced `bloom`; mrt-186, glare_aim.h) on (the default, mrt-206):
 //     the camera rays the optics scatter are aimed at the bright places, found by a first pass, and
 //     weighted against the scatter pattern's own draw, so those are not left to rare hits
-//   guiding on|off   guiding_train T   (path only, CPU; mrt-118, guiding.h) on: path
-//     guiding (Mueller et al. 2017's SD-tree): T training samples per pixel (default
-//     a quarter of the frame's, at least 3) in passes of 1, 2, 4, ... learn where the
-//     light comes from; the frame's own bounces then aim there half the time
-//   guiding_spatial C   a spatial leaf splits after C sqrt(2^k) samples in pass k (0,
-//     the default: the paper's 12000)
-// and overridden by mray's --integrator / --max-bounces / --clamp-indirect / --spectral-lanes /
-// --tonemap / --exposure / --bloom... / --glare... / --caustics
+// and overridden by mray's --integrator /
+// --tonemap / --exposure / --bloom / --glare / --caustics
 enum Integrator { INTEGRATOR_WHITTED = 0, INTEGRATOR_PATH = 1 };
 // mrt-102: hero-wavelength sampling (Wilkie et al. 2014). A spectral path carries n
 //  wavelengths (lam[0] the hero), each with its RGB throughput beta[k]; its radiance is
@@ -324,21 +307,14 @@ enum ToneMap { TONEMAP_NONE = 0, TONEMAP_ACES = 1, TONEMAP_AGX = 2 };
 enum CausticsMode { CAUSTICS_TRACED = 0, CAUSTICS_PHOTONS = 1 };
 struct RenderSettings {
 	Integrator integrator = INTEGRATOR_PATH;		// default; `integrator whitted`: the original renderer
-	int        maxBounces = -1;					// path: diffuse/glossy bounces; -1: no limit, the roulette ends paths
-	// without max_bounces, a guard against an endless loop and not a setting. The roulette
-	//  ends at least 5% of the paths at every vertex after the third, at glass and mirrors
-	//  from the 512th on (gpu/shared/glass_split.h: ROUND), so none gets here; with
-	//  `--long-lives on` a few do in very white hair, rooms and fog (ends, there);
-	//  a guided bounce's (path.cc adrrs) may let all go on, so with `guiding on` some can.
+	// path: a guard against an endless loop and not a setting. The roulette
+	//  goes by what a path has lost, and at glass and mirrors ends 5% at every vertex from the
+	//  512th on (gpu/shared/glass_split.h: ends, ROUND): a few get here in very white hair, rooms and fog.
 	//  What the guard cuts is counted and reported (Scene::pathReport)
 	static constexpr int PATH_SAFETY = 2048;		// (no higher: gpu/shared/fog_lamp.h DEPTH_T, types.h MERGE_V)
-	int bounceLimit( void ) const { return maxBounces < 0 ? PATH_SAFETY : maxBounces; }
-	int vertexLimit( void ) const { return maxBounces < 0 ? PATH_SAFETY : std::min( maxBounces + 8, PATH_SAFETY ); }
 	ToneMap    tonemap = TONEMAP_NONE;			// default: clamp, no sRGB step (as before)
 	double     exposure = 0.0;					// EV: the image is scaled by 2^EV
-	double     clampIndirect = 0.0;				// path: cap on light found after the first hit (0 = none; a cap removes light)
-	int        spectralLanes = 4;				// path, spectral scenes: wavelengths per path (1 or 4)
-	bool       lampWavelengths = false;			// ... drawn from the lamps' spectra (mrt-185)
+	bool       lampWavelengths = false;			// ... drawn from the lamps' spectra (mrt-185): a merged picture's (mray.cc)
 	// path: a homogeneous fog filling the scene's bounding box (path.cc)
 	double     fogDensity = 0.0;				// extinction sigma_t per scene unit (0 = no fog)
 	gmVector3  fogColor = gmVector3( 1, 1, 1 );	// single-scattering albedo sigma_s / sigma_t
@@ -357,20 +333,12 @@ struct RenderSettings {
 	double     envRotate = 0.0;					// degrees about +y
 	double     envIntensity = 1.0;
 	bool       envVisible = true;				// camera rays see it (else: background)
-	// bloom and glare: traced in the camera, or (bloom_image / glare_image) on the
-	//  finished image, before the tone map (bloom.h)
+	// bloom and glare, traced in the camera (bloom.h)
 	BloomSettings post;
 	// texture filtering over each pixel's footprint (texfilter.h); off = point
 	//  samples, the renderer as it was
 	bool       textureFilter = true;
-	// `gloss_cone on`: `gloss` and `blur` jitter the ray in the 2007 square cone,
-	//  as before mrt-95; off (default): a rough GGX surface (microfacet.h)
-	bool       glossCone = false;
-	// `layers weighted`: clearcoat, plastic and sheen are the albedo-weighted sum of
-	//  principled.h, as before mrt-97; traced (default): the coat is a layer the
-	//  light refracts into and bounces under (gpu/shared/layered_walk.h)
-	bool       layersWeighted = false;
-	// `shading phong`: a Phong material's `specular` is the Phong highlight, as
+	// Whitted: `shading phong`: a Phong material's `specular` is the Phong highlight, as
 	//  before mrt-97; ggx (default): a GGX lobe of alpha sqrt(2 / (n + 2))
 	bool       shadingPhong = false;
 	// path: next-event estimation of the traced lights (off: brute force, see above)
@@ -383,27 +351,13 @@ struct RenderSettings {
 	int        lampPathsEach = 0;			// --lamp-paths-each: lamp paths a camera sample; 0: lamp::EACH (12 aimed at glass and mirror shares both, mrt-193)
 	// path: a glowing volume's light added up along the ray (mrt-187, Scene::volumeGlow)
 	bool       glowAlongRay = true;
-	// path: ... and looked for on purpose from every surface (mrt-167, Scene::glowToward)
-	bool       aimAtGlow = false;
 	// path: join the lamps the camera sees through its lens to their pixels (mrt-181, gpu/shared/lens_lamps.h)
 	bool       lensLamps = true;
 	// path: light samples for rough mirrors, `gloss` (mrt-184, path.cc roughMirror)
 	bool       glossLightSamples = true;
-	bool       glareWavelengths = false;	// a camera ray's wavelengths compared by the pixel's averaged pattern (mrt-186)
 	bool       glareAimed = true;	// the veiling glare's rays aimed at the bright places (mrt-186, glare_aim.h)
-	bool       evenLightSamples = false;	// a light's samples leave no strip of it out (sampler.h stratified2D, mrt-184)
 	// path: film points of their own for the lamps seen through glass alone (mrt-182, lamp_image.h)
 	bool       lampImages = true;
-	// path guiding (mrt-118, guiding.h); off by default. guidingTrain: training samples
-	//  per pixel (0: a quarter of the frame's, at least 3)
-	bool       guiding = false;
-	int        guidingTrain = 0;
-	// the S-tree's split constant C (0: the paper's 12000, guiding::SPATIAL_C)
-	double     guidingSpatial = 0.0;
-	// `relief bump`: a procedural texture's `bump` only tilts the shading normal, as
-	//  before mrt-98; displace (default): the surface is tessellated and moved by the
-	//  bump's height field at load, so silhouettes and shadows show it (displace.h)
-	bool       reliefBump = false;
 };
 
 // Reads one of the RenderSettings tokens (cmd already read) and its argument;
@@ -421,6 +375,19 @@ struct Emitter {
 	bool       moves = false;
 };
 typedef list<Light*> lightList;
+
+// mrt-203: a point of light as the place p sees it. All light samples are made of it, whoever asks: a surface, rough glass,
+//  the fog, metal, the camera's glare. It is on lamp l, or on the glowing surface `on`; on neither: the environment
+struct LightSample {
+	Light*     l = nullptr;
+	surface_t* on = nullptr;
+	gmVector3  wi, y, ny;			// the direction to it (unit), the point, the normal there. The environment's: y = p, ny = wi; a sun's: y = p
+	double     dist = 0.0, reach = 0.0;	// how far away, and how far its shadow ray goes
+	double     pdf = 0.0;			// its density over directions; of a lamp without a size: Light::samplePdf
+	double     spot = 1.0;			// a lamp's: the share its cone sends to p
+	double     sa = 1.0;			// a lamp's with a size: its colour times this is its radiance
+	gmVector3  E;					// the radiance of a glowing surface or the environment (a lamp's is each wavelength's: lightAt)
+};
 
 // mrt-203: Beer's law in solid glass (`refract_extinct`, `absorption`). One rule for every maker of a path, or they do not make
 //  the same light: each stretch of it is dimmed once, over its length, by the glass it lies in, whatever it ends on. A
@@ -472,8 +439,8 @@ class Scene{
 		}
 		// --sequence: the last picture's surfaces one by one, for read() and applyRelief() (surface_pool.h); or NULL
 		class SurfacePool* pool = NULL;
-		// relief (displace.h): bumped surfaces become displaced triangles, unless
-		//  `relief bump`; called once the frame is read, before the lights and accel
+		// relief (displace.h): bumped surfaces become displaced triangles;
+		//  called once the frame is read, before the lights and accel
 		void applyRelief( void );
 
 		// ray parser function
@@ -521,9 +488,16 @@ class Scene{
 				double& t, bool& front );
 		bool hasTracedLights( void ){ return !tracedLights.empty(); }
 
-		// the ray-query backend; set once after read(), before rendering
+		// the ray-query backend: whoever is about to send rays asks for it (before the threads start), and the first
+		//  one has it built; with --gpu that may be nobody (mrt-212). setAccel: --sequence, the last picture's
+		std::string accelKind = defaultAccelName();
+		void needAccel( void );
 		void setAccel( Accel* a ){ accel = a; }
 		Accel* getAccel( void ){ return accel; }
+		void dropAccel( void ){ delete accel;  accel = NULL; }
+		// all faces with their boxes: made when first asked for, once a picture; and let go
+		const FaceList& faces( void ){ if( !faceList ) faceList.reset( new FaceList( surfacesInScene ) );  return *faceList; }
+		void facesDone( void ){ faceList.reset(); }
 
 		// how to render (integrator, tone map): see RenderSettings
 		RenderSettings settings;
@@ -550,7 +524,7 @@ class Scene{
 				const PathLanes* camLanes = nullptr, StarLamp* camLamp = nullptr );
 		// wavelengths per path in a spectral path-traced scene (mrt-102): 1 or 4
 		int spectralLanes( void ) const {
-			return spectralOn && settings.integrator == INTEGRATOR_PATH && settings.spectralLanes > 1 ? PathLanes::N : 1; }
+			return spectralOn && settings.integrator == INTEGRATOR_PATH ? PathLanes::N : 1; }
 		// camDirect (mrt-85, the stars): the emission of a sampled emitter (emitterPdfArea
 		//  > 0) the camera ray hits first. starEmitter: a point on the emitters for the
 		//  camera's next-event estimation (camera_optics.h starNee), false if there is
@@ -568,9 +542,9 @@ class Scene{
 		//  traced lights), its radiance toward o at the path's wavelength (0: RGB), and
 		//  pdfW its density per steradian from o. glareSelEmit: the emitters' share.
 		//  tracePath's camDirect / camDirectPdf give the same for a lamp the camera ray hits.
-		//  With glareSky (`--glare-sky`) also the environment the camera sees, by its own draw (glareSkyPoint)
+		//  mrt-202: and the environment the camera sees, by its own draw (glareSkyPoint)
 		bool glareLamps( void ) const { return stillEmitters() || ( !tracedLights.empty() && settings.lightSampling ); }
-		bool glareSkyOn( void ) const { return glareSky && env && settings.envVisible; }
+		bool glareSkyOn( void ) const { return env && settings.envVisible; }
 		bool glareSampled( void ) const { return !mediaOn && ( glareLamps() || glareSkyOn() ); }
 		bool glareSkyPoint( double u0, double u1, gmVector3& wi, double& pdfW, gmVector3& Le ) const;
 		double glareSelEmit( void ) const;
@@ -593,7 +567,7 @@ class Scene{
 		//  camera ray's camDirect and starNee cover the same lamps (gpu_host.cc too)
 		bool starSampled( surface_t* s, double time = NO_TIME );		// (time: one that moves is, as light samples take it)
 		// mrt-206: do lamp paths start from it? A glowing sphere that moves too, from where it is at the path's time
-		bool lampStarts( surface_t* s ){ return starSampled( s, material::lampMovers ? 0.0 : NO_TIME ); }
+		bool lampStarts( surface_t* s ){ return starSampled( s, 0.0 ); }
 		// a camera ray's wavelength from u, and the throughput it starts with: a
 		//  spectral scene's (spectral.h cameraWavelength), else hero-wavelength RGB
 		//  weights (spectrum.h sampleWavelength), whose mean is (1, 1, 1)
@@ -602,7 +576,7 @@ class Scene{
 		bool lampsDisperse( void ) const { return lamp.disperses; }		// mrt-203
 		// collect the emissive surfaces for direct sampling; after read()
 		void buildEmitters( void );
-		// the wavelengths' density with `lamp_wavelengths` (mrt-185); after the emitters, the
+		// the wavelengths' density of a merged picture (mrt-185); after the emitters, the
 		//  environment and the volumes: it needs to know every light in the scene
 		void buildLampDraw( void );
 		void buildLampDyes( void );
@@ -625,14 +599,14 @@ class Scene{
 		gmVector3 eyeAt( double time ) const;
 		bool anythingMoves( void ){ if( camMotion.on() ) return true;  for( surface_t* s : surfacesInScene ) if( s->movesWithTime() ) return true;  return false; }
 		const spectral::LampDraw* getLampDraw( void ) const { return lampDraw.get(); }
-		// mrt-202: is the hero picked by what `--even-sets` did to its wavelength; the hero's u, then, of the set at u0 + k / n (loneLane)
+		// mrt-202: is the hero picked by what the draw's shape did to its wavelength; the hero's u, then, of the set at u0 + k / n (loneLane)
 		bool loneShaped( void ) const { return spectralOn && lampDraw && !lampDraw->shape.empty() && settings.integrator == INTEGRATOR_PATH && spectralLanes() == optics::HERO_N; }
 		double loneU( double u0, double v, double* often ) const {
 			return optics::heroU( u0, mrt::lampdraw::loneLane<double>( lampDraw->camera.data(), lampDraw->shape.data(), u0, optics::HERO_N, v, often ) ); }
 		int numEmitters( void ){ return (int)emitters.size(); }
 		// the fog's extent (the scene's bounding box); after read(), if fog is on
 		void buildFog( void );
-		void markFireLamps( void );		// mrt-206, `--fire-once` (material.h): sets Light::forFire and fireOnce
+		void markFireLamps( void );		// mrt-206: sets Light::forFire and fireOnce
 		bool fireOnce = false;
 		void buildGlowGrids( void );		// after buildFog (mrt-167)
 		int numVolumes( void ){ return (int)volumes.size(); }
@@ -647,20 +621,9 @@ class Scene{
 		//  off and the glass objects, and decide mneeOn; after the accelerator is set
 		void buildMnee( void );
 		bool mneeActive( void ) const { return mneeOn; }
-		// mrt-118 path guiding (guiding.h): the scene's box for the SD-tree (after the
-		//  accelerator is set); guide: the tree tracePath samples once it has a pass
-		//  (null: off); guideRecord: a training pass, so tracePath records its bounces
-		void sceneBox( double lo[3], double hi[3] );
-		guiding::SDTree* guide = nullptr;
-		bool guideRecord = false;
-		// mrt-121: each pixel's value as the training passes so far estimate it (the mean
-		//  of RGB, 3 x 3 box), indexed by pixSamp.pixel; null: none yet. With a guide,
-		//  tracePath's roulette at a guided vertex compares the path's expected
-		//  contribution (throughput x the guide's radiance) with it (ADRRS)
-		const float* guidePixel = nullptr;
+		void sceneBox( double lo[3], double hi[3] );		// around every surface, after the accelerator is set
 		// mrt-193: lamp paths' hits, merged with the camera's paths where they see a surface through glass (merge.h)
 		merge::Store merges;
-		size_t guidePixels = 0;
 		// mrt-108: `caustics traced` with a caster it has no chain for (photon.h
 		//  photonFallbackCaster): buildMnee sets it, and buildCausticMap then maps only
 		//  the photons that met one (the path drops only that light)
@@ -695,11 +658,11 @@ class Scene{
 		bool lampPathsBare( void ) const { return !lamp.bare.empty(); }		// (from suns and points too)
 		// mrt-206: a line in the log for each kind of lamp that sends no lamp paths, and why
 		void sayLampsLeftOut( void );
+		void sayFlatMaterials( void );		// a warning: surfaces whose glass, mirror, wax or glow is not drawn (scene.cc)
 		bool media( void ) const { return mediaOn; }		// fog or any volume
 		// after buildLampPaths; samples: the camera's a pixel
-		//  mirror: mrt-193, the points go by sharp mirror shares too. focus, camRay: mrt-212, the camera's lens (lamp_image.cc)
-		void lampTurnedDiff( const gmVector3& o, const gmVector3& d, double time, RayDiff& r );
-		void buildLampImages( double samples, int threads, double focus, const std::function<bool( double, double, double, lampimage::CamRay& )>& camRay, bool mirror = true, bool bodies = true );
+		//  focus, camRay: mrt-212, the camera's lens (lamp_image.cc)
+		void buildLampImages( double samples, int threads, double focus, const std::function<bool( double, double, double, lampimage::CamRay& )>& camRay, bool bodies = true );
 		void markLampImages( uint64_t seed, int threads );		// mrt-193: the CPU's, after it and before any camera sample
 		// mrt-203 (lamp_learn.h): the passes that teach take every cell for a marked one, and do not wait for the marks: what the points may
 		//  bring is not the lamp paths' to learn. Returns the marks there were, which lampMarks() puts back
@@ -715,7 +678,7 @@ class Scene{
 		//  for the CPU's camera and the card's, before any camera sample; samples: a pixel's
 		void buildLampThin( double samples, uint64_t seed, int threads, double focus );
 		// what the card's camera found in views of its own: the camera's part of each, added to `picture` (a sum over the samples)
-		void lampThinFinds( const std::vector<mrt::thin::Find>& finds, double clamp, std::vector<gmVector3>& picture );
+		void lampThinFinds( const std::vector<mrt::thin::Find>& finds, std::vector<gmVector3>& picture );
 		bool lampThinOn( void ) const { return lampThin.on; }
 		const std::vector<gmVector3>& lampThinPicture( void ) const { return lampThin.picture; }
 		const lampthin::Table& lampThinTable( void ) const { return lampThin; }		// (gpu_host.cc)
@@ -723,10 +686,8 @@ class Scene{
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		int lampPathsEach( void ) const { return lamp.each; }
 		void lampPathsEach( int n ){ lamp.each = n; }		// (learnAims: before the picture's first path; every weight reads it)
-		double eyeFogReach( void ) const;	// mrt-212 (gpu/shared/eye_fog.h), for LampTracer::eyeFog; 0 but with `--eye-fog on`
+		double eyeFogReach( void ) const;	// mrt-212 (gpu/shared/eye_fog.h), for LampTracer::eyeFog; 0: none
 		double eyeFogGain( const LampCam& cam, const gmVector3& x, const gmVector3& d ) const;		// the lamp paths' extra point at x of the fog, over their own
-		bool looksTwice( void ) const;		// the second look (merge.h): where it is right. Fog, volumes and spectra it does not know, nor a rough mirror share
-											//  without light samples (Hit::deep takes them for granted)
 		double nearAsk( void ) const;		// mrt-212 (gpu/shared/near_join.h); 0: no such join
 		double lampUnit( double paths ){ lamp.start( paths );  return lamp.unit; }
 		// mrt-203 (lamp_learn.h): how many of a pass's lamp paths come from the sky, from the suns; learned places in the lists' place; what they start from
@@ -734,6 +695,9 @@ class Scene{
 		void   lampAims( const learn::Learner& by, double more = 1.0 );
 		void   lampLearnFrom( learn::Learner& by ) const;
 		std::string lampAimsSay( learn::From of ) const;
+		const LampAims& lampAims( learn::From of ) const { return lamp.aims[of]; }		// mrt-212 (lamp_table.h): out to a file, and in again
+		void   lampAims( const LampAims* taught );
+		std::string lampList( uint64_t& where );		// how many lamps there are and of what kinds, in order; where: a sum of their places and strengths
 		void   lampLists( void ){ for( LampAims& a : lamp.aims ) a = LampAims(); }
 		void lampPath( uint64_t seed, uint64_t index, LampPicture& out );
 		// mrt-201, a spectral scene's: the path carries spectralLanes() wavelengths (lamp_paths.h).
@@ -832,6 +796,14 @@ class Scene{
 		gmVector3 sampleEmitter( const gmVector3& p, double u0, double u1, double u2,
 				gmVector3& y, gmVector3& ny, double& pdfA, surface_t** which = nullptr, double time = NO_TIME );
 		double emitterPdfArea( surface_t* s, double time = NO_TIME );
+		// one point of light for p (LightSample); false: no light comes from it. (u, v): where on the lamp. The other two draw their
+		//  own numbers, those of the path's vertex `depth`
+		bool sampleLamp( Light* l, const gmVector3& p, double u, double v, LightSample& s );
+		bool sampleGlow( const gmVector3& p, int depth, double time, LightSample& s );
+		bool sampleSky( const gmVector3& p, int depth, LightSample& s );
+		// ... its density as the other makers of the same light have it, and that of the lamp paths that start there (0: none do; under 0: the environment's)
+		double seenPdf( const LightSample& s );
+		double lampDensity( const LightSample& s, double time );
 		std::vector<Emitter> emitters;
 		// thin-walled sheets (thin_film.h): any in the scene? Then shadow rays pass
 		//  through them, dimmed by 1 - R (shadowThrough); none: plain occluded()
@@ -839,10 +811,6 @@ class Scene{
 		// lamps with spectra or fluorescent materials (spectral.h): every camera
 		//  path then picks its wavelength; none: paths stay RGB, as before
 		bool   spectralOn = false;
-		// clamp_indirect is scaled by this in a spectral scene: one wavelength of a
-		//  lamp with sharp lines (sodium) carries many times its mean, and the clamp
-		//  would cut most of its light (buildEmitters)
-		double spectralClampScale = 1.0;
 		std::vector<float> lampDyes;		// mrt-202: buildLampDyes(): the table that lamp paths' wavelengths for the dyes are drawn from. Empty: there are none
 		std::shared_ptr<spectral::LampDraw> lampDraw;		// null: from the eye's curves
 		gmVector3 sheetNormal( surface_t* s, ray_t& ray, hit_t& hit, double time );
@@ -925,7 +893,8 @@ class Scene{
 		int    lampMedium( LampWalk& w, double tEnd, LampPicture& out );
 		// mrt-212 (gpu/shared/near_join.h): x1, the camera's first point, joined to a place that a lamp path lit, one of the pass's on that list: along wi comes the
 		//  light L (over the chance that x1 asks), with kF, at, and `rest`: the weights of the bounce and the light samples at x2. v: vertices up to x1
-		struct NearLight { gmVector3 wi, L;  double kF = 0.0, at = 0.0, rest = 0.0;  bool pane = false;  double lane[PathLanes::N] = { 1, 1, 1, 1 }; };
+		struct NearLight { gmVector3 wi, L;  double kF = 0.0, at = 0.0, rest = 0.0, way = 1.0;  bool pane = false;  double lane[PathLanes::N] = { 1, 1, 1, 1 }; };
+		//  way: Surface::way at the place, for a lamp path that goes on from there to x1 (kF is without it)
 		//  lane: with spectra: L at each of the camera's lanes, over L (nl of them, lam; the pass's from number hero0 on)
 		// wants: may x1 be joined that way, to a place whose light met no surface of a lower class than cls (surface.h narrowness), and is, with
 		//  pts over 0, a point's find by a way of len surfaces more, pts of them narrow lobes (merge::Hit::pts)? foggy: is it the fog's, if x1 lets that
@@ -934,7 +903,7 @@ class Scene{
 		bool   nearJoin( const gmVector3& x1, double time, int bounces, int v, int list, NearLight& to, const NearWants* wants = nullptr, int nl = 0, const double* lam = nullptr, int hero0 = 0 );
 		// a place on a surface that is not matt, seen from along c: its f cos toward its light, the density of the camera's bounce that way
 		//  over cos / pi, its class, and is that a point's way (Surface::passes)? False: nothing is sent there
-		struct PlaceSeen { gmVector3 f;  double dens = 0.0;  int cls = 0;  bool passes = false, foggy = false;		// foggy: fogTakes()
+		struct PlaceSeen { gmVector3 f;  double dens = 0.0, way = 1.0;  int cls = 0;  bool passes = false, foggy = false;		// foggy: fogTakes()
 			double lane[PathLanes::N] = { 0, 0, 0, 0 }; };		// (spectra) the place's light at the camera's lanes, x its f there over `f`
 		bool   placeSeen( const merge::Place& h, const gmVector3& c, double time, PlaceSeen& o, const double* lam = nullptr, int nl = 0, int hero0 = 0 );
 		double nearLeaves( const struct NearPlace& w, const gmVector3& x1, double seen, double p1, double rest );		// mrt-212
@@ -964,8 +933,6 @@ class Scene{
 		};
 		bool   glowHued = false;		// a spectral scene with gas that glows by a spectrum of its own (Volume::bySpectrum): by is used
 		gmVector3 volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied, surface_t* in, double lambda, GlowLanes* by = nullptr );
-		// `aim_at_glow` (mrt-167, gpu/shared/glow_grid.h): the glowing volumes' grids (empty: off)
-		std::vector<mrt::GlowGrid> glowGrids;
 		std::vector<mrt::GlowGrid> gasGrids;		// mrt-203: the same for the lamp paths that start in the gas, aimed at or not
 		double gasTop = 0.0;						// the brightest gas seen in making them (per unit of sigma_t)
 		std::vector<std::vector<float>> glowGridData;		// what they point to
@@ -973,7 +940,6 @@ class Scene{
 		double gasRatio( const gmVector3& p, const gmVector3& w, double seen );
 		// all the glow a ray from p along wi brings, as a bounce that way would find it
 		//  (first: times this, up to a sheet that lamp paths end at, or past `room` of the others; in, lambda, by: volumeGlow's, at p)
-		gmVector3 glowToward( const gmVector3& p, const gmVector3& wi, double time, double first, int room, surface_t* in, double lambda, GlowLanes* by = nullptr );
 		double mediaTr( const gmVector3& o, const gmVector3& d, double tMax ){
 			double tr = fogOn ? fogTr( o, d, tMax ) : 1.0;
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );
@@ -990,7 +956,7 @@ class Scene{
 		struct FlatMirror { gmVector3 q, n; double R; std::vector<gmVector3> corners; };
 		std::vector<FlatMirror> mneeFlats;
 		// a surface all of flat faces in mneeFlats with an exact mirror share, however faint: the chain keeps a lamp's light by it (lamp_paths.h
-		//  lampChainAt). MRT_CHAIN_MIRRORS=0: none, and faint mirrors have no chain
+		//  lampChainAt)
 		bool flatMirror( surface_t* s ) const { return !mneeKept.empty() && std::binary_search( mneeKept.begin(), mneeKept.end(), s, std::less<surface_t*>() ); }
 		std::vector<surface_t*> mneeKept;		// sorted
 		std::vector<AccelPrim> mneeMirrors;
@@ -1000,12 +966,12 @@ class Scene{
 		bool mneeDisp = false;		// mrt-108: a glass object is dispersive (an RGB path's chain picks a wavelength)
 		bool mneeRough = false;		// mrt-108: a glass object is rough (its chains draw microfacet normals)
 		// mrt-156: the vertex chains start from (normal ns). all: the solver takes every one,
-		//  as no bounce follows, or it would not carry the same light. rdepth: tracePath's
+		//  as no bounce follows, or it would not carry the same light
 		//  lampG: light the lamp paths share is not the solver's (mrt-160): the true normal
 		//  of a vertex such a path can come from; zero: none
 		//  lampMirror (mrt-180): chains off a sharp mirror too
 		//  shared: asks whether they do share it (merged there: far.seen > 0, path.cc); null: they do
-		struct MneeFrom { gmVector3 p, ns; bool all = true; int rdepth = 0; gmVector3 lampG; bool lampMirror = false; const std::function<bool()>* shared = nullptr;
+		struct MneeFrom { gmVector3 p, ns; bool all = true; gmVector3 lampG; bool lampMirror = false; const std::function<bool()>* shared = nullptr;
 			const std::function<bool( const gmVector3& )>* wide = nullptr;		// is the surface there wide for this way (lampChainAt)? null: no
 		
 			const std::function<bool( const gmVector3&, int, int )>* pts = nullptr;		// is the way there, by so many surfaces that need so many bounces, one of the lamp images' points?
@@ -1013,8 +979,9 @@ class Scene{
 		// (mnee.h solverTakes) glass object j's chains from there to y on light are
 		//  mneeDirect's; else the bounce's
 		bool mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, int j );
+		//  prism (mrt-202): the part of it that came through dispersive glass, so at one wavelength
 		gmVector3 mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
-				const std::function<gmVector3( const gmVector3& )>& evalF );
+				const std::function<gmVector3( const gmVector3& )>& evalF, gmVector3* prism = nullptr );
 		// paths from the lamps (lamp_paths.cc): a point's density on a lamp, per unit area
 		//  (0: not a lamp they start from)
 		LampTracer lamp;
@@ -1038,13 +1005,12 @@ class Scene{
 		template< class At, class LitK, class LitP > bool bodyOn( surface_t* s, ray_t& ray, hit_t& hit, double time, const lampimage::PointSide& side, const gmVector3& d,
 			double k, double pick, double pm, int len, const LitK& litK, const LitP& litP, At& b );		// a point's way on by a body's narrow lobe
 		lampimage::PointSide pointSide( surface_t* s, ray_t& ray, hit_t& hit, double time, const gmVector3& d, bool body );
-		int glassWays( const lampimage::CamRay& start, double time, double uLambda, bool bodies, const std::function<void( const lampimage::Way& )>& found, const double* lam = nullptr );
+		int glassWays( const lampimage::CamRay& start, double time, double uLambda, bool bodies, const std::function<void( const lampimage::Way& )>& found );
 		// mrt-202: ... by way of thin sheets and films (lamp_thin.cc)
 		lampthin::Table lampThin;
 		struct ThinWay;
 		struct ThinView;
-		struct ThinLanes;
-		template<class Ended> uint64_t thinWays( const ThinView& view, double fx, double fy, bool spread, mrt::thin::Code only, Ended ended, const ThinLanes* lanes = nullptr );
+		template<class Ended> uint64_t thinWays( const ThinView& view, double fx, double fy, bool spread, mrt::thin::Code only, Ended ended );
 		uint64_t thinMarks( const ThinView& view, int px, int py, std::vector<mrt::thin::Leaf>& out );
 		uint64_t thinPoints( const ThinView& view, const mrt::thin::Leaf* own, int marks, const mrt::thin::Leaf& l, gmVector3& sum, LampPicture& turned );
 		uint64_t thinViews( int px, int py, uint64_t seed, gmVector3& sum, LampPicture& turned );
@@ -1066,6 +1032,7 @@ class Scene{
 		list<Light*> lightsInScene;
 		std::vector<Light*> tracedLights;
 		Accel* accel = NULL;
+		std::unique_ptr<FaceList> faceList;
 
 		gmVector3 background1;
 		gmVector3 background2;

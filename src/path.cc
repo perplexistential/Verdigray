@@ -17,8 +17,8 @@
 //       solid texture) x (1 - reflectivity); cosine-weighted bounces. The Phong
 //       highlight (`specular` ks > 0) is a sampled GGX lobe, ks (1 - R) GGX(F0
 //       0.04, alpha 1/sqrt(2n+1)), the diffuse coupled to it (Kelemen &
-//       Szirmay-Kalos 2001; mrt-97, microfacet.h); `shading phong` keeps the 2007
-//       highlight as a direct-light term. `reflectivity` (+ `gloss`) is a mirror (or blurred mirror) lobe.
+//       Szirmay-Kalos 2001; mrt-97, microfacet.h).
+//       `reflectivity` (+ `gloss`) is a mirror (or blurred mirror) lobe.
 //       `ambient` is ignored: the bounces are the ambient light now.
 //       `subsurface`: with `subsurface_method random_walk` (the default) its
 //       share of the diffuse is a lobe of the bounce: the light walks through the
@@ -35,7 +35,7 @@
 //   dielectric (refract_index + refract_extinct)  smooth glass: until the path's
 //       first matt or glossy surface it follows both the reflection and the refraction
 //       (gpu/shared/glass_split.h); after it Fresnel picks one. Beer absorption inside, `blur` makes it a
-//       rough GGX dielectric (microfacet.h; `gloss_cone on`: jitters the refracted ray). Smooth, it takes no light samples;
+//       rough GGX dielectric (microfacet.h). Smooth, it takes no light samples;
 //       rough, it does (frostLit).
 //       `dispersion ABBE`: the first such surface a path meets picks one
 //       wavelength for it (spectrum.h, hero wavelength), and the index is n(lambda).
@@ -77,14 +77,11 @@
 // shaded colours and the background are decoded from sRGB first, and show up as
 // written. Light colours and `emission` are intensities, used as written.
 //
-// Bounces: paths end by Russian roulette, which loses no light. `max_bounces N`
-// cuts them after N diffuse and glossy bounces, which does; mirror and glass
-// bounces are then free up to N + 8 in total, so light gets through a glass with
-// wine in it (six interfaces).
+// Bounces: paths end by Russian roulette, which loses no light.
 //
 // Samples come from the per-pixel Sobol points of sampler.h: each bounce and each
 // decision has its own dimension, stratified over the pixel's samples (padded
-// 2D points, as pbrt's PaddedSobolSampler). --stratify off: independent randoms.
+// 2D points, as pbrt's PaddedSobolSampler).
 // The first hit's albedo and normal go to the denoiser (glass: albedo 1, as the
 // OIDN docs suggest for dielectrics; metal: its F0).
 //
@@ -163,17 +160,9 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
 
-// `clamp_indirect X` (default 0 = off): a contribution found after the first
-// vertex is scaled down to at most X in its brightest channel. It removes real
-// light, so nothing sets it but a scene or --clamp-indirect (mray.cc warns).
-static inline void addRadiance( gmVector3& L, gmVector3 c, int depth, double clampMax ){
+static inline void addRadiance( gmVector3& L, const gmVector3& c ){
 	if( !std::isfinite( c[0] + c[1] + c[2] ) )
 		return;		// NaN, or an infinity a tiny divisor made (programs.cu's finite3 drops NaN only: the card keeps an infinity)
-	if( depth > 0 && clampMax > 0.0 ){
-		double m = max3( c );
-		if( m > clampMax )
-			c = c * ( clampMax / m );
-	}
 	if( finds::on ) finds::count( mean3( c ) * pixSamp.share * pixSamp.glareW, pixSamp.pixel );
 	L += c;
 }
@@ -191,7 +180,6 @@ enum { PDIM_BASE = 1000, PDIM_PER_DEPTH = 64,
 	PSLOT_BSDF = 0, PSLOT_CHOICE = 1, PSLOT_EMIT_A = 2, PSLOT_EMIT_B = 3, PSLOT_FOG = 4, PSLOT_ENV = 5,
 	PSLOT_LAMBDA = 6, PSLOT_FLUOR = 7, PSLOT_FLUOR_B = 8, PSLOT_MNEE = 9, PSLOT_MNEE_B = 10, PSLOT_MNEE_C = 11,
 	PSLOT_MNEE_D = 12, PSLOT_MNEE_E = 13, PSLOT_MNEE_F = 14,		// E, F: rough glass (mrt-108)
-	PSLOT_GLOW = 15,		// mrt-167
 	PSLOT_LIGHT = 16 };
 
 // A light's radiance factor (its colour, as mul()'d into the throughput) for light
@@ -208,20 +196,9 @@ static inline gmVector3 lightAt( Light* L, double l, double lr ){
 	return L->getColor() * ( spectral::white( l ) / W );
 }
 
-gmVector3 lampRadianceAt( Light* l, double lambda ){
-	gmVector3 n;
-	double area;
-	const gmVector3 y = l->surfacePoint( 0.5, 0.5, n, area );
-	return lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( y ) );
-}
-
-// a 2D point for this camera sample: stratified over the pixel's samples, or random
+// a 2D point for this camera sample, stratified over the pixel's samples
 static inline void sample2D( int depth, int slot, double& u, double& v ){
-	if( pixSamp.stratify )
-		stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + slot, 0, 1, u, v );
-	else{
-		u = randDouble();  v = randDouble();
-	}
+	stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + slot, 0, 1, u, v );
 }
 
 // any two unit vectors that make an orthonormal frame with unit w
@@ -230,14 +207,6 @@ static inline void frameAround( const gmVector3& w, gmVector3& a, gmVector3& b )
 	a = cross( ref, w );
 	a.normalize();
 	b = cross( w, a );
-}
-
-// unpolarised Fresnel reflectance of a smooth dielectric (pbrt-v4 FrDielectric);
-//  cosI, cosT > 0, eta = n_incident / n_transmitted
-static inline double fresnelDielectric( double cosI, double cosT, double eta ){
-	double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
-	double rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
-	return 0.5 * ( rs * rs + rp * rp );
 }
 
 ///////////// thin films and thin-walled sheets (thin_film.h) //////////////
@@ -249,7 +218,7 @@ gmVector3 Scene::shellReflectance( surface_t* s, material* m, const gmVector3& p
 	// a pane of index n: its two faces, the reflections between them added incoherently
 	const double n = m->getRefractIndex();
 	const double sin2T = ( 1.0 - cosI * cosI ) / ( n * n );
-	const double r = fresnelDielectric( cosI, sqrt( std::max( 0.0, 1.0 - sin2T ) ), 1.0 / n );
+	const double r = mrt::fresnelDielectric( cosI, sqrt( std::max( 0.0, 1.0 - sin2T ) ), 1.0 / n );
 	const double R = 2.0 * r / ( 1.0 + r );
 	return gmVector3( R, R, R );
 }
@@ -258,7 +227,7 @@ gmVector3 Scene::shellReflectance( surface_t* s, material* m, const gmVector3& p
 //  filtered over the pixel, where it sees the sheet first)
 gmVector3 Scene::sheetNormal( surface_t* s, ray_t& ray, hit_t& hit, double time ){
 	gmVector3 n = hit.getNormal();
-	if( material::reliefPanes && !reliefFree( s->getMaterial() ) ){
+	if( !reliefFree( s->getMaterial() ) ){
 		hit_t at = hit;
 		surfaceAlbedo( s, ray, at, time );
 		n = at.getNormal();
@@ -331,29 +300,12 @@ void Scene::buildEmitters( void ){
 	glowHued = false;
 	for( const Volume& v : volumes )
 		glowHued |= spectralOn && v.emits && v.bySpectrum();
-	spectralClampScale = 1.0;
 	if( spectralOn ){
-		// the largest S(lambda) / W(lambda) of any lamp (1 for RGB light), times 3 for
-		//  the camera's per-channel weights and 4 for a dye's glow
-		double peak = 1.0;
 		bool dye = false;
-		for( Light* l : lightsInScene )
-			if( const spectral::Curve* S = l->getSpectrum() )
-				for( int i = 0; i < spectral::N; i++ )
-					peak = std::max( peak, S->v[i] / std::max( 1e-6, (double)spectral::reference().white.v[i] ) );
-		for( const Volume& v : volumes )
-			if( v.emits && v.bySpectrum() )
-				for( int l = (int)spectrum::LAMBDA_MIN; l <= (int)spectrum::LAMBDA_MAX; l++ ) peak = std::max( peak, v.overWhite( l, v.tBase ) );
 		for( surface_t* s : surfacesInScene )
 			if( s->getMaterial()->getFluorescence() ) dye = true;
-		spectralClampScale = 3.0 * peak * ( dye ? 4.0 : 1.0 );
-		if( spectralLanes() > 1 )
-			cerr << "path: lamps or materials with spectra: each path carries " << spectralLanes()
-				<< " wavelengths (hero-wavelength sampling; spectral.h, --spectral-lanes 1 for one)";
-		else cerr << "path: lamps or materials with spectra: each path carries one wavelength (spectral.h)";
-		if( dye && spectralLanes() > 1 ) cerr << "; past a dye " << ( spectral::dyeLanes() ? "all of them" : "one alone (MRT_DYE_LANES=0)" );
-		if( settings.clampIndirect > 0.0 )
-			cerr << "; clamp_indirect scaled by " << spectralClampScale << " to " << settings.clampIndirect * spectralClampScale;
+		cerr << "path: lamps or materials with spectra: each path carries " << spectralLanes() << " wavelengths (hero-wavelength sampling; spectral.h)";
+		if( dye ) cerr << "; past a dye all of them";
 		cerr << endl;
 	}
 	int skippedMoving = 0;
@@ -433,7 +385,7 @@ double Scene::emitterPdfArea( surface_t* s, double time ){
 		return 0.0;
 	material* m = s->getMaterial();
 	if( !m->hasEmission() ) return 0.0;
-	const double pA = mean3( m->getEmission() ) * ( reach.asked == 2 ? 1.0 : s->reach ) / emitterPower;
+	const double pA = mean3( m->getEmission() ) * s->reach / emitterPower;
 	if( !moves ) return pA;
 	gmVector3 c;
 	double r;
@@ -468,9 +420,65 @@ gmVector3 Scene::sampleEmitter( const gmVector3& p, double u0, double u1, double
 		ny = cross( e.b - e.a, e.c - e.a );
 		ny.normalize();
 	}
-	pdfA = mean3( e.emission ) * ( reach.asked == 2 ? 1.0 : e.surface->reach ) / emitterPower;
+	pdfA = mean3( e.emission ) * e.surface->reach / emitterPower;
 	if( e.moves ) pdfA *= moved;
 	return e.emission;
+}
+
+bool Scene::sampleLamp( Light* l, const gmVector3& p, double u, double v, LightSample& s ){
+	if( l->isTraced() && !settings.lightSampling ) return false;		// brute force: found by the bounces only
+	if( l->isArea() ){
+		if( !l->emitsToward( p ) || !l->seenAt( p, l->pointAt( p, u, v ), s ) ) return false;
+		s.ny = l->normalAt( p, s.y );
+		s.spot = l->getIsSpot() ? l->spotToward( p - s.y ) : 1.0;		// from the point it leaves, as its photons do (t-f04f26)
+		s.sa = M_PI / l->solidAngle( p );
+		return s.spot > 0.0;
+	}
+	s.l = l;
+	s.wi = l->far() ? l->getVector() : l->getVector() - p;
+	s.dist = s.wi.length();
+	if( s.dist <= gmEPSILON ) return false;
+	s.wi = s.wi / s.dist;
+	if( l->far() ) s.dist = std::numeric_limits<double>::infinity();
+	s.reach = s.dist - gmEPSILON;		// to the lamp, not past it
+	s.y = l->far() ? p : l->getVector();
+	s.ny = s.wi * -1.0;
+	s.pdf = l->samplePdf( p, s.wi, s.dist );
+	s.spot = l->spot( p );		// (from its centre)
+	return s.spot > 0.0;
+}
+
+bool Scene::sampleGlow( const gmVector3& p, int depth, double time, LightSample& s ){
+	if( emitters.empty() ) return false;
+	double u0, u1, u2, unused, pA;
+	sample2D( depth, PSLOT_EMIT_A, u1, u2 );
+	sample2D( depth, PSLOT_EMIT_B, u0, unused );
+	s.E = sampleEmitter( p, u0, u1, u2, s.y, s.ny, pA, &s.on, time );
+	s.wi = s.y - p;
+	s.dist = s.wi.length();
+	if( !( s.dist > gmEPSILON ) ) return false;
+	s.wi = s.wi / s.dist;
+	const double cosY = -dot( s.ny, s.wi );		// one-sided: p must be in front
+	if( !( cosY > 1e-6 && pA > 0.0 ) ) return false;
+	s.reach = s.dist * ( 1.0 - 1e-4 ) - gmEPSILON;
+	s.pdf = pA * s.dist * s.dist / cosY;
+	return true;
+}
+
+bool Scene::sampleSky( const gmVector3& p, int depth, LightSample& s ){
+	if( !env ) return false;
+	double u, v;
+	sample2D( depth, PSLOT_ENV, u, v );
+	s.E = env->sample( u, v, s.wi, s.pdf );
+	s.y = p;
+	s.ny = s.wi;
+	s.dist = s.reach = std::numeric_limits<double>::infinity();
+	return s.pdf > 0.0;
+}
+
+double Scene::seenPdf( const LightSample& s ){ return s.l || s.on ? s.pdf : env->pdf( s.wi ); }
+double Scene::lampDensity( const LightSample& s, double time ){
+	return s.l ? lampDensity( s.l ) : s.on ? lampDensity( s.on, time ) : lamp.envShare > 0.0 ? -1.0 : 0.0;
 }
 
 ///////////// environment ////////////////////////////////////////////////
@@ -523,15 +531,10 @@ static inline gmVector3 sampleHG( const gmVector3& d, double g, double u, double
 double fogPhase( double cosT, double g ){ return phaseHG( cosT, g ); }
 gmVector3 fogScatter( const gmVector3& d, double g, double u, double v ){ return sampleHG( d, g, u, v ); }
 
-// mrt-118: the box around every surface (over the whole shutter), for the guiding SD-tree
+// the box around every surface (over the whole shutter)
 void Scene::sceneBox( double lo[3], double hi[3] ){
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( surfacesInScene, prims, shells );
-	for( int a = 0; a < 3; a++ ){ lo[a] = std::numeric_limits<double>::infinity();  hi[a] = -lo[a]; }
-	for( const AccelPrim& p : prims )
-		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] );  hi[a] = std::max( hi[a], p.hi[a] ); }
-	if( prims.empty() )
-		for( int a = 0; a < 3; a++ ){ lo[a] = -1.0;  hi[a] = 1.0; }
+	const FaceList& F = faces();
+	for( int a = 0; a < 3; a++ ){ lo[a] = F.prims.empty() ? -1.0 : F.lo[a];  hi[a] = F.prims.empty() ? 1.0 : F.hi[a]; }
 }
 
 ///////////// Beer's law in solid glass (mrt-203: scene.h GlassList) /////////////
@@ -664,18 +667,12 @@ void Scene::buildFog( void ){
 	}
 	if( settings.fogDensity <= 0.0 )
 		return;
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( surfacesInScene, prims, shells );
-	if( prims.empty() ){
+	const FaceList& F = faces();
+	if( F.prims.empty() ){
 		cerr << "fog: no surfaces to put it around; off" << endl;
 		return;
 	}
-	for( int k = 0; k < 3; k++ ){ fogLo[k] = std::numeric_limits<double>::infinity();  fogHi[k] = -fogLo[k]; }
-	for( const AccelPrim& p : prims )
-		for( int k = 0; k < 3; k++ ){
-			fogLo[k] = std::min( fogLo[k], p.lo[k] );
-			fogHi[k] = std::max( fogHi[k], p.hi[k] );
-		}
+	for( int k = 0; k < 3; k++ ){ fogLo[k] = F.lo[k];  fogHi[k] = F.hi[k]; }
 	fogOn = true;
 	mediaOn = true;
 	cerr << "fog: density " << settings.fogDensity << ", colour " << settings.fogColor
@@ -828,19 +825,19 @@ gmVector3 Scene::volumeGlow( const gmVector3& o, const gmVector3& d, double tMax
 	return G;
 }
 
-// `aim_at_glow`: a grid for each volume whose glow a matt bounce counts (one with a light_proxy
+// where the lamp paths start in a glowing volume: a grid for each (one with a light_proxy
 //  leaves that to its lamp). A cell's share is the mean of sigma_t x Le at 8 points in it, times
 //  what of it gets out of this gas (the mean over 14 directions, through the cells' mean
 //  sigma_t): thick gas shows its near side alone. EVEN of the whole is spread evenly, so that a
 //  wisp between the points can still be aimed at. All this only shapes where rays are sent
-// mrt-206: which `geometry off` lamps stand for a fire with a light_proxy: those with their centre in its bounds. With `--fire-once` such a fire
+// mrt-206: which `geometry off` lamps stand for a fire with a light_proxy: those with their centre in its bounds. Such a fire
 //  counts once: a way of sharp mirrors and glass alone from the eye (tracePath eyeClear) sees its glow and not the lamp, which nothing but the
 //  camera's own ray could find there; every other way sees the lamp, which light samples, lamp paths, chains and the bounce share as before, and
 //  not the glow. Only where every such fire has a lamp: else a way by mirrors to one without would find nothing
 void Scene::markFireLamps( void ){
 	fireOnce = false;
 	for( Light* l : lightsInScene ) l->forFire = false;
-	if( !material::fireOnce || settings.integrator != INTEGRATOR_PATH ) return;
+	if( settings.integrator != INTEGRATOR_PATH ) return;
 	int fires = 0, bare = 0, i = 0;
 	string taken, other;		// (by their number in the scene, from 1, and the line their block ends at)
 	for( const Volume& v : volumes ) if( v.emits && v.lightProxy ){
@@ -869,21 +866,12 @@ void Scene::markFireLamps( void ){
 }
 
 void Scene::buildGlowGrids( void ){
-	glowGrids.clear();
 	gasGrids.clear();
 	glowGridData.clear();
 	gasTop = 0.0;
 	if( settings.integrator != INTEGRATOR_PATH ) return;
-	if( !settings.aimAtGlow ){
-		int left = 0;		// mrt-206: said, not silent
-		for( const Volume& V : volumes ) if( V.emits && !V.lightProxy ) left++;
-		if( left && settings.lightSampling ) cerr << "aim at glow: off (`aim_at_glow on` aims at " << left << " glowing volume(s) that light the scene; "
-			<< ( settings.lampPaths ? "bounces and lamp paths find them now)" : "bounces alone find them now)" ) << endl;
-	}
-	else if( !settings.glowAlongRay ) cerr << "warning: aim_at_glow needs glow_along_ray on; ignored" << endl;
 	if( !settings.lightSampling ) return;		// brute force: found by the bounces only
-	const bool aimed = settings.aimAtGlow && settings.glowAlongRay;
-	if( !aimed && !settings.lampPaths ) return;		// (mrt-203: lamp paths start in the gas, aimed at or not)
+	if( !settings.lampPaths ) return;		// (mrt-203: lamp paths start in the gas)
 	const int    LONGEST = 64;		// cells along the longest side: cost against grain, not light
 	const double EVEN = 0.05;
 	for( const Volume& V : volumes ){
@@ -998,84 +986,7 @@ void Scene::buildGlowGrids( void ){
 		g.rho = g.cdf + cdfs;
 		gasGrids.push_back( g );
 		gasTop = std::max( gasTop, *std::max_element( most.begin(), most.end() ) );
-		if( !aimed ) continue;
-		glowGrids.push_back( g );
-		cerr << "aim at glow: " << nx << " x " << ny << " x " << nz << " cells, middle (" << mid << "), light sent out " << g.power << endl;
 	}
-}
-
-// what a bounce from p along wi adds up in tracePath: the glow to the first surface or lamp,
-//  and on through thin-walled sheets, past which goes what the media before them let through
-gmVector3 Scene::glowToward( const gmVector3& p, const gmVector3& wi, double time, double first, int room, surface_t* in, double lambda, GlowLanes* by ){
-	const double inf = std::numeric_limits<double>::infinity();
-	gmVector3 G, tr( 1, 1, 1 );
-	double trBy[GlowLanes::MOST];
-	for( double& x : trBy ) x = 1.0;
-	ray_t ray;
-	ray.set_origin( p );
-	ray.set_dir( wi );
-	double gone = 0.0;		// mrt-211: up to the last sheet, as tracePath's tShell
-	for( int k = 0; k < 32; k++ ){
-		hit_t hit;
-		surface_t* s = checkIntersections( ray, gmEPSILON, inf, hit, time );
-		const double tHit = s ? hit.getT() : inf;
-		double tl = tHit, t;
-		for( Light* l : lightsInScene )
-			if( l->stops() && l->hitBy( p, wi, t ) && t > gone && t - gone < tl && l->emitsToward( p ) ) tl = t - gone;
-		bool front;
-		if( !tracedLights.empty() && nearestLight( ray.get_origin(), wi, gmEPSILON, tl, t, front ) ) tl = t;
-		const gmVector3 o = ray.get_origin();
-		if( by ){
-			GlowLanes here;
-			for( int j = 0; j < by->n; j++ ) here.add( by->lam[j], gmVector3() );
-			volumeGlow( o, wi, tl, false, in, lambda, &here );
-			for( int j = 0; j < by->n; j++ ) by->G[j] += here.G[j] * ( trBy[j] * first );
-		}
-		else G += mul( tr, volumeGlow( o, wi, tl, false, in, lambda ) ) * first;
-		if( !s || tl < tHit ) break;
-		// (tracePath's own test: it ends at a sheet with ink lines, hatches or no shading)
-		material* m = s->getMaterial();
-		if( !m->isThinWalled() || !m->isDielectric() || !( m->getRefractIndex() > 0.0 ) || m->hasHatches() || m->hasStipple()
-				|| m->hasNprEdges() || m->hasToneShadingOn() || !( m->isMetal() || m->hasShadingOn() || m->isLayered() ) ) break;
-		const gmVector3 n = sheetNormal( s, ray, hit, time );
-		const gmVector3 q = o + wi * tHit;
-		if( k >= room || !lampPane( s ) ) first = 1.0;		// (mrt-211: no lamp path from past it)
-		const gmVector3 Rs = shellReflectance( s, s->getMaterial(), q, fabs( dot( wi, n ) ), time );
-		const double past = mediaTr( o, wi, tHit );
-		tr = mul( tr, gmVector3( 1, 1, 1 ) - Rs ) * past;
-		if( in ) tr = mul( tr, beer( in, tHit, lambda ) );
-		for( int j = 0; by && j < by->n; j++ ) trBy[j] *= ( 1.0 - spectral::reflectance( Rs, by->lam[j] )[0] ) * past * ( in ? beer( in, tHit, by->lam[j] )[0] : 1.0 );
-		if( max3( tr ) <= 0.0 ) break;
-		ray.set_origin( q );
-		gone += tHit;
-	}
-	return G;
-}
-
-static inline double glowReach( const std::vector<mrt::GlowGrid>& g, const gmVector3& x ){
-	const double a[3] = { x[0], x[1], x[2] };
-	return mrt::glow::reach( g.data(), (int)g.size(), a );
-}
-
-double glowPdf( const std::vector<mrt::GlowGrid>& g, const gmVector3& x, const gmVector3& d ){
-	const double a[3] = { x[0], x[1], x[2] }, b[3] = { d[0], d[1], d[2] };
-	return mrt::glow::pdf( g.data(), (int)g.size(), a, b );
-}
-
-// a direction from x at the glowing gas; its density is glowPdf. The slots' second numbers of the
-//  glowing surfaces' and the fog's draws are free
-static inline bool glowAim( const std::vector<mrt::GlowGrid>& g, const gmVector3& x, int depth, gmVector3& wi ){
-	double uy, uz, ux, pick, unused, y[3];
-	sample2D( depth, PSLOT_GLOW, uy, uz );
-	sample2D( depth, PSLOT_EMIT_B, unused, ux );
-	sample2D( depth, PSLOT_FOG, unused, pick );
-	const double a[3] = { x[0], x[1], x[2] };
-	mrt::glow::draw( g.data(), (int)g.size(), a, pick, uy, uz, ux, y );
-	wi = gmVector3( y[0], y[1], y[2] ) - x;
-	const double dist = wi.length();
-	if( !( dist > 0.0 ) ) return false;
-	wi = wi / dist;
-	return true;
 }
 
 // a lamp in the fog (gpu/shared/fog_lamp.h): the ways to its light, and how they share it
@@ -1130,17 +1041,10 @@ double Scene::volumesSkipped( const gmVector3& o, const gmVector3& d, double tMa
 // mrt-203: where lamp paths share the light, all four weights are fogLampShare's
 void Scene::fogLampSample( Light* light, const FogAt& at, const gmVector3& p, const gmVector3& d, double g, double u, double v, bool last,
 		double time, double pd, double pe, bool drawn, int nl, const double* lam, gmVector3* out, LampSight* sight ){
-	if( !light->emitsToward( p ) ) return;
-	if( light->isTraced() && !settings.lightSampling ) return;	// brute force
-	const gmVector3 y = light->pointAt( p, u, v );
-	gmVector3 wi = y - p;
-	const double dist = wi.length();
-	if( dist <= gmEPSILON ) return;
-	wi = wi / dist;
-	const double sp = light->getIsSpot() ? light->spotToward( p - y ) : 1.0;		// from the point it leaves (t-f04f26)
-	if( sp <= 0.0 ) return;
-	const double pl = light->pdfToward( p, wi, dist );
-	if( pl <= 0.0 ) return;
+	LightSample ls;
+	if( !sampleLamp( light, p, u, v, ls ) ) return;
+	const gmVector3& wi = ls.wi;
+	const double pl = ls.pdf;
 	const double f = phaseHG( dot( d, wi ), g );
 	const double all = pd * ( last ? pl : pl + f ) + pe * pl;
 	if( !( pd > 0.0 && all > 0.0 ) ) return;
@@ -1152,8 +1056,8 @@ void Scene::fogLampSample( Light* light, const FogAt& at, const gmVector3& p, co
 		shadowRay.set_origin( p );
 		shadowRay.set_dir( wi );
 		see.tr = gmVector3( 1, 1, 1 );		// mrt-211: through thin-walled sheets, as from a surface
-		see.clear = fogReaches( shadowRay, gmEPSILON, dist - gmEPSILON, time, see.tr, &see.panes, nl, lam, see.trK );
-		if( see.clear ) see.through = mediaTr( p, wi, dist );
+		see.clear = fogReaches( shadowRay, gmEPSILON, ls.reach, time, see.tr, &see.panes, nl, lam, see.trK );
+		if( see.clear ) see.through = mediaTr( p, wi, ls.dist );
 	}
 	if( !see.clear ) return;
 	const gmVector3 tr = see.tr;
@@ -1163,18 +1067,16 @@ void Scene::fogLampSample( Light* light, const FogAt& at, const gmVector3& p, co
 	double share = pd / all;
 	if( at.q > 0.0 ){
 		double over;
-		gmVector3 ny = light->isRect() ? light->sampleNormal( p ) : y - light->getVector();
-		ny.normalize();
-		const double s = fogLampShare( at, p, wi, dist, y, ny, f, pl, lampDensity( light ), light, panes, time, over );
+		const double s = fogLampShare( at, p, wi, ls.dist, ls.y, ls.ny, f, pl, lampDensity( light ), light, panes, time, over );
 		if( s >= 0.0 ) share = s / pl * ( drawn ? over * pd / pe : 1.0 );
 		if( s >= 0.0 && lampCheck.on && !drawn )
-			LampCheck::add( lampCheck.sample[2], mul( mul( mul( lightAt( light, lam[0], lam[0] ), tr ), at.check ), beer( at.in, dist, lam[0] ) ) * ( sp * ( M_PI / light->solidAngle( p ) ) * f / pl * through ) );
+			LampCheck::add( lampCheck.sample[2], mul( mul( mul( lightAt( light, lam[0], lam[0] ), tr ), at.check ), beer( at.in, ls.dist, lam[0] ) ) * ( ls.spot * ls.sa * f / pl * through ) );
 	}
-	const double k = sp * ( M_PI / light->solidAngle( p ) ) * f * through * share;
+	const double k = ls.spot * ls.sa * f * through * share;
 	for( int j = 0; j < nl; j++ ){
 		gmVector3 c = lightAt( light, lam[j], lam[j] ) * k;
 		if( thinShells ) c = mul( c, trK[j] );
-		if( at.in ) c = mul( c, beer( at.in, dist, lam[j] ) );		// mrt-203: (no solid glass's face is in the way: all of it lies in that glass)
+		if( at.in ) c = mul( c, beer( at.in, ls.dist, lam[j] ) );		// mrt-203: (no solid glass's face is in the way: all of it lies in that glass)
 		out[j] += c;
 	}
 }
@@ -1198,9 +1100,8 @@ double Scene::gasRatio( const gmVector3& p, const gmVector3& w, double seen ){
 }
 
 // mrt-212 (gpu/shared/near_join.h)
-bool Scene::looksTwice( void ) const { return secondLook && lamp.on && lamp.everywhere && merges.classes() && !spectralOn && !( settings.fogDensity > 0.0 ) && volumes.empty() && settings.glossLightSamples; }
 double Scene::nearAsk( void ) const {
-	return lamp.on && lamp.everywhere && ( !spectralOn || lampLanes ) ? mrt::nearjoin::askOf( lamp.sends, lamp.paths(), lampimage::LIMIT * pow( 2.0, -settings.exposure ) ) : 0.0; }
+	return lamp.on ? mrt::nearjoin::askOf( lamp.sends, lamp.paths(), lampimage::LIMIT * pow( 2.0, -settings.exposure ) ) : 0.0; }
 double Scene::nearAt( const gmVector3& x1, const gmVector3& x2, double cosFace ){
 	const gmVector3 w = x2 - x1;
 	const double d2 = dot( w, w ), dist = sqrt( d2 );
@@ -1210,7 +1111,7 @@ bool Scene::nearJoin( const gmVector3& x1, double time, int bounces, int v, int 
 	const std::vector<merge::Place>& lit = merges.lit[list];
 	merges.joined.fetch_add( 1, std::memory_order_relaxed );
 	const merge::Place& h = lit[std::min( lit.size() - 1, (size_t)( randDouble() * (double)lit.size() ) )];
-	if( h.more <= bounces + 1 || h.v + v >= settings.vertexLimit() ) return false;		// (x1's bounce comes before x2's)
+	if( h.more <= bounces + 1 || h.v + v >= RenderSettings::PATH_SAFETY ) return false;		// (x1's bounce comes before x2's)
 	const gmVector3 x2( h.p[0], h.p[1], h.p[2] ), n( h.n[0], h.n[1], h.n[2] );
 	gmVector3 wi = x2 - x1;
 	const double d2 = dot( wi, wi ), dist = sqrt( d2 );
@@ -1237,11 +1138,10 @@ bool Scene::nearJoin( const gmVector3& x1, double time, int bounces, int v, int 
 	}
 	to.at = nearAt( x1, x2, cosFace * dens );
 	if( !( to.at > 0.0 ) ) return false;
-	// what stops the camera's bounce on that way: any lamp
+	// what stops the camera's bounce on that way: a traced lamp
 	double tl;
 	bool front;
 	if( !tracedLights.empty() && nearestLight( x1, wi, gmEPSILON, dist, tl, front ) ) return false;
-	for( Light* l : lightsInScene ) if( l->stops() && l->hitBy( x1, wi, tl ) && tl < dist && l->emitsToward( x1 ) ) return false;
 	ray_t sr;
 	sr.set_origin( x1 );
 	sr.set_dir( wi );
@@ -1255,6 +1155,7 @@ bool Scene::nearJoin( const gmVector3& x1, double time, int bounces, int v, int 
 	to.pane = tr[0] != 1.0 || tr[1] != 1.0 || tr[2] != 1.0;
 	to.kF = fabs( h.kF );
 	to.rest = h.kF < 0.0f ? 0.0 : 1.0;
+	to.way = seen.way;
 	double sX = h.lit ? h.sX / dens : h.sX;
 	if( h.lit && h.med != merge::Place::NONE ){
 		sX = f2 > 0.0 ? sX / f2 : 0.0;
@@ -1274,16 +1175,13 @@ double Scene::fogLampShare( const FogAt& at, const gmVector3& p, const gmVector3
 	const double cosL = pA < 0.0 ? 1.0 : -dot( ny, wi );
 	if( !( at.q > 0.0 && pA != 0.0 && cosL > 0.0 ) ) return -1.0;
 	if( panes < 0 || panes > at.room ) return -1.0;		// (mrt-211)
-	double tl;		// (lamp paths end at a `geometry off` light, as a bounce does; not those from a light without a size)
-	if( !l || l->isArea() ) for( Light* k : lightsInScene )
-		if( k != l && k->stops() && k->hitBy( p, wi, tl ) && tl < dist && k->emitsToward( p ) ) return -1.0;
 	const double s = mrt::lamp::sampledRatio( pl, 1.0, mrt::lamp::fogDens( f, lampTr( p, wi, dist ) ) );
 	if( l && at.on ) over = fogLampOver( l, at.from, at.d, at.before + at.t, at.med );
 	const mrt::mnee::D3 P = mrt::mnee::d3( p[0], p[1], p[2] ), Y = mrt::mnee::d3( y[0], y[1], y[2] ), W = mrt::mnee::d3( wi[0], wi[1], wi[2] );
 	const double q = at.near > 0.0 ? mrt::nearjoin::shared( at.q, at.near, nearAt( at.from, p, M_PI * f ) ) : at.q;		// mrt-212
 	const double r = pA < 0.0 ? lamp.weightEnv( P, W, pl, q ) : lamp.weight( Y, W * -1.0, cosL, pA, q, l );
 	if( l && !l->isArea() ) return mrt::lamp::sampleShare( s, r );		// (no bounce meets it, no equi-angular draw is made for it)
-	return s / ( 1.0 + s * ( 1.0 + over ) + r );
+	return mrt::lamp::lightShare( s, r, over );
 }
 
 //  before the albedo and the path's throughput, as fogInScatter
@@ -1338,7 +1236,6 @@ void Scene::fogLamps( FogAt at, double g, int depth, bool last, double time, int
 //  shared): out[k] for lam[k]
 void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int depth, bool last, double time,
 		int nl, const double* lam, gmVector3* out, const FogAt& at ){
-	const double inf = std::numeric_limits<double>::infinity();
 	for( int k = 0; k < nl; k++ ) out[k] = gmVector3();
 	gmVector3 trK[PathLanes::N];		// (what thin-walled sheets let by at each lane; tr: RGB, where lamp paths share)
 	ray_t shadowRay;
@@ -1347,36 +1244,26 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 	for( Light* light : lightsInScene ){
 		li++;
 		if( !light->isArea() ){
+			LightSample s;
+			if( !sampleLamp( light, p, 0.0, 0.0, s ) ) continue;
 			gmVector3 C[PathLanes::N];
-			for( int k = 0; k < nl; k++ ) C[k] = lightAt( light, lam[k], lam[k] );
-			if( light->getIsSpot() ){		// a point light's from its centre; an area light's per point (fogLampSample)
-				const double sp = light->spot( p );
-				if( sp <= 0.0 ) continue;
-				for( int k = 0; k < nl; k++ ) C[k] = C[k] * sp;
-			}
-			// a directional light: irradiance pi C; a point light's fades (scene.h), as on surfaces
-			const bool dir = light->getIdentity() == DIR_LIGHT;
-			gmVector3 wi = dir ? light->getVector() : light->getVector() - p;
-			double dist = wi.length();
-			if( dist <= gmEPSILON ) continue;
-			wi = wi / dist;
-			if( dir ) dist = inf;
-			shadowRay.set_dir( wi );
+			for( int k = 0; k < nl; k++ ) C[k] = lightAt( light, lam[k], lam[k] ) * s.spot;
+			shadowRay.set_dir( s.wi );
 			gmVector3 tr( 1, 1, 1 );
 			int panes;
-			if( !fogReaches( shadowRay, gmEPSILON, dir ? inf : dist - gmEPSILON, time, tr, &panes, nl, lam, trK ) ) continue;
+			if( !fogReaches( shadowRay, gmEPSILON, s.reach, time, tr, &panes, nl, lam, trK ) ) continue;
 			if( thinShells ) for( int k = 0; k < nl; k++ ) C[k] = mul( C[k], trK[k] );
-			const double f = phaseHG( dot( d, wi ), g );
-			double kf = M_PI * f * mediaTr( p, wi, dist );
-			if( !dir ) kf *= light->fade( dist );
+			const double f = phaseHG( dot( d, s.wi ), g );
+			// a sun: irradiance pi C; a point light's fades (scene.h), as on surfaces
+			double kf = M_PI * f * mediaTr( p, s.wi, s.dist );
+			if( !light->far() ) kf *= light->fade( s.dist );
 			if( at.q > 0.0 ){		// mrt-203: lamp paths bring it too
 				double unused;
-				const double s = fogLampShare( at, p, wi, dist, dir ? p : light->getVector(), wi * -1.0, f, light->samplePdf( p, wi, dist ),
-					lampDensity( light ), light, panes, time, unused );
-				if( s >= 0.0 && lampCheck.on ) LampCheck::add( lampCheck.sample[3], mul( mul( C[0], at.check ), beer( at.in, dist, lam[0] ) ) * kf );
-				if( s >= 0.0 ) kf *= s;
+				const double by = fogLampShare( at, p, s.wi, s.dist, s.y, s.ny, f, s.pdf, lampDensity( light ), light, panes, time, unused );
+				if( by >= 0.0 && lampCheck.on ) LampCheck::add( lampCheck.sample[3], mul( mul( C[0], at.check ), beer( at.in, s.dist, lam[0] ) ) * kf );
+				if( by >= 0.0 ) kf *= by;
 			}
-			if( at.in ) for( int k = 0; k < nl; k++ ) C[k] = mul( C[k], beer( at.in, dist, lam[k] ) );		// mrt-203
+			if( at.in ) for( int k = 0; k < nl; k++ ) C[k] = mul( C[k], beer( at.in, s.dist, lam[k] ) );		// mrt-203
 			for( int k = 0; k < nl; k++ ) out[k] += C[k] * kf;
 			continue;
 		}
@@ -1386,71 +1273,33 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 		const double pe = fogLampPdf( light, at, pd );
 		fogLampSample( light, at, p, d, g, u, v, last, time, pd, pe, false, nl, lam, out );
 	}
-	// one point on the emissive surfaces
-	if( !emitters.empty() ){
-		double u0, u1, u2, unused;
-		sample2D( depth, PSLOT_EMIT_A, u1, u2 );
-		sample2D( depth, PSLOT_EMIT_B, u0, unused );
-		gmVector3 y, ny;
-		double pA;
-		surface_t* on = nullptr;
-		gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA, &on, time );
-		gmVector3 wi = y - p;
-		double dist = wi.length();
-		if( dist > gmEPSILON ){
-			wi = wi / dist;
-			double cosY = -dot( ny, wi );		// one-sided: p must be in front
-			if( cosY > 1e-6 && pA > 0.0 ){
-				shadowRay.set_dir( wi );
-				gmVector3 tr( 1, 1, 1 );
-				int panes;
-				if( fogReaches( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr, &panes, nl, lam, trK ) ){
-					double pe = pA * dist * dist / cosY;
-					double f = phaseHG( dot( d, wi ), g );
-					double w = last ? 1.0 : pe / ( pe + f );
-					bool shares = false;
-					if( at.q > 0.0 ){		// mrt-203
-						double unused2;
-						const double s = fogLampShare( at, p, wi, dist, y, ny, f, pe, lampDensity( on, time ), nullptr, panes, time, unused2 );
-						if( s >= 0.0 ) w = s;
-						shares = s >= 0.0;
-					}
-					const double through = mediaTr( p, wi, dist );
-					if( shares && lampCheck.on ) LampCheck::add( lampCheck.sample[2], mul( mul( mul( E, tr ), at.check ), beer( at.in, dist, lam[0] ) ) * ( f * through / pe ) );
-					const gmVector3 e = E * ( f * through * w / pe );
-					for( int k = 0; k < nl; k++ ){
-						const gmVector3 c = at.in ? mul( e, beer( at.in, dist, lam[k] ) ) : e;		// (mrt-203)
-						out[k] += thinShells ? mul( c, trK[k] ) : c;
-					}
-				}
-			}
+	// one point on the glowing surfaces, one direction on the environment; MIS with the phase function
+	for( int from = 0; from < 2; from++ ){
+		LightSample s;
+		if( !( from ? sampleSky( p, depth, s ) : sampleGlow( p, depth, time, s ) ) ) continue;
+		shadowRay.set_dir( s.wi );
+		gmVector3 tr( 1, 1, 1 );
+		int panes;
+		if( !fogReaches( shadowRay, gmEPSILON, s.reach, time, tr, &panes, nl, lam, trK ) ) continue;
+		const double f = phaseHG( dot( d, s.wi ), g );
+		double w = last ? 1.0 : mrt::lamp::share( s.pdf, f );
+		bool shares = false;
+		if( at.q > 0.0 ){		// mrt-203
+			double unused;
+			const double by = fogLampShare( at, p, s.wi, s.dist, s.y, s.ny, f, seenPdf( s ), lampDensity( s, time ), nullptr, panes, time, unused );
+			if( by >= 0.0 ) w = by;
+			shares = by >= 0.0;
 		}
-	}
-	// one direction on the environment, MIS with the phase function
-	if( env ){
-		double u, v, pe;
-		sample2D( depth, PSLOT_ENV, u, v );
-		gmVector3 wi;
-		gmVector3 Le = env->sample( u, v, wi, pe );
-		if( pe > 0.0 ){
-			shadowRay.set_dir( wi );
-			gmVector3 tr( 1, 1, 1 );
-			int panes;
-			if( fogReaches( shadowRay, gmEPSILON, inf, time, tr, &panes, nl, lam, trK ) ){
-				double f = phaseHG( dot( d, wi ), g );
-				double w = last ? 1.0 : pe / ( pe + f );
-				bool shares = false;
-				if( at.q > 0.0 && lamp.envShare > 0.0 ){		// mrt-203
-					double unused2;
-					const double s = fogLampShare( at, p, wi, inf, p, wi, f, env->pdf( wi ), -1.0, nullptr, panes, time, unused2 );
-					if( s >= 0.0 ) w = s;
-					shares = s >= 0.0;
-				}
-				const double through = mediaTr( p, wi, inf );
-				if( shares && lampCheck.on ) LampCheck::add( lampCheck.sample[2], mul( mul( Le, tr ), at.check ) * ( f * through / pe ) );
-				const gmVector3 e = Le * ( f * through * w / pe );
-				for( int k = 0; k < nl; k++ ) out[k] += thinShells ? mul( e, trK[k] ) : e;
-			}
+		const double through = mediaTr( p, s.wi, s.dist );
+		const bool dimmed = at.in && s.on;		// (mrt-203: by the glass that p and the surface are in)
+		if( shares && lampCheck.on ){
+			const gmVector3 c = mul( mul( s.E, tr ), at.check );
+			LampCheck::add( lampCheck.sample[2], ( dimmed ? mul( c, beer( at.in, s.dist, lam[0] ) ) : c ) * ( f * through / s.pdf ) );
+		}
+		const gmVector3 e = s.E * ( f * through * w / s.pdf );
+		for( int k = 0; k < nl; k++ ){
+			const gmVector3 c = dimmed ? mul( e, beer( at.in, s.dist, lam[k] ) ) : e;
+			out[k] += thinShells ? mul( c, trK[k] ) : c;
 		}
 	}
 }
@@ -1460,10 +1309,9 @@ void Scene::fogInScatter( const gmVector3& p, const gmVector3& d, double g, int 
 // mrt-185: every kind of light in the scene, for spectral.h LampDraw. RGB light is all that
 //  tracePath adds without lightAt, and the lamps without a spectrum
 void Scene::buildLampDraw( void ){
-	if( lampDraw && lampDraw->sources > 0 ) spectralClampScale *= lampDraw->sources / lampDraw->most;		// (built again: mray.cc, a merged run)
 	lampDraw.reset();
-	const bool eye = !settings.lampWavelengths;		// mrt-202: --even-sets alone shapes the eye's own draw
-	if( !spectralOn || ( eye && !( spectral::evenSets && spectralLanes() > 1 ) ) ) return;
+	const bool eye = !settings.lampWavelengths;		// mrt-202: then the eye's own draw is shaped
+	if( !spectralOn || ( eye && spectralLanes() < 2 ) ) return;
 	std::vector<const spectral::Curve*> lamps;
 	std::vector<const spectral::Fluorescence*> dyes;
 	bool rgb = env != NULL;
@@ -1490,19 +1338,18 @@ void Scene::buildLampDraw( void ){
 	auto d = std::make_shared<spectral::LampDraw>();
 	const bool any = d->build( lamps, rgb, dyes, spectralLanes(), eye );
 	if( eye && d->shape.empty() ){
-		cerr << "path: --even-sets: no better shape of the eye's draw" << endl;
+		cerr << "path: no better shape of the eye's draw" << endl;
 		return;
 	}
 	if( !any ){
-		cerr << "path: lamp_wavelengths: no light at the camera's wavelengths; drawn from the eye's curves" << endl;
+		cerr << "path: no light at the camera's wavelengths; drawn from the eye's curves" << endl;
 		return;
 	}
 	lampDraw = d;
-	if( d->sources > 0 ) spectralClampScale *= d->most / d->sources;		// (1 without --even-sets)
 	if( eye ) cerr << "path: wavelengths drawn from the eye's curves, shaped for sets of " << spectralLanes() << endl;
 	else cerr << "path: wavelengths drawn from the lamps: " << d->sources << " kind(s) of light ("
 		<< lamps.size() << " lamp(s) with a spectrum, " << ( rgb ? "RGB light" : "no RGB light" ) << ", " << dyes.size() << " dye(s)"
-		<< ( dyes.empty() ? "" : spectral::dyeKinds() ? ", their light by what each takes in" : ", in equal parts (MRT_DYE_KINDS=0)" ) << ")" << endl;
+		<< ( dyes.empty() ? "" : ", their light by what each takes in" ) << ")" << endl;
 	if( d->evenWas[1] > 0.0 ){
 		auto range = []( const double* e ){ std::ostringstream o;  o << e[0];  if( e[1] > e[0] ) o << " to " << e[1] << " (by the light)";  return o.str(); };
 		cerr << "path: a set of " << spectralLanes() << " wavelengths on grey is off its light, over its brightness, by " << range( d->evenIs );
@@ -1562,23 +1409,16 @@ bool Scene::glareLamp( const gmVector3& o, double lambda, double u0, double u1, 
 	const size_t nT = tracedLights.size();
 	const double ut = ( u0 - pe ) / ( 1.0 - pe ) * nT;
 	Light* l = tracedLights[std::min( (size_t)ut, nT - 1 )];
-	if( !l->emitsToward( o ) ) return false;
-	y = l->pointAt( o, u1, u2 );
-	gmVector3 wi = y - o;
-	const double dist = wi.length();
-	if( !( dist > gmEPSILON ) ) return false;
-	wi = wi / dist;
-	const double pl = l->pdfToward( o, wi, dist );
-	if( !( pl > 0.0 ) ) return false;
-	Le = lightAt( l, lambda, lambda ) * ( M_PI / l->solidAngle( o ) );
-	if( l->getIsSpot() ) Le = Le * l->spotToward( o - y );		// from y (t-f04f26)
-	Le = mul( Le, beerFromEye( o, dist, lambda, time ) );
-	pdfW = ( 1.0 - pe ) / nT * pl;
+	LightSample s;
+	if( !sampleLamp( l, o, u1, u2, s ) ) return false;
+	y = s.y;
+	Le = lightAt( l, lambda, lambda ) * s.sa * s.spot;
+	Le = mul( Le, beerFromEye( o, s.dist, lambda, time ) );
+	pdfW = ( 1.0 - pe ) / nT * s.pdf;
 	return true;
 }
 
-bool glareSky = false;
-// a sun in the environment is a lamp like the others: a direction drawn by the map's light
+// mrt-202: a sun in the environment is a lamp like the others: a direction drawn by the map's light
 bool Scene::glareSkyPoint( double u0, double u1, gmVector3& wi, double& pdfW, gmVector3& Le ) const {
 	if( mediaOn || !glareSkyOn() ) return false;
 	Le = env->sample( u0, u1, wi, pdfW );
@@ -1710,11 +1550,10 @@ void Scene::buildMnee( void ){
 	smsEstimates = 0;  smsTrials = 0;  smsCapped = 0;
 	if( settings.integrator != INTEGRATOR_PATH || settings.causticsMode != CAUSTICS_TRACED )
 		return;
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( surfacesInScene, prims, shells );
+	const std::vector<AccelPrim>& prims = faces().prims;
 	long glass = 0, fallback = 0;
 	for( const AccelPrim& p : prims )
-		if( photonFallbackCaster( p.owner->getMaterial(), settings.glossCone ) ) fallback++;
+		if( photonFallbackCaster( p.owner->getMaterial() ) ) fallback++;
 	if( fallback && !mediaOn ){		// in fog the bounces find all caustics, as below
 		causticFallback = true;
 		cerr << "caustics: " << fallback << " caster prims the traced chains cannot solve: their caustics"
@@ -1741,16 +1580,15 @@ void Scene::buildMnee( void ){
 	auto flatFace = [&]( const AccelPrim& p ){
 		plane* f = p.face >= 0 ? ( (polygon*)p.surf )->getFacePtr( p.face ) : NULL;
 		return f && !f->getCornerNormals() && !p.surf->movesWithTime() && p.owner == p.surf && convex( f ); };
-	const char* sw = getenv( "MRT_CHAIN_MIRRORS" );
-	bool keeps = !( sw && sw[0] == '0' ) && !causticFallback && !spectralOn && !mediaOn && shells.empty() && settings.lightSampling;
+	bool keeps = !causticFallback && !spectralOn && !mediaOn && faces().shells.empty() && settings.lightSampling;
 	for( const AccelPrim& p : prims ) keeps = keeps && !p.owner->getMaterial()->isThinWalled();
 	std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;	// glass object -> lo, hi
 	for( const AccelPrim& p : prims ){
 		material* m = p.owner->getMaterial();
-		if( mneeGlass( m, settings.glossCone ) ){
+		if( mneeGlass( m ) ){
 			glass++;
 			if( m->isDispersive() ) mneeDisp = true;
-			if( m->getBlur() > 0.0 ) mneeRough = true;		// mneeGlass: not the cone
+			if( m->getBlur() > 0.0 ) mneeRough = true;
 			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
 			auto it = box.find( p.surf );
 			if( it == box.end() ) box[p.surf] = std::make_pair( lo, hi );
@@ -1759,7 +1597,7 @@ void Scene::buildMnee( void ){
 				it->second.second[a] = std::max( it->second.second[a], hi[a] );
 			}
 		}
-		else if( mneeMirror( m ) || ( keeps && lampMirrorShare( p.owner ) && lampMirror( p.owner, settings.glossCone ) && flatFace( p ) ) ) mneeMirrors.push_back( p );
+		else if( mneeMirror( m ) || ( keeps && lampMirrorShare( p.owner ) && lampMirror( p.owner ) && flatFace( p ) ) ) mneeMirrors.push_back( p );
 	}
 	{
 		static const size_t FLAT_MOST = 256;		// (each is asked at every matt point) in triangles, as the card has them
@@ -1775,7 +1613,7 @@ void Scene::buildMnee( void ){
 			const bool whole = it->second == (int)( (polygon*)p.surf )->getNumFaces() && triangles[p.surf] <= room;
 			in[p.surf] = whole;
 			if( whole ) room -= triangles[p.surf];
-			if( whole && keeps && lampMirrorShare( p.surf ) && lampMirror( p.surf, settings.glossCone ) ) mneeKept.push_back( p.surf );
+			if( whole && keeps && lampMirrorShare( p.surf ) && lampMirror( p.surf ) ) mneeKept.push_back( p.surf );
 		}
 		std::sort( mneeKept.begin(), mneeKept.end(), std::less<surface_t*>() );
 		std::vector<AccelPrim> rest;
@@ -1860,7 +1698,7 @@ bool Scene::mneeTakes( Light* light, const MneeFrom& from, const gmVector3& y, i
 }
 
 gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, double time,
-		const std::function<gmVector3( const gmVector3& )>& evalF ){
+		const std::function<gmVector3( const gmVector3& )>& evalF, gmVector3* prism ){
 	const gmVector3& p = from.p;
 	const double inf = std::numeric_limits<double>::infinity();
 	gmVector3 sum;
@@ -1957,7 +1795,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			surface_t* s = checkIntersections( r, gmEPSILON, inf, hit, time );
 			if( !s ) break;
 			material* m = s->getMaterial();
-			if( !mneeGlass( m, settings.glossCone ) ) break;
+			if( !mneeGlass( m ) ) break;
 			if( !k && s != mneeGlassObjs[j] ) return false;
 			gmVector3 n = hit.getNormal();
 			n.normalize();
@@ -1969,7 +1807,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			vx[k].ior = m->getRefractIndexAt( lamS );		// getRefractIndex() unless dispersive
 			vx[k].entering = ent;
 			vx[k].facing = dot( d, n ) < 0.0;
-			// rough (mneeGlass: `blur` without the cone): tracePath's alpha, its m drawn
+			// rough (`blur`): tracePath's alpha, its m drawn
 			vx[k].alpha = m->getBlur() > 0.0 ? ggx::blurAlpha( m->getBlur(), vx[k].ior ) : 0.0;
 			vx[k].ms = vx[k].mt = 0.0;
 			if( vx[k].alpha > 0.0 ) mn::sampleRoughM( vx[k].alpha, ur[k][0], ur[k][1], vx[k].ms, vx[k].mt );
@@ -2035,10 +1873,13 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 		if( !( scale > gmEPSILON ) ) continue;
 		const double same = 1e-5 * scale;
 		const bool lampShares = dot( from.lampG, from.lampG ) > 0.0 && lampDensity( light ) > 0.0;
-		const int lampK = settings.vertexLimit() - depth - 2;	// glass vertices both still have room for
+		const int lampK = RenderSettings::PATH_SAFETY - depth - 2;	// glass vertices both still have room for
 
 		// a solved chain's contribution, without the seed's 1/p
+		bool byPrism = false;		// (contrib's last chain)
+		auto add = [&]( const gmVector3& c ){ sum += c;  if( prism && byPrism ) *prism += c; };
 		auto contrib = [&]( mn::Vtx* vx, int k, Tracer& tr ) -> gmVector3 {
+			byPrism = false;
 			const gmVector3 zero;
 			// the light's side of the last vertex, and the light's front
 			const gmVector3 xk = toG( vx[k - 1].p );
@@ -2096,13 +1937,13 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 				const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 				double cosI = std::min( 1.0, fabs( ci ) ), gw = 1.0;
 				if( vx[i].alpha > 0.0 ){		// rough: Fresnel about m, and W / (1 - F) (mnee.h)
-					gw = mn::roughG( vx[i], toD( -din ), toD( dout ), material::blurFacets );
+					gw = mn::roughG( vx[i], toD( -din ), toD( dout ) );
 					if( !( gw > 0.0 ) ) return zero;
 					cosI = std::min( 1.0, -dot( din, toG( mn::roughM( vx[i] ) ) ) );
 				}
-				const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
-				if( sin2T >= 1.0 ) return zero;		// total internal reflection
-				T = T * ( ( 1.0 - fresnelDielectric( cosI, sqrt( 1.0 - sin2T ), eta ) ) * gw );
+				const mrt::Bend<double> bend( cosI, eta );
+				if( bend.sin2T >= 1.0 ) return zero;		// total internal reflection
+				T = T * ( ( 1.0 - bend.F ) * gw );
 				if( !vx[i].entering ) T = mul( T, beer( tr.surf[i], lin, lambda ) );		// over the segment inside
 				if( beerOn ){ if( vx[i].entering ) in.enter( tr.surf[i] );  else in.leave( tr.surf[i] ); }
 			}
@@ -2126,24 +1967,21 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 				return dot( G, w0 ) < 0.0 && dot( G, toY ) > 0.0;
 			};
 			// mrt-160: shared by the path tracer and the lamp paths (tracePath's LampTrack)
-			//  mrt-211: a pane's mirrored light too. Glass costs no bounce, so max_bounces is not asked (lampMirror)
+			//  mrt-211: a pane's mirrored light too. Glass costs no bounce (lampMirror)
 			// by a flat mirror onto a wide surface: the chain's alone. By a faint one onto a narrow surface: no chain's
 			const bool kept = k == 1 && !( vx[0].ior > 0.0 ) && flatMirror( tr.surf[0] );
 			const bool mine = kept && from.wide && ( *from.wide )( w0 );
 			if( kept && !mine && !mneeMirror( tr.surf[0]->getMaterial() ) ) return zero;
-			// another lamp in the way stops a bounce and a lamp path, so it stops this (`geometry off` ones, as there, only for a lamp that a bounce can meet)
+			// another lamp in the way stops a bounce and a lamp path, so it stops this
 			if( mine ){
 				const gmVector3 q = toG( vx[0].p );
-				const double far1 = ( q - p ).length(), far2 = ( yG - q ).length();
+				const double far1 = ( q - p ).length();
 				double tl;
 				bool front;
 				if( !tracedLights.empty() && nearestLight( p, w0, gmEPSILON, far1, tl, front ) ) return zero;
-				if( area ) for( Light* l : lightsInScene )
-					if( l->stops() && ( ( l->hitBy( p, w0, tl ) && tl < far1 && l->emitsToward( p ) )
-							|| ( l != light && l->hitBy( q, ( yG - q ) / far2, tl ) && tl < far2 && l->emitsToward( q ) ) ) ) return zero;
 			}
-			if( !mine && lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && ( vx[0].ior > 0.0 ? lamp.startsAt( tr.surf[k - 1] ) && ( k < 2 || lamp.passes( tr.surf[0] ) )
-						: ( lampPane( tr.surf[0] ) || ( from.lampMirror && lampMirror( tr.surf[0], settings.glossCone ) ) ) && mirrorSides() )
+			if( !mine && lampShares && dot( w0, from.lampG ) > 0.0 && k <= lampK && ( vx[0].ior > 0.0 ? lamp.passes( tr.surf[k - 1] ) && ( k < 2 || lamp.passes( tr.surf[0] ) )
+						: ( lampPane( tr.surf[0] ) || ( from.lampMirror && lampMirror( tr.surf[0] ) ) ) && mirrorSides() )
 					&& ( !from.shared || ( *from.shared )() ) )
 				return zero;
 			// the lamp images' points bring it, with the camera's bounce
@@ -2160,6 +1998,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 			const double g = area ? M_PI / light->solidAngle( xk ) * lightArea : M_PI * light->strength();
 			gmVector3 c = mul( mul( f, T ), C ) * ( g * dwdA );
 			if( disp ) c = mul( c, lamFac );
+			byPrism = disp;
 			return std::isfinite( c[0] + c[1] + c[2] ) ? c : zero;
 		};
 		// SMS: the trials until a fresh seed finds chain vx again (E = 1/p)
@@ -2198,7 +2037,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 				if( c[0] + c[1] + c[2] > 0.0 ){
 					const long L = trials( vx, k, [&]( mn::Vtx* w, int& kk, Tracer& tt ){
 						return seedGlass( j, randDouble(), randDouble(), w, kk, tt ); } );
-					sum += c * ( (double)K * L );
+					add( c * ( (double)K * L ) );
 				}
 			}
 		}
@@ -2258,7 +2097,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 						const long L = trials( vx, 1, [&]( mn::Vtx* w, int& kk, Tracer& tt ){
 							kk = 1;
 							return seedMirror( P, randDouble(), randDouble(), w, tt ); } );
-						sum += c * ( K * L );
+						add( c * ( K * L ) );
 					}
 				}
 			}
@@ -2320,7 +2159,7 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 				vx[0].entering = true;
 				if( !t.project( 0, x0, toD( target ), vx[0] ) ) continue;
 				if( !mn::solve( vx, 1, x0, y, scale, t ) ) continue;
-				sum += contrib( vx, 1, t ) * K;
+				add( contrib( vx, 1, t ) * K );
 			}
 		}
 	}
@@ -2330,9 +2169,8 @@ gmVector3 Scene::mneeDirect( const MneeFrom& from, int depth, double lambda, dou
 gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const gmVector3* camBeta, gmVector3* camSplit,
 		gmVector3* camDirect, double* camDirectPdf, const PathLanes* camLanes, StarLamp* camLamp ){
 	const double inf = std::numeric_limits<double>::infinity();
-	const int maxBounces = settings.bounceLimit(), maxVertices = settings.vertexLimit();
+	const int maxVertices = RenderSettings::PATH_SAFETY;
 	int bounces = 0;			// diffuse and glossy bounces so far
-	const double clampMax = spectralOn ? settings.clampIndirect * spectralClampScale : settings.clampIndirect;
 
 	gmVector3 L;
 	// mrt-102, hero-wavelength sampling (scene.h PathLanes): nA wavelengths lam[] with
@@ -2368,7 +2206,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		for( int k = 1; k < nA; k++ ) b += bet[k] * cw[k];
 		return b;
 	};
-	// ... as the surfaces left it: for the roulette and the guide
+	// ... as the surfaces left it: for the roulette
 	auto plainSum = [&]() -> gmVector3 {
 		if( !draw ) return betaSum();
 		if( nA == 1 ) return beta * plain[0];
@@ -2377,11 +2215,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return b;
 	};
 	// a contribution with a lane-dependent part: term(k) = beta_k x X_k (x its weights)
-	auto addLanes = [&]( auto term, int dep ){
-		if( nA == 1 ){ addRadiance( L, term( 0 ), dep, clampMax ); return; }
+	auto addLanes = [&]( auto term ){
+		if( nA == 1 ){ addRadiance( L, term( 0 ) ); return; }
 		gmVector3 c = term( 0 ) * cw[0];
 		for( int k = 1; k < nA; k++ ) c += term( k ) * cw[k];
-		addRadiance( L, c, dep, clampMax );
+		addRadiance( L, c );
 	};
 	// beta x= f for every lane (f lambda-free), and beta x= s
 	auto mulAll = [&]( const gmVector3& f ){ for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], f ); };
@@ -2399,103 +2237,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	};
 	// a limit ends the path at this vertex: its light samples take full weight, as no
 	//  bounce follows to find the rest
-	auto endsAt = [&]( int depth ){ return bounces >= maxBounces || depth + 1 >= maxVertices; };
+	auto endsAt = [&]( int depth ){ return depth + 1 >= maxVertices; };
 	// no vertex left after this one; where only the safety limit says so, it is counted
 	auto lastVertex = [&]( int depth ){
 		if( depth + 1 < maxVertices ) return false;
-		if( settings.maxBounces < 0 ) countCut( max3( plainSum() ) );
+		countCut( max3( plainSum() ) );
 		return true;
-	};
-	// Russian roulette on it; true: the path ends
-	auto leastAt = [&]( int depth ){ return mrt::split::ends<double>( depth, false, material::longLives ); };		// (at no glass or mirror)
-	auto roulette = [&]( double c2, double least ){		// least: of the paths that end (glass_split.h ends)
-		const double mx = max3( meanBeta() );
-		const double q = std::max( least, 1.0 - mx );
-		if( c2 < q ) return true;
-		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
-		return false;
-	};
-	// mrt-121: adjoint-driven Russian roulette (after Vorba and Krivanek, "Adjoint-Driven
-	//  Russian Roulette and Splitting in Light Transport Simulation", SIGGRAPH 2016) for a
-	//  guided bounce. The throughput roulette kills a guided bounce toward a bright light:
-	//  its f / pdf is small, so its throughput is. Here the path's expected contribution,
-	//  its mean throughput x li (the guide's radiance from the bounce's direction), is
-	//  compared with the pixel's estimate I: at or over the weight window's floor
-	//  2 / (1 + s) (s = 5, the paper's) it goes on, under it its survival is that ratio,
-	//  and never below the throughput roulette's (so no weight exceeds what that one
-	//  gives). Any survival > 0 with the 1 / survival weight is unbiased; the estimates
-	//  only decide which paths are worth their cost. Without a pixel estimate, the
-	//  throughput roulette. After bounce 3, as that one; true: the path ends.
-	//  The paper's pure form (survival = the ratio, floored at 0.05) made gap_room's MSE
-	//  5x to 45x worse: where the guide underestimates a direction, the 1 / survival
-	//  weights compound into fireflies (mrt-121). No splitting (tracePath carries one path)
-	auto adrrs = [&]( double c2, double li, int depth ){
-		if( depth < 3 ) return false;
-		const size_t px = (size_t)pixSamp.pixel;
-		const double I = px < guidePixels ? (double)guidePixel[px] : 0.0;
-		if( !( I > 0.0 ) ) return roulette( c2, leastAt( depth ) );
-		double thr, mx;
-		if( nA == 1 ){ const gmVector3 b = plainSum();  thr = mean3( b );  mx = max3( b ); }
-		else{
-			double w = 0.0;
-			for( int k = 0; k < nA; k++ ) w += cw[k];
-			const gmVector3 b = plainSum() / w;
-			thr = mean3( b );  mx = max3( b );
-		}
-		const double r = thr * li / I, S = 5.0;
-		if( r >= 2.0 / ( 1.0 + S ) ) return false;
-		const double surv = std::max( r, std::min( 1.0 - leastAt( depth ), mx ) );
-		if( c2 < 1.0 - surv ) return true;
-		for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / surv;
-		return false;
 	};
 	// mrt-203, Beer's law (scene.h GlassList): the glasses the path is in
 	GlassList inside;
 	if( beerOn ) glassAroundEye( camRay.get_origin(), time, inside );
 	// is the gas's glow, one RGB sum for all lanes elsewhere, each lane's own here?
 	auto glowByLane = [&](){ return spectralOn && lambda > 0.0 && inside.n > 0; };
-	// mrt-167, `aim_at_glow`: the rays at the glowing gas wait until the path has ended, so that
-	//  those that can bring next to nothing beside its light are mostly not traced (glow::keep).
-	//  Its light must be counted where it is found in a training pass (gRec), a spectral scene, and
-	//  on hair (the strand's own segment is skipped only there): those go at once, as does the
-	//  oldest one where too many wait. f: throughput x f cos; pdfB: the bounce's density that way (0:
-	//  none follows)
-	//  mrt-203: s, r: lamp paths bring this light too (s 0: no): s times the ray's density is lamp::sampledRatio, r lamp::ratio
-	//  (mrt-211: room: FogAt's) in, lc: the glass p stands in, and the wavelength of its colour (Scene::volumeGlow)
-	struct GlowRay { gmVector3 p, wi, f; double pdfB, est; int depth; double s, r; int room; surface_t* in; double lc; };
-	enum { GLOW_WAIT = 8 };
-	GlowRay glowWait[GLOW_WAIT];
-	int numGlow = 0;
-	//  by: a spectral scene's f, by wavelength (lam, and in G the throughput x f cos there); r.f is then only a measure
-	auto sendGlow = [&]( const GlowRay& r, const GlowLanes* by ){
-		const double q = mrt::glow::keep( r.est, mean3( L ) );
-		if( q < 1.0 && randDouble() >= q ) return;
-		const double pA = glowPdf( glowGrids, r.p, r.wi );
-		if( !( pA > 0.0 ) ) return;
-		const double alone = 1.0 / ( pA + r.pdfB ), shared = r.s > 0.0 ? r.s / ( 1.0 + r.s * pA + r.r ) : alone;
-		gmVector3 lit;
-		if( by ){
-			GlowLanes at;
-			for( int k = 0; k < by->n; k++ ) at.add( by->lam[k], gmVector3() );
-			glowToward( r.p, r.wi, time, shared / alone, r.room, r.in, r.lc, &at );
-			for( int k = 0; k < by->n; k++ ) lit += mul( by->G[k], at.G[k] );
-		}
-		else lit = mul( r.f, glowToward( r.p, r.wi, time, shared / alone, r.room, r.in, r.lc ) );
-		if( finds::on ) finds::mark( finds::Way(), finds::OTHER, r.s > 0.0 );
-		if( lampCheck.on && r.s > 0.0 ) LampCheck::add( lampCheck.sample[4], lit * ( alone / ( shared * q * pA ) ) );
-		addRadiance( L, lit * ( alone / q ), r.depth, clampMax );
-	};
-	const bool glowNow = spectralOn || camSplit || ( guide && guideRecord );
-	auto aimGlow = [&]( const gmVector3& p, const gmVector3& wi, const gmVector3& f, double pdfB, int depth, double s, double ratio, int room, bool now = false, double lc = 0.0, const GlowLanes* by = nullptr ){
-		const GlowRay r = { p, wi, f, pdfB, mean3( f ) * glowReach( glowGrids, p ), depth, s, ratio, room, inside.top(), lc };
-		if( now || glowNow ){ sendGlow( r, by );  return; }		// (glowNow: always in a spectral scene)
-		if( numGlow == GLOW_WAIT ){
-			sendGlow( glowWait[0], nullptr );
-			for( int i = 1; i < GLOW_WAIT; i++ ) glowWait[i - 1] = glowWait[i];
-			numGlow--;
-		}
-		glowWait[numGlow++] = r;
-	};
 	ray_t ray = camRay;
 	bool specular = true;		// the last bounce was a mirror / glass (the camera counts)
 	bool eyeClear = true;		// mrt-206, Scene::fireOnce: from the eye to this ray sharp mirrors and glass alone
@@ -2565,27 +2318,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		return fogOn ? seen * lampTr( pPrev, ray.get_dir_norm(), ( p - pPrev ).length() ) : seen;		// mrt-203
 	};
 	lt.first = lamp.on;
-	// the second look (merge.h). on: the path left x1 wide, len ago, and looks at a matt x2 at least `least` away; done: it
-	//  has, and what no light sample can bring has its weight from there: times ratio, the density at x2 over the one at x1
-	struct Second { bool on = false, done = false;  double len = 0.0, least = 0.0, ratio = 1.0; } x2;
 	// or was its first vertex D seen through glass? eyeLen: the glass surfaces from the camera on,
 	//  nothing else yet (-1: something else); for merging (merge.h) and lamp_image.h (the lamp itself,
 	//  seen so). far: D was merged at, and lt.q lacks the density of the camera's paths there: far.seen,
 	//  1 / (pi rad^2)
-	int eyeLen = lampImages.on || merges.on || merges.tagPixels ? 0 : -1;
+	int eyeLen = lampImages.on || merges.on ? 0 : -1;
 	// mrt-193 (merge.h): eyeDist: the path's length through that glass, up to its last surface;
-	//  behind: the first surface that is no glass was seen through glass (the tags)
 	//  eyeMirror: one of those surfaces was no glass but a sharp mirror share (a grape's 7%), which is glass
 	//  to the look: the lamp paths' hits are merged at the first surface after it too. The paper's own rule
 	//  (Georgiev, "Implementing Vertex Connection and Merging", 5.4): of a mixture the sharp part is followed
 	//  with its chance and the rest "is still stored and used for connection and merging". The chance is in
 	//  the camera's path up to here, which every maker of the path shares, so no weight changes.
-	//  behindM: `behind`, by way of such a share
+	//  behindM: the first surface that is no glass was seen through glass, by way of such a share
 	//  mrt-212: and on past narrow surfaces, while lt.cls is over 0
 	double eyeDist = 0.0;
 	//  mirrorSince: a sharp mirror share was followed since the last surface's bounce (the unweighted check counts
 	//  what only glass lies behind, as the lamp paths' `onlyGlass` does)
-	bool behind = false, eyeMirror = false, behindM = false, mirrorSince = false;
+	bool eyeMirror = false, behindM = false, mirrorSince = false;
 	//  waxBounce (the check of the look where a walk comes out, below): the last bounce that was no glass's left the exit
 	//  of a walk that went in where a look was made through glass alone
 	bool waxBounce = false;
@@ -2649,17 +2398,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	auto lampShared = [&](){ return lt.q > 0.0 && ( specular ? lt.glass : lt.deep ) && ( !far.on || farSeen() > 0.0 ); };
 	// mrt-212 (merge.h byBounceN): a bounce found light v that lamp paths merged at a later surface than x1 bring too
 	auto foundLater = [&]( const gmVector3& v ){ if( lt.later && merges.on ) merge::Store::add( merges.byBounceN, mean3( v ) ); };
-	double nearOwn = 0.0, nearBase = 0.0;		// (lamp_learn.h) by these two: the lamp paths' share of the weight, and learnNear's base
-	auto lampWeight = [&]( gmVector3 y, gmVector3 ny, double pA, Light* l ){
-		if( l ) l->lampLeaves( pPrev, ray.get_dir_norm(), y, ny );		// mrt-206
-		const double cosL = -dot( ny, ray.get_dir_norm() );
-		nearOwn = 0.0;
-		if( !( pA > 0.0 && cosL > 0.0 ) ) return 1.0;
-		const double w = 1.0 / ( 1.0 + lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, ( far.on ? lt.q * farSeen() : lt.q ) * ( x2.done ? x2.ratio : 1.0 ), l ) );
-		if( learn::here ) nearOwn = 1.0 - w, nearBase = lamp.freePdf( toD( -ray.get_dir_norm() ), cosL, l );
-		return w;
-	};
-	// mrt-180: the same after a bounce that is not a mirror's: the light samples (density pl) share too. mrt-203: after one
+	// mrt-180: after a bounce that is not a mirror's the light samples (density pl) share too. mrt-203: after one
 	//  in the fog also the equi-angular draw about light l; and what the fog lets by to the lamp, dist away
 	//  (mrt-211: everything here is from pPrev, the last vertex: a thin-walled sheet passed since then is none)
 	auto lampSampledAt = [&]( double pl, double dist, Light* l ){
@@ -2669,33 +2408,53 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	// mrt-207: this ray left a rough mirror share where light samples were taken for it: `specular`, but they have a part.
 	//  mrt-212: or rough glass, which always takes them (frostLit, below)
 	auto roughBounce = [&](){ return specular && pdfPrev > 0.0; };
-	auto lampWeight3 = [&]( gmVector3 y, gmVector3 ny, double pA, double pl, double w, Light* l ){
+	// the share of a bounce (this ray's) of light that lamp paths bring too, r: lamp::ratio there, pl: the light samples' density of this way, dist the
+	//  length of it, l: the lamp (null: a glowing surface, the environment). lampOwn (lamp_learn.h): the lamp paths' share
+	double lampOwn = 0.0, nearBase = 0.0;		// (nearBase: learnNear's base)
+	auto lampSeenQ = [&](){ return far.on ? lt.q * farSeen() : lt.q; };
+	auto bounceShare = [&]( double r, double pl, double dist, Light* l ){
+		const double s = specular && !roughBounce() ? 0.0 : lampSampledAt( pl, dist, l );
+		lampOwn = mrt::lamp::share( r, 1.0 + s );
+		return mrt::lamp::bounceShare( s, r );
+	};
+	// ... of one that ends at y (normal ny) on lamp l or a glowing surface, pA: lampDensity there; w: its weight where no lamp path brings it
+	auto lampWeight = [&]( gmVector3 y, gmVector3 ny, double pA, double pl, double w, Light* l ){
 		const double way = ( y - pPrev ).length();
+		const mn::D3 toLamp = toD( -ray.get_dir_norm() );
 		if( l ) l->lampLeaves( pPrev, ray.get_dir_norm(), y, ny );		// mrt-206
 		const double cosL = -dot( ny, ray.get_dir_norm() );
-		nearOwn = 0.0;
 		if( !( pA > 0.0 && cosL > 0.0 ) ) return w;
-		const double s = lampSampledAt( pl, way, l ), r = lamp.weight( toD( y ), toD( -ray.get_dir_norm() ), cosL, pA, far.on ? lt.q * farSeen() : lt.q, l );
-		if( learn::here ) nearOwn = mrt::lamp::share( r, 1.0 + s ), nearBase = lamp.freePdf( toD( -ray.get_dir_norm() ), cosL, l );
-		return 1.0 / ( 1.0 + s + r );
+		if( learn::here ) nearBase = lamp.freePdf( toLamp, cosL, l );
+		return bounceShare( lamp.weight( toD( y ), toLamp, cosL, pA, lampSeenQ(), l ), pl, way, l );
+	};
+	// what the checks and the report count of light c (with the throughput) that a bounce found, w: its weight. foundShared: lamp paths bring it too
+	auto counted = [&]( std::atomic<double>& all, std::atomic<double>& weighed, const gmVector3& c, double w ){
+		merge::Store::add( all, mean3( c ) );
+		if( w < 1.0 ) merge::Store::add( weighed, mean3( c ) );
+	};
+	auto foundShared = [&]( const gmVector3& c, double w ){
+		if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular && !roughBounce() ? 1 : prevFog ? 2 : 0], c );
+		foundLater( c );
+		if( merges.on && far.on && !far.mirror && specular && bounces == 1 && !mirrorSince ) counted( merges.byBounce, merges.byBounceW, c, w );
+	};
+	//  mrt-193: ... foundBehind: shared or not: behind a sharp mirror share (with the look off it is the camera's alone); a walk's exit, glass, light
+	auto foundBehind = [&]( const gmVector3& c, double w ){
+		if( !( merges.on && specular ) ) return;
+		if( behindM && bounces == 1 && !mirrorSince ) counted( merges.byBounceM, merges.byBounceWM, c, w );
+		if( waxBounce ) counted( merges.byBounceX, merges.byBounceWX, c, w );
 	};
 	auto gasAway = [&]( const gmVector3& p, const gmVector3& w ){ double pw, mean = 0.0;  lamp.gasLine( toD( p ), toD( w ), pw, mean );  return mean; };
-	// mrt-203: the glow that this ray meets, up to tl: lamp paths start in the gas too. w: its weight without them; G: with the throughput
-	auto glowWeight = [&]( double w, const gmVector3& G ){
-		if( !( lamp.gasShare > 0.0 && lampShared() ) ) return w;
+	// mrt-203: the weight of the glow G (with the throughput) that this ray meets, up to tl: lamp paths start in the gas too
+	auto glowWeight = [&]( const gmVector3& G ){
+		if( !( lamp.gasShare > 0.0 && lampShared() ) ) return 1.0;
 		const gmVector3 d = ray.get_dir_norm();
-		const double r = gasRatio( pPrev, d, far.on ? lt.q * farSeen() : lt.q );
-		if( !( r > 0.0 ) ) return w;
+		const double r = gasRatio( pPrev, d, lampSeenQ() );
+		if( !( r > 0.0 ) ) return 1.0;
 		if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular ? 1 : 4], G );
 		foundLater( G );
-		const double all = 1.0 / ( 1.0 + ( specular || glowGrids.empty() ? 0.0 : mrt::lamp::sampledRatio( glowPdf( glowGrids, pPrev, d ), lt.cosI, lt.dens ) ) + r );
-		if( learn::here ) learnNear( pPrev, d, gasAway( pPrev, d ), mrt::lamp::pointPdf( 0.0, -1.0 ), mean3( G ) * all, mrt::lamp::share( r, 1.0 / all - r ) );
+		const double all = mrt::lamp::bounceShare( 0.0, r );
+		if( learn::here ) learnNear( pPrev, d, gasAway( pPrev, d ), mrt::lamp::pointPdf( 0.0, -1.0 ), mean3( G ) * all, mrt::lamp::share( r, 1.0 ) );
 		return all;
-	};
-	auto lampNormal = []( Light* l, const gmVector3& from, const gmVector3& y ){
-		gmVector3 ny = l->isRect() ? l->sampleNormal( from ) : y - l->getVector();
-		ny.normalize();
-		return ny;
 	};
 	bool mneeTrack = false, mneeR = false;
 	bool mneeWide = false, mneeFlat = false, mneeFaint = false;		// it began at a surface wide for it (lampChainAt); its mirror is flat (flatMirror), and too faint for a chain otherwise
@@ -2738,13 +2497,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const bool shaped = nA > 1 && loneShaped();
 		if( shaped ){		// mrt-202: the hero picked as if its wavelength were drawn without the shape (vl: its place in the set, as below)
 			double often[PathLanes::N];
-			const double u0 = passU >= 0.0 ? passU : pixSamp.stratify ? ul / nA : fmod( ul, 1.0 / nA );
+			const double u0 = passU >= 0.0 ? passU : ul / nA;
 			ul = loneU( u0, vl, often );
 			hero0 = std::min( nA - 1, (int)( ( ul - u0 ) * nA + 0.5 ) );
 			lone = 1.0 / often[0];
 		}
 		// mrt-106: with lanes, stratify the lanes' offset, not the hero's quarter
-		else if( nA > 1 && pixSamp.stratify ) ul = optics::heroStratU( ul, vl );
+		else if( nA > 1 ) ul = optics::heroStratU( ul, vl );
 		// mrt-201: merging: the pass's set, its lamp paths' too (merge.h passWavelengths). Which of the set is
 		//  the hero is each sample's own pick: a path that goes on with its hero alone (a dye, wax, dispersive
 		//  glass) must find every wavelength there, and the pass's u is in the first quarter only
@@ -2766,16 +2525,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const gmVector3 P( h.power[0], h.power[1], h.power[2] );
 		return mrt::merge::owesColour( h.coloured, lambda > 0.0 ) ? mul( P, passColour ) : P;
 	};
-	// mrt-118 path guiding (guiding.h): gSamp, the trained SD-tree a bounce may be aimed
-	//  by (null: guiding off, or no pass yet); gRec, a training pass: each non-specular
-	//  surface bounce is noted (where, which way, its pdf, the throughput after it, L so
-	//  far) and at the end gets the radiance that came back through it
-	const guiding::SDTree* gSamp = ( guide && guide->ready() ) ? guide : nullptr;
-	const bool gRec = guide && guideRecord;
-	struct GVert { gmVector3 p, w, L; double pdf, thr; };
-	static thread_local std::vector<GVert> gv;
-	if( gRec ) gv.clear();
-
 	// hair: rays leaving a strand skip the segment they left (hair.h)
 	hairSkip::clear();
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
@@ -2837,13 +2586,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	};
 	// may the path end here? Russian roulette after bounce 3; a branch that has made no
 	//  matt bounce by the floor instead: roulette would bring a weak one back to full strength
-	//  sheet: straight on through a thin-walled one, glass whatever the last bounce was (`--long-lives on`; the card's always)
-	auto ends = [&]( double c2, int depth, bool sheet = false ) -> bool {
-		const double least = mrt::split::ends<double>( depth, specular || ( sheet && material::longLives ), material::longLives );
-		if( !splitting || bounces > 0 ) return depth >= 3 && roulette( c2, least );
-		const double k = mrt::split::keep( max3( meanBeta() ), c2, depth );
-		if( k != 1.0 ) scaleAll( k );
-		return k <= 0.0;
+	//  sharp: it goes on by glass or a mirror (glass_split.h ends), or straight on through a thin-walled sheet
+	auto ends = [&]( double c2, int depth, bool sharp ) -> bool {
+		const double w = max3( meanBeta() );
+		if( splitting && bounces == 0 ){
+			const double k = mrt::split::keep( w, c2, depth );
+			if( k != 1.0 ) scaleAll( k );
+			return k <= 0.0;
+		}
+		const double q = mrt::split::roulette( w, depth, sharp );
+		if( c2 < q ) return true;
+		if( q > 0.0 ) for( int k = 0; k < nA; k++ ) bet[k] = bet[k] / ( 1.0 - q );
+		return false;
 	};
 
 	for( ;; ){		// a branch of the path
@@ -2861,7 +2615,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		hit_t hit;
 		surface_t* s = checkIntersections( ray, depth == 0 ? 0.0 : gmEPSILON, inf, hit, time );
 		const double tHit = s ? hit.getT() : inf;
-		if( x2.on && s ) x2.len += tHit;
 		const bool onHair = s && s->getMaterial()->isHair() && !strcmp( s->name(), "hair" );
 		if( onHair )
 			hairSkip::set( s, hit.getHitFaceIndex() );
@@ -2879,15 +2632,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		Light* hl = NULL;
 		double tl = tHit;
 		bool hlFront = true;
-		if( rdepth > 0 ){
-			for( Light* l : lightsInScene ){
-				double t;
-				if( !l->stops() || ( noStandIn && l->forFire ) ) continue;
-				// a rectangle light's back emits nothing; the ray goes on past it
-				//  (mrt-211: t is from pPrev, tl from the ray's origin, past any thin-walled sheets)
-				if( l->hitBy( pPrev, d, t ) && t > tShell && t - tShell < tl && l->emitsToward( pPrev ) ){ tl = t - tShell; hl = l; }
-			}
-		}
 		if( !tracedLights.empty() ){
 			double t;
 			bool front;
@@ -2895,6 +2639,41 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			Light* l = nearestLight( ray.get_origin(), d, depth == 0 ? 0.0 : gmEPSILON, tl, t, front );
 			if( l ){ tl = t;  hl = l;  hlFront = front; }
 		}
+
+		////////// the looks for kept lamp hits (merge.h): along a ray in the fog, at a point of it, at a surface, where a walk through wax comes out //////////
+		uint64_t hitsTook = 0;
+		// has the camera's path the bounces and the surfaces left for this hit's way?
+		auto hasRoom = [&]( const merge::Hit& h ){ return h.more > bounces && h.v + depth < maxVertices; };
+		// a taken hit in the books. all: the light it brings, E its colour, both without the weight w; way: the kind of the camera's last surface
+		auto noteHit = [&]( const merge::Hit& h, double w, double all, const gmVector3& E, int way ){
+			hitsTook++;
+			if( learn::here ) learn::hit( h.tell, pixSamp.pixel, all * w * sampleIs, w );
+			if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], E );
+			if( finds::on ) finds::mark( ways.with( way ).to( h.tell ), finds::MERGED, true );
+		};
+		// a hit that stands for a lamp path come to here: its light toward the camera. seen: 1 / (pi rad^2), or merge::fogSeen; dens: of the camera's
+		//  bounce toward it (glossySeen's); tilt: lamp::tilt, which the hit's F is without; fP( k, P ) x f: what goes on of its light P in lane k.
+		//  Gives the light without the weight, the hero's (0: not taken)
+		auto takeHit = [&]( const merge::Hit& h, double seen, double dens, double tilt, double f, int way, auto&& fP ) -> double {
+			const double r = tilt > 0.0 ? mrt::merge::ratio( lamp.paths(), (double)fabs( h.kF ), seen, dens ) / tilt : 0.0;
+			if( !( r > 0.0 ) ) return 0.0;
+			const double w = mrt::merge::hitShare( r, h ), norm = seen / merges.paths;
+			const gmVector3 P = lightOf( h ), first = fP( 0, P );
+			auto scale = [&]( double x, int k ){ return spectralOn ? x * h.lane[( hero0 + k ) % spectralLanes()] : x; };		// mrt-201: the hit's light at each lane
+			const gmVector3 hero = mul( heroBeta(), first );
+			const double all = mean3( hero ) * scale( f * norm, 0 );
+			noteHit( h, w, all, hero * scale( f * norm, 0 ), way );
+			addLanes( [&]( int k ){ return mul( bet[k], k ? fP( k, P ) : first ) * scale( f * w * norm, k ); } );
+			return all;
+		};
+		// every hit with room within rad of p
+		auto lookAt = [&]( const gmVector3& p, double rad, auto&& each ){
+			const double at[3] = { p[0], p[1], p[2] };
+			hitsTook = 0;
+			merges.each( at, rad, [&]( const merge::Hit& h ){ if( hasRoom( h ) ) each( h ); } );
+			merges.asked.fetch_add( 1, std::memory_order_relaxed );
+			merges.taken.fetch_add( hitsTook, std::memory_order_relaxed );
+		};
 
 		////////// fog and volumes: does the ray scatter before what it reaches? //////////
 		double tc = inf;
@@ -2918,16 +2697,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 lit;
 				for( int k = 0; k < nA; k++ ) lit += seen( k ) * ( nA > 1 ? cw[k] : 1.0 );
 				if( lit[0] != 0.0 || lit[1] != 0.0 || lit[2] != 0.0 ){
-					const bool aimed = !glowGrids.empty() && !specular;
-					const double w = aimed ? pdfPrev / ( pdfPrev + glowPdf( glowGrids, pPrev, d ) ) : 1.0, all = glowWeight( w, lit );
+					const double all = glowWeight( lit );
 					if( firesHere && lamp.gasProxied && all < 1.0 ){
 						GlowLanes own;
 						glow( false, own );
 						for( int k = 0; k < nA; k++ ) by.G[k] = by.G[k] - own.G[k] * ( 1.0 - all );
 					}
-					else if( aimed || all < 1.0 ) for( int k = 0; k < nA; k++ ) by.G[k] = by.G[k] * all;
+					else if( all < 1.0 ) for( int k = 0; k < nA; k++ ) by.G[k] = by.G[k] * all;
 				}
-				addLanes( seen, depth );
+				addLanes( seen );
 			}
 			else if( settings.glowAlongRay && !volumes.empty() ){
 				const bool each = glowByLane();		// mrt-203
@@ -2936,18 +2714,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					const double lc = each ? lam[k] : 0.0;
 					const gmVector3 b = !each ? betaSum() : nA > 1 ? bet[k] * cw[k] : beta;
 					gmVector3 G = volumeGlow( o, d, tl, firesHere, inside.top(), lc );
-					// mrt-167: after a bounce the last vertex has aimed at the gas too (balance heuristic,
-					//  by the direction from there alone)
 					if( G[0] != 0.0 || G[1] != 0.0 || G[2] != 0.0 ){
-						const bool aimed = !glowGrids.empty() && !specular;
-						const double w = aimed ? pdfPrev / ( pdfPrev + glowPdf( glowGrids, pPrev, d ) ) : 1.0, all = glowWeight( w, mul( b, G ) );
+						const double all = glowWeight( mul( b, G ) );
 						// (what a mirror shows of a fire with a light_proxy: no path starts there)
 						if( firesHere && lamp.gasProxied && all < 1.0 ) G = G - volumeGlow( o, d, tl, false, inside.top(), lc ) * ( 1.0 - all );
-						else if( aimed || all < 1.0 ) G = G * all;
+						else if( all < 1.0 ) G = G * all;
 					}
 					c += mul( b, G );
 				}
-				addRadiance( L, c, depth, clampMax );
+				addRadiance( L, c );
 			}
 			lampLine( o, d, tl, at );
 			at.from = pPrev;  at.before = tShell;  at.room = maxVertices - depth - 2;		// mrt-211
@@ -2957,7 +2732,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			//  it, as at a surface) share with none
 			fogRay = lamp.fogRays && merges.on && merges.classes() && lt.q > 0.0 && lt.foggy;
 			at.near = nearHere() && !fogRay ? near.k * merges.K[mrt::nearjoin::EVEN] : 0.0;		// (fogRay: nor is x1 joined to a place there, NearWants)
-			fogQ = lamp.everywhere && lt.q > 0.0 && !fogRay && !endsAt( depth ) ? far.on ? lt.q * farSeen() : lt.q : 0.0;
+			fogQ = lt.q > 0.0 && !fogRay && !endsAt( depth ) ? far.on ? lt.q * farSeen() : lt.q : 0.0;
 			if( sigmaT > 0.0 ){
 				double f0, f1, uf, unused;
 				sample2D( depth, PSLOT_FOG, uf, unused );
@@ -2972,23 +2747,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				mark( finds::Way::V, finds::SAMPLE, fogQ > 0.0 );
 				if( at.f0 <= at.f1 ) addLanes( [&]( int k ){
 					const gmVector3 a = ( spectralOn && lam[k] > 0.0 ) ? spectral::reflectance( fogAlbedo, lam[k] ) : fogAlbedo;
-					return mul( mul( bet[k], a ), fogS[k] ); }, depth );
-				if( !volumes.empty() ) addLanes( [&]( int k ){ return mul( bet[k], volS[k] ); }, depth );
+					return mul( mul( bet[k], a ), fogS[k] ); } );
+				if( !volumes.empty() ) addLanes( [&]( int k ){ return mul( bet[k], volS[k] ); } );
 				if( onHair ) hairSkip::set( s, hit.getHitFaceIndex() );
 			}
 			// mrt-212: every lamp path's hit in the fog and the volumes within its radius of this ray, up to what the ray meets, stands for a lamp path
 			//  that came to that point of it (merge_grid.h raySeen). The ray is looked along whole, wherever this path scatters: for all it meets
 			//  on the way what is let by to there is a factor, where that scatters it is a chance
-			if( fogRay && bounces < maxBounces ){
+			if( fogRay ){
 				const double at[3] = { o[0], o[1], o[2] }, to[3] = { d[0], d[1], d[2] }, before = eyeDist;		// (eyeDist has the panes passed since the last surface)
-				uint64_t took = 0;
 				double tookN = 0.0;
+				hitsTook = 0;
 				merges.along( at, to, tl, before, [&]( const merge::Hit& h, double t, double rad ){
-					if( h.more <= bounces || h.v + depth >= maxVertices ) return;
+					if( !hasRoom( h ) ) return;
 					const double f = phaseHG( dot( d, gmVector3( h.wi[0], h.wi[1], h.wi[2] ) ), h.med < 0 ? settings.fogG : volumes[h.med].g );
 					const double r = mrt::merge::ratio( lamp.paths(), (double)fabs( h.kF ), mrt::merge::raySeen( rad, lampTr( o, d, t ) ), mrt::lamp::fogDens( f, 1.0 ) );
 					if( !( r > 0.0 ) ) return;
-					const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : 1.0 + (double)h.sX ), norm = f * mrt::merge::seen( rad ) / merges.paths * mediaTr( o, d, t );
+					const double w = mrt::merge::hitShare( r, h ), norm = f * mrt::merge::seen( rad ) / merges.paths * mediaTr( o, d, t );
 					const gmVector3 P = lightOf( h );
 					gmVector3 E;		// (betaSum, as it will be when the path has scattered there)
 					for( int k = 0; k < nA; k++ ){
@@ -2998,15 +2773,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						E += nA > 1 ? b * cw[k] : b;
 					}
 					E = mul( E, P ) * norm;
-					took++;
 					if( h.kF >= 0.0f ) tookN += mean3( E );
-					if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], E );
-					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( E ) * w * sampleIs, w );
-					if( finds::on ) finds::mark( ways.with( finds::Way::V ).to( h.tell ), finds::MERGED, true );
-					addRadiance( L, E * w, depth, clampMax );
+					noteHit( h, w, mean3( E ), E, finds::Way::V );
+					addRadiance( L, E * w );
 				} );
 				merges.raysN.fetch_add( 1, std::memory_order_relaxed );
-				merges.raysTook.fetch_add( took, std::memory_order_relaxed );
+				merges.raysTook.fetch_add( hitsTook, std::memory_order_relaxed );
 				merges.looksN.fetch_add( 1, std::memory_order_relaxed );
 				if( tookN > 0.0 ) merge::Store::add( merges.byMergeN, tookN );
 			}
@@ -3031,9 +2803,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		}
 
 		////////// the lamps on the way //////////
-		// mrt-206, `--lamps-pass`: first those that stop nothing (`geometry off`), as far as the path goes: it takes the light of each and goes on,
+		// mrt-206: first those that stop nothing (`geometry off`), as far as the path goes: it takes the light of each and goes on,
 		//  as its shadow rays go past them all (else its share of what lies behind one is lost). Then the lamp that ends it
-		const bool passes = material::lampsPass && rdepth > 0;
+		const bool passes = rdepth > 0;
 		gmVector3 betWas[PathLanes::N];
 		const gmVector3 eyeTWas = eyeT;
 		if( passes ) std::copy( bet, bet + nA, betWas );
@@ -3087,24 +2859,21 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				for( int k = 1; k < nA; k++ ) c += mul( bet[k], LeK[k] ) * cw[k];
 				return c;
 			};
+			const double pl = met->pdfToward( pPrev, d, tShell + tMet );
 			// mrt-92, the glare's MIS: a traced light the camera ray sees directly
 			if( camDirectPdf && depth == 0 && met->isTraced() && settings.lightSampling && !tracedLights.empty() ){
 				*camDirect = seen();
-				*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * met->pdfToward( pPrev, d, tShell + tMet );
+				*camDirectPdf = ( 1.0 - glareSelEmit() ) / tracedLights.size() * pl;
 			}
 			double w = 1.0;
-			nearOwn = 0.0;
-			if( depth == 0 && lensLamps.on ){		// mrt-181: the joins through the lens bring the rest
-				const gmVector3 y = pPrev + d * ( tShell + tMet );
-				gmVector3 ny = met->isRect() ? met->sampleNormal( pPrev ) : y - met->getVector();
-				ny.normalize();
+			lampOwn = 0.0;
+			const gmVector3 y = pPrev + d * ( tShell + tMet ), ny = met->normalAt( pPrev, y );
+			if( depth == 0 && lensLamps.on )		// mrt-181: the joins through the lens bring the rest
 				w = lensLampShare( lensLamps.of( met ), pPrev, d, y, ny, time );
-			}
 			if( ( !specular || pdfPrev > 0.0 ) && !( met->isTraced() && !settings.lightSampling ) ){
 				// the previous vertex took nL samples of this light (a fog vertex: 1)
 				int nL = lampSamples( met, prevX1 && !prevFog, prevRough && !prevFog );
-				double pl = met->pdfToward( pPrev, d, tShell + tMet );
-				w = pdfPrev / ( nL * pl + pdfPrev );
+				w = mrt::lamp::share( pdfPrev, nL * pl );
 				if( prevFog ){		// and by the equi-angular draw (fog_lamp.h)
 					double pd;
 					const double pe = fogLampPdf( met, prevAt, pd );
@@ -3113,41 +2882,22 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			if( lampPA > 0.0 ){
 				mark( finds::Way::END, finds::BOUNCE, true );
-				const gmVector3 y = pPrev + d * ( tShell + tMet );
-				gmVector3 ny = met->isRect() ? met->sampleNormal( pPrev ) : y - met->getVector();
-				ny.normalize();
-				const bool rough = roughBounce();
-				w = specular && !rough ? lampWeight( y, ny, lampPA, met ) : lampWeight3( y, ny, lampPA,
-					met->pdfToward( pPrev, d, tShell + tMet ) * ( rough ? lampSamples( met, prevX1, prevRough ) : 1 ), w, met );
-				if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular && !rough ? 1 : prevFog ? 2 : 0], seen() );
-				foundLater( seen() );
-				if( merges.on && far.on && !far.mirror && specular && bounces == 1 && !mirrorSince ){
-					merge::Store::add( merges.byBounce, mean3( seen() ) );
-					if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( seen() ) );
-				}
+				w = lampWeight( y, ny, lampPA, pl * ( roughBounce() ? lampSamples( met, prevX1, prevRough ) : 1 ), w, met );
+				foundShared( seen(), w );
 			}
 			// mrt-182: by glass alone; mrt-193: or by sharp mirror shares that the points go by too (eyeK, above; 0, by glass too: the camera's alone)
 			//  (mrt-211: a spot too, where it sends light this way at all: elsewhere no point has a find. Nor by a pane, passed
 			//  or mirroring, where no point goes: eyeK is 0)
-			if( lampImages.on && eyeLen > 0 && eyeK > 0.0 && !eyeLobe && met->isTraced() && ( !met->getIsSpot() || met->spotToward( -d ) > 0.0 ) )
-				w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( seen() ), eyeMirror, lampimage::Kind::LAMP, time ), nearOwn = 0.0;
-			else if( mrt::thin::sought( eyeCode ) && met->isTraced() && ( !met->getIsSpot() || met->spotToward( -d ) > 0.0 ) )		// mrt-202: by sheets and films
-				w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( seen() ), met, false, d ), nearOwn = 0.0;
-			if( ptsLen > 0 && met->isTraced() && ( !met->getIsSpot() || met->spotToward( -d ) > 0.0 ) )
-				if( const double wp = ptsFind( ptsE > 0.0 && settings.lightSampling ? ( bounces == 1 ? met->gridN() * met->gridN() : 1 ) * met->pdfToward( pPrev, d, tMet ) : 0.0 ); wp >= 0.0 ) w = wp, nearOwn = 0.0;
-			if( learn::here && nearOwn > 0.0 ) learnNear( pPrev, d, tShell + tMet, nearBase, mean3( seen() ) * w, nearOwn );
-			if( ( behind || behindM ) && specular && bounces == 1 ){
-				merges.tag( pixSamp.pixel, behindM ? merge::TAG_MIRROR_BOUNCE : merge::TAG_BOUNCE, mean3( seen() ) * w );
-				if( behindM && merges.on && !mirrorSince ){		// (shared or not: with the look off it is the camera's alone)
-					merge::Store::add( merges.byBounceM, mean3( seen() ) );
-					if( w < 1.0 ) merge::Store::add( merges.byBounceWM, mean3( seen() ) );
-				}
-			}
-			if( waxBounce && specular && merges.on ){		// mrt-193: a walk's exit, glass, lamp (shared or not, as above)
-				merge::Store::add( merges.byBounceX, mean3( seen() ) );
-				if( w < 1.0 ) merge::Store::add( merges.byBounceWX, mean3( seen() ) );
-			}
-			addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; }, chain ? mneeFrom.rdepth : rdepth );
+			const bool sends = met->isTraced() && ( !met->getIsSpot() || met->spotToward( -d ) > 0.0 );
+			if( lampImages.on && eyeLen > 0 && eyeK > 0.0 && !eyeLobe && sends )
+				w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( seen() ), eyeMirror, lampimage::Kind::LAMP, time ), lampOwn = 0.0;
+			else if( mrt::thin::sought( eyeCode ) && sends )		// mrt-202: by sheets and films
+				w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( seen() ), met, false, d ), lampOwn = 0.0;
+			if( ptsLen > 0 && sends )
+				if( const double wp = ptsFind( ptsE > 0.0 && settings.lightSampling ? ( bounces == 1 ? met->gridN() * met->gridN() : 1 ) * pl : 0.0 ); wp >= 0.0 ) w = wp, lampOwn = 0.0;
+			if( learn::here && lampOwn > 0.0 ) learnNear( pPrev, d, tShell + tMet, nearBase, mean3( seen() ) * w, lampOwn );
+			foundBehind( seen(), w );
+			addLanes( [&]( int k ){ return mul( bet[k], LeK[k] ) * w; } );
 		}
 		if( ended ) break;
 
@@ -3168,7 +2918,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					if( !( glowHued && lambda > 0.0 ) ) lit = mul( betaSum(), V.emissionAt( pm ) );
 					else if( V.sigmaGlow( pm, Le, T ) > 0.0 )		// mrt-201: each lane's own
 						for( int k = 0; k < nA; k++ ) lit += mul( bet[k], Le ) * ( ( V.bySpectrum() ? V.overWhite( lam[k], T ) : 1.0 ) * ( nA > 1 ? cw[k] : 1.0 ) );
-					addRadiance( L, lit * ( V.lightProxy ? 1.0 : glowWeight( 1.0, lit ) ), depth, clampMax );
+					addRadiance( L, lit * ( V.lightProxy ? 1.0 : glowWeight( lit ) ) );
 				}
 				for( int k = 0; k < nA; k++ ){
 					const gmVector3 medAlbedo = ( spectralOn && lam[k] > 0.0 )
@@ -3195,24 +2945,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 fogS[PathLanes::N];
 				fogInScatter( pm, d, g, depth, endsAt( depth ), time, nA, lam, fogS, at );
 				mark( finds::Way::V, finds::SAMPLE, fogQ > 0.0 );
-				addLanes( [&]( int k ){ return mul( bet[k], fogS[k] ); }, depth );
-				if( !glowGrids.empty() ){		// mrt-167: and one direction at the glowing gas
-					gmVector3 wg;
-					if( glowAim( glowGrids, pm, depth, wg ) ){
-						const double f = phaseHG( dot( d, wg ), g );
-						const double r = fogQ > 0.0 && f > 0.0 ? gasRatio( pm, wg, at.near > 0.0 ? mrt::nearjoin::shared( fogQ, at.near, nearAt( pPrev, pm, M_PI * f ) ) : fogQ ) : 0.0;		// mrt-203
-						if( glowHued && lambda > 0.0 ){		// mrt-201
-							GlowLanes by;
-							for( int k = 0; k < nA; k++ ) by.add( lam[k], bet[k] * ( f * ( nA > 1 ? cw[k] : 1.0 ) ) );
-							aimGlow( pm, wg, betaSum() * f, endsAt( depth ) ? 0.0 : f, depth, r > 0.0 ? 1.0 / f : 0.0, r, at.room, false, 0.0, &by );
-						}
-						else if( glowByLane() ) for( int k = 0; k < nA; k++ )
-							aimGlow( pm, wg, bet[k] * ( ( nA > 1 ? cw[k] : 1.0 ) * f ), endsAt( depth ) ? 0.0 : f, depth, r > 0.0 ? 1.0 / f : 0.0, r, at.room, false, lam[k] );
-						else aimGlow( pm, wg, betaSum() * f, endsAt( depth ) ? 0.0 : f, depth, r > 0.0 ? 1.0 / f : 0.0, r, at.room );
-					}
-				}
+				addLanes( [&]( int k ){ return mul( bet[k], fogS[k] ); } );
 				// mrt-203: seen through glass (or by a mirror share): the lamp paths' hits near here, as at a surface (lampMerged, below)
-				const bool fogFar = !fogRay && lamp.everywhere && merges.on && lamp.behind && eyeLen > 0;
+				const bool fogFar = !fogRay && lamp.on && merges.on && lamp.behind && eyeLen > 0;
 				if( fogRay ){		// (looked for along the ray, above)
 					const double at3[3] = { o[0], o[1], o[2] }, to3[3] = { d[0], d[1], d[2] };
 					far.on = lt.later = true;  far.seen = mrt::merge::raySeen( merges.rayRad( at3, to3, tc, eyeDist ), lampTr( o, d, tc ) );
@@ -3223,34 +2958,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					far.on = true;  far.mirror = eyeMirror;
 					far.seen = mrt::merge::fogSeen( rad, med < 0 ? settings.fogDensity : volumes[med].sigmaT( pm ) );
 					if( far.seen > 0.0 ){
-						const double norm = far.seen / merges.paths;
-						uint64_t took = 0;
-						merges.each( at3, rad, [&]( const merge::Hit& h ){
-							if( h.s || h.med != med || h.more <= bounces || h.v + depth >= maxVertices ) return;
+						lookAt( pm, rad, [&]( const merge::Hit& h ){
+							if( h.s || h.med != med ) return;
 							const double f = phaseHG( dot( d, gmVector3( h.wi[0], h.wi[1], h.wi[2] ) ), g );
-							const double r = mrt::merge::ratio( lamp.paths(), (double)fabs( h.kF ), far.seen, mrt::lamp::fogDens( f, 1.0 ) );
-							if( !( r > 0.0 ) ) return;
-							const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : 1.0 + (double)h.sX );
-							const gmVector3 P = lightOf( h );
-							took++;
-							const gmVector3 E = spectralOn ? mul( heroBeta(), P ) * ( f * norm * h.lane[hero0] ) : mul( betaSum(), P ) * ( f * norm );		// (as at a surface)
-							const double all = spectralOn ? mean3( E ) : mean3( mul( betaSum(), P ) ) * ( f * norm );
-							if( learn::here ) learn::hit( h.tell, pixSamp.pixel, all * w * sampleIs, w );
-							if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], E );
+							const double all = takeHit( h, far.seen, mrt::lamp::fogDens( f, 1.0 ), 1.0, f, finds::Way::V, []( int, const gmVector3& P ){ return P; } );
 							if( h.glass && bounces == 0 ) merge::Store::add( far.mirror ? merges.byMergeM : merges.byMerge, all );
-							if( bounces == 0 ) merges.tag( pixSamp.pixel, far.mirror ? ( h.glass ? merge::TAG_MIRROR_MERGED : merge::TAG_MIRROR_MERGED_MORE )
-								: h.glass ? merge::TAG_MERGED : merge::TAG_MERGED_MORE, all * w );
-							if( finds::on ) finds::mark( ways.with( finds::Way::V ).to( h.tell ), finds::MERGED, true );
-							if( spectralOn ) addLanes( [&]( int k ){ return mul( bet[k], P ) * ( f * w * norm * h.lane[( hero0 + k ) % spectralLanes()] ); }, depth );		// (as at a surface)
-							else addRadiance( L, mul( betaSum(), P ) * ( f * w * norm ), depth, clampMax );
 						} );
-						merges.asked.fetch_add( 1, std::memory_order_relaxed );
-						merges.taken.fetch_add( took, std::memory_order_relaxed );
 					}
 				}
 				// mrt-212: seen first, and close: joined to a place that a lamp path lit (near_join.h)
 				double nearA = 0.0, nearSeen = 0.0;
-				if( merges.on && lamp.everywhere && lt.first && !fogFar && bounces == 0 && !inTinted( inside ) && !endsAt( depth ) ){
+				if( merges.on && lt.first && !fogFar && bounces == 0 && !inTinted( inside ) && !endsAt( depth ) ){
 					LampCam moved;
 					const LampCam& cam = camMotion.camAt( lamp.cam, time, moved );
 					nearSeen = mrt::lamp::seenFrom( cam, toD( pPrev ), toD( pm ), toD( d ) ) * lampTr( pPrev, d, tShell + tc );
@@ -3258,17 +2976,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					NearLight to;
 					for( int l = 0; l < mrt::nearjoin::LISTS; l++ ) if( nearA > 0.0 && merges.nearList( l ) && ( nearA >= 1.0 || randDouble() < nearA ) && nearJoin( pm, time, bounces, depth + 1, l, to, nullptr, nA, lam, hero0 ) ){
 						const double f = phaseHG( dot( d, to.wi ), g ), rc = mrt::nearjoin::ratio( nearA, merges.K[l], to.kF, f, to.at );
-						const double w = mrt::lamp::share( rc, to.rest + mrt::lamp::ratio( lamp.paths(), to.kF / M_PI, 1.0, 1.0, nearSeen * M_PI * f / ( med < 0 ? 1.0 + eyeFogGain( cam, pm, to.wi ) : 1.0 ) ) );
+						const double w = mrt::lamp::share( rc, to.rest + mrt::lamp::ratio( lamp.paths(), to.kF / M_PI, 1.0, 1.0, nearSeen * M_PI * f * to.way / ( med < 0 ? 1.0 + eyeFogGain( cam, pm, to.wi ) : 1.0 ) ) );
 						merges.joinedLit.fetch_add( 1, std::memory_order_relaxed );
 						mark( finds::Way::V, finds::NEAR, true );
 						if( rc > 0.0 ){
-							if( spectralOn ) addLanes( [&]( int k ){ return mul( bet[k], to.L ) * ( f * w / nearA * to.lane[k] ); }, depth );
-							else addRadiance( L, mul( betaSum(), to.L ) * ( f * w / nearA ), depth, clampMax );
+							if( spectralOn ) addLanes( [&]( int k ){ return mul( bet[k], to.L ) * ( f * w / nearA * to.lane[k] ); } );
+							else addRadiance( L, mul( betaSum(), to.L ) * ( f * w / nearA ) );
 						}
 					}
 				}
 				pixSamp.primary = false;
-				if( bounces >= maxBounces || deadAll() || lastVertex( depth ) )
+				if( deadAll() || lastVertex( depth ) )
 					break;
 				double u, v, c, c2;
 				sample2D( depth, PSLOT_BSDF, u, v );
@@ -3291,12 +3009,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					lt.foggy = false;
 					if( lt.cls > 0 ) eyeDist += tc;
 					lt.first = lt.glass = false;
-					lt.deep = lamp.everywhere && !first && !fogFar && !fogRay;
+					lt.deep = lamp.on && !first && !fogFar && !fogRay;
 					lt.cosI = 1.0;
 					lt.dens = mrt::lamp::fogDens( pdfPrev, 1.0 );
 					eyeLen = ptsLen = -1;
 					eyeCode = 0;
-					behind = fogFar && !far.mirror;  behindM = fogFar && far.mirror;  mirrorSince = false;
+					behindM = fogFar && far.mirror;  mirrorSince = false;
 				}
 				specular = false;
 				leaves( finds::Way::V );
@@ -3311,7 +3029,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				shellRun = 0;
 				ray.set_origin( pm );
 				ray.set_dir( wi );
-				if( depth >= 3 && roulette( c2, leastAt( depth ) ) )
+				if( ends( c2, depth, false ) )
 					break;
 				continue;
 			}
@@ -3320,51 +3038,31 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( s == NULL ){
 			if( env && ( rdepth > 0 || settings.envVisible ) ){
 				// the environment; MIS with the light sample taken at the last vertex
-				const gmVector3 Le = env->Le( d );
-				double w = 1.0;
-				if( !specular || pdfPrev > 0.0 ){
-					const double pe = env->pdf( d );
-					w = pdfPrev / ( pdfPrev + pe );
-				}
+				const gmVector3 Le = env->Le( d ), c = mul( betaSum(), Le );
 				// mrt-202: lamp paths start from the map too (lamp.h acrossPdf)
-				const bool shares = lamp.envShare > 0.0 && lampShared();
-				double own = 0.0;		// (lamp_learn.h: the lamp paths' share of the weight)
+				const bool shares = lamp.envShare > 0.0 && lampShared(), sampled = !specular || pdfPrev > 0.0;
+				const double pe = shares || sampled || ptsLen > 0 ? env->pdf( d ) : 0.0;
+				double w = sampled ? mrt::lamp::share( pdfPrev, pe ) : 1.0;
+				lampOwn = 0.0;
 				if( shares ){
 					mark( finds::Way::END, finds::BOUNCE, true );
-					const double pe = env->pdf( d ), r = lamp.weightEnv( toD( pPrev ), toD( d ), pe, far.on ? lt.q * farSeen() : lt.q );
-					w = 1.0 / ( 1.0 + ( specular && !roughBounce() ? 0.0 : lampSampledAt( pe, inf, nullptr ) ) + r );
-					own = r * w;
-					if( lampCheck.on ) LampCheck::add( lampCheck.bounce[specular && !roughBounce() ? 1 : prevFog ? 2 : 0], mul( betaSum(), Le ) );
-					foundLater( mul( betaSum(), Le ) );
+					w = bounceShare( lamp.weightEnv( toD( pPrev ), toD( d ), pe, lampSeenQ() ), pe, inf, nullptr );
+					foundShared( c, w );
 				}
 				// mrt-202: seen by the ways the lamp images' points go (eyeK over 0): they collect it too
 				if( lampImages.sky && eyeLen > 0 && eyeK > 0.0 && !eyeLobe )
-					w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( mul( betaSum(), Le ) ), eyeMirror, lampimage::Kind::SKY, time ), own = 0.0;
-				else if( mrt::thin::sought( eyeCode ) ) w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( mul( betaSum(), Le ) ), nullptr, true, d ), own = 0.0;
+					w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( c ), eyeMirror, lampimage::Kind::SKY, time ), lampOwn = 0.0;
+				else if( mrt::thin::sought( eyeCode ) ) w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( c ), nullptr, true, d ), lampOwn = 0.0;
 				if( ptsLen > 0 && lampImages.sky )
-					if( const double wp = ptsFind( env->pdf( d ) ); wp >= 0.0 ) w = wp, own = 0.0;
-				if( learn::here && own > 0.0 ) learnOwn( pPrev, d, false, mean3( mul( betaSum(), Le ) ) * w, own );
-				if( merges.on && specular && bounces == 1 && !mirrorSince ){		// (as at a lamp)
-					const double all = mean3( mul( betaSum(), Le ) );
-					if( shares && far.on && !far.mirror ){
-						merge::Store::add( merges.byBounce, all );
-						if( w < 1.0 ) merge::Store::add( merges.byBounceW, all );
-					}
-					if( behindM ){
-						merge::Store::add( merges.byBounceM, all );
-						if( w < 1.0 ) merge::Store::add( merges.byBounceWM, all );
-					}
-				}
-				if( waxBounce && specular && merges.on ){
-					merge::Store::add( merges.byBounceX, mean3( mul( betaSum(), Le ) ) );
-					if( w < 1.0 ) merge::Store::add( merges.byBounceWX, mean3( mul( betaSum(), Le ) ) );
-				}
+					if( const double wp = ptsFind( pe ); wp >= 0.0 ) w = wp, lampOwn = 0.0;
+				if( learn::here && lampOwn > 0.0 ) learnOwn( pPrev, d, false, mean3( c ) * w, lampOwn );
+				foundBehind( c, w );
 				if( rdepth == 0 ){
 					gmVector3 a = Le;
 					a.clamp( 0.0, 1.0 );
 					pixSamp.albedo = a;
 				}
-				addRadiance( L, mul( betaSum(), Le ) * w, rdepth, clampMax );
+				addRadiance( L, mul( betaSum(), Le ) * w );
 				if( camDirectPdf && depth == 0 && !( tShell > 0.0 ) && glareSkyOn() ){		// (nothing before it, as glareLampSeen)
 					*camDirect = mul( betaSum(), Le ) * w;
 					*camDirectPdf = env->pdf( d );
@@ -3374,7 +3072,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			gmVector3 bg = toLinear( backgroundToward( d ) );
 			if( rdepth == 0 )
 				pixSamp.albedo = bg;
-			addRadiance( L, mul( betaSum(), bg ), rdepth, clampMax );
+			addRadiance( L, mul( betaSum(), bg ) );
 			break;
 		}
 
@@ -3386,7 +3084,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			gmVector3 c = calcPointColor( s, ray, hit, eyeAt( time ), rdepth, time );
 			c.clamp( 0.0, 1.0 );
 			c = toLinear( c );
-			addRadiance( L, mul( betaSum(), c ), rdepth, clampMax );
+			addRadiance( L, mul( betaSum(), c ) );
 			break;
 		}
 
@@ -3451,53 +3149,38 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		// a glowing surface (its front only: the side its normal points to)
 		if( m->hasEmission() && dot( n, wo ) > 0.0 && !( causticDrop( lampDensity( s ) ) && emitterPdfArea( s ) > 0.0 ) ){
+			const gmVector3 c = mul( betaSum(), m->getEmission() );
 			double w = 1.0;
 			if( ( !specular || pdfPrev > 0.0 ) && rdepth > 0 ){
 				double pA = emitterPdfArea( s, time );
 				if( pA > 0.0 ){
 					double cosY = std::max( fabs( dot( n, d ) ), 1e-9 );
 					double pe = pA * ( tShell + tHit ) * ( tShell + tHit ) / cosY;
-					w = pdfPrev / ( pdfPrev + pe );
+					w = mrt::lamp::share( pdfPrev, pe );
 				}
 			}
 			gmVector3 face;
-			nearOwn = 0.0;
+			lampOwn = 0.0;
 			if( lampShared() && lampFace( s, hit, ng, face ) ){
 				const double pA = lampDensity( s, time ), cosL = fabs( dot( face, d ) );
 				mark( finds::Way::END, finds::BOUNCE, pA > 0.0 );
-				w = specular && !roughBounce() ? lampWeight( p, face, pA, nullptr )
-					: lampWeight3( p, face, pA, emitterPdfArea( s, time ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w, nullptr );
-				if( lampCheck.on && pA > 0.0 ) LampCheck::add( lampCheck.bounce[specular && !roughBounce() ? 1 : prevFog ? 2 : 0], mul( betaSum(), m->getEmission() ) );
-				if( pA > 0.0 ) foundLater( mul( betaSum(), m->getEmission() ) );
-				if( merges.on && far.on && !far.mirror && pA > 0.0 && specular && bounces == 1 && !mirrorSince ){
-					merge::Store::add( merges.byBounce, mean3( mul( betaSum(), m->getEmission() ) ) );
-					if( w < 1.0 ) merge::Store::add( merges.byBounceW, mean3( mul( betaSum(), m->getEmission() ) ) );
-				}
+				w = lampWeight( p, face, pA, emitterPdfArea( s, time ) * ( tShell + tHit ) * ( tShell + tHit ) / std::max( 1e-9, cosL ), w, nullptr );
+				if( pA > 0.0 ) foundShared( c, w );
 			}
 			if( depth == 0 && lensLamps.on && dot( ng, wo ) > 0.0 && lampFace( s, hit, ng, face ) && dot( face, wo ) > 0.0 )		// mrt-181, as above
 				w = lensLampShare( lensLamps.of( s ), camRay.get_origin(), d, p, face, time );
 			// mrt-211: seen by the ways the lamp images' points go: they find it too
 			if( lampImages.glow && eyeLen > 0 && eyeK > 0.0 && !eyeLobe && lampImageGlow( s ) )
-				w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( mul( betaSum(), m->getEmission() ) ), eyeMirror, lampimage::Kind::GLOW, time ), nearOwn = 0.0;
-			else if( mrt::thin::sought( eyeCode ) && lampImageGlow( s ) ) w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( mul( betaSum(), m->getEmission() ) ), nullptr, false, d ), nearOwn = 0.0;
+				w = lampImageWeight( camRay.get_origin(), camRay.get_dir_norm(), eyeK, eyeMost(), mean3( c ), eyeMirror, lampimage::Kind::GLOW, time ), lampOwn = 0.0;
+			else if( mrt::thin::sought( eyeCode ) && lampImageGlow( s ) ) w = lampThinWeight( camRay.get_origin(), camRay.get_dir_norm(), time, eyeCode, mean3( c ), nullptr, false, d ), lampOwn = 0.0;
 			if( ptsLen > 0 && lampImages.glow && lampImageGlow( s ) )		// (the true face, as the light samples have it)
-				if( const double wp = ptsFind( ptsE > 0.0 ? emitterPdfArea( s, time ) * tHit * tHit / std::max( 1e-9, fabs( dot( hit.hasTrueNormal() ? hit.getTrueNormal() : n, d ) ) ) : 0.0 ); wp >= 0.0 ) w = wp, nearOwn = 0.0;
-			if( learn::here && nearOwn > 0.0 ) learnNear( pPrev, d, tShell + tHit, nearBase, mean3( mul( betaSum(), m->getEmission() ) ) * w, nearOwn );
-			if( ( behind || behindM ) && specular && bounces == 1 ){
-				merges.tag( pixSamp.pixel, behindM ? merge::TAG_MIRROR_BOUNCE : merge::TAG_BOUNCE, mean3( mul( betaSum(), m->getEmission() ) ) * w );
-				if( behindM && merges.on && !mirrorSince ){		// (shared or not: with the look off it is the camera's alone)
-					merge::Store::add( merges.byBounceM, mean3( mul( betaSum(), m->getEmission() ) ) );
-					if( w < 1.0 ) merge::Store::add( merges.byBounceWM, mean3( mul( betaSum(), m->getEmission() ) ) );
-				}
-			}
-			if( waxBounce && specular && merges.on ){		// mrt-193: a walk's exit, glass, lamp (shared or not, as above)
-				merge::Store::add( merges.byBounceX, mean3( mul( betaSum(), m->getEmission() ) ) );
-				if( w < 1.0 ) merge::Store::add( merges.byBounceWX, mean3( mul( betaSum(), m->getEmission() ) ) );
-			}
-			addRadiance( L, mul( betaSum(), m->getEmission() ) * w, rdepth, clampMax );
+				if( const double wp = ptsFind( ptsE > 0.0 ? emitterPdfArea( s, time ) * tHit * tHit / std::max( 1e-9, fabs( dot( hit.hasTrueNormal() ? hit.getTrueNormal() : n, d ) ) ) : 0.0 ); wp >= 0.0 ) w = wp, lampOwn = 0.0;
+			if( learn::here && lampOwn > 0.0 ) learnNear( pPrev, d, tShell + tHit, nearBase, mean3( c ) * w, lampOwn );
+			foundBehind( c, w );
+			addRadiance( L, c * w );
 			// the stars' share (starNee tests the emitter's front by its geometric normal)
 			if( camDirect && depth == 0 && dot( ng, wo ) > 0.0 && starSampled( s ) ){
-				*camDirect = mul( betaSum(), m->getEmission() ) * w;
+				*camDirect = c * w;
 				if( camLamp ){		// (by the face's own normal, as starEmitter has it: a smooth mesh's ng is blended)
 					const gmVector3 nf = hit.hasTrueNormal() ? hit.getTrueNormal() : ng;
 					*camLamp = { p, nf, dot( nf, wo ) > 0.0 ? emitterPdfArea( s ) : 0.0 };
@@ -3524,21 +3207,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// mrt-207: rough glass that the camera sees first, from outside, and wide (surface.h looksPast): lamp paths are joined to the
 			//  camera here, as at a rough mirror, and it is no glass to the look then. frostQ: the density of the camera's paths here
 			gmVector3 frostFace;
-			const bool frostJoin = lamp.everywhere && lt.first && entering && lampFrostWide( s, settings.glossCone ) && lampFace( s, hit, ng, frostFace );
-			// or wide and seen through clear glass (or by a sharp mirror share), from either side: the lamp paths' hits near here are
-			//  merged, below. frostQ: 1 / ( pi rad^2 ) then
-			const bool frostSeen = !frostJoin && merges.on && lamp.everywhere && eyeLen > 0 && eyeLen < lampimage::FAR && lampFrostKept( s, settings.glossCone ) && lampFace( s, hit, ng, frostFace );
-			const double frostAt[3] = { p[0], p[1], p[2] }, frostRad = frostSeen ? mrt::merge::radius( merges.coef, eyeDist + tHit, merges.fromEye( frostAt ) ) : 0.0;
-			const double frostQ = frostJoin ? lampSeenAt( p, dot( d, frostFace ) < 0.0 ? frostFace : -frostFace ) : frostSeen ? mrt::merge::seen( frostRad ) : 0.0;
-			if( frostJoin || frostSeen ) eyeLen = -1;
-			if( frostSeen ) far.on = false;		// (a surface seen before it, by whose sharp mirror share the path came, was looked at: that look's density is not this path's)
-			if( m->getBlur() > 0.0 && !sheet ) x2.on = false;		// (a sheet has no blur here)
+			const bool frostJoin = lamp.on && lt.first && entering && lampFrostWide( s ) && lampFace( s, hit, ng, frostFace );
+			const double frostQ = frostJoin ? lampSeenAt( p, dot( d, frostFace ) < 0.0 ? frostFace : -frostFace ) : 0.0;
+			if( frostJoin ) eyeLen = -1;
 			// seen through glass first: no lamp path gets to the camera. But through a pane, straight on (mrt-211: goOn, below)
 			if( !pane ) lt.first = false;
-			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !( lamp.passes( s ) || pane ) ) ){ eyeLen = -1;  behind = behindM = false; }	// (but by mrt-174)
+			if( eyeLen >= 0 && ( eyeLen >= lampimage::FAR || !( lamp.passes( s ) || pane ) ) ){ eyeLen = -1;  behindM = false; }	// (but by mrt-174)
 			if( ptsLen >= 0 && ( ptsLen >= lampimage::FAR || pane || !lampGlass( s ) ) ) ptsLen = -1;
 			if( lt.q > 0.0 ){
-				if( lamp.passes( s ) ) lt.glass = lamp.startsAt( s );
+				if( lamp.passes( s ) ) lt.glass = true;
 				else if( !pane ) lt.q = 0.0;		// (a pane passed straight on is no vertex: nothing changes)
 			}
 			// Beer: the ray crossed the inside (refract_extinct is per unit length), here from the last thin-walled sheet in it
@@ -3561,18 +3238,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = facing ? n : -n;		// faces the incoming ray
-			// blur: a rough GGX dielectric (mrt-95, microfacet.h; Walter et al. 2007),
-			//  unless `gloss_cone on`. The ray meets a sampled visible microfacet normal
+			// blur: a rough GGX dielectric (mrt-95, microfacet.h; Walter et al. 2007).
+			//  The ray meets a sampled visible microfacet normal
 			//  nm in place of nn: Fresnel picks reflection or refraction at nm, and what
 			//  does not get out from there goes on to other facets (surface.h RoughGlass)
 			const double blurK = m->getBlur();
-			const bool rough = blurK > 0.0 && !sheet && !settings.glossCone;
+			const bool rough = blurK > 0.0 && !sheet;
 			const double roughA = rough ? ggx::blurAlpha( blurK, ior ) : 0.0;
 			SurfGlass frost;
 			std::optional<GlassFilm> frostFilm;
-			const bool facetsOn = material::blurFacets;		// (off: one facet, the lines of before; they go with the switch)
 			// a film's colour in a spectral scene is each wavelength's own: over many facets it is taken in the bands' shares
-			const bool frostBands = rough && facetsOn && spectralOn && lambda > 0.0 && m->hasThinFilm();
+			const bool frostBands = rough && spectralOn && lambda > 0.0 && m->hasThinFilm();
 			if( rough ){
 				frostFilm.emplace( s, m, p, time, ior, entering, frostBands );
 				frost.init( toLw( nn ), toLw( -d ), roughA, eta, frostFilm->get() );
@@ -3582,15 +3258,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			// LampTrack::q of a path that goes on from here toward unit vector wi. pb: rough glass's density that way
 			auto qPast = [&]( const gmVector3& wi, bool reflected, double pb ) -> double {
 				// mrt-207: the camera's density toward wi
-				if( frostJoin || frostSeen ) return pb > 0.0 ? frostQ * frost.dens( toLw( wi ), pb ) * lamp.tilt( dot( wi, n ), dot( wi, frostFace ) ) : 0.0;
-				if( !( lamp.everywhere && lt.q > 0.0 ) ) return lt.q;
+				if( frostJoin ) return pb > 0.0 ? frostQ * frost.dens( toLw( wi ), pb ) * lamp.tilt( dot( wi, n ), dot( wi, frostFace ) ) : 0.0;
+				if( !( lt.q > 0.0 ) ) return lt.q;
 				// mrt-180 (a lamp path enters where this one leaves: 1 / eta^2)
 				//  (mrt-207: the face by ng, the normal without relief: a ball or a flat face has no other)
 				gmVector3 face;
 				if( !lampFace( s, hit, ng, face ) ) return 0.0;
 				const double q = lt.q * lamp.tilt( dot( wi, n ), dot( wi, face ) ) * lamp.tilt( dot( d, face ), dot( d, n ) );
-				if( rough && facetsOn ) return q * frost.way( toLw( wi ) );		// (the index in it)
-				return q / ( reflected ? 1.0 : eta * eta ) * ( rough ? ggx::roughWay( -d, wi, nn, roughA ) : 1.0 );
+				if( rough ) return q * frost.way( toLw( wi ) );		// (the index in it)
+				return q / ( reflected ? 1.0 : eta * eta );
 			};
 			// mrt-212, light samples at rough glass: one point on each lamp with a size, one on the glowing surfaces, one direction on
 			//  the environment, as at a surface and with the balance heuristic. The bounce alone found a lamp through it by chance,
@@ -3599,34 +3275,20 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			//  RoughGlass's with its chance: pb. Not of lamps without a size (no bounce meets them: lamp paths have always brought them
 			//  here, alone) nor of glowing gas (as at a rough mirror share: the bounce's and the lamp paths').
 			//  What a bounce that way would not count, this does not either: the caustic map's, the caustics solver's, the wrong side
-			//  y, ny: on lamp l or glowing surface `on` (neither: the environment); Lk: each lane's radiance from there
-			auto frostLit = [&]( const gmVector3& wi, double dist, double reach, double pl, const gmVector3& y, const gmVector3& ny,
-					Light* l, surface_t* on, const gmVector3* Lk ){
-				bool mirrors = dot( wi, nn ) > 0.0, filmed = false;
-				double pb, one = 0.0;
-				gmVector3 f1, Rm;		// (facetsOn: a film's colour in f1; else one, and that colour in Rm)
-				if( facetsOn ) f1 = fromLw( frost.f( toLw( wi ), pb ) );
-				else{
-					double p1, cosM;
-					one = frost.one( toLw( wi ), p1, mirrors, cosM );
-					double chance = frost.fresnel( cosM );
-					Rm = gmVector3( chance, chance, chance );
-					filmed = one > 0.0 && m->hasThinFilm() && chance < 1.0;
-					if( filmed ){
-						const double n1 = entering ? 1.0 : ior, n3 = entering ? ior : 1.0;
-						Rm = filmAt( s, m, p, time, n1, gmVector3( n3, n3, n3 ), gmVector3( 0, 0, 0 ) ).R( cosM );
-						chance = mrt::split::pickChance( mean3( Rm ) );
-					}
-					if( !mirrors ) chance = 1.0 - chance;
-					pb = p1 * chance;
-					if( !( pb > 0.0 ) ) return;
-					f1 = gmVector3( one, one, one );
-				}
+			//  Lk: each lane's radiance from there
+			auto frostLit = [&]( const LightSample& to, const gmVector3* Lk ){
+				const gmVector3& wi = to.wi;
+				Light* l = to.l;
+				surface_t* on = to.on;
+				const double pl = to.pdf, dist = to.dist;
+				const bool mirrors = dot( wi, nn ) > 0.0;
+				double pb;
+				gmVector3 f1 = fromLw( frost.f( toLw( wi ), pb ) );
 				if( !( max3( f1 ) > 0.0 && pl > 0.0 ) || ( blended && !mrt::lamp::glassWay( mirrors, dot( d, gface ), dot( wi, gface ) ) ) ) return;
-				const double pA = l ? lampDensity( l ) : on ? lampDensity( on, time ) : lamp.envShare > 0.0 ? -1.0 : 0.0;
+				const double pA = lampDensity( to, time );
 				// (a glowing sphere that moves is not in the map: its light is the bounce's and this sample's alone)
-				if( ( l || ( on && emitterPdfArea( on ) > 0.0 ) ) && causticDropAs( pA, causticCovered && isCausticCaster( m ), causticFb || photonFallbackCaster( m, settings.glossCone ),
-						causticOnly || mapsOnly( s, settings.glossCone ) ) ) return;
+				if( ( l || ( on && emitterPdfArea( on ) > 0.0 ) ) && causticDropAs( pA, causticCovered && isCausticCaster( m ), causticFb || photonFallbackCaster( m ),
+						causticOnly || mapsOnly( s ) ) ) return;
 				ray_t sr;
 				sr.set_origin( p );
 				sr.set_dir( wi );
@@ -3635,115 +3297,57 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				for( int k = 0; k < nTr; k++ ) at[k] = lam[k];
 				gmVector3 tr( 1, 1, 1 );
 				int panes;
-				if( !shadowThrough( sr, gmEPSILON, reach, time, tr, at, nTr, got, &panes ) ) return;
+				if( !shadowThrough( sr, gmEPSILON, to.reach, time, tr, at, nTr, got, &panes ) ) return;
 				// do lamp paths bring it too? (as lampSampled at a surface, and lampShared past the bounce)
-				gmVector3 yL = y, nL = ny;
+				gmVector3 yL = to.y, nL = to.ny;
 				if( l ) l->lampLeaves( p, wi, yL, nL );		// mrt-206
 				const double q = qPast( wi, mirrors, pb ) * ( far.on ? farSeen() : 1.0 ), cosL = l || on ? -dot( nL, wi ) : 1.0;
-				bool share = q > 0.0 && ( frostJoin ? lamp.startsAt( s ) : lt.glass && !frostSeen ) && pA != 0.0;		// (the lamp straight onto here is no hit)
+				bool share = q > 0.0 && ( frostJoin ? lamp.passes( s ) : lt.glass ) && pA != 0.0;
 				// the caustics solver's: a chain that this glass ends (a bounce through a pane is none). It knows ways of one facet: what
 				//  met more is still this sample's, as it is the bounce's (goOn, mneeTrack)
-				const bool chain = l && mneeTrack && !mirrors && !panes && mneeLen < mn::MAXV && !mneeR && mneeGlass( m, settings.glossCone );
-				if( chain && !share && mneeTook( l, y, mneeLen ? mneeSurf : s ) ){
-					if( !facetsOn ) return;
+				const bool chain = l && mneeTrack && !mirrors && !panes && mneeLen < mn::MAXV && !mneeR && mneeGlass( m );
+				if( chain && !share && mneeTook( l, to.y, mneeLen ? mneeSurf : s ) ){
 					f1 = fromLw( frost.f( toLw( wi ), pb, true ) );
 					if( !( max3( f1 ) > 0.0 ) ) return;
 				}
 				if( !( cosL > 0.0 ) || panes < 0 || ( panes && depth + 1 + panes >= maxVertices ) ) share = false;
-				double tl;
-				if( share ) for( Light* k : lightsInScene )
-					if( k != l && k->stops() && k->hitBy( p, wi, tl ) && tl < reach && k->emitsToward( p ) ){ share = false;  break; }
-				double w = pl / ( pl + pb );
+				double w = mrt::lamp::share( pl, pb );
 				if( share ){
 					const double sR = mrt::lamp::sampledRatio( pl, 1.0, M_PI * pb * ( fogOn ? lampTr( p, wi, dist ) : 1.0 ) );
-					w = sR / ( 1.0 + sR + ( pA < 0.0 ? lamp.weightEnv( toD( p ), toD( wi ), pl, q ) : lamp.weight( toD( yL ), toD( -wi ), cosL, pA, q, l ) ) );
+					w = mrt::lamp::lightShare( sR, pA < 0.0 ? lamp.weightEnv( toD( p ), toD( wi ), pl, q ) : lamp.weight( toD( yL ), toD( -wi ), cosL, pA, q, l ) );
 				}
 				// Beer's law on the side wi is on, as the bounce would have it
 				GlassList in = inside;
 				if( beerOn && !mirrors ){ if( entering ) in.enter( s );  else in.leave( s ); }
-				const double med = mediaOn ? mediaTr( p, wi, dist ) : 1.0, mt = facetsOn ? med / pl : one / pl * med;
+				const double med = mediaOn ? mediaTr( p, wi, dist ) : 1.0, mt = med / pl;
 				auto lane = [&]( int k ) -> gmVector3 {
-					gmVector3 c;
-					if( facetsOn ) c = facetLane( f1, k );
-					else{
-						c = filmed && spectralOn && lambda > 0.0 ? gmVector3( 1, 1, 1 ) * spectral::reflectance( Rm, lam[k] )[0] : Rm;
-						if( !mirrors ) c = gmVector3( 1, 1, 1 ) - c;
-					}
+					gmVector3 c = facetLane( f1, k );
 					c = mul( mul( bet[k], c ), Lk[k] ) * mt;
 					if( in.n && ( l || on ) ) c = mul( c, beer( in.top(), dist, lam[k] ) );
 					return thinShells ? nTr ? c * got[k] : mul( c, tr ) : c;
 				};
 				if( lampCheck.on && share ) LampCheck::add( lampCheck.sample[0], lane( 0 ) * ( nA > 1 ? lone : 1.0 ) );
 				mark( finds::Way::S, finds::SAMPLE, share );
-				addLanes( [&]( int k ){ return lane( k ) * w; }, chain ? mneeFrom.rdepth : rdepth );
+				addLanes( [&]( int k ){ return lane( k ) * w; } );
 			};
-			// every hit within frostRad stands for a lamp path that came here, as at a surface (lampMerged, below), with the glass's f and
-			//  the one density of the bounce and the light samples. The face is met from two sides: a hit counts on the one it came to
-			if( frostSeen && frostQ > 0.0 ){
-				const double norm = frostQ / merges.paths;
-				const int setN = spectralOn ? spectralLanes() : 1;
-				const bool classes = merges.classes(), carved = !reliefFree( m );
-				uint64_t took = 0;
-				merges.each( frostAt, frostRad, [&]( const merge::Hit& h ){
-					if( h.s != s || h.more <= bounces || h.v + depth >= maxVertices ) return;
-					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
-					const double cg = dot( wi, frostFace );
-					if( ( cg > 0.0 ) != h.outer ) return;
-					if( blended && !mrt::lamp::glassWay( dot( wi, nn ) > 0.0, dot( d, gface ), dot( wi, gface ) ) ) return;
-					if( ( classes && frost.narrow( toLw( wi ) ) > h.past ) || ( h.fogged && frost.fogTakes( toLw( wi ) ) ) ) return;		// (a wider surface behind it collects it, or the fog)
-					double pb;
-					const gmVector3 f1 = fromLw( frost.f( toLw( wi ), pb ) );
-					const double dens = pb > 0.0 ? frost.dens( toLw( wi ), pb ) * ( carved ? lamp.tilt( dot( wi, n ), cg ) : 1.0 ) : 0.0;		// (relief: the hit's F is without this surface's tilt)
-					const double r = mrt::merge::ratio( lamp.paths(), fabs( (double)h.kF ), frostQ, dens );
-					if( !( r > 0.0 && max3( f1 ) > 0.0 ) ) return;
-					const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : 1.0 + (double)h.sX );
-					const gmVector3 P = lightOf( h );
-					auto light = [&]( int k ){ return mul( bet[k], mul( facetLane( f1, k ), P ) ) * ( spectralOn ? norm * h.lane[( hero0 + k ) % setN] : norm ); };
-					took++;
-					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( light( 0 ) ) * ( nA > 1 ? lone : 1.0 ) * w * sampleIs, w );
-					if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], light( 0 ) * ( nA > 1 ? lone : 1.0 ) );
-					if( finds::on ) finds::mark( ways.with( finds::Way::S ).to( h.tell ), finds::MERGED, true );
-					addLanes( [&]( int k ){ return light( k ) * w; }, rdepth );
-				} );
-				merges.asked.fetch_add( 1, std::memory_order_relaxed );
-				merges.taken.fetch_add( took, std::memory_order_relaxed );
-			}
 			if( rough ){
-				const double inf = std::numeric_limits<double>::infinity();
-				gmVector3 Lk[PathLanes::N], y, ny, wi;
-				double a, b, e, unused, pA;
+				gmVector3 Lk[PathLanes::N];
 				int li = -1;
 				for( Light* l : lightsInScene ){
 					li++;
-					if( !l->isArea() || ( l->isTraced() && !settings.lightSampling ) || !l->emitsToward( p ) ) continue;
+					if( !l->isArea() ) continue;
+					double a, b;
 					sample2D( depth, PSLOT_LIGHT + li, a, b );
-					y = l->pointAt( p, a, b );
-					wi = y - p;
-					const double dist = wi.length(), spk = l->getIsSpot() ? l->spotToward( p - y ) : 1.0;
-					if( !( dist > gmEPSILON && spk > 0.0 ) ) continue;
-					wi = wi / dist;
-					for( int k = 0; k < nA; k++ ) Lk[k] = lightAt( l, lam[k], lam[k] ) * ( M_PI / l->solidAngle( p ) * spk );
-					frostLit( wi, dist, dist - gmEPSILON, l->pdfToward( p, wi, dist ), y, lampNormal( l, p, y ), l, nullptr, Lk );
+					LightSample to;
+					if( !sampleLamp( l, p, a, b, to ) ) continue;
+					for( int k = 0; k < nA; k++ ) Lk[k] = lightAt( l, lam[k], lam[k] ) * ( to.sa * to.spot );
+					frostLit( to, Lk );
 				}
-				if( !emitters.empty() ){
-					surface_t* on = nullptr;
-					sample2D( depth, PSLOT_EMIT_A, a, b );
-					sample2D( depth, PSLOT_EMIT_B, e, unused );
-					const gmVector3 E = sampleEmitter( p, e, a, b, y, ny, pA, &on, time );
-					wi = y - p;
-					const double dist = wi.length();
-					if( dist > gmEPSILON ){
-						wi = wi / dist;
-						const double cosY = -dot( ny, wi );
-						for( int k = 0; k < nA; k++ ) Lk[k] = E;
-						if( cosY > 1e-6 && pA > 0.0 ) frostLit( wi, dist, dist * ( 1.0 - 1e-4 ) - gmEPSILON, pA * dist * dist / cosY, y, ny, nullptr, on, Lk );
-					}
-				}
-				if( env ){
-					sample2D( depth, PSLOT_ENV, a, b );
-					const gmVector3 Le = env->sample( a, b, wi, e );
-					for( int k = 0; k < nA; k++ ) Lk[k] = Le;
-					if( e > 0.0 ) frostLit( wi, inf, inf, e, p, wi, nullptr, nullptr, Lk );
+				for( int from = 0; from < 2; from++ ){
+					LightSample to;
+					if( !( from ? sampleSky( p, depth, to ) : sampleGlow( p, depth, time, to ) ) ) continue;
+					for( int k = 0; k < nA; k++ ) Lk[k] = to.E;
+					frostLit( to, Lk );
 				}
 			}
 			double u, v, c, c2;
@@ -3755,12 +3359,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const double cosI = std::min( 1.0, -dot( d, nm ) );
 			if( rough && cosI <= 0.0 )
 				break;		// a back-facing microfacet (past a grazing shading normal)
-			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
-			double F = 1.0, cosT = 0.0;
-			if( sin2T < 1.0 ){
-				cosT = sqrt( 1.0 - sin2T );
-				F = fresnelDielectric( cosI, cosT, eta );
-			}
+			const mrt::Bend<double> bend( cosI, eta );
+			const double sin2T = bend.sin2T;
+			double F = bend.F;
 			// a thin film or a thin-walled sheet: the reflectance is RGB. Fresnel picks
 			//  by its mean; the throughput takes Fc / F or (1 - Fc) / (1 - F)
 			gmVector3 Fc;
@@ -3788,9 +3389,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				RayDiff out;
 				bool reflected = mirrored;
 				int facets = 1;
-				if( rough && facetsOn ){
-					// no ray differentials through a rough surface (as the cone had none)
-					mrt::lw::V3<double> way = toLw( mirrored ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT ) ), took;
+				if( rough ){
+					// no ray differentials through a rough surface
+					mrt::lw::V3<double> way = toLw( bend.way( d, nm, mirrored ) ), took;
 					if( !frost.onward( way, reflected, took, facets ) ) return false;
 					wi = fromLw( way );
 					for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], facetLane( fromLw( took ), k ) );
@@ -3813,7 +3414,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				else if( lt.cls > 0 || lt.foggy ) eyeDist += tHit;		// (mrt-212)
 				if( reflected ) lt.first = false;
 				if( mneeTrack ){
-					if( !reflected && facets == 1 && !sheet && mneeGlass( m, settings.glossCone ) && mneeLen < mn::MAXV && !mneeR ){
+					if( !reflected && facets == 1 && !sheet && mneeGlass( m ) && mneeLen < mn::MAXV && !mneeR ){
 						if( mneeLen++ == 0 ) mneeSurf = s;
 					}
 					else if( reflected && sheet && mneeLen == 0 && mneeMirror( m ) ){ mneeLen = 1;  mneeR = true;  mneeFlat = mneeFaint = false; }	// mrt-108
@@ -3836,15 +3437,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				else if( coloured && !byLane )
 					for( int k = 0; k < nA; k++ )
 						bet[k] = mirrored ? mul( bet[k], Fc ) / F : mul( bet[k], gmVector3( 1, 1, 1 ) - Fc ) / ( 1.0 - F );
-				if( rough && !facetsOn ){
-					wi = reflected ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
-					const double w = ggx::roughWeight( d, wi, nn, roughA, !reflected );
-					if( w <= 0.0 ) return false;		// scattered to the wrong side
-					scaleAll( w );
-				}
-				else if( rough ){}		// (its way: above)
+				if( rough ){}		// (its way: above)
 				else if( reflected ){
-					wi = d + nn * ( 2.0 * cosI );
+					wi = bend.way( d, nn, true );
 					out = specDiff( nn, facing ? 1.0 : -1.0, texfilter::OffGlass() );
 				}
 				else if( sheet ){
@@ -3858,16 +3453,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					return true;
 				}
 				else{
-					wi = d * eta + nn * ( eta * cosI - cosT );
-					double blur = m->getBlur();
-					if( blur <= 0.0 )
-						out = specDiff( nn, facing ? 1.0 : -1.0, texfilter::IntoGlass{ eta } );
-					if( blur > 0.0 ){
-						gmVector3 a, b;
-						wi.normalize();
-						frameAround( wi, a, b );
-						wi = wi + a * ( blur * ( u - 0.5 ) ) + b * ( blur * ( v - 0.5 ) );
-					}
+					wi = bend.way( d, nn, false );
+					out = specDiff( nn, facing ? 1.0 : -1.0, texfilter::IntoGlass{ eta } );
 				}
 				if( wi.length() <= gmEPSILON )
 					return false;
@@ -3876,24 +3463,18 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				gmVector3 to = wi;
 				to.normalize();
 				double pb = 0.0;		// mrt-212: rough: the density toward wi, with Fresnel's chance (not what glass_split kept)
-				if( rough && facetsOn ) pb = frost.pdf( toLw( to ) );
-				else if( rough ){
-					double p1, c1;
-					bool back;
-					frost.one( toLw( to ), p1, back, c1 );
-					if( back == reflected ) pb = p1 * ( reflected ? F : 1.0 - F );
-				}
+				if( rough ) pb = frost.pdf( toLw( to ) );
 				lt.q = qPast( to, reflected, pb );
-				if( frostJoin || frostSeen ){
-					lt.glass = frostJoin && lt.q > 0.0 && lamp.startsAt( s );
+				if( frostJoin ){
+					lt.glass = lt.q > 0.0 && lamp.passes( s );
 					lt.cls = lt.q > 0.0 && merges.classes() ? frost.narrow( toLw( to ) ) : 0;		// (mrt-212: a wider surface behind it collects)
 					lt.foggy = lamp.fogRays && lt.q > 0.0 && merges.classes() && frost.fogTakes( toLw( to ) );
 					if( lt.cls > 0 || lt.foggy ) eyeDist += tHit;
 				}
 				if( causticCovered && !isCausticCaster( m ) )
 					causticCovered = false;		// photons don't come this way
-				if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
-				if( mapsOnly( s, settings.glossCone ) ) causticOnly = true;
+				if( photonFallbackCaster( m ) ) causticFb = true;
+				if( mapsOnly( s ) ) causticOnly = true;
 				if( beerOn && !reflected ){ if( entering ) inside.enter( s );  else inside.leave( s ); }		// mrt-203
 				specular = true;
 				leaves( sheet ? finds::Way::M : finds::Way::S );
@@ -3931,7 +3512,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			const bool through = sheet && !( c < F );
 			if( !goOn( c < F, NULL ) )
 				break;
-			if( ends( c2, depth, through ) )
+			if( ends( c2, depth, specular || through ) )
 				break;
 			if( through && deadAll() )
 				break;
@@ -4010,7 +3591,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  Then a black body's lobe has its picks too: all who share a light must be able to find it
 		const bool ptsBody = lampImages.bodies && !walkExit && ( ptsLen >= 0 || eyeLen >= 0 ) && lampImageBodyOn( s ) && ptsMarked() > 0.0;
 		//  (mrt-202: nor may a dyed body, black at this path's wavelengths, leave its highlight unpicked: lamp paths count on it, lampAnyBody)
-		const double pMirror = ptsBody || ( fl && lampLanes ) ? std::min( MIRROR_MOST, mirrorPick( aR, aD ) ) : mirrorPick( aR, aD );		// (lamp_paths.h: the lamp images' points read it too, mrt-193)
+		const double pMirror = mrt::split::mirrorPick( aR, aD, ptsBody || fl );		// (the lamp images' points read it too, mrt-193)
 		// subsurface: its share of the diffuse. The random walk (default) takes it at
 		//  every vertex, as a lobe of the bounce; the profile takes its share of the
 		//  first hit's direct light only
@@ -4022,13 +3603,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  skin.h), each lane's colours, the side it is seen from.
 		//  The Phong highlight is by default a GGX lobe ks (1 - R) GGX(F0 0.04) over the diffuse, the diffuse coupled
 		//  to it (Kelemen & Szirmay-Kalos 2001; mrt-97, microfacet.h), or by the lobes' table (mrt-194, skin.h): skin's two
-		//  and its fuzz, or one whose roughness the maps give; `shading phong` keeps the 2007 direct-light highlight (ks).
-		//  Hair and `layers weighted` have an f of their own below (of the last the frame alone is the surface's)
-		const bool own = onHair || walkExit, weighted = layered && settings.layersWeighted;
-		SurfLook look = own ? surfMatt() : surfLook( m, settings.shadingPhong, hit.mapRough, hit.mapSpec, hit.bumpVar );
-		if( weighted ) look.kind = mrt::surf::METAL;
+		//  and its fuzz, or one whose roughness the maps give. Hair has an f of its own below
+		const bool own = onHair || walkExit;
+		const SurfLook look = own ? surfMatt() : surfLook( m, hit.mapRough, hit.mapSpec, hit.bumpVar );
 		const bool ggxSpec = look.kind == mrt::surf::GLOSS || look.kind == mrt::surf::LOBES, gen = look.kind == mrt::surf::LOBES;
-		const double ks = !own && !sheet && !isMetal && !layered && settings.shadingPhong ? m->getSpecularStrength() * hit.mapSpec : 0.0;
 		const gmVector3 left( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] );		// (for the picks; leftK: each lane's)
 		// thin film (thin_film.h), per lane: a bare metal's index comes from its f0
 		std::optional<thinfilm::Film> filmK[PathLanes::N];
@@ -4050,10 +3628,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		Surf surf;
 		surf.init( look, SurfSide{ toLw( p ), toLw( wo ), toLw( ns ), toLw( ngs ), toLw( faceS ), relief, solid, false },
 			pMirror, SurfMeans{ aD, surfMean( toCols( left * look.ks ) ), topFuzz }, colK[0] );
-		auto toLocal = [&]( const gmVector3& v ){ return fromLw( surf.toLocal( toLw( v ) ) ); };
-		std::optional<principled::Layered> lay;
-		if( weighted )
-			lay.emplace( *m->getLayers(), isMetal, f0, look.ax, look.ay, albedo, fromCols( colK[0].fuzz ), topFuzz, fromLw( surf.woL ), filmK[0] ? &*filmK[0] : nullptr );
 		// a dye's light (its colour in place of the body's)
 		auto evalFl = [&]( const gmVector3& wi, double diffuseShare, int k ) -> gmVector3 {
 			return kflK[k] * ( surf.dyed( toLw( wi ), diffuseShare ) * surf.through( toLw( wi ) ) ); };
@@ -4067,48 +3641,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		auto evalF = [&]( const gmVector3& wi, double diffuseShare, int k ) -> gmVector3 {
 			if( hb )
 				return hb->evalCos( wi ) * surf.through( toLw( wi ) );
-			if( lay )
-				return lay->evalCos( toLocal( wi ) ) * surf.through( toLw( wi ) );
 			return fromCols( surf.f( toLw( wi ), colK[k], diffuseShare ) );
 		};
 		auto pdfB = [&]( const gmVector3& wi ) -> double {
 			if( hb )
 				return hb->pdf( wi );
-			if( lay )
-				return lay->pdf( toLocal( wi ) );
 			return surf.pdf( toLw( wi ) );
 		};
-		// the 2007 Phong highlight (`shading phong`; not for metals), as Whitted draws it
-		const int phongN = m->getPhongExponent();
-		auto highlight = [&]( const gmVector3& wi ) -> double {
-			if( ks <= 0.0 || surf.through( toLw( wi ) ) <= 0.0 ) return 0.0;
-			double c = dot( ns, wi );
-			if( c <= 0.0 ) return 0.0;
-			gmVector3 r = ns * ( 2.0 * c ) - wi;
-			return ks * pow( std::max( 0.0, dot( wo, r ) ), phongN );
-		};
-
-		// mrt-118 path guiding: a guided vertex aims its non-mirror bounce by the SD-tree's
-		//  leaf at p with probability ALPHA, else by the BSDF as below, so its bounce pdf
-		//  is the mixture pdfMix (the light samples' MIS takes it too: pdfL). Only where the
-		//  BSDF has an exact f and pdf and one bounce rule: not hair, the traced layers and
-		//  rough metals (their pdf serves the weights only, facets.h), a dye (its re-emission), the subsurface lobe, an invalid
-		//  weighted stack, or the photon map's vertex (its drop rule depends on the lobe)
-		const bool caustVertex = caustics && !causticLooked && !walkExit && !sheet && !isMetal && !layered && aD > 0.0;
-		int gLeaf = -1;
-		const guiding::SDTree* gTree = gSamp;
-		auto gFit = [&](){ return !hb && !sheet && !isMetal && !( layered && !lay ) && !fl && !gen && sss <= 0.0 && !( lay && !lay->valid() ) && !caustVertex; };
-		if( gSamp && gFit() ){
-			gLeaf = gSamp->leafAt( p );
-			if( !gSamp->usable( gLeaf ) ) gLeaf = -1;
-		}
-		bool guided = gLeaf >= 0;
-		auto pdfMix = [&]( const gmVector3& wi ) -> double {
-			return ( 1.0 - guiding::ALPHA ) * pdfB( wi )
-				+ guiding::ALPHA * ( 1.0 - pMirror ) * gTree->pdf( gLeaf, wi );
-		};
 		const bool last = endsAt( depth );
-		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : guided ? pdfMix( wi ) : pdfB( wi ); };
+		auto pdfL = [&]( const gmVector3& wi ) -> double { return last ? 0.0 : pdfB( wi ); };
 
 		// mrt-184, `gloss_light_samples`: a rough mirror (`gloss`) gets light samples too, or a lamp
 		//  in the tail of its lobe is found by rare bounces at full strength: bright dots. The
@@ -4120,7 +3661,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  bounce follows: the samples would bring light that the bounces never do. Not where the
 		//  bumped normal faces away from the eye: the bounce there has another density
 		//  mrt-206: and of a lamp without a size, all of its light: no bounce can hit one. That one where the path ends too, as a metal's (roughLast)
-		const double glossA = pMirror > 0.0 && !settings.glossCone && m->getGloss() > 0.0 ? ggx::glossAlpha( m->getGloss() ) : 0.0;
+		const double glossA = pMirror > 0.0 && m->getGloss() > 0.0 ? ggx::glossAlpha( m->getGloss() ) : 0.0;
 		SurfMirror glossy;		// (mrt-207: the one description of it, surface.h; the lamp paths' too)
 		if( glossA > 0.0 ) glossy.init( toLw( ns ), toLw( wo ), glossA );
 		const bool roughLast = glossA > 0.0 && settings.glossLightSamples && dot( wo, ns ) > 0.0, roughMirror = roughLast && !last;
@@ -4136,12 +3677,12 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 
 		// mrt-160: can a lamp path come here, by way of the same surfaces? lampG: the true
 		//  normal on the camera's side; lampQ: LampTrack::q if it goes on as matt
-		//  (mrt-169, mrt-202: a metal or traced layers too, lampGloss below; not `layers weighted`)
+		//  (mrt-169, mrt-202: a metal or layers too, lampGloss below)
 		// mrt-193: seen through glass, any number of surfaces: the lamp paths' hits near here are merged (below)
 		//  (or by a sharp mirror share, eyeMirror)
 		const bool lampMerged = merges.on && eyeLen > 0 && !walkExit;
 		const bool lampFar = lampMerged;		// seen through glass
-		if( eyeLen >= 0 ){ behind = eyeLen > 0 && !eyeMirror;  behindM = eyeLen > 0 && eyeMirror; }
+		if( eyeLen >= 0 )behindM = eyeLen > 0 && eyeMirror;
 		const int eyeWas = walkExit ? -1 : eyeLen;		// (the mirror share below goes on from it)
 		const int ptsWas = walkExit ? -1 : ptsLen >= 0 ? ptsLen : eyeLen;		// (and the points' way, by a narrow lobe too)
 		ptsLen = -1;
@@ -4149,8 +3690,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		eyeLen = -1;
 		eyeCode = 0;
 		const bool lampSeen = lt.seen() || lampFar;
-		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && !lay && !onHair && !walkExit
-			&& !( spectralOn && lampSpectralEnd( m ) );		// (mrt-201)
+		const bool lampSmooth = ( lampSeen || lt.q > 0.0 ) && !onHair && !walkExit;
 		// mrt-207: relief has lamp paths too (lamp_paths.cc `carved`): the face is asked of the normal without it, ng, lamp::tilt and
 		//  the densities take ns, f has the terminator. Its mirror share too (lampReliefMirror, lampRough), else that is the bounce's alone, and lt.q ends there
 		const bool carved = !reliefFree( m );
@@ -4195,13 +3735,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lampGloss = lampBsdf = lt.q > 0.0;
 			lampPc = lt.q;
 		}
-		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && lampBody && ( !fl || lampLanes ) && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+		else if( lampOk && lampSeen && !( lampQ > 0.0 ) && lampBody && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
 			lampPc = lampFar ? 1.0 : lampSeenAt( p, lampG );
 			lampGloss = lampPc > 0.0;
 			if( lampGloss ) weighIn();
 		}
 
-		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && lampBody && ( !fl || lampLanes ) && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
+		else if( lamp.gloss && lampOk && lt.q > 0.0 && !( lampQ > 0.0 ) && lampBody && ( !m->hasSubsurface() || m->subsurfaceWalk() ) ){
 			lampGloss = true;		// mrt-176: further along, a lamp path goes on from it; the weight stays the first vertex's
 			lampPc = lt.q;
 		}
@@ -4209,20 +3749,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// mrt-207: and its rough mirror share, apart from the body (lamp_paths.cc roughA). roughQ: the density of the camera's paths
 		//  here, as lampPc or lt.q. Seen first, a wide one is lamp paths' too (roughJoin); a narrow one is passed, below
 		//  (from behind a relief's normal, further along: no lamp path leaves it that way, so the bounce shares with none; a matt body, above, does)
-		const bool roughOk = lamp.everywhere && glossA > 0.0 && lampOk && lampRough( s, settings.glossCone ) && !( relief && !lampSeen && dot( ns, wo ) <= 0.0 );
+		const bool roughOk = lamp.on && glossA > 0.0 && lampOk && lampRough( s ) && !( relief && !lampSeen && dot( ns, wo ) <= 0.0 );
 		const bool roughJoin = roughOk && lampSeen && !mrt::surf::looksPast( glossA );
 		const double roughQ = roughJoin ? ( lampFar ? 1.0 : lampSeenAt( p, lampG ) ) : roughOk && !lampSeen ? lt.q : 0.0;
 
-		// mrt-206: a hair (gpu/shared/strand.h). hairQ: as roughQ. (Seen through glass its light stays the camera's paths')
-		const gmVector3 hairN = onHair && hit.getV() > 0.5 ? hairSurface::face( hit ) : n;		// (an end's disc)
-		const double hairQ = !( onHair && ( lampSeen || lt.q > 0.0 ) && !lampFar && lamp.everywhere && lampHair( s ) && dot( hairN, wo ) > 0.0 ) ? 0.0
-			: lampSeen ? lampSeenAt( p, hairN ) : lt.q;
-		// ... where a path goes on from it: lamp::tilt's part
-		auto hairWay = [&]( const gmVector3& wi ) -> double {
-			return mrt::strand::onFactor( hb->pdf( wi ), dot( hairN, wo ), dot( hairN, wi ), mrt::strand::pick( toLw( hb->along() ), toLw( hairN ), toLw( wi ), toLw( wo ) ) * hb->seenFrom( wi ).pdf( wo ) ); };
 
-		double leastX2 = inf, seenX2 = 0.0;		// (x1: how far an x2 is at least; x2: 1 / ( pi rad^2 ) of its look)
-		if( merges.second && lampFar ){ const double at[3] = { p[0], p[1], p[2] };  leastX2 = merge::FAR_LOOK * merges.fromEye( at ); }
 		if( lampFar ){
 			far.on = true;  far.mirror = eyeMirror;  far.seen = 0.0;
 		}
@@ -4234,14 +3765,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// mrt-212: or this is a later surface, all before it were narrow for the path, and it collects those lamp paths for which it is
 		//  wider than they (surface.h narrowness). Which, the way to the light says: `collects`. The class of x1 counts too, against the
 		//  surfaces behind the hit (Hit::past)
-		const bool classes = lamp.everywhere && merges.classes();
+		const bool classes = merges.classes();
 		const bool later = classes && !lampSeen && lt.cls > 0 && lampOk && ( lampQ > 0.0 || lampGloss );
 		if( later && lampGloss ) weighIn();
 		auto collects = [&]( const gmVector3& wi ) -> bool { return later && surf.narrow( toLw( wi ) ) < lt.cls; };
 		// the points' way goes on from here by a narrow lobe of the body (lamp_image.cc bodyOn, the same numbers): in a marked cell the points,
 		//  the bounce and the light samples share what is met so, and nobody else brings it
 		//  (mrt-202: a spectral scene's pMirror reads the lanes: there too the points' own, which is the plain colour's)
-		const double ptsPick = ptsBody || ( spectralOn && lampImages.on ) ? lampPlainPick( m, settings.tonemap != TONEMAP_NONE, ptsBody ) : pMirror, ptsPm = ptsBody ? lampPointPick( m, lampImagePasses( s ), true ) : 1.0;
+		const double ptsPick = ptsBody ? lampPlainPick( m, settings.tonemap != TONEMAP_NONE, ptsBody ) : pMirror, ptsPm = ptsBody ? lampPointPick( m, lampImagePasses( s ), true ) : 1.0;
 		const bool ptsGo = ptsBody && ptsWas >= 0 && ptsWas < lampimage::FAR && eyeK > 0.0 && !last && bounces < lampimage::LOBES;
 		if( ptsGo ) weighIn();
 		auto ptsTo = [&]( const gmVector3& wi, Surf::Pass& to ) -> bool {
@@ -4249,7 +3780,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		// is a way on from here such a one, by len surfaces more, that need so many bounces (merge::Hit::pts)?
 		auto ptsOwn = [&]( const gmVector3& wi, int len, int rough ) -> bool {
 			Surf::Pass to;
-			return ptsGo && bounces + rough < std::min( maxBounces, lampimage::LOBES ) && ptsWas + 1 + len <= lampimage::FAR && depth + 1 + len < maxVertices && ptsTo( wi, to ); };
+			return ptsGo && bounces + rough < lampimage::LOBES && ptsWas + 1 + len <= lampimage::FAR && depth + 1 + len < maxVertices && ptsTo( wi, to ); };
 		double seenLater = 0.0;		// 1 / ( pi rad^2 ) of its look
 		if( lampMerged || later ){
 			const double at[3] = { p[0], p[1], p[2] };
@@ -4259,44 +3790,23 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			else far.seen = seenHere;
 			const bool bodyToo = lampQ > 0.0 || lampGloss;
 			if( seenHere > 0.0 && lampOk && ( bodyToo || roughJoin ) && !( later && last ) ){		// (last: no bounce left for a hit, h.more)
-				const double norm = seenHere / merges.paths;
-				const int setN = spectralOn ? spectralLanes() : 1;
-				uint64_t took = 0;
 				double tookN = 0.0;
 				if( lampMerged ) lookRad = rad;
-				merges.each( at, rad, [&]( const merge::Hit& h ){
-					if( h.s != s || h.more <= bounces || h.v + depth >= maxVertices ) return;		// (bounces: rough mirrors passed)
+				lookAt( p, rad, [&]( const merge::Hit& h ){
+					if( h.s != s ) return;
 					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
 					const double ci = cosTo( wi, ns );
 					if( !( ci > 0.0 && cosTo( wi, lampG ) > 0.0 ) ) return;
-					// (dens, fk( k ): of the body, or of the rough mirror share)
+					// (dens, fk( k ): of the body, or of the rough mirror share. The hit's F is without this surface's tilt)
 					auto look = [&]( double dens, auto&& fk ){
-					if( !( dens > 0.0 ) ) return;
-					double r = lamp.paths() * fabs( h.kF ) / ( seenHere * dens );
-					if( carved ){		// (the hit's F is without this surface's tilt)
-						const double t = lamp.tilt( ci, dot( wi, lampG ) );
-						r = t > 0.0 ? r / t : 0.0;
-					}
-					if( !( r > 0.0 ) ) return;
-					const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : lamp.everywhere ? 1.0 + (double)h.sX : 1.0 );		// (lampPath: part)
-					const gmVector3 P = lightOf( h );
-					took++;
-					const double all = mean3( mul( heroBeta(), mul( fk( 0 ), P ) ) ) * ( spectralOn ? norm * h.lane[hero0] : norm );
-					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, all * w * sampleIs, w );
-					if( h.glass && bounces == 0 ) merge::Store::add( far.mirror ? merges.byMergeM : merges.byMerge, all );
-					if( bounces == 0 && !later ) merges.tag( pixSamp.pixel, far.mirror ? ( h.glass ? merge::TAG_MIRROR_MERGED : merge::TAG_MIRROR_MERGED_MORE )
-						: h.glass ? merge::TAG_MERGED : merge::TAG_MERGED_MORE, all * w );
-					if( later && h.kF >= 0.0f ) tookN += all;
-					if( lampCheck.on && h.kind != merge::Hit::NONE ) LampCheck::add( lampCheck.merged[h.kind], mul( heroBeta(), mul( fk( 0 ), P ) ) * ( spectralOn ? norm * h.lane[hero0] : norm ) );
-					if( finds::on ) finds::mark( ways.with( surf.narrow( toLw( wi ) ) > 0 ? finds::Way::G : finds::Way::D ).to( h.tell ), finds::MERGED, true );
-					if( spectralOn )		// mrt-201: the hit's light at each lane (setN: of the pass, whatever this path has left)
-						addLanes( [&]( int k ){ return mul( bet[k], mul( fk( k ), P ) ) * ( w * norm * h.lane[( hero0 + k ) % setN] ); }, rdepth );
-					else
-					addLanes( [&]( int k ){ return mul( bet[k], mul( fk( k ), P ) ) * ( w * norm ); }, rdepth );
+						const double all = takeHit( h, seenHere, dens, carved ? lamp.tilt( ci, dot( wi, lampG ) ) : 1.0, 1.0,
+							finds::on && surf.narrow( toLw( wi ) ) > 0 ? finds::Way::G : finds::Way::D, [&]( int k, const gmVector3& P ){ return mul( fk( k ), P ); } );
+						if( h.glass && bounces == 0 ) merge::Store::add( far.mirror ? merges.byMergeM : merges.byMerge, all );
+						if( later && h.kF >= 0.0f ) tookN += all;
 					};
 					const int cls = classes && bodyToo ? surf.narrow( toLw( wi ) ) : 0;
 					// (fogged: the fog behind collects it, if the surfaces before let it too: not past a walk through wax)
-					if( bodyToo && cls <= h.past && !( !later && cls == 0 && h.back > 0.0f && h.back >= leastX2 ) && !( h.fogged && ( lampSeen || lt.foggy ) && surf.fogTakes( toLw( wi ) ) ) && ( !later || cls < lt.cls ) && !( h.pts >= 0 && ptsOwn( wi, h.v - 1, h.pts ) )
+					if( bodyToo && cls <= h.past && !( h.fogged && ( lampSeen || lt.foggy ) && surf.fogTakes( toLw( wi ) ) ) && ( !later || cls < lt.cls ) && !( h.pts >= 0 && ptsOwn( wi, h.v - 1, h.pts ) )
 							&& !( h.chained && surf.narrow( toLw( wi ) ) == 0 ) ) look( surf.dens( toLw( wi ) ), [&]( int k ){
 								return h.dye ? gmVector3( 1, 1, 1 ) * ( surf.dyed( toLw( wi ), 1.0 - sss ) * surf.through( toLw( wi ) ) ) : evalF( wi, 1.0 - sss, k ); } );
 					if( roughJoin && !h.dye && !( classes && glossy.narrow( toLw( wi ) ) > h.past ) && !( h.fogged && glossy.fogTakes( toLw( wi ) ) ) ){
@@ -4305,46 +3815,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						look( glossy.dens( toLw( wi ) ), [&]( int k ){ return RK[k] * f1; } );
 					}
 				} );
-				merges.asked.fetch_add( 1, std::memory_order_relaxed );
 				if( later ){ merges.looksN.fetch_add( 1, std::memory_order_relaxed );  if( tookN > 0.0 ) merge::Store::add( merges.byMergeN, tookN ); }
 				if( eyeDist + tHit > mrt::merge::LONGEST * merges.fromEye( at ) ) merges.limited.fetch_add( 1, std::memory_order_relaxed );
-				merges.taken.fetch_add( took, std::memory_order_relaxed );
-			}
-		}
-		if( x2.on && !lampSeen && !walkExit && lampQ > 0.0 && x2.len >= x2.least ){		// the second look (merge.h)
-			const double at[3] = { p[0], p[1], p[2] }, eye = merges.fromEye( at );
-			const double rad = mrt::merge::radius( merges.coef, merge::WIDE_LOOK * ( eye + x2.len ), eye );
-			seenX2 = rad > 0.0 ? 1.0 / ( M_PI * rad * rad ) : 0.0;
-			if( seenX2 > 0.0 ){
-				const double norm = seenX2 / merges.paths;
-				uint64_t took = 0;
-				merges.each( at, rad, [&]( const merge::Hit& h ){
-					if( h.s != s || !h.deep || h.chained || h.more <= bounces || h.v + depth >= maxVertices ) return;
-					const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
-					const double ci = dot( wi, ns );
-					if( !( ci > 0.0 && dot( wi, lampG ) > 0.0 ) ) return;
-					double r = lamp.paths() * h.kF / seenX2;
-					if( carved ){
-						const double t = lamp.tilt( ci, dot( wi, lampG ) );
-						r = t > 0.0 ? r / t : 0.0;
-					}
-					if( !( r > 0.0 ) ) return;
-					const double w = mrt::lamp::share( r, 1.0 );
-					const gmVector3 P = lightOf( h ), f = evalF( wi, 1.0 - sss, 0 );
-					took++;
-					if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( mul( heroBeta(), mul( f, P ) ) ) * norm * w * sampleIs, w );
-					if( finds::on ) finds::mark( ways.with( finds::Way::D ).to( h.tell ), finds::MERGED, true );
-					addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm ); }, rdepth );
-				} );
-				merges.looks2.fetch_add( 1, std::memory_order_relaxed );
-				merges.took2.fetch_add( took, std::memory_order_relaxed );
 			}
 		}
 		// mrt-212: seen first, and close: joined to a place that a lamp path lit (near_join.h). With the body's f and with a wide rough
 		//  mirror share's, each weighed as its own lamp paths are; which of the two may have the way is asked before the shadow ray
 		double nearA = 0.0;
-		const bool nearBody = lampQ > 0.0 || ( merges.nearAll && lampGloss ), nearRough = merges.nearAll && roughJoin;
-		if( merges.on && lamp.everywhere && lampSeen && !lampFar && ( nearBody || nearRough ) && bounces == 0 && !inTinted( inside ) && !last && !fl ){		// (fl, a dye: a place does not hold the light it takes in)
+		const bool nearBody = lampQ > 0.0 || lampGloss, nearRough = roughJoin;
+		if( merges.on && lampSeen && !lampFar && ( nearBody || nearRough ) && bounces == 0 && !inTinted( inside ) && !last && !fl ){		// (fl, a dye: a place does not hold the light it takes in)
 			nearA = merges.nearChance( lampSeenAt( p, ray.get_dir_norm() ) );
 			NearLight to;
 			bool byBody = nearBody, byRough = nearRough, point = false;		// (point: in a marked cell the lamp images' find, if no pane is between)
@@ -4359,8 +3838,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					// (q: of the lamp paths joined to the eye here, times the density toward wi)
 					auto add = [&]( double q, double dens, auto&& fk ){
 						const double rc = mrt::nearjoin::ratio( nearA, merges.K[l], to.kF, dens * ci / M_PI, to.at );
-						const double w = mrt::lamp::share( rc, to.rest + mrt::lamp::ratio( lamp.paths(), to.kF / M_PI, 1.0, 1.0, q * dens * lamp.tilt( ci, cg ) ) );
-						if( rc > 0.0 ) addLanes( [&]( int k ){ return mul( bet[k], mul( fk( k ), to.L ) ) * ( w / nearA * to.lane[k] ); }, rdepth );
+						const double w = mrt::lamp::share( rc, to.rest + mrt::lamp::ratio( lamp.paths(), to.kF / M_PI, 1.0, 1.0, q * dens * lamp.tilt( ci, cg ) * to.way ) );
+						if( rc > 0.0 ) addLanes( [&]( int k ){ return mul( bet[k], mul( fk( k ), to.L ) ) * ( w / nearA * to.lane[k] ); } );
 					};
 					merges.joinedLit.fetch_add( 1, std::memory_order_relaxed );
 					if( byBody && !( point && !to.pane ) ){
@@ -4386,94 +3865,77 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		//  with the same 1 / (pi rad^2), far.seen. As at any look, the lamp straight onto this point is no hit
 		//  (lamp_paths.cc `straight`): that light stays the light samples' and the bounce's (lampHere and lt.deep,
 		//  below). A hit must leave the camera's path its bounces, the walk's and the one here (merge::Hit::more)
-		if( walkLook && bounces < maxBounces ){
-			const double at[3] = { p[0], p[1], p[2] };
-			const double norm = far.seen / merges.paths;
-			uint64_t took = 0;
-			merges.each( at, lookRad, [&]( const merge::Hit& h ){
-				if( h.s != s || h.dye || h.more <= bounces || h.v + depth >= maxVertices ) return;
-				const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
-				if( !( dot( ns, wi ) > 0.0 && dot( wi, walkG ) > 0.0 ) ) return;
-				double r = lamp.paths() * fabs( h.kF ) / far.seen;
-				if( carved ){		// (as in the look above; ns: the exit's own, without the relief)
-					const double t = lamp.tilt( dot( ns, wi ), dot( wi, walkG ) );
-					r = t > 0.0 ? r / t : 0.0;
-				}
-				if( !( r > 0.0 ) ) return;
-				const double w = mrt::lamp::share( r, h.kF < 0.0f ? (double)h.sX : lamp.everywhere ? 1.0 + (double)h.sX : 1.0 );		// (lampPath: part)
-				const gmVector3 P = lightOf( h );
-				took++;
-				if( lampCheck.on && h.kind != merge::Hit::NONE )
-					LampCheck::add( lampCheck.merged[h.kind], mul( heroBeta(), mul( evalF( wi, 1.0 - sss, 0 ), P ) ) * ( spectralOn ? norm * h.lane[hero0] : norm ) );
-				if( learn::here ) learn::hit( h.tell, pixSamp.pixel, mean3( mul( heroBeta(), mul( evalF( wi, 1.0 - sss, 0 ), P ) ) ) * ( spectralOn ? norm * h.lane[hero0] : norm ) * w * sampleIs, w );
-				if( h.glass ) merge::Store::add( merges.byMergeX, mean3( mul( heroBeta(), mul( evalF( wi, 1.0 - sss, 0 ), P ) ) ) * ( spectralOn ? norm * h.lane[hero0] : norm ) );
-				if( finds::on ) finds::mark( ways.with( finds::Way::D ).to( h.tell ), finds::MERGED, true );
-				if( spectralOn )		// mrt-202: the hit's light at each lane, as above
-					addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm * h.lane[( hero0 + k ) % spectralLanes()] ); }, rdepth );
-				else addLanes( [&]( int k ){ return mul( bet[k], mul( evalF( wi, 1.0 - sss, k ), P ) ) * ( w * norm ); }, rdepth );
-			} );
-			merges.asked.fetch_add( 1, std::memory_order_relaxed );
-			merges.taken.fetch_add( took, std::memory_order_relaxed );
-		}
+		if( walkLook ) lookAt( p, lookRad, [&]( const merge::Hit& h ){
+			if( h.s != s || h.dye ) return;
+			const gmVector3 wi( h.wi[0], h.wi[1], h.wi[2] );
+			if( !( dot( ns, wi ) > 0.0 && dot( wi, walkG ) > 0.0 ) ) return;
+			// (the tilt: as in the look above; ns: the exit's own, without the relief)
+			const double all = takeHit( h, far.seen, 1.0, carved ? lamp.tilt( dot( ns, wi ), dot( wi, walkG ) ) : 1.0, 1.0, finds::Way::D,
+				[&]( int k, const gmVector3& P ){ return mul( evalF( wi, 1.0 - sss, k ), P ); } );
+			if( h.glass ) merge::Store::add( merges.byMergeX, all );
+		} );
 
 		// mrt-180: and is this the last surface before a lamp for one, so that the light samples here
 		//  share with it? lampHere: its q (0: no); where the camera sees it first, no (lamp_paths.h)
 		double lampHere = 0.0;
 		gmVector3 bodyHereG;
-		if( lamp.everywhere && walkExit && !walkLook ){ lampHere = walkQ;  bodyHereG = walkG; }		// (walkLook: as where lampSeen)
-		else if( lamp.everywhere && !lampSeen && ( lampQ > 0.0 || lampGloss ) ){
+		if( lamp.on && walkExit && !walkLook ){ lampHere = walkQ;  bodyHereG = walkG; }		// (walkLook: as where lampSeen)
+		else if( lamp.on && !lampSeen && ( lampQ > 0.0 || lampGloss ) ){
 			lampHere = lampQ > 0.0 ? lampQ : lampPc;
 			bodyHereG = lampG;
 			if( lampGloss ) weighIn();
 		}
-		else if( !lampSeen ) lampHere = hairQ;
 		// the bounce's density toward wi over cos / pi there, one function of the path for all makers
-		auto lampDens = [&]( const gmVector3& wi ) -> double { return hb ? mrt::strand::dens( hb->pdf( wi ) ) : surf.dens( toLw( wi ) ); };
-		if( merges.nearAll && lampGloss && !lampSeen && nearHere() )		// (matt: lampQ has it)
+		auto lampDens = [&]( const gmVector3& wi ) -> double { return surf.dens( toLw( wi ) ); };
+		if( lampGloss && !lampSeen && nearHere() )		// (matt: lampQ has it)
 			if( const double at = nearAt( pPrev, p, dot( lampG, wo ) ); at > 0.0 ) nearHereK = near.k * merges.K[mrt::nearjoin::OTHER] / at;
-		auto nearTo = [&]( double q, const gmVector3& wi ) -> double { return nearHereK > 0.0 ? mrt::nearjoin::shared( q, nearHereK, lampDens( wi ) ) : q; };
+		// mrt-219: where a path goes on from its lobes, beside lampTilt (surface.h way; the walk's exit and hair have their own). Not where lampSeen or it collects
+		auto bodyWay = [&]( const gmVector3& wi ) -> double {
+			return lampGloss ? surf.way( toLw( wi ), toLw( lampG ) ) : 1.0; };
+		//  (nearTo: the caller's bodyWay is in both, as roughWay in nearRoughTo)
+		auto nearTo = [&]( double q, const gmVector3& wi ) -> double { return nearHereK > 0.0 ? mrt::nearjoin::shared( q, nearHereK, lampDens( wi ) / bodyWay( wi ) ) : q; };
 		// lamp::tilt here toward wi, as Scene::lampPath's F takes it from a lamp path: joined or merged here, or gone on from here
-		auto lampTilt = [&]( const gmVector3& wi, const gmVector3& G ) -> double { return hb ? hairWay( wi ) : lamp.tilt( cosTo( wi, ns ), dot( wi, G ) ); };
-		// the weight of a light sample toward y (normal ny, density pl, dist away along wi) on a lamp of
-		//  density pA (mrt-202: under 0: on the environment map, y and ny unused), nothing but thin sheets between (panes: shadowThrough's);
+		auto lampTilt = [&]( const gmVector3& wi, const gmVector3& G ) -> double { return lamp.tilt( cosTo( wi, ns ), dot( wi, G ) ); };
+		// the weight of the light sample ls, of a lamp of density pA (lampDensity), nothing but thin sheets between (panes: shadowThrough's);
 		//  w: its weight where no lamp path brings it
-		//  mirror (mrt-207): the rough mirror share's, not the body's; pl then times the samples taken for it
+		//  mirror (mrt-207): the rough mirror share's, not the body's; n: the samples taken for it
 		const double mirrorHere = roughMirror && !lampSeen ? roughQ : 0.0;
 		// ... where a path goes on from it, lamp::tilt and what its two densities differ by (lamp_paths.cc: F)
 		auto roughWay = [&]( const gmVector3& wi ) -> double {
 			return lamp.tilt( dot( ns, wi ), dot( wi, lampG ) ) * lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) * glossy.way( toLw( wi ) ); };
 		// mrt-212: ... and as nearTo, where x1 was joined to places of such shares: q with that join in it (roughWay's tilt toward wi is in both)
 		double nearRoughK = 0.0;
-		if( merges.nearMirror && roughQ > 0.0 && !lampSeen && nearHere() )
+		if( roughQ > 0.0 && !lampSeen && nearHere() )
 			if( const double at = nearAt( pPrev, p, dot( lampG, wo ) ); at > 0.0 ) nearRoughK = near.k * merges.K[mrt::nearjoin::OTHER] / at;
 		auto nearRoughTo = [&]( double q, const gmVector3& wi ) -> double {
 			return nearRoughK > 0.0 ? mrt::nearjoin::shared( q, nearRoughK, glossy.dens( toLw( wi ) ) / ( lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) * glossy.way( toLw( wi ) ) ) ) : q; };
 		bool lampShare = false;		// (it does)
 		bool sampleShared = false;	// (finds.h: one of them has)
 		double sampleOwn = 0.0;		// (lamp_learn.h: the lamp paths' share of the weight)
-		auto lampSampled = [&]( const gmVector3& wi, gmVector3 y, gmVector3 ny, double dist, double pl, double pA, double w, Light* l, int panes, bool mirror = false ) -> double {
+		auto lampSampled = [&]( const LightSample& ls, double pA, double w, int panes, bool mirror = false, int n = 1 ) -> double {
 			lampShare = false;
+			Light* l = ls.l;
+			const gmVector3& wi = ls.wi;
+			gmVector3 y = ls.y, ny = ls.ny;
+			const double dist = ls.dist, pl = seenPdf( ls ) * n;
 			if( l ) l->lampLeaves( p, wi, y, ny );		// mrt-206
 			const gmVector3& lampHereG = mirror ? lampG : bodyHereG;
 			const double ci = cosTo( wi, ns ), cosL = pA < 0.0 ? 1.0 : -dot( ny, wi );
 			if( !( pA != 0.0 && ci > 0.0 && cosL > 0.0 && cosTo( wi, lampHereG ) > 0.0 ) ) return w;
-			// lamp paths end at a sheet with ink, or relief (not with `--relief-panes`), and past the vertex limit, as a bounce does (mrt-211: a plain one they pass)
+			// lamp paths end at a sheet with ink, and past the vertex limit, as a bounce does (mrt-211: a plain one they pass)
 			if( panes < 0 || ( panes && depth + 1 + panes >= maxVertices ) ) return w;
-			double tl;		// and at a `geometry off` light, as a bounce does (not those from a light without a size)
-			if( !l || l->isArea() ) for( Light* k : lightsInScene )
-				if( k != l && k->stops() && k->hitBy( p, wi, tl ) && tl < dist && k->emitsToward( p ) ) return w;
 			if( far.on && !( farSeen() > 0.0 ) ) return w;
 			if( !mirror && collects( wi ) ) return w;		// (mrt-212: the lamp straight onto the surface that collects)
 			const double here = mirror ? nearRoughTo( mirrorHere, wi ) : nearTo( lampHere, wi );
-			const double q = ( far.on ? here * farSeen() : here ) * ( mirror ? roughWay( wi ) : lampTilt( wi, lampHereG ) );
+			const double q = ( far.on ? here * farSeen() : here ) * ( mirror ? roughWay( wi ) : lampTilt( wi, lampHereG ) * bodyWay( wi ) );
 			if( mirror && !( q > 0.0 ) ) return w;		// (no lamp path goes that way: the bounce says the same, lt.q)
 			lampShare = sampleShared = true;
 			const double dens = mirror ? glossy.dens( toLw( wi ) ) : lampDens( wi );
 			const double sR = mrt::lamp::sampledRatio( pl, ci, fogOn ? dens * lampTr( p, wi, dist ) : dens );
 			const double r = pA < 0.0 ? lamp.weightEnv( toD( p ), toD( wi ), pl, q ) : lamp.weight( toD( y ), toD( -wi ), cosL, pA, q, l );
 			if( l && !l->isArea() ){ const double w = mrt::lamp::sampleShare( sR, r );  sampleOwn = 1.0 - w;  return w; }		// (no bounce meets it)
-			sampleOwn = r / ( 1.0 + sR + r );
-			return sR / ( 1.0 + sR + r );
+			sampleOwn = mrt::lamp::share( r, 1.0 + sR );
+			return mrt::lamp::lightShare( sR, r );
 		};
 
 		struct PtsWay { gmVector3 T;  double k, kept, e; };
@@ -4490,11 +3952,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			return o.k > 0.0;
 		};
 		// the weight of a light sample toward wi, pl its density times the samples taken; under 0: no such way
-		auto ptsSample = [&]( const gmVector3& wi, double dist, double pl, int panes ) -> double {
+		auto ptsSample = [&]( const gmVector3& wi, double pl, int panes ) -> double {
 			PtsWay o;
 			if( !ptsGo || panes || !ptsWay( wi, o ) ) return -1.0;
-			double tl;		// (the points and the bounce end at a `geometry off` light)
-			for( Light* k : lightsInScene ) if( k->stops() && k->hitBy( p, wi, tl ) && tl < dist && k->emitsToward( p ) ) return -1.0;
 			return ptsShare( o.k, o.e * pl, o.kept, o.e * pl );
 		};
 
@@ -4509,44 +3969,37 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			li++;
 			gmVector3 C[PathLanes::N], Cs[PathLanes::N];
 			for( int k = 0; k < nA; k++ ) C[k] = lightAt( light, lam[k], lam[k] );
-			double sp = 1.0;
-			// a spot: a point light's from its centre; an area light's from each point
-			//  on it (spotToward below), as its photons leave (t-f04f26)
-			const bool areaSpot = light->getIsSpot() && light->isArea();
-			if( light->getIsSpot() && !areaSpot ){
-				sp = light->spot( p );
-				if( sp <= 0.0 ) continue;
-				for( int k = 0; k < nA; k++ ) C[k] = C[k] * sp;
-			}
 			// the dye's share: this light at lamS (spectral.h)
-			if( fl )
-				for( int k = 0; k < nA; k++ ) Cs[k] = lightAt( light, lamSK[k], lam[k] ) * ( sp * srcK[k] );
+			if( fl ) for( int k = 0; k < nA; k++ ) Cs[k] = lightAt( light, lamSK[k], lam[k] ) * srcK[k];
 			if( light->isTraced() && !settings.lightSampling )
 				continue;		// brute force: found by the bounces only
 			gmVector3 f[PathLanes::N], ffl[PathLanes::N];
 			// f and the dye's ffl toward wi for each lane; false: nothing reflected in any
-			auto evalLanes = [&]( const gmVector3& wi, double h ){
+			auto evalLanes = [&]( const gmVector3& wi ){
 				bool some = false;
 				for( int k = 0; k < nA; k++ ){
 					f[k] = evalF( wi, 1.0 - sss, k );
 					ffl[k] = fl ? evalFl( wi, 1.0 - sss, k ) : gmVector3();
-					if( !( f[k][0] + f[k][1] + f[k][2] + h <= 0.0 && !any( ffl[k] ) ) ) some = true;
+					if( !( f[k][0] + f[k][1] + f[k][2] <= 0.0 && !any( ffl[k] ) ) ) some = true;
 				}
 				return some;
 			};
 			if( !light->isArea() ){
-				gmVector3 wi = light->getIdentity() == DIR_LIGHT ? light->getVector() : light->getVector() - p;
-				const double lightDist = light->getIdentity() == DIR_LIGHT ? inf : wi.length();
-				if( wi.length() <= gmEPSILON ) continue;
-				wi.normalize();
-				double h = highlight( wi );
+				LightSample ls;
+				if( !sampleLamp( light, p, 0.0, 0.0, ls ) ) continue;
+				const gmVector3& wi = ls.wi;
+				const double lightDist = ls.dist;
+				for( int k = 0; k < nA; k++ ){
+					C[k] = C[k] * ls.spot;
+					if( fl ) Cs[k] = Cs[k] * ls.spot;
+				}
 				double pm;
 				double fm = mirrorF( wi, pm, true );		// mrt-206: a rough mirror's share too, as a metal has it: no bounce meets this lamp
-				if( !evalLanes( wi, h ) && !( fm > 0.0 ) ) continue;
+				if( !evalLanes( wi ) && !( fm > 0.0 ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );		// through thin-walled sheets
 				int panes;
-				if( !shadowThrough( shadowRay, gmEPSILON, lightDist - gmEPSILON, time, tr, trLam, nTr, trAt, &panes ) ) continue;	// to the lamp, not past it
+				if( !shadowThrough( shadowRay, gmEPSILON, ls.reach, time, tr, trLam, nTr, trAt, &panes ) ) continue;
 				// mrt-203, Beer: a lamp in the same glass (no solid glass is between). The dye's light came at lamS
 				if( inside.n ) for( int k = 0; k < nA; k++ ){
 					C[k] = mul( C[k], beer( inside.top(), lightDist, lam[k] ) );
@@ -4555,16 +4008,14 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				// through the fog and volumes to the light (or the fog's side)
 				const double mt = mediaOn ? mediaTr( p, wi, lightDist ) : 1.0;
 				// a point light weakens with the square of the distance (scene.h)
-				if( light->getIdentity() != DIR_LIGHT ){
+				if( !light->far() ){
 					const double fd = light->fade( lightDist );
-					h *= fd;
 					fm *= fd;
 					for( int k = 0; k < nA; k++ ){ f[k] = f[k] * fd;  ffl[k] = ffl[k] * fd; }
 				}
 				if( const double bareP = lampHere > 0.0 && !last && lamp.bareShare > 0.0 ? lampDensity( light ) : 0.0; bareP > 0.0 ){
-					// mrt-203: lamp paths bring its light too, but for the Phong highlight's, h, which only a light sample has
-					const double w = lampSampled( wi, light->far() ? p : light->getVector(), wi * -1.0, lightDist,
-						light->samplePdf( p, wi, lightDist ), bareP, 1.0, light, panes );
+					// mrt-203: lamp paths bring its light too
+					const double w = lampSampled( ls, bareP, 1.0, panes );
 					if( lampCheck.on && lampShare )
 						LampCheck::add( lampCheck.sample[3], mul( heroBeta(), mul( f[0], mul( C[0], tr ) ) ) * ( M_PI * mt ) );
 					if( learn::here && lampShare ){
@@ -4572,12 +4023,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 						if( light->far() ) learnOwn( p, wi, true, v, sampleOwn );
 						else learnNear( p, wi, lightDist, lamp.freePdf( toD( -wi ), 1.0, light ), v, sampleOwn );
 					}
-					for( int k = 0; k < nA; k++ ){ f[k] = f[k] * w;  ffl[k] = ffl[k] * w; }		// (mrt-202: and to a dye. With --lamp-lanes off none come to one: lampHere is 0)
+					for( int k = 0; k < nA; k++ ){ f[k] = f[k] * w;  ffl[k] = ffl[k] * w; }		// (mrt-202: and to a dye.)
 				}
 				// (the mirror's share is weighed apart from the body's: all of it, but where lamp paths come from there too)
 				if( const double bareP = fm > 0.0 && mirrorHere > 0.0 ? lampDensity( light ) : 0.0; bareP > 0.0 ){		// (none at the last vertex: mirrorHere)
-					const double w = lampSampled( wi, light->far() ? p : light->getVector(), wi * -1.0, lightDist,
-						light->samplePdf( p, wi, lightDist ), bareP, 1.0, light, panes, true );
+					const double w = lampSampled( ls, bareP, 1.0, panes, true );
 					if( lampCheck.on && lampShare )
 						LampCheck::add( lampCheck.sample[3], mul( heroBeta(), mul( RK[0], mul( C[0], tr ) ) ) * ( M_PI * mt * fm ) );
 					fm *= w;
@@ -4586,80 +4036,68 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 					const gmVector3 Ct = thinShells ? mul( C[k], sheets( tr, k ) ) : C[k];
 					if( fl ){
 						const gmVector3 Cst = thinShells ? mul( Cs[k], sheets( tr, nA + k ) ) : Cs[k];
-						directK[k] += ( mul( f[k], Ct ) * M_PI + Ct * h + mul( ffl[k], Cst ) * M_PI ) * mt;
+						directK[k] += ( mul( f[k], Ct ) * M_PI + mul( ffl[k], Cst ) * M_PI ) * mt;
 					}
 					else if( mediaOn )
-						directK[k] += ( mul( f[k], Ct ) * M_PI + Ct * h ) * mt;
+						directK[k] += mul( f[k], Ct ) * M_PI * mt;
 					else
-						directK[k] += mul( f[k], Ct ) * M_PI + Ct * h;
+						directK[k] += mul( f[k], Ct ) * M_PI;
 					if( fm > 0.0 ) directK[k] += mul( RK[k], Ct ) * ( M_PI * fm * mt );
 				}
 				continue;
 			}
 			// area light: nL points (lampSamples), MIS with the bounce
 			const int nL = lampSamples( light, bounces == 0, roughMirror );		// (x1: prevX1)
-			const double sa = M_PI / light->solidAngle( p );
 			const double lampPA = ( lampHere > 0.0 || mirrorHere > 0.0 ) && !last ? lampDensity( light ) : 0.0;		// (the last vertex: no bounce, no lamp path)
 			gmVector3 sum[PathLanes::N];
 			for( int j = 0; j < nL; j++ ){
 				double u, v;
-				if( rdepth == 0 && pixSamp.stratify )
+				if( rdepth == 0 )
 					stratified2D( DIM_LIGHT + li, j, nL, u, v );
-				else if( pixSamp.stratify )
-					stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, j, nL, u, v );
 				else
-					sample2D( depth, PSLOT_LIGHT + li, u, v );
-				if( !light->emitsToward( p ) ) break;	// p is behind the rectangle
-				const gmVector3 y = light->pointAt( p, u, v );
-				gmVector3 wi = y - p;
-				double dist = wi.length();
-				if( dist <= gmEPSILON ) continue;
-				wi = wi / dist;
-				const double spk = areaSpot ? light->spotToward( p - y ) : 1.0;
-				if( spk <= 0.0 ) continue;
-				double h = highlight( wi );
+					stratified2D( PDIM_BASE + depth * PDIM_PER_DEPTH + PSLOT_LIGHT + li, j, nL, u, v );
+				LightSample ls;
+				if( !sampleLamp( light, p, u, v, ls ) ) continue;
+				const gmVector3& wi = ls.wi;
+				const double dist = ls.dist, pl = ls.pdf, sa = ls.sa, spk = ls.spot;
 				double pm;
 				const double fm = mirrorF( wi, pm );
-				if( !evalLanes( wi, h ) && !( fm > 0.0 ) ) continue;
-				double pl = light->pdfToward( p, wi, dist );
-				if( pl <= 0.0 ) continue;
+				if( !evalLanes( wi ) && !( fm > 0.0 ) ) continue;
 				shadowRay.set_dir( wi );
 				gmVector3 tr( 1, 1, 1 );
 				int panes;
-				if( !shadowThrough( shadowRay, gmEPSILON, dist - gmEPSILON, time, tr, trLam, nTr, trAt, &panes ) ) continue;
-				double w = nL * pl / ( nL * pl + pdfL( wi ) );
+				if( !shadowThrough( shadowRay, gmEPSILON, ls.reach, time, tr, trLam, nTr, trAt, &panes ) ) continue;
+				double w = mrt::lamp::share( nL * pl, pdfL( wi ) );
 				if( lampPA > 0.0 && lampHere > 0.0 ){
 					// (where a lamp path shares, all three makers count one light sample here: nL is 1 past the
 					//  first surface, or more at a rough mirror's body, whose mean the sum's / nL makes)
-					w = lampSampled( wi, y, lampNormal( light, p, y ), dist, pl, lampPA, w, light, panes );
+					w = lampSampled( ls, lampPA, w, panes );
 				}
 				bool byPts = false;
 				if( ptsGo && light->isTraced() )
-					if( const double wp = ptsSample( wi, dist, ( bounces == 0 ? light->gridN() * light->gridN() : 1 ) * pl, panes ); wp >= 0.0 ) w = wp, byPts = true;
-				// the Phong highlight falls off with a traced light (Light::colorScale)
-				if( light->isTraced() && h > 0.0 ) h *= light->colorScale( p, wi, dist );
+					if( const double wp = ptsSample( wi, ( bounces == 0 ? light->gridN() * light->gridN() : 1 ) * pl, panes ); wp >= 0.0 ) w = wp, byPts = true;
 				const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
 				gmVector3 Cd[PathLanes::N];		// mrt-203, Beer: a lamp in the same glass, as above
 				for( int k = 0; k < nA; k++ ) Cd[k] = inside.n ? mul( C[k], beer( inside.top(), dist, lam[k] ) ) : C[k];
 				if( learn::here && lampPA > 0.0 && lampHere > 0.0 && lampShare && !byPts )
-					learnNear( p, wi, dist, lamp.freePdf( toD( -wi ), -dot( lampNormal( light, p, y ), wi ), light ), mean3( mul( heroBeta(), mul( f[0], mul( Cd[0], tr ) ) ) ) * ( sa * spk * mt * w / ( pl * nL ) ), sampleOwn );
+					learnNear( p, wi, dist, lamp.freePdf( toD( -wi ), -dot( ls.ny, wi ), light ), mean3( mul( heroBeta(), mul( f[0], mul( Cd[0], tr ) ) ) ) * ( sa * spk * mt * w / ( pl * nL ) ), sampleOwn );
 				if( lampPA > 0.0 && lampHere > 0.0 && lampCheck.on && lampShare )
 					LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( f[0], mul( Cd[0], tr ) ) ) * ( sa * spk * mt / ( pl * nL ) ) );
 				double fw = fm * nL / ( nL * pl + pm );		// the mirror share's sample, weighed, over its density
 				if( fm > 0.0 && lampPA > 0.0 && mirrorHere > 0.0 ){
-					const double wm = lampSampled( wi, y, lampNormal( light, p, y ), dist, pl * nL, lampPA, 0.0, light, panes, true );
+					const double wm = lampSampled( ls, lampPA, 0.0, panes, true, nL );
 					if( lampShare ){
 						fw = fm * wm / pl;
 						if( lampCheck.on ) LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( RK[0], mul( Cd[0], tr ) ) ) * ( fm * sa * spk * mt / ( pl * nL ) ) );
 					}
 				}
 				for( int k = 0; k < nA; k++ ){
-					gmVector3 cl = mul( f[k], Cd[k] * sa ) * ( w / pl ) + Cd[k] * h;
+					gmVector3 cl = mul( f[k], Cd[k] * sa ) * ( w / pl );
 					if( fm > 0.0 ) cl += mul( RK[k], Cd[k] * sa ) * fw;
-					if( areaSpot ) cl = cl * spk;
+					cl = cl * spk;
 					if( thinShells ) cl = mul( cl, sheets( tr, k ) );
 					if( fl ){		// (its light passes the sheets at the wavelength the dye takes in)
-						const gmVector3 cd = mul( ffl[k], ( inside.n ? mul( Cs[k], beer( inside.top(), dist, lamSK[k] ) ) : Cs[k] ) * sa ) * ( w / pl * ( areaSpot ? spk : 1.0 ) );
+						const gmVector3 cd = mul( ffl[k], ( inside.n ? mul( Cs[k], beer( inside.top(), dist, lamSK[k] ) ) : Cs[k] ) * sa ) * ( w / pl * spk );
 						cl += thinShells ? mul( cd, sheets( tr, nA + k ) ) : cd;
 					}
 					if( mediaOn )
@@ -4670,170 +4108,72 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			for( int k = 0; k < nA; k++ ) directK[k] += sum[k] / (double)nL;
 		}
-		// one point on the emissive surfaces
-		if( !emitters.empty() ){
-			double u0, u1, u2, unused;
-			sample2D( depth, PSLOT_EMIT_A, u1, u2 );
-			sample2D( depth, PSLOT_EMIT_B, u0, unused );
-			gmVector3 y, ny;
-			double pA;
-			surface_t* onSurf = nullptr;
-			gmVector3 E = sampleEmitter( p, u0, u1, u2, y, ny, pA, &onSurf, time );
-			gmVector3 wi = y - p;
-			double dist = wi.length();
-			if( dist > gmEPSILON ){
-				wi = wi / dist;
-				double cosY = -dot( ny, wi );		// one-sided: p must be in front
-				gmVector3 f[PathLanes::N];
-				bool some = false;
-				for( int k = 0; k < nA; k++ ){
-					f[k] = evalF( wi, 1.0 - sss, k );
-					gmVector3 dye;
-					if( fl ) dye = evalFl( wi, 1.0 - sss, k ) * flRatioK[k];	// RGB emission at lamS
-					if( inside.n ){		// mrt-203, Beer: a lamp in the same glass, as above
-						f[k] = mul( f[k], beer( inside.top(), dist, lam[k] ) );
-						if( fl ) dye = mul( dye, beer( inside.top(), dist, lamSK[k] ) );
-					}
-					if( fl ) f[k] += dye;
-					if( f[k][0] + f[k][1] + f[k][2] > 0.0 ) some = true;
+		if( learn::here && lampHere > 0.0 && !last ) learn::seen( p, mean3( betaSum() ) );
+		// one point on the glowing surfaces and one direction on the environment, MIS with the bounce. The Phong highlight
+		//  takes the environment as a light of colour Le dw / pi (a light of colour C gives C h)
+		for( int from = 0; from < 2; from++ ){
+			LightSample ls;
+			if( !( from ? sampleSky( p, depth, ls ) : sampleGlow( p, depth, time, ls ) ) ) continue;
+			const gmVector3 &wi = ls.wi, &E = ls.E;
+			const double pe = ls.pdf;
+			const bool dimmed = ls.on && inside.n;		// mrt-203, Beer: a lamp in the same glass, as above
+			gmVector3 f[PathLanes::N];
+			bool some = false;
+			for( int k = 0; k < nA; k++ ){
+				f[k] = evalF( wi, 1.0 - sss, k );
+				gmVector3 dye;
+				if( fl ) dye = evalFl( wi, 1.0 - sss, k ) * flRatioK[k];	// RGB light at lamS
+				if( dimmed ){
+					f[k] = mul( f[k], beer( inside.top(), ls.dist, lam[k] ) );
+					if( fl ) dye = mul( dye, beer( inside.top(), ls.dist, lamSK[k] ) );
 				}
-				double pm;
-				const double fm = mirrorF( wi, pm );
-				if( cosY > 1e-6 && pA > 0.0 && ( some || fm > 0.0 ) ){
-					shadowRay.set_dir( wi );
-					gmVector3 tr( 1, 1, 1 );
-					int panes;
-					if( shadowThrough( shadowRay, gmEPSILON, dist * ( 1.0 - 1e-4 ) - gmEPSILON, time, tr, trLam, nTr, trAt, &panes ) ){
-						double pe = pA * dist * dist / cosY;
-						double w = pe / ( pe + pdfL( wi ) );
-						if( lampHere > 0.0 && !last ){
-							w = lampSampled( wi, y, ny, dist, pe, lampDensity( onSurf, time ), w, nullptr, panes );
-						}
-						bool byPts = false;
-						if( ptsGo && lampImages.glow && lampImageGlow( onSurf ) )
-							if( const double wp = ptsSample( wi, dist, pe, panes ); wp >= 0.0 ) w = wp, byPts = true;
-						const double mt = mediaOn ? mediaTr( p, wi, dist ) : 1.0;
-						if( learn::here && lampHere > 0.0 && !last && lampShare && !byPts )
-							learnNear( p, wi, dist, lamp.freePdf( toD( -wi ), cosY, nullptr ), mean3( mul( heroBeta(), mul( f[0], mul( E, tr ) ) ) ) * ( w * mt / pe ), sampleOwn );
-						if( lampHere > 0.0 && !last && lampCheck.on && lampShare )
-							LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( f[0], mul( E, tr ) ) ) * ( mt / pe ) );
-						double fw = fm / ( pe + pm );
-						if( fm > 0.0 && mirrorHere > 0.0 && !last ){
-							const double wm = lampSampled( wi, y, ny, dist, pe, lampDensity( onSurf, time ), 0.0, nullptr, panes, true );
-							if( lampShare ){
-								fw = fm * wm / pe;
-								if( lampCheck.on ) LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( RK[0], mul( inside.n ? mul( E, beer( inside.top(), dist, lam[0] ) ) : E, tr ) ) ) * ( fm * mt / pe ) );
-							}
-						}
-						for( int k = 0; k < nA; k++ ){
-							gmVector3 ce = mul( f[k], E ) * ( w / pe * mt );
-							if( fm > 0.0 ) ce += mul( RK[k], inside.n ? mul( E, beer( inside.top(), dist, lam[k] ) ) : E ) * ( fw * mt );
-							directK[k] += thinShells ? mul( ce, sheets( tr, k ) ) : ce;
-						}
-					}
+				if( fl ) f[k] += dye;
+				if( any( f[k] ) ) some = true;
+			}
+			double pm;
+			const double fm = mirrorF( wi, pm );
+			if( !( some || fm > 0.0 ) ) continue;
+			shadowRay.set_dir( wi );
+			gmVector3 tr( 1, 1, 1 );
+			int panes;
+			if( !shadowThrough( shadowRay, gmEPSILON, ls.reach, time, tr, trLam, nTr, trAt, &panes ) ) continue;
+			const double lampPA = ( lampHere > 0.0 || mirrorHere > 0.0 ) && !last ? lampDensity( ls, time ) : 0.0;
+			double w = mrt::lamp::share( pe, pdfL( wi ) );
+			bool shared = false, byPts = false;		// (by lamp paths; by the lamp images' points)
+			if( lampPA != 0.0 && lampHere > 0.0 ){
+				w = lampSampled( ls, lampPA, w, panes );
+				shared = lampShare;
+			}
+			if( ptsGo && ( ls.on ? lampImages.glow && lampImageGlow( ls.on ) : lampImages.sky ) )
+				if( const double wp = ptsSample( wi, seenPdf( ls ), panes ); wp >= 0.0 ) w = wp, byPts = true;
+			const double mt = mediaOn ? mediaTr( p, wi, ls.dist ) : 1.0;
+			if( learn::here && shared && !byPts ){
+				const double v = mean3( mul( heroBeta(), mul( f[0], mul( E, tr ) ) ) ) * ( w * mt / pe );
+				if( ls.on ) learnNear( p, wi, ls.dist, lamp.freePdf( toD( -wi ), -dot( ls.ny, wi ), nullptr ), v, sampleOwn );
+				else learnOwn( p, wi, false, v, sampleOwn );
+			}
+			if( shared && lampCheck.on )
+				LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( f[0], mul( E, tr ) ) ) * ( mt / pe ) );
+			auto mirrored = [&]( int k ){ return dimmed ? mul( E, beer( inside.top(), ls.dist, lam[k] ) ) : E; };		// (f has it)
+			double fw = fm / ( pe + pm );
+			if( fm > 0.0 && lampPA != 0.0 && mirrorHere > 0.0 ){
+				const double wm = lampSampled( ls, lampPA, 0.0, panes, true );
+				if( lampShare ){
+					fw = fm * wm / pe;
+					if( lampCheck.on ) LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( RK[0], mul( mirrored( 0 ), tr ) ) ) * ( fm * mt / pe ) );
 				}
 			}
-		}
-		if( learn::here && lampHere > 0.0 && !last ) learn::seen( p, mean3( betaSum() ) );
-		// one direction on the environment, MIS with the bounce. The Phong highlight
-		//  takes it as a light of colour Le dw / pi (a light of colour C gives C h)
-		if( env ){
-			double u, v, pe;
-			sample2D( depth, PSLOT_ENV, u, v );
-			gmVector3 wi;
-			const gmVector3 Le = env->sample( u, v, wi, pe );
-			if( pe > 0.0 ){
-				gmVector3 f[PathLanes::N];
-				double h = highlight( wi );
-				bool some = false;
-				for( int k = 0; k < nA; k++ ){
-					f[k] = evalF( wi, 1.0 - sss, k );
-					if( fl ) f[k] += evalFl( wi, 1.0 - sss, k ) * flRatioK[k];	// the sky at lamS
-					if( f[k][0] + f[k][1] + f[k][2] + h > 0.0 ) some = true;
-				}
-				double pm;
-				const double fm = mirrorF( wi, pm );
-				if( some || fm > 0.0 ){
-					shadowRay.set_dir( wi );
-					gmVector3 tr( 1, 1, 1 );
-					int panes;
-					if( shadowThrough( shadowRay, gmEPSILON, inf, time, tr, trLam, nTr, trAt, &panes ) ){
-						double w = pe / ( pe + pdfL( wi ) );
-						if( lampHere > 0.0 && !last && lamp.envShare > 0.0 ){		// mrt-202
-							w = lampSampled( wi, p, wi, inf, env->pdf( wi ), -1.0, w, nullptr, panes );
-						}
-						bool byPts = false;
-						if( ptsGo && lampImages.sky )
-							if( const double wp = ptsSample( wi, inf, env->pdf( wi ), panes ); wp >= 0.0 ) w = wp, byPts = true;
-						const double mt = mediaOn ? mediaTr( p, wi, inf ) : 1.0;
-						if( learn::here && lampHere > 0.0 && !last && lamp.envShare > 0.0 && lampShare && !byPts )
-							learnOwn( p, wi, false, mean3( mul( heroBeta(), mul( f[0], mul( Le, tr ) ) ) ) * ( w * mt / pe ), sampleOwn );
-						if( lampHere > 0.0 && !last && lamp.envShare > 0.0 && lampCheck.on && lampShare )
-							LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( f[0], mul( Le, tr ) ) ) * ( mt / pe ) );
-						double fw = fm / ( pe + pm );
-						if( fm > 0.0 && mirrorHere > 0.0 && !last && lamp.envShare > 0.0 ){
-							const double wm = lampSampled( wi, p, wi, inf, env->pdf( wi ), -1.0, 0.0, nullptr, panes, true );
-							if( lampShare ){
-								fw = fm * wm / pe;
-								if( lampCheck.on ) LampCheck::add( lampCheck.sample[0], mul( heroBeta(), mul( RK[0], mul( Le, tr ) ) ) * ( fm * mt / pe ) );
-							}
-						}
-						for( int k = 0; k < nA; k++ ){
-							gmVector3 c = mul( f[k], Le ) * ( w / pe ) + Le * ( h / ( M_PI * pe ) );
-							if( fm > 0.0 ) c += mul( RK[k], Le ) * fw;
-							if( thinShells ) c = mul( c, sheets( tr, k ) );
-							directK[k] += mediaOn ? c * mt : c;
-						}
-					}
-				}
+			for( int k = 0; k < nA; k++ ){
+				gmVector3 c = mul( f[k], E ) * ( w / pe * mt );
+				if( fm > 0.0 ) c += mul( RK[k], mirrored( k ) ) * ( fw * mt );
+				directK[k] += thinShells ? mul( c, sheets( tr, k ) ) : c;
 			}
 		}
 		if( sss > 0.0 && !m->subsurfaceWalk() )
 			for( int k = 0; k < nA; k++ )
 				directK[k] += calcSubsurface( s, m, ray, hit, albedoK[k], time, inside.top(), lam[k] ) * sss;		// (inside: mrt-203, Beer)
-		mark( onHair ? finds::Way::H : lay ? finds::Way::G : finds::Way::D, finds::SAMPLE, sampleShared );
-		addLanes( [&]( int k ){ return mul( bet[k], directK[k] ); }, rdepth );
-
-		// mrt-167, `aim_at_glow`: one direction at the glowing gas, and all the glow along it, MIS with
-		//  the bounce. (The profile's subsurface: its bounce carries the whole albedo, so this does)
-		if( !glowGrids.empty() ){
-			gmVector3 wi, f[PathLanes::N], dye[PathLanes::N];
-			if( glowAim( glowGrids, p, depth, wi ) ){
-				const double share = sss > 0.0 && !m->subsurfaceWalk() ? 1.0 : 1.0 - sss;
-				bool some = false;
-				for( int k = 0; k < nA; k++ ){
-					f[k] = evalF( wi, share, k );
-					if( fl ) dye[k] = evalFl( wi, share, k ) * flRatioK[k];	// the glow at lamS
-					const gmVector3 all = f[k] + dye[k];
-					if( all[0] + all[1] + all[2] > 0.0 ) some = true;
-				}
-				if( some ){
-					gmVector3 b;
-					for( int k = 0; k < nA; k++ ) b += mul( bet[k], f[k] + dye[k] ) * ( nA > 1 ? cw[k] : 1.0 );
-					double s = 0.0, r = 0.0;		// mrt-203: as lampSampled
-					const double ci = cosTo( wi, ns );
-					if( lamp.gasShare > 0.0 && lampHere > 0.0 && !last && ci > 0.0 && cosTo( wi, bodyHereG ) > 0.0 && ( !far.on || farSeen() > 0.0 ) && !collects( wi ) ){
-						r = gasRatio( p, wi, ( far.on ? lampHere * farSeen() : nearTo( lampHere, wi ) ) * lampTilt( wi, bodyHereG ) );
-						if( r > 0.0 ) s = mrt::lamp::sampledRatio( 1.0, ci, lampDens( wi ) );
-					}
-					const int room = maxVertices - depth - 2;
-					if( glowHued && lambda > 0.0 ){		// mrt-201
-						GlowLanes by;
-						for( int k = 0; k < nA; k++ ){
-							const double c = nA > 1 ? cw[k] : 1.0;
-							by.add( lam[k], mul( bet[k], f[k] ) * c );
-							if( fl && lamSK[k] > 0.0 ) by.add( lamSK[k], mul( bet[k], dye[k] ) * c );
-						}
-						aimGlow( p, wi, b, pdfL( wi ), rdepth, s, r, room, onHair, 0.0, &by );
-					}
-					else if( glowByLane() ) for( int k = 0; k < nA; k++ ){		// mrt-203 (a dye's light comes at lamS through the glass)
-						aimGlow( p, wi, mul( bet[k], f[k] ) * ( nA > 1 ? cw[k] : 1.0 ), pdfL( wi ), rdepth, s, r, room, onHair, lam[k] );
-						if( fl && lamSK[k] > 0.0 ) aimGlow( p, wi, mul( bet[k], dye[k] ) * ( nA > 1 ? cw[k] : 1.0 ), pdfL( wi ), rdepth, s, r, room, onHair, lamSK[k] );
-					}
-					else aimGlow( p, wi, b, pdfL( wi ), rdepth, s, r, room, onHair );
-				}
-			}
-		}
+		mark( onHair ? finds::Way::H : finds::Way::D, finds::SAMPLE, sampleShared );
+		addLanes( [&]( int k ){ return mul( bet[k], directK[k] ); } );
 
 		// the caustic map, at the path's first diffuse vertex (not clamped: it is smooth)
 		bool causticHere = false;
@@ -4843,7 +4183,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			mark( finds::Way::D, finds::OTHER, false );
 			if( E[0] + E[1] + E[2] > 0.0 )
 				addLanes( [&]( int k ){
-					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * surf.under() ); }, 0 );
+					return mul( bet[k], mul( kdK[k], E ) ) * ( ( 1.0 - sss ) / M_PI * surf.under() ); } );
 		}
 
 		// traced caustics: the chains through glass or a mirror to the lights
@@ -4851,75 +4191,42 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		const bool chainAt = !mneeKept.empty() && lampChainAt( s );
 		const bool mneeHere = mneeOn && !walkExit && !sheet && !isMetal && !layered && !onHair && !fl && ( aD > 0.0 || chainAt );
 		if( mneeHere ){
-			mneeFrom.p = p;  mneeFrom.ns = ns;  mneeFrom.rdepth = rdepth;
+			mneeFrom.p = p;  mneeFrom.ns = ns;
 			// no bounce, or not enough vertices left for glass, glass, lamp; or the profile's
 			//  subsurface, whose bounce carries the whole albedo and not 1 - sss of it
-			mneeFrom.lampG = ( lampQ > 0.0 || lampGloss ) && bounces < maxBounces ? lampG : gmVector3();
-			mneeFrom.lampMirror = lamp.everywhere && bounces + 1 < maxBounces;		// (a bounce ends at a mirror once they are used up)
+			mneeFrom.lampG = lampQ > 0.0 || lampGloss ? lampG : gmVector3();
+			mneeFrom.lampMirror = lamp.on;		// (a bounce ends at a mirror once they are used up)
 			mneeFrom.shared = far.on ? &farShared : nullptr;
 			mneeFrom.in = inside.n ? &inside : nullptr;
 			const std::function<bool( const gmVector3&, int, int )> ptsChain = [&]( const gmVector3& wi, int len, int rough ){ return ptsOwn( wi, len, rough ); };
 			mneeFrom.pts = ptsGo ? &ptsChain : nullptr;
 			const std::function<bool( const gmVector3& )> wideFor = [&]( const gmVector3& wi ){ return surf.narrow( toLw( wi ) ) == 0; };
-			mneeFrom.wide = chainAt && bounces + 1 < maxBounces ? &wideFor : nullptr;		// (a bounce ends at the mirror once they are used up, a lamp path too)
-			mneeFrom.all = bounces >= maxBounces || depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
+			mneeFrom.wide = chainAt ? &wideFor : nullptr;		// (a bounce ends at the mirror once they are used up, a lamp path too)
+			mneeFrom.all = depth + 3 >= maxVertices || ( sss > 0.0 && !m->subsurfaceWalk() );
+			gmVector3 byPrism;
 			const gmVector3 E = mneeDirect( mneeFrom, depth, lambda, time,
-				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); } );
+				[&]( const gmVector3& wi ){ return evalF( wi, 1.0 - sss, 0 ); }, &byPrism );
 			mneeFrom.pts = nullptr;
 			mneeFrom.wide = nullptr;
 			mark( finds::Way::D, finds::CHAIN, false );
-			if( E[0] + E[1] + E[2] > 0.0 )
-				addRadiance( L, mul( heroBeta(), E ), rdepth, clampMax );
+			if( E[0] + E[1] + E[2] > 0.0 ){
+				const gmVector3 all = mul( heroBeta(), E ), part = mul( heroBeta(), byPrism );
+				addRadiance( L, all );
+				// mrt-202: solved at the camera's own wavelength, so not for its four to share (camSplit): else a rainbow is white
+				if( camSplit && !splitDone && max3( part ) > 0.0 && std::isfinite( all[0] + all[1] + all[2] ) ) shared -= part;
+			}
 		}
 
 		pixSamp.primary = false;	// from here on, not the camera ray's first hit
 
 		////////// the bounce //////////
-		if( bounces >= maxBounces || lastVertex( depth ) )
+		if( lastVertex( depth ) )
 			break;
 		double u, v, c, c2;
 		sample2D( depth, PSLOT_BSDF, u, v );
 		sample2D( depth, PSLOT_CHOICE, c, c2 );
 		gmVector3 wi;
-		bool gBounce = false;		// mrt-118: a guided vertex's non-mirror bounce
-		if( guided && c >= pMirror ){
-			// the mirror keeps its pick (c < pMirror, below); the rest of the time a
-			//  direction from the guide (ALPHA) or from the BSDF's non-mirror lobes as the
-			//  branches below sample them, weighed by the whole f cos over the mixture's
-			//  pdf (one-sample MIS, balance heuristic; pdfMix carries the 1 - pMirror)
-			auto aimedAt = [&]( double u, double v, double cc, gmVector3& wi, double& pdf ) -> bool {
-							if( cc < guiding::ALPHA ){
-					double pg;
-					wi = gTree->sample( gLeaf, u, v, pg );
-				}
-				else{
-					cc = ( cc - guiding::ALPHA ) / ( 1.0 - guiding::ALPHA );
-					if( lay ){
-						gmVector3 wiL;
-						if( !lay->sample( u, v, cc, wiL ) ) return false;
-						wi = fromLw( surf.toWorld( toLw( wiL ) ) );
-					}
-					else{
-						Surf::Sampled o;
-						if( !surf.sample( u, v, cc, o ) ) return false;
-						wi = fromLw( o.wi );
-					}
-				}
-				if( dot( wi, ns ) <= 0.0 ) return false;		// below the surface: nothing reflected
-				pdf = pdfMix( wi );
-				if( !( pdf > 0.0 ) ) return false;
-				return true;
-			};
-			double pdf;
-			if( !aimedAt( u, v, ( c - pMirror ) / ( 1.0 - pMirror ), wi, pdf ) ) break;
-			for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], evalF( wi, 1.0, k ) ) / pdf;
-			pdfPrev = pdf;
-			specular = false;
-			causticCovered = false;
-			bounces++;
-			gBounce = true;
-		}
-		else if( hb ){
+		if( hb ){
 			// a lobe (R, TT, TRT or the rest) picked by c, then its cone and azimuth
 			gmVector3 fh;		// lambda-free (RGB)
 			const double pdf = hb->sample( c, u, v, wi, fh );
@@ -4930,22 +4237,9 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			causticCovered = false;
 			bounces++;
 		}
-		else if( lay ){
-			// one lobe, picked by c; the weight is the whole f cos over the mixture pdf
-			gmVector3 wiL;
-			if( !lay->valid() || !lay->sample( u, v, c, wiL ) ) break;
-			const double pdf = lay->pdf( wiL );
-			if( pdf <= 0.0 ) break;
-			beta = mul( beta, lay->evalCos( wiL ) ) / pdf;
-			wi = fromLw( surf.toWorld( toLw( wiL ) ) );
-			pdfPrev = pdf;
-			specular = false;
-			causticCovered = false;
-			bounces++;
-		}
 		else if( c < pMirror ){
 			// mirror, roughened by gloss as in Whitted: a rough GGX mirror (mrt-95,
-			//  microfacet.h), or the 2007 cone with `gloss_cone on`
+			//  microfacet.h)
 			wi = d - ns * ( 2.0 * dot( d, ns ) );
 			double g = m->getGloss();
 			double roughW = 1.0, mirrorPdf = 0.0;		// (mirrorPdf: roughMirror's bounce)
@@ -4960,26 +4254,19 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			// mrt-207: so is a narrow rough one (surface.h looksPast; a wide one was joined and looked at above). It costs a bounce,
 			//  which the look leaves out of what a hit may have had (Hit::more)
-			if( lamp.everywhere && lobe && eyeWas >= 0 && eyeWas < lampimage::FAR && ( merges.on || pointsGo ) ){
+			if( lamp.on && lobe && eyeWas >= 0 && eyeWas < lampimage::FAR && ( merges.on || pointsGo ) ){
 				eyeLen = eyeWas + 1;  eyeDist += tHit;  eyeMirror = eyeLobe = true;
 			}
 			if( eyeWas < 0 && pointsGo && ptsWas < lampimage::FAR ){ ptsLen = ptsWas + 1;  eyeLobe = g > 0.0; }
 			mirrorSince = true;
 			if( g <= 0.0 )
 				outDiff = specDiff( ns, ngFront ? 1.0 : -1.0, texfilter::OffMirror() );
-			if( g > 0.0 && !settings.glossCone ){
+			if( g > 0.0 ){
 				mrt::lw::V3<double> o;
 				roughW = glossy.sample( u, v, o );
 				if( !( roughW > 0.0 ) ) break;		// it never left the facets
 				wi = fromLw( o );
 				mirrorF( wi, mirrorPdf );
-				bounces++;
-			}
-			else if( g > 0.0 ){
-				gmVector3 a, b;
-				frameAround( wi, a, b );
-				wi = wi + a * ( g * ( u - 0.5 ) ) + b * ( g * ( v - 0.5 ) );
-				wi.normalize();
 				bounces++;
 			}
 			if( dot( wi, ns ) <= 0.0 ) break;
@@ -5000,8 +4287,8 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			specular = true;
 			if( causticCovered && !isCausticCaster( m ) )
 				causticCovered = false;		// photons don't come this way
-			if( photonFallbackCaster( m, settings.glossCone ) ) causticFb = true;
-			if( mapsOnly( s, settings.glossCone ) ) causticOnly = true;
+			if( photonFallbackCaster( m ) ) causticFb = true;
+			if( mapsOnly( s ) ) causticOnly = true;
 			if( mneeTrack ){
 				if( mneeLen == 0 && g <= 0.0 && !relief && !walkExit && ( mneeMirror( m ) || flatMirror( s ) ) ){
 					mneeLen = 1;  mneeR = true;
@@ -5026,16 +4313,17 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const bool lampWalk = lamp.wax && ( lt.first || !lampSeen ) && lampGloss && !lampBsdf && lampWax( s );
 				// mrt-193: or seen through glass alone, where the look was made (lookRad): the lamp paths' hits near
 				//  where the walk comes out are merged there (the look above, walkLook); by a mirror share, sharp or narrow, the same.
-				//  (Under relief: lampWalkLook. A lamp path's own walk is not shared there: lampWax)
+				//  (Under relief too: the exit does not read the texture, so it has the smooth normal there, and by that the look gives a hit the
+				//  lamp::tilt it was kept without. A lamp path's own walk is not shared there: lampWax)
 				// mrt-206: or seen directly, where a texture bars the lamp paths' own walk (lampWax: they would need the
 				//  colour of the point they come out at before they go in): this walk has its own point's colour,
 				//  so the hits are merged at its exit too, with a radius taken for that alone
-				const bool waxOwn = merges.on && lt.first && !lampFar && lampGloss && !lampBsdf && lampWalkLook( s ) && !lampWax( s );
+				const bool waxOwn = merges.on && lt.first && !lampFar && lampGloss && !lampBsdf && !lampWax( s );
 				if( waxOwn ){
 					const double at[3] = { p[0], p[1], p[2] };
 					lookRad = mrt::merge::radius( merges.coef, merges.fromEye( at ), merges.fromEye( at ) );
 				}
-				const bool waxLook = lookRad > 0.0 && lampGloss && !lampBsdf && lampWalkLook( s );
+				const bool waxLook = lookRad > 0.0 && lampGloss && !lampBsdf;
 				SssEnds ends;
 				if( !sssWalk( s, p, ngs, albedo, m->getSubsurfaceRadius(), walked, time, pi, ni, T, lampWalk || waxLook ? &ends : nullptr ) )
 					break;		// absorbed inside
@@ -5091,7 +4379,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				const double pE = sKd / ( sKd + sKfl );
 				if( ul < pE )
 					for( int k = 0; k < nA; k++ ) bet[k] = mul( bet[k], kdK[k] ) * ( o.scale / pE );
-				else if( nA > 1 && spectral::dyeLanes() ){
+				else if( nA > 1 ){
 					// mrt-202: every lane goes on, to a source wavelength of its own (optics::heroU: each is as likely
 					//  anywhere as the hero's). One with none to go to ends; it still counts in the lanes' shares.
 					//  They are no longer the pass's wavelengths, and no lamp path's hit is asked for after it: a dye is wide (surface.h
@@ -5136,13 +4424,13 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			lt.q = dot( wi, walkG ) > 0.0 ? walkQ * lamp.tilt( dot( ns, wi ), dot( wi, walkG ) ) : 0.0;
 			if( lt.first || walkLook ) lt.cls = 0;		// (mrt-212: its walk was x1's)
 			lt.first = lt.glass = false;
-			lt.deep = lamp.everywhere && !walkLook;  lt.cosI = dot( ns, wi );  lt.dens = 1.0;		// (walkLook: as where lampSeen)
+			lt.deep = lamp.on && !walkLook;  lt.cosI = dot( ns, wi );  lt.dens = 1.0;		// (walkLook: as where lampSeen)
 		}
 		else if( onHair && ( lampSeen || lt.q > 0.0 ) ){		// mrt-206
-			lt.q = !( hairQ > 0.0 ) ? 0.0 : lampSeen ? mrt::strand::seen( hairQ, dot( hairN, wi ), hb->pdf( wi ) ) : hairQ * hairWay( wi );
+			lt.q = 0.0;		// (lamp paths end at a hair)
 			near.k = 0.0;
 			lt.first = lt.glass = false;
-			lt.deep = lamp.everywhere && !lampSeen;  lt.cosI = 1.0;  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0;
+			lt.deep = lamp.on && !lampSeen;  lt.cosI = lt.dens = 1.0;
 		}
 		else if( lampSeen || lt.q > 0.0 ){		// mrt-160: after a sharp mirror (not the first vertex), or as matt
 			const bool rough = specular && glossA > 0.0;		// mrt-207: a rough mirror share, weighed apart: as roughQ says
@@ -5152,7 +4440,7 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 				lt.cosI = dot( ns, wi );
 				lt.dens = lt.q > 0.0 ? glossy.dens( toLw( wi ) ) : 1.0;
 			}
-			else if( specular ? lampSeen || !lampOk || m->getGloss() > 0.0 || ( !lampReliefMirror( s ) && ( carved || photonFallbackCaster( m, settings.glossCone ) ) ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
+			else if( specular ? lampSeen || !lampOk || m->getGloss() > 0.0 || ( !lampReliefMirror( s ) && ( carved || photonFallbackCaster( m ) ) ) : !( lampQ > 0.0 || lampGloss ) ) lt.q = 0.0;
 			else if( takes ){
 				lt.q = surf.dens( toLw( wi ) );
 				far.on = lt.later = true;  far.seen = seenLater;
@@ -5163,21 +4451,15 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 			}
 			else if( !specular ) lt.q = lampQ;
 			if( lt.q > 0.0 && cosTo( wi, lampG ) <= 0.0 ) lt.q = 0.0;
-			if( lt.q > 0.0 && !rough ) lt.q *= ( specular ? lamp.tilt( dot( ns, wi ), dot( wi, lampG ) ) : lampTilt( wi, lampG ) ) * ( specular ? lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) : 1.0 );
+			if( lt.q > 0.0 && !rough ) lt.q *= ( specular ? lamp.tilt( dot( ns, wi ), dot( wi, lampG ) ) : lampTilt( wi, lampG ) ) * ( specular ? lamp.tilt( dot( wo, lampG ), dot( wo, ns ) ) : lampSeen || takes ? 1.0 : bodyWay( wi ) );
 			near.k = 0.0;		// mrt-212
 			if( nearA > 0.0 && lt.q > 0.0 && ( specular ? rough && nearRough : nearBody ) ){
 				near.k = mrt::nearjoin::from( nearA, lamp.paths(), ( rough ? glossy.dens( toLw( wi ) ) : surf.dens( toLw( wi ) ) ) * cosTo( wi, ns ) / M_PI );
 				near.x1 = p;
 			}
 			lt.first = lt.glass = false;
-			if( lamp.everywhere && specular ) lt.glass = lt.q > 0.0 && !( rough && lampSeen );		// (seen first: the lamp straight onto it is no lamp path's)
-			else if( lamp.everywhere ){ lt.deep = !lampSeen && !takes;  lt.cosI = cosTo( wi, ns );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
-		}
-		if( merges.second && !x2.done && ( !specular || glossA > 0.0 ) ){		// (a sharp mirror passes the path on)
-			if( specular || walkExit || walkQ > 0.0 || onHair || !( lt.q > 0.0 ) ) x2.on = false;
-			else if( lampSeen ){ x2.on = lampFar && surf.narrow( toLw( wi ) ) == 0;  x2.len = 0.0;  x2.least = leastX2; }
-			else if( x2.on && seenX2 > 0.0 ){ x2.done = true;  x2.on = false;  x2.ratio = seenX2 / ( lampQ * ( far.on ? far.seen : 1.0 ) ); }
-			else x2.on = false;
+			if( lamp.on && specular ) lt.glass = lt.q > 0.0 && !( rough && lampSeen );		// (seen first: the lamp straight onto it is no lamp path's)
+			else if( lamp.on ){ lt.deep = !lampSeen && !takes;  lt.cosI = cosTo( wi, ns );  lt.dens = lt.deep && lt.q > 0.0 ? lampDens( wi ) : 1.0; }
 		}
 		//  (a surface that only passes them on leaves lt.cls as it is. specular with a q: seen first, a wide rough mirror share)
 		if( walkExit ? !( walkQ > 0.0 ) : lampSeen || takes || !( lt.q > 0.0 ) )
@@ -5195,18 +4477,11 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		if( solid || relief ){
 			const double g = surf.through( toLw( wi ) );
 			if( g <= 0.0 ) break;		// into the solid or the surface: lost
-			if( !gBounce ) scaleAll( g );		// (a guided bounce's evalF has it)
+			scaleAll( g );
 		}
 		if( deadAll() )
 			break;
-		// mrt-118, a training pass: note this bounce (its pdf given that the mirror wasn't
-		//  picked, and the lanes' throughput after it; before the roulette, whose 1 / (1 - q)
-		//  the radiance that comes back carries)
-		if( gRec && !specular && pdfPrev > 0.0 ){
-			const double thr = mean3( plainSum() );
-			if( thr > 0.0 ) gv.push_back( { p, wi, L, pdfPrev / ( 1.0 - pMirror ), thr } );
-		}
-		if( finds::on ) leaves( specular ? m->getGloss() > 0.0 ? finds::Way::G : finds::Way::M : onHair ? finds::Way::H : lay || ( !walkExit && surf.narrow( toLw( wi ) ) > 0 ) ? finds::Way::G : finds::Way::D );
+		if( finds::on ) leaves( specular ? m->getGloss() > 0.0 ? finds::Way::G : finds::Way::M : onHair ? finds::Way::H : !walkExit && surf.narrow( toLw( wi ) ) > 0 ? finds::Way::G : finds::Way::D );
 		pPrev = p;
 		tShell = 0.0;
 		shellRun = 0;
@@ -5216,31 +4491,10 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 		ray.set_origin( p );
 		ray.set_dir( wi );
 		ray.diff = outDiff;		// a perfect mirror's; invalid after any other bounce
-		// Russian roulette after bounce 3; mrt-121: a guided vertex's non-mirror bounce
-		//  adjoint-driven once the training passes give a pixel estimate (adrrs)
-		if( gBounce ){
-			if( guidePixel ? adrrs( c2, gSamp->radiance( gLeaf, wi ), depth ) : depth >= 3 && roulette( c2, leastAt( depth ) ) )
-				break;
-		}
-		else if( ends( c2, depth ) )
+		if( ends( c2, depth, specular ) )
 			break;
 	}
-	if( numGlow ){
-		hairSkip::clear();
-		for( int i = 0; i < numGlow; i++ ) sendGlow( glowWait[i], nullptr );
-		numGlow = 0;
-	}
 	if( !splitDone ) shared += L - branchL;
-	// mrt-118: each noted bounce's incident radiance, Li = (what came back after it) / (the
-	//  throughput after it), recorded as Li / pdf (Mueller et al. 2017). Scalar (the mean
-	//  of RGB): it only shapes the guide, whose pdf stays exact whatever it learns
-	if( gRec ){
-		for( const GVert& g : gv ){
-			const double li = std::max( 0.0, mean3( L - g.L ) ) / g.thr;
-			guide->record( g.p, g.w, li / g.pdf );
-		}
-		gv.clear();
-	}
 	if( !numWaiting )
 		break;
 	// the next branch, from the glass where it was left. It has made no matt bounce: what
@@ -5256,7 +4510,6 @@ gmVector3 Scene::tracePath( ray_t& camRay, double time, double camLambda, const 
 	mneeTrack = mneeR = false;
 	mneeLen = 0;
 	far.on = false;		// (lt: take)
-	x2 = Second();
 	waxBounce = false;
 	pixSamp.primary = false;
 	hairSkip::clear();

@@ -1328,8 +1328,6 @@ def scene(xres=1280, n=8, rain=1400, seed=66, movie=None):
   fog_color .85 .84 .82
   fog_g 0.6
   bloom 0.12
-  bloom_radius 0.06
-  bloom_threshold 1.0
 
   begin_scene
     background .004 .004 .005

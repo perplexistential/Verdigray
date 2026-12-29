@@ -27,7 +27,6 @@ namespace thin = mrt::thin;
 
 lampthin::Counts lampthin::counts;
 using lampthin::counts;
-bool lampThinMoves = false;
 
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
@@ -87,19 +86,6 @@ struct Scene::ThinView {
 	}
 };
 
-// a point's four wavelengths in a spectral scene, and what each is worth to the picture
-struct Scene::ThinLanes {
-	double lam[4];
-	gmVector3 worth[4];
-	ThinLanes( Scene& s, double u ){ for( int k = 0; k < 4; k++ ) lam[k] = s.cameraWavelength( optics::heroU( u, k ), worth[k] ); }
-	// Le: a light's, or `lit`, the lamp it met (its spectrum), times cone
-	gmVector3 of( const double lane[4], const gmVector3& Le, ::Light* lit = nullptr, double cone = 1.0 ) const {
-		gmVector3 e;
-		for( int k = 0; k < 4; k++ ) e += mul( lit ? lampRadianceAt( lit, lam[k] ) : Le, worth[k] ) * ( lane[k] * cone / 4.0 );
-		return e;
-	}
-};
-
 // a way, where it stands
 struct Scene::ThinWay {
 	gmVector3 from, d, T;
@@ -111,13 +97,12 @@ struct Scene::ThinWay {
 	RayDiff df;
 	GlassList in;
 	::Light* lamp = nullptr;	// at its end: the lamp it met
-	double lane[4] = { 1.0, 1.0, 1.0, 1.0 };	// a spectral scene's: what each of its wavelengths is let through, but for the last stretch
 };
 
 // the ways of a film point's ray through sheets and glass. only 0: all with a light of LEAST or more, ended(): at the end of each,
 //  and where one goes on past a glowing surface's front; else that way alone. E: what comes along it (0: nothing); t: how far off, sky: from the map
 //  Returns the rays it took
-template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx, double fy, bool spread, thin::Code only, Ended ended, const ThinLanes* lanes ){
+template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx, double fy, bool spread, thin::Code only, Ended ended ){
 	const double inf = std::numeric_limits<double>::infinity();
 	const double time = view.time;
 	const int steps = only ? 63 - __builtin_clzll( only & thin::PLAIN ) : 0;
@@ -154,51 +139,37 @@ template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx,
 		::Light* lit = tracedLights.empty() ? nullptr : nearestLight( a.from, d, t0, t, tl, front );
 		if( lit ) t = tl;
 		a.lamp = lit;
-		if( a.code & thin::BENT ) for( ::Light* k : lightsInScene )		// (path.cc: the camera sees one only after a mirroring or a refraction)
-			if( k->stops() && !( fireOnce && k->forFire ) && k->hitBy( a.prev, d, tl ) && tl > a.gone && tl - a.gone < t && k->emitsToward( a.prev ) ){ a.lamp = lit = k;  front = false;  t = tl - a.gone; }
 		const bool whole = !only || a.code == only;		// (else on its way still)
-		auto last = [&]( double at[4] ){ for( int k = 0; k < 4; k++ ) at[k] = a.in.n ? a.lane[k] * beer( a.in.top(), t, lanes->lam[k] )[0] : a.lane[k]; };
 		if( mediaOn && !spread && lampImageScatters( a.from, d, t ) ){}		// (as in Scene::glassWays; the marks look past it)
 		else if( lit || !s ){
 			gmVector3 E;
 			if( lit ){
 				const double cone = front && a.len ? lit->spotToward( -d ) : 0.0;
-				double at[4];
-				if( cone > 0.0 && lanes ){ last( at );  E = lanes->of( at, gmVector3(), lit, cone ); }
-				else if( cone > 0.0 ) E = mul( lampRadianceOf( lit ), a.in.n ? mul( a.T, beer( a.in.top(), t, 0.0 ) ) : a.T ) * cone;
+				if( cone > 0.0 ) E = mul( lampRadianceOf( lit ), a.in.n ? mul( a.T, beer( a.in.top(), t, 0.0 ) ) : a.T ) * cone;
 			}
-			else if( env && a.len ) E = lanes ? lanes->of( a.lane, env->Le( d ) ) : mul( env->Le( d ), a.T );
+			else if( env && a.len ) E = mul( env->Le( d ), a.T );
 			if( whole ) ended( a, E, t, !lit );
 		}
 		else{
 			material* m = s->getMaterial();
 			gmVector3 nn = hit.getNormal(), gface;
 			nn.normalize();
-			double at[4];
-			if( whole && a.len && lampImageGlow( s ) && dot( nn, d ) < 0.0 && lanes ){ last( at );  ended( a, lanes->of( at, m->getEmission() ), t, false ); }
-			else if( whole && a.len && lampImageGlow( s ) && dot( nn, d ) < 0.0 )
+			if( whole && a.len && lampImageGlow( s ) && dot( nn, d ) < 0.0 )
 				ended( a, mul( m->getEmission(), a.in.n ? mul( a.T, beer( a.in.top(), t, 0.0 ) ) : a.T ), t, false );
 			else if( whole && ( only || !lampThinGoes( s ) ) ) ended( a, gmVector3(), t, false );		// (nothing here; a lamp's image may still be near)
-			if( lampThinGoes( s ) && ( only ? a.len < steps : a.len < thin::STEPS - 1 ) && a.len + 1 < settings.vertexLimit() ){		// (path.cc lastVertex: there the camera's end)
+			if( lampThinGoes( s ) && ( only ? a.len < steps : a.len < thin::STEPS - 1 ) && a.len + 1 < RenderSettings::PATH_SAFETY ){		// (path.cc lastVertex: there the camera's end)
 				const gmVector3 p = ray.get_p();
 				const bool sheet = m->isThinWalled(), blended = glassFace( hit, nn, nn, gface ), entering = dot( d, gface ) < 0.0;
 				const double sg = dot( d, nn ) < 0.0 ? 1.0 : -1.0;
 				nn = nn * sg;
-				if( surface_t* g = !sheet && !entering ? s : a.in.n ? a.in.top() : nullptr ){
-					a.T = mul( a.T, beer( g, t, 0.0 ) );
-					if( lanes ) for( int k = 0; k < 4; k++ ) a.lane[k] *= beer( g, t, lanes->lam[k] )[0];
-				}
+				if( surface_t* g = !sheet && !entering ? s : a.in.n ? a.in.top() : nullptr ) a.T = mul( a.T, beer( g, t, 0.0 ) );
 				// path.cc's glass: the reflectance R, a colour's, and the chance F where one way is picked
-				const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior, ci = std::min( 1.0, -dot( d, nn ) ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
-				double F = 1.0, ct = 0.0;
-				if( s2 < 1.0 ){
-					ct = sqrt( 1.0 - s2 );
-					const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
-					F = 0.5 * ( rs * rs + rp * rp );
-				}
+				const double ior = m->getRefractIndex(), eta = entering ? 1.0 / ior : ior, ci = std::min( 1.0, -dot( d, nn ) );
+				const mrt::Bend<double> bend( ci, eta );
+				double F = bend.F;
 				const gmVector3 one( 1.0, 1.0, 1.0 );
 				gmVector3 R = one * F;
-				const bool film = !sheet && m->hasThinFilm(), coloured = sheet || ( film && s2 < 1.0 );
+				const bool film = !sheet && m->hasThinFilm(), coloured = sheet || ( film && bend.sin2T < 1.0 );
 				if( coloured ){
 					const double n1 = entering ? 1.0 : ior, n3 = entering ? ior : 1.0;
 					R = sheet ? shellReflectance( s, m, p, ci, time ) : filmAt( s, m, p, time, n1, gmVector3( n3, n3, n3 ), gmVector3( 0, 0, 0 ) ).R( ci );
@@ -214,10 +185,6 @@ template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx,
 					if( only && ( ( only >> ( steps - 1 - a.len ) ) & 1 ) != (thin::Code)mirrored ) return false;
 					b = a;
 					b.T = mul( a.T, mirrored ? R : one - R );
-					if( lanes ) for( int k = 0; k < 4; k++ ){		// (path.cc goOn: a film's by each lane's own part)
-						const double r = coloured ? spectral::reflectance( R, lanes->lam[k] )[0] : F;
-						b.lane[k] = a.lane[k] * ( mirrored ? r : 1.0 - r );
-					}
 					const double light = max3( b.T ), part = mirrored ? F : 1.0 - F, k1 = a.k * part;
 					if( !( light > ( only ? 0.0 : lampthin::LEAST ) ) || !( k1 > 0.0 ) ) return false;
 					b.k = a.len < mrt::split::LONG ? a.k * mrt::split::chance( light / a.k, a.len ) : k1 * mrt::split::chance( light / k1, a.len );
@@ -233,7 +200,7 @@ template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx,
 					}
 					b.prev = p;
 					b.gone = 0.0;
-					b.d = mirrored ? d + nn * ( 2.0 * ci ) : d * eta + nn * ( eta * ci - ct );
+					b.d = bend.way( d, nn, mirrored );
 					const double l = b.d.length();
 					if( !( l > gmEPSILON ) ) return false;
 					b.d = b.d / l;
@@ -250,7 +217,7 @@ template<class Ended> uint64_t Scene::thinWays( const ThinView& view, double fx,
 					return true;
 				};
 				ThinWay r, q;
-				const bool gr = goOn( true, r ), gq = ( sheet || s2 < 1.0 ) && goOn( false, q );
+				const bool gr = goOn( true, r ), gq = ( sheet || bend.sin2T < 1.0 ) && goOn( false, q );
 				if( gr && gq ){
 					const bool first = max3( r.T ) <= max3( q.T );
 					if( n < 64 ) wait[n++] = first ? q : r;
@@ -455,7 +422,6 @@ uint64_t Scene::thinPoints( const ThinView& view, const thin::Leaf* own, int mar
 			lampSees( c, camMotion.glassAt( lamp.lens, view.time ), view.q + d, view.q, -d, at, dist, view.time, nullptr, &lamp.glare );
 			if( !at.n ) continue;		// (the lens stops it: the camera has no such ray)
 		}
-		const ThinLanes four( *this, spectralOn ? randDouble() : 0.0 );
 		rays += thinWays( view, px + (double)u, py + (double)v, false, l.code, [&]( const ThinWay& a, const gmVector3& E, double, bool sky ){
 			if( !( max3( E ) > 0.0 ) || ( view.alone && !thinListed( a.lamp, sky, a.d ) ) ) return;
 			gmVector3 e = E * ( (double)part / ( P * views ) );
@@ -474,7 +440,7 @@ uint64_t Scene::thinPoints( const ThinView& view, const thin::Leaf* own, int mar
 			sum += e * ( 1.0 - lamp.glare.share );
 			const gmVector3 d = view.along( px + (double)u, py + (double)v );		// (a.d is the way's end; the turn is about its start)
 			lampImageTurn( view.q, d / d.length(), view.time, e, turned, did );
-		}, spectralOn ? &four : nullptr );
+		} );
 	}
 	counts.points.fetch_add( (uint64_t)side * side, std::memory_order_relaxed );
 	lampimage::addTo( counts.byPoints, light );
@@ -529,24 +495,18 @@ uint64_t Scene::thinViews( int px, int py, uint64_t seed, gmVector3& sum, LampPi
 // the marks and what their points bring, before the first camera sample; for both renderers
 void Scene::buildLampThin( double samples, uint64_t seed, int threads, double focus ){
 	lampThin = lampthin::Table();
-	if( !settings.lampImages || !lamp.on || ( spectralOn && !imageLanes ) ) return;
+	if( !settings.lampImages || !lamp.on || spectralOn ) return;
 	bool any = false;
 	for( surface_t* s : surfacesInScene ) any = any || ( lampThinGoes( s ) && ( s->getMaterial()->isThinWalled() || s->getMaterial()->hasThinFilm() ) );
 	if( !any ) return;
 	const LampCam& c = lamp.cam;
-	const char* e = getenv( "MRT_POINT_THIN" );
-	const char* why = e && e[0] == '0' ? "MRT_POINT_THIN=0" : spectralOn && ( c.lens == mrt::lamp::LENS_TRACED || c.turn & mrt::lamp::TURN_DIFFRACT ) ? "not with a traced lens or diffraction and spectra"
-		: anythingMoves() && !lampThinMoves ? "not with motion" : ( c.lens == mrt::lamp::LENS_TRACED || c.radius > 0.0 ) && !lampThinMoves ? "not with a lens"
-		: c.turn & mrt::lamp::TURN_DIFFRACT && !lampThinMoves ? "not with diffraction" : nullptr;
-	if( why ){ cerr << "lamp images, sheets and films: off (" << why << ")" << endl;  return; }
 	const auto t0 = std::chrono::steady_clock::now();
 	lampthin::Table& T = lampThin;
 	T.n = samples;
 	T.sees = c.lens == mrt::lamp::LENS_TRACED || c.turn & mrt::lamp::TURN_DIFFRACT;
 	T.turn = c.turn != 0;
 	T.focus = focus > 0.0 ? focus : std::max( 1.0, 1e6 * c.radius );		// (0: at infinity)
-	const char* views = getenv( "MRT_THIN_VIEWS" );
-	if( c.radius > 0.0 || anythingMoves() ) T.views = views ? std::max( 1, atoi( views ) ) : std::max( lampthin::VIEWS_LEAST, (int)lround( samples * lampthin::VIEWS ) );
+	if( c.radius > 0.0 || anythingMoves() ) T.views = std::max( lampthin::VIEWS_LEAST, (int)lround( samples * lampthin::VIEWS ) );
 	T.seed = seed ^ 0x3C6EF372FE94F82BULL;
 	T.w = c.w;  T.h = c.h;
 	T.white = lampimage::LIMIT * pow( 2.0, -settings.exposure );
@@ -575,12 +535,6 @@ void Scene::buildLampThin( double samples, uint64_t seed, int threads, double fo
 	if( T.lights.empty() ){ cerr << "lamp images, sheets and films: off (no light so small and bright that a camera path's find is over " << T.white << ")" << endl;  return; }
 	// lampImageTurn's numbers, where lamp_image.h's own points are off
 	if( !lampImages.on ){ lampImages.white = T.white;  lampImages.turnUnit = top * std::ldexp( 1.0, -53 ); }
-	struct Own {		// with --gpu: the CPU's accelerator, as in buildLampImages
-		Accel*& a;
-		bool made;
-		~Own(){ if( made ){ delete a;  a = NULL; } }
-	} own = { accel, !accel };
-	if( own.made ) accel = makeAccel( defaultAccelName(), *getSurfaceList() );
 	T.threads = threads = std::max( 1, threads );
 	auto byAll = [&]( const std::function<void( int )>& work ){
 		const RngState mine = tlsRng;
@@ -595,6 +549,7 @@ void Scene::buildLampThin( double samples, uint64_t seed, int threads, double fo
 	if( T.views ){
 		const int times = anythingMoves() ? 9 : 1;
 		T.cover = filmCover( *getSurfaceList(), lampThinGoes, c, c.lens == mrt::lamp::LENS_TRACED ? T.focus : c.focus, camMotion, times, [&]( const std::function<void()>& work ){ byAll( [&]( int ){ work(); } ); } );
+		if( std::any_of( T.cover.begin(), T.cover.end(), []( uint16_t c ){ return c != 0; } ) ) needAccel();
 		T.picture.assign( (size_t)T.w * T.h, gmVector3() );
 		LampPicture turned;
 		turned.reset( T.turn || T.sees ? T.picture.size() : 0 );
@@ -618,6 +573,7 @@ void Scene::buildLampThin( double samples, uint64_t seed, int threads, double fo
 			<< std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
 		return;
 	}
+	needAccel();
 	std::vector<std::vector<thin::Leaf>> found( threads );
 	const ThinView still( *this, 0.0 );
 	std::atomic<int> next( 0 );
@@ -692,10 +648,9 @@ double Scene::lampThinPart( const gmVector3& from, const gmVector3& camDir, doub
 	return part;
 }
 
-void Scene::lampThinFinds( const std::vector<thin::Find>& finds, double clamp, std::vector<gmVector3>& picture ){
+void Scene::lampThinFinds( const std::vector<thin::Find>& finds, std::vector<gmVector3>& picture ){
 	if( finds.empty() ) return;
-	const bool made = !accel;
-	if( made ) accel = makeAccel( defaultAccelName(), *getSurfaceList() );
+	needAccel();
 	std::vector<double> kept( finds.size() );
 	std::atomic<size_t> next( 0 );
 	auto work = [&](){
@@ -710,15 +665,13 @@ void Scene::lampThinFinds( const std::vector<thin::Find>& finds, double clamp, s
 	for( std::thread& t : others ) t.join();
 	for( size_t i = 0; i < finds.size(); i++ ){
 		const thin::Find& f = finds[i];
-		gmVector3 e = gmVector3( f.e[0], f.e[1], f.e[2] ) * kept[i];
-		if( f.deep && clamp > 0.0 && max3( e ) > clamp ) e = e * ( clamp / max3( e ) );
+		const gmVector3 e = gmVector3( f.e[0], f.e[1], f.e[2] ) * kept[i];
 		for( int k = 0; k < f.n; k++ ){
 			const gmVector3 by( f.by[k][0], f.by[k][1], f.by[k][2] );
 			picture[f.pixel[k]] += mul( e, by );
 			if( kept[i] < 1.0 ) lampimage::addTo( counts.byCamera, mean3( mul( gmVector3( f.e[0], f.e[1], f.e[2] ), by ) ) );
 		}
 	}
-	if( made ){ delete accel;  accel = NULL; }
 }
 
 // the camera's part of what it found by way `code`; light: what it brings, for the report

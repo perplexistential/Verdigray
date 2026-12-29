@@ -12,9 +12,9 @@
 
 using namespace std;
 
-Accel* makeBvhAccel( std::list<surface_t*>& surfaces );		// accel_bvh.cc
+Accel* makeBvhAccel( const FaceList& faces );		// accel_bvh.cc
 #ifdef MRAY_HAVE_EMBREE
-Accel* makeEmbreeAccel( std::list<surface_t*>& surfaces );	// accel_embree.cc
+Accel* makeEmbreeAccel( const FaceList& faces );	// accel_embree.cc
 #endif
 
 ////////////////////////////////////////////////////////////////////////
@@ -84,14 +84,14 @@ const char* availableAccelNames( void ){
 #endif
 }
 
-Accel* makeAccel( const std::string& kind, std::list<surface_t*>& surfaces ){
+Accel* makeAccel( const std::string& kind, std::list<surface_t*>& surfaces, const FaceList& faces ){
 	if( kind == "brute" )
 		return new BruteAccel( surfaces );
 	if( kind == "bvh" )
-		return makeBvhAccel( surfaces );
+		return makeBvhAccel( faces );
 #ifdef MRAY_HAVE_EMBREE
 	if( kind == "embree" )
-		return makeEmbreeAccel( surfaces );
+		return makeEmbreeAccel( faces );
 #endif
 	return NULL;
 }
@@ -213,6 +213,19 @@ static void faceBounds( polygon* poly, int f, AccelPrim& p ){
 			for( int a=0; a < 3; a++ ){ p.lo[a] = box.lo[a];  p.hi[a] = box.hi[a]; }
 	}
 	padBox( p );
+}
+
+FaceList::FaceList( std::list<surface_t*>& surfaces ){
+	gatherAccelPrims( surfaces, prims, shells );
+	for( int a = 0; a < 3; a++ ){ lo[a] = std::numeric_limits<double>::infinity();  hi[a] = -lo[a]; }
+	surface_t* last = NULL;
+	std::pair<size_t, size_t>* its = NULL;
+	for( size_t i = 0; i < prims.size(); i++ ){
+		const AccelPrim& p = prims[i];
+		for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], p.lo[a] );  hi[a] = std::max( hi[a], p.hi[a] ); }
+		if( p.owner != last ){ last = p.owner;  its = &of[last];  its->first = i; }
+		its->second = i + 1;
+	}
 }
 
 void gatherAccelPrims( std::list<surface_t*>& surfaces,

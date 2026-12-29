@@ -8,7 +8,7 @@ using namespace std;
 
 namespace learn {
 
-bool asked = false, near = false;
+bool near = false;
 thread_local Part* here = nullptr;
 thread_local uint32_t path = 0;
 thread_local double weight = 0.0;
@@ -266,6 +266,19 @@ void Learner::share( From of, double* give, const vector<LampAim>& met, double p
 	for( int j = 0; j < 3; j++ ) give[j] = ( 1.0 - sure ) * give[j] + sure * ( KEPT * give[j] + ( 1.0 - KEPT ) * x[j] );
 }
 
+vector<LampAim> Learner::meets( double sceneR ) const {
+	const double least = LEAST * sceneR;
+	vector<LampAim> met;
+	if( places.size() >= FEWEST ){
+		vector<Point> p;
+		for( const Seen& s : places ) p.push_back( { { s.at[0], s.at[1], s.at[2] }, s.v, (uint32_t)p.size() } );
+		Cuts cuts{ p, least, [&]( size_t from, size_t to, double r ){ return alone( p, from, to, r ); }, {}, {} };
+		cuts.cut( WALK );
+		for( const Cuts::Node& l : cuts.leaves ){ double s = 0.0;  for( size_t k = l.from; k < l.to; k++ ) s += p[k].g;  met.push_back( { l.ball.c, l.ball.r, l.ball.r * sqrt( s ), 0 } ); }
+	}
+	return met;
+}
+
 LampAims Learner::settle( From of, double paths, double sceneR, double more ) const {
 	LampAims a, fixed;
 	a.on = true;
@@ -275,14 +288,7 @@ LampAims Learner::settle( From of, double paths, double sceneR, double more ) co
 	double give[3] = { listed.empty() ? 0.0 : LISTED, places.size() < FEWEST ? 0.0 : MET, EVEN };
 	const double some = 1.0 / ( give[0] + give[1] + give[2] );
 	for( double& g : give ) g *= some;
-	vector<LampAim> met;
-	if( places.size() >= FEWEST ){
-		vector<Point> p;
-		for( const Seen& s : places ) p.push_back( { { s.at[0], s.at[1], s.at[2] }, s.v, (uint32_t)p.size() } );
-		Cuts cuts{ p, least, [&]( size_t from, size_t to, double r ){ return alone( p, from, to, r ); }, {}, {} };
-		cuts.cut( WALK );
-		for( const Cuts::Node& l : cuts.leaves ){ double s = 0.0;  for( size_t k = l.from; k < l.to; k++ ) s += p[k].g;  met.push_back( { l.ball.c, l.ball.r, l.ball.r * sqrt( s ), 0 } ); }
-	}
+	const vector<LampAim> met = meets( sceneR );
 	share( of, give, met, paths, sceneR, more );
 	if( !listed.empty() ) mix( balls, listed, give[0] );
 	a.listed = (int)balls.size();
@@ -349,7 +355,33 @@ LampAims Learner::settle( From of, double paths, double sceneR, double more ) co
 		for( LampAim& b : balls ) b.p *= 1.0 - a.learned;
 		if( !found.empty() ) mix( balls, found, a.learned );
 		a.found = (int)found.size();
+		a.places = found;
 	}
+	put( a, balls );
+	thin( a );
+	return a;
+}
+
+LampAims Learner::again( const LampAims& taught, double sceneR ) const {
+	LampAims a;
+	a.on = true;
+	a.places = taught.places;
+	a.found = (int)a.places.size();
+	a.learned = a.places.empty() ? 0.0 : taught.learned;
+	// the shares as they were learned; a list that the other picture did not have gets what it gets without finds, a list that is not here nothing
+	const bool here[3] = { !listed.empty(), places.size() >= FEWEST, true };
+	const double usual[3] = { LISTED, MET, EVEN };
+	double all = 0.0, known = 0.0, fresh = 0.0;
+	for( int j = 0; j < 3; j++ ) if( here[j] ) all += usual[j];
+	for( int j = 0; j < 3; j++ ) if( here[j] ) ( taught.give[j] > 0.0 ? known : fresh ) += taught.give[j] > 0.0 ? taught.give[j] : usual[j] / all;
+	for( int j = 0; j < 3; j++ ) a.give[j] = !here[j] ? 0.0 : taught.give[j] > 0.0 ? taught.give[j] / known * ( 1.0 - fresh ) : usual[j] / all;
+	vector<LampAim> balls;
+	const double rest = 1.0 - a.learned;
+	if( here[0] ) mix( balls, listed, a.give[0] * rest );
+	a.listed = (int)balls.size();
+	if( here[1] ) mix( balls, meets( sceneR ), a.give[1] * rest );
+	a.seen = (int)balls.size() - a.listed;
+	if( a.learned > 0.0 ) mix( balls, a.places, a.learned );
 	put( a, balls );
 	thin( a );
 	return a;

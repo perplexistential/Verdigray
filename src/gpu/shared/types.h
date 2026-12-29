@@ -188,12 +188,12 @@ struct GpuWhitted {
 // GpuMaterial::photonFallback: a caster the chains cannot solve (photon.h), and one that lamp paths refuse too (lamp_paths.h mapsOnly)
 enum { PHOTON_FALLBACK = 1, PHOTON_ONLY = 2 };
 
-// GpuMaterial::cures: the light that one interface or one facet lost (mrt-209), each until it is proven: material.h mattWorked, glossFacets, blurFacets
-enum { CURE_MATT = 1, CURE_GLOSS = 2, CURE_BLUR = 4, LOOK_WIDE = 8, LOOK_FILM = 16 };		// (LOOK_WIDE: surface.h Look::wide; LOOK_FILM: programs.cu filmByLane)
+// GpuMaterial::looks. LOOK_WIDE: surface.h Look::wide
+enum { LOOK_WIDE = 1 };
 
 struct GpuMaterial {
 	int    kind;
-	int    cures;
+	int    looks;
 	GpuWhitted w;			// group D
 	int    motion;			// motion blur: index into LaunchParams::motions; -1: still
 	float3 color;			// `color`, as written (sRGB when tone mapped; decoded on the device)
@@ -374,13 +374,11 @@ enum {
 	LAMP_BIT( LAMP_IMAGE_MIRROR, 8 )	// (64 was LAMP_JOIN, mrt-174) mrt-193: Scene::lampImagePasses(): the lamp images' points go by its mirror share, sharp or (gloss over 0) narrow (lamp_image.h)
 	LAMP_BIT( LAMP_IMAGE_BODY, 16 )	// Scene::lampImageBodyOn(): the points go on by a narrow lobe of its body too, in a marked cell (image_body.cuh)
 	LAMP_BIT( LAMP_RELIEF, 20 )	// mrt-209: lampReliefMirror(): relief tilts its sharp mirror share, and lamp paths go by that
-	LAMP_BIT( LAMP_WALK_LOOK, 21 )	// mrt-209: lampWalkLook(): the lamp paths' hits are collected where the camera's walk through it comes out
 	LAMP_BIT( LAMP_IMAGE_GLOW, 14 )	// mrt-211: Scene::lampImageGlow(): a glowing surface that the lamp images' points find
 	LAMP_BIT( LAMP_EVEN, 9 )		// mrt-193: reliefFree(): no texture tilts its normal: a mirror share there is lamp paths' too (mrt-207; else LAMP_RELIEF)
 	LAMP_BIT( LAMP_ROUGH, 11 )		// mrt-207: lampRough(): its mirror share is rough, and lamp paths go on from it (surface.h RoughMirror)
 	LAMP_BIT( LAMP_THIN, 15 )		// mrt-202: lampThinGoes(): the points of lamp_thin.h go through it: a sheet, or clear glass, with a film or without
 	LAMP_BIT( LAMP_FROST, 13 )		// mrt-207: lampFrostWide() (and LAMP_GLASS): wide rough glass, where they are joined to a camera that sees it first
-	LAMP_BIT( LAMP_FROST_KEPT, 22 )	// lampFrostKept() (and LAMP_FROST): their hits are kept there, for a camera that sees it through clear glass
 	LAMP_BIT( LAMP_BODY, 19 )		// mrt-202: lampAnyBody(), in a spectral scene: never taken for one with a black body
 	LAMP_BIT( LAMP_PANE, 10 )		// mrt-211: lampPane(): a thin-walled sheet they pass, as MAT_SHEET (no other bit then)
 	LAMP_BIT( LAMP_HAIR, 17 )		// mrt-206: lampHair(): a hair where lamp paths are joined and go on (strand.h; no other bit then)
@@ -438,17 +436,15 @@ struct GpuMergeHit {			// merge::Hit
 	float3 wi;					// unit, towards where its light came from
 	float3 power;				// its light over |wi . the true face's normal|
 	float  kF;					// pA pw pi / (cosL F): lamp::ratio() without the paths' number and `seen`; under 0: merge::Hit's
-	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror); under 0, with GpuMerge::second alone:
-								//  0 and merge::Hit::deep, and -sX is merge::Hit::back (MERGE_NO_X2: that is 0)
+	float  sX;					// lamp::sampledRatio at the lamp path's first surface (0: glass or a mirror)
 	int    surf;				// (mrt-203: -1: in the fog, -2 - i: in volume i)
 	unsigned bits;				// its number on the lamp path (11 bits: paths have at most RenderSettings::PATH_SAFETY vertices, 2048), then merge::Hit::past (5 bits,
 								//  mrt-212), then its level (merge_grid.h, 7 bits), merge::Hit::coloured (1 bit), then merge::Hit::more
 								//  (8 bits): how many bounces the camera's path may make up to here, the one here counted (255: or more)
 	int    next;				// the next hit of its bucket (-1: none)
-	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained (on rough glass: merge::Hit::outer); MERGE_DYE for pts: merge::Hit::dye
+	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained; MERGE_DYE for pts: merge::Hit::dye
 };
 enum { MERGE_DYE = -2 };
-#define MERGE_NO_X2 1e-30f		// GpuMergeHit::sX
 enum { MERGE_V = 2047, MERGE_PAST_AT = 11, MERGE_LEVEL_AT = 16, MERGE_LEVEL = 127, MERGE_COLOURED = 1 << 23, MERGE_MORE_AT = 24 };		// GpuMergeHit::bits
 static_assert( MERGE_V + ( 31u << MERGE_PAST_AT ) + ( (unsigned)MERGE_LEVEL << MERGE_LEVEL_AT ) + MERGE_COLOURED + ( 255u << MERGE_MORE_AT ) == 0xffffffffu, "each bit has one owner" );
 enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, for the report
@@ -456,7 +452,6 @@ enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, f
 	MERGE_LATER_ASKED, MERGE_LATER_TAKEN,	// mrt-212: ... and those past narrow surfaces (merge::Store::looksN)
 	MERGE_NEAR_ASKED, MERGE_NEAR_LIT,		// mrt-212: merge::Store::joined, joinedLit
 	MERGE_RAYS_ASKED, MERGE_RAYS_TAKEN,		// mrt-212: merge::Store::raysN, raysTook
-	MERGE_SECOND_ASKED, MERGE_SECOND_TAKEN,	// merge::Store::looks2, took2
 	MERGE_LANES_LAYER, MERGE_LANES_BODY, MERGE_LANES_DYE, MERGE_LANES_FOG, MERGE_LANES_RAINBOW,		// mrt-202: LampLaneCounts
 	MERGE_COUNTS };
 // mrt-212 (near_join.h): merge::Place, a place that a lamp path lit, for the camera's first point to be joined to
@@ -494,7 +489,6 @@ struct GpuPlaces {
 	unsigned every;				// one lamp path in so many leaves its places, from number `first` on (this pass's first)
 	unsigned long long first;
 	float ask, K[2], paths;		// merge::Store::ask (0: no such join), K, placePaths
-	int   all, mirror;			// merge::Store::nearAll, nearMirror
 };
 struct GpuMerge {
 	GpuMergeHit* hits;			// null: nothing is merged
@@ -510,7 +504,6 @@ struct GpuMerge {
 	float  paths;				// lamp paths whose hits are kept this pass
 	int    again;
 	int    widest;				// mrt-212: merge::Store::classes()
-	float  second, secondWide;	// the second look (merge.h): FAR_LOOK and WIDE_LOOK; second 0: it is not taken
 	float  passTime;			// mrt-206 (Scene's): this pass's time in the shutter, the camera's samples' and the lamp paths'; < 0:
 								//  every path draws its own (nothing moves)
 	float  passLambda;			// mrt-203 (Scene's): this pass's wavelength for the paths through dispersive glass, nm, and its colour
@@ -608,9 +601,6 @@ struct GpuImages {
 	GpuThinRay*         thinRays;
 	int                 bodies, fullB, markEachB;	// lampimage::Table's: ways by narrow lobes of bodies (LAMP_IMAGE_BODY)
 	float               white;		// lampimage::Table's
-	int                 maps;		// mrt-209 (material.h reliefPoints): the points read relief and maps where they go on, as the camera does
-	RayDiffG*           diffs;		//  ... by the differentials of their ways, 1 + IMAGE_WAITING a lane: the way it is on, then those that wait. null: read at the point itself
-									//  (apart from the lanes, whose hot part lies in registers, and only where a scene has such a surface)
 };
 // mrt-199: what GpuImages::clocks counts, a lane's own (clock64 cycles of the SM it runs on): ALL the whole of imageRun, TRACE
 //  traceClosest, LIGHTS the lamps' tests after it, SHADE the rest of imageRay; RAYS its rays; ACTIVE, ACTIVE_TRACE the lanes of
@@ -625,7 +615,6 @@ enum { IMAGE_CLK_ALL, IMAGE_CLK_TRACE, IMAGE_CLK_LIGHTS, IMAGE_CLK_SHADE, IMAGE_
 struct GpuLampSpec {
 	float4* hitLanes;			// merge::Hit::lane, beside GpuMerge::hits: `power` at each of the pass's wavelengths, over it
 	float   passU;
-	int     byTop;				// `--top-lane` (lamp.h lanesTop)
 	int     dyes;				// mrt-202: Scene::lampDyes in GpuSpectral::pool (lamp_draw.h); < 0: no dyes
 	float4* placeLanes;			// merge::Place::lane, beside GpuPlaces::at: `out` at each of them, over it
 };
@@ -680,7 +669,7 @@ struct GpuCamera {
 	//  the PSF's wings (0: off; the glare raygens only), the lamps sampled through the
 	//  wings (glareNee), and the wings' table (camera_optics.h GlareView)
 	float    glareF;
-	int      glareNee;		// (bit 2: the environment too, Scene::glareSkyOn)
+	int      glareNee;		// (2, mrt-202: the environment too, Scene::glareSkyOn)
 	const float* glCdf;
 	const float* glH;
 	const float* glDens;
@@ -692,7 +681,7 @@ struct GpuCamera {
 enum { ADAPT_BASE = 4 };
 
 #ifdef MRT_PARAMS_AIM
-// mrt-186, `glare_aimed` and `glare_wavelengths` (mray.cc samplePixel)
+// mrt-186, `glare_aimed` and the wavelengths shared over the pixel (mray.cc samplePixel, psfSums)
 struct GpuCameraAim {
 	const float*     sum;		// glare_aim.h AimView; NULL: off (or the first pass)
 	const float*     own;
@@ -783,7 +772,6 @@ struct LaunchParams {
 	GpuEnv             env;			// w == 0: none
 	int                envVisible;
 	int                fireOnce;		// mrt-206: Scene::fireOnce
-	int                numStops;		// mrt-206: numLights, or with `--lamps-pass` 0: the lights to ask for a `geometry off` one that a bounce ends at (material.h lampsPass)
 	int                numTraced;		// lights with `traced` set (0: none of mrt-86 runs)
 	int                lightSampling;	// RenderSettings::lightSampling (0: brute force)
 
@@ -792,16 +780,10 @@ struct LaunchParams {
 	int    maxVertices;
 	unsigned* cutPaths;		// not NULL: no max_bounces; the paths the safety limit cut, and the
 	float*    cutLeft;		//  throughput they still had (gpu_host.cc reports it)
-	float  clampIndirect;
 	int    linear;			// tone mapped: colours are decoded from sRGB
 	float3 bgBottom, bgTop;	// backgroundToward: -y .. +y
 	int    thinShells;		// the scene has thin-walled sheets: shadow rays pass them
-	int    reliefPanes;		//  ... and read them by the normal at the hit, with its relief (material.h reliefPanes, Scene::sheetNormal); 0: by the flat face, as before
-	int    mattLives;		// mrt-206 (material.h mattLives)
-	int    longLives;		// mrt-206 (material.h longLives)
-	int    whittedAt;		// mrt-206 (material.h flatFound): Whitted shades the hit tracePath found, and looks for no other
 	int    curveInside;		// hair: the strand-inside query is built (programs.cu maybeInsideStrand)
-	int    hairTips;		// ... and takes a strand as one body with flat ends (material.h hairTips; programs.cu strandDepth)
 	int    numHairBoxes;	// mrt-206: and is asked only for a ray that starts in one of these (hair_box.h)
 	HairBox hairBoxes[HAIR_BOXES];
 	float  hairFar;			// and a ray that comes to one from farther off is asked for strands from there on (hair_far.h)
@@ -812,8 +794,6 @@ struct LaunchParams {
 	const float*      lambdaCdf;
 	const GpuImage*   images;
 	int               texFilter;	// texture_filter on (texfilter.h): ray differentials, filtered lookups
-	int               glossCone;	// `gloss_cone on`: gloss / blur jitter in the 2007 cone (else rough GGX, ggx.h)
-	int               layersWeighted;	// `layers weighted`: principled.h's sum (else traced, layered_walk.h)
 	int               shadingPhong;	// `shading phong`: the Phong highlight (else a GGX lobe, ggx.h)
 	const GpuProcTex* procTex;
 	const GpuTriTex*  triTex;		// NULL: no triangle needs one
@@ -837,13 +817,11 @@ struct LaunchParams {
 	int               adaptive;		// pixel_plan.h's first 4 cells: one per quadrant; two passes
 	int               pilot;		// adaptive pass 1 (mrt-104): the pilot's launches (seed = the pilot's;
 									//  the host clears what they summed): they only decide
-	int               facetsBothEnds;	// `--facets-both-ends` (facets.h). In a gap before the pointer: nothing after it moves
 	float4*           sampleLo;		// adaptive pass 1: each pixel's lowest and highest sample
 	float4*           sampleHi;
 	float4*           sampleSq;		// adaptive pass 1 (mrt-106): sum of its samples' squares (pilotNoise)
 	const unsigned char* refine;	// adaptive pass 2: the pixels that take the rest
 	int               shellBase;	// edge shells: their triangles start here (mask 4)
-	float             mergeLimit;	// `--merge-limit` (surface.h WIDE). In a gap before the pointer: nothing after it moves
 	const GpuMotion*  motions;
 	const float*      motionKeys;
 	const int*        instBase;		// per instance id: its first primitive in triangles / spheres

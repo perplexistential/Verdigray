@@ -107,6 +107,10 @@ template<class R>
 MRT_LP R ratio( R paths, R kF, R seen, R dens ){
 	return seen > R( 0 ) && dens > R( 0 ) ? paths * kF / ( seen * dens ) : R( 0 );
 }
+// ... and a merged hit's share, r: that ratio. The camera's bounce (none meets a light without a size: kF under 0) and its light sample
+//  at the lamp path's first surface, sX, are the others. H: merge.h Hit, or the card's
+template<class R, class H>
+MRT_LP R hitShare( R r, const H& h ){ return lamp::share( r, h.kF < 0.0f ? (R)h.sX : R( 1 ) + (R)h.sX ); }
 
 }	// namespace merge
 }	// namespace mrt

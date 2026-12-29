@@ -58,8 +58,7 @@ frame's time. NOT blurred: lights, volumes, materials, vertex lists and the came
 the script names any of those that move.
 Frames are finals: not denoised, a fixed n x n samples (passes) per pixel: the scene's n, or
 --n N. --noise-target T samples each pixel until its noise is under T instead (up to
---max-samples); mray refuses it in a scene with lamp paths, so it is not the default (mrt-194:
-it was, and films lost their lamp paths by it). --denoise runs Open Image Denoise on the frames
+--max-samples), with `integrator whitted` only. --denoise runs Open Image Denoise on the frames
 (a fast preview, not a final: the denoiser guesses at what the samples didn't reach).
 Frame N renders with the seed `seed` + N, a --still too: every frame has noise of its own, which moves
 like a film's grain. With one seed for all (--same-seed) part of it stands still on the picture while
@@ -431,7 +430,7 @@ def main():
     ap.add_argument("--n", type=int, help="n x n samples (passes) per pixel (default: the scene's n)")
     ap.add_argument("--noise-target", type=float, default=0.0,
                     help="sample each pixel until its noise estimate is under this, not n x n times "
-                         "(default 0 = off; mray refuses it with lamp paths)")
+                         "(default 0 = off; `integrator whitted` only)")
     ap.add_argument("--max-samples", type=int, default=512, help="noise target: at most this many samples per pixel (default 512)")
     ap.add_argument("--gpu", action="store_true",
                     help="render on the GPU (mray --gpu), all frames in one warm process")
@@ -446,6 +445,12 @@ def main():
                     help="mray --texture-filter: off renders the textures point sampled, as before (default: the scene's)")
     ap.add_argument("--cwd", metavar="DIR",
                     help="the directory mray runs in, which the scene's paths are relative to (default: scenes/)")
+    ap.add_argument("--lamp-learn-every", type=int, metavar="N",
+                    help="learn where the lamp paths are sent (mray --lamp-learn) once for each block of N frames, from the block's "
+                         "first frame, and keep it in a file beside the frames (--gpu; default: each frame learns for itself)")
+    ap.add_argument("--lamp-learn", choices=["on", "all"], help="with --lamp-learn-every: all: the lamps' own paths too")
+    ap.add_argument("--cuts", metavar="F,F..", default="",
+                    help="with --lamp-learn-every: frames where the film cuts to another view or scene: a new block begins there")
     ap.add_argument("--resume", action="store_true",
                     help="keep the frames already rendered and render only the missing ones (same scene and flags)")
     a = ap.parse_args()
@@ -459,6 +464,16 @@ def main():
     if (a.pieces or a.linear) and (not a.gpu or a.still is not None):
         ap.error("--pieces and --linear are for a movie with --gpu")
     a.linear = a.linear or bool(a.pieces)
+    if a.lamp_learn_every is not None and a.lamp_learn_every < 1:
+        ap.error("--lamp-learn-every: at least 1")
+    if a.lamp_learn_every and (not a.gpu or a.still is not None):
+        ap.error("--lamp-learn-every is for a movie with --gpu")
+    if (a.cuts or a.lamp_learn) and not a.lamp_learn_every:
+        ap.error("--cuts and --lamp-learn go with --lamp-learn-every")
+    try:
+        cuts = sorted({0} | {int(c) for c in a.cuts.split(",") if c.strip()})
+    except ValueError:
+        ap.error("--cuts: frame numbers with commas between them")
     scene, n = view_n(scene, a.n)
     if a.noise_target <= 0:
         print(f"movie: {int(n) ** 2 if n.isdigit() else n + ' squared'} samples per pixel "
@@ -508,12 +523,22 @@ def main():
     def frame_seed(i):
         return seed if a.same_seed else seed + i
 
+    def block_of(i):
+        """The first frame of frame i's block (--lamp-learn-every): the same whichever frames are drawn"""
+        cut = max(c for c in cuts if c <= i)
+        return i - (i - cut) % a.lamp_learn_every
+
+    def block_end(b):
+        """The last frame of the block that begins at frame b, likewise"""
+        return min([b + a.lamp_learn_every, frames] + [c for c in cuts if c > b]) - 1
+
     mray_flags = ["--denoise" if a.denoise else "--no-denoise"] + \
         (["--noise-target", str(a.noise_target), "--max-samples", str(a.max_samples)] if a.noise_target > 0 else []) + \
         (["--threads", str(a.threads)] if a.threads else []) + (["--gpu"] if a.gpu else []) + \
         (["--texture-filter", a.texture_filter] if a.texture_filter else []) + \
         (["--noise-samples", a.noise_samples] if a.noise_samples else []) + \
-        (["--pieces", str(a.pieces)] if a.pieces else [])
+        (["--pieces", str(a.pieces)] if a.pieces else []) + \
+        (["--lamp-learn", a.lamp_learn or "on"] if a.lamp_learn_every else [])
     # mray exits 0 even when it skips a bad block, so show its non-progress messages (once)
     noise = re.compile(r"\s*(pass \d|render: |Rendering |samples \d+-\d+ |embree:|accel:|\d+ of \d+ pixels|denoised in |denoise: device "
                        r"|gpu: \d+ triangles|gpu: .* MiB; start-up|gpu render: |gpu: traced in|gpu: \d+ of \d+ pixels|sequence: "
@@ -544,12 +569,28 @@ def main():
         """--gpu: the frames (i, png) in one mray --sequence process; each frame's .ray and
         .ppm sit beside its png until it is converted"""
         lst = os.path.join(fdir, "sequence.txt")
+        firsts = {}                           # block: the scene of its first frame, which it learns from (mray reads or makes the table)
+        extra = [lst]                         # what is of no use once all is drawn
         with open(lst, "w") as f:
             for i, png in todo:
                 ray = frame_ray(i, i / fps)
                 open(png[:-4] + ".ray", "w").write(ray)
+                learn = ""
+                if a.lamp_learn_every:
+                    b = block_of(i)
+                    stem = os.path.join(fdir, f"learn_{b:04d}")
+                    if b not in firsts:
+                        firsts[b] = stem + ".ray"
+                        open(firsts[b], "w").write(ray if b == i else frame_ray(b, b / fps))
+                        extra.append(firsts[b])
+                        e = block_end(b)
+                        if e > b:             # ... and its last, which says with it how many lamp paths there are
+                            open(stem + "_last.ray", "w").write(frame_ray(e, e / fps))
+                            extra.append(stem + "_last.ray")
+                            firsts[b] += f" last={stem}_last.ray"
+                    learn = f" learn={firsts[b]} table={stem}.table block={b}"
                 f.write(f"{png[:-4]}.ray {png[:-4]}.ppm {i} seed={frame_seed(i)}"
-                        + (f" linear={linear_of(i)}" if a.linear else "") + "\n")
+                        + (f" linear={linear_of(i)}" if a.linear else "") + learn + "\n")
         p = subprocess.Popen([mray] + mray_flags + ["--sequence", lst], cwd=cwd,
                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         err, current, finished = [], None, 0
@@ -582,6 +623,10 @@ def main():
                         finished += 1
                     current = int(line.split()[2].rstrip(":"))
                     err = []
+                elif current is not None and line.startswith("lamp learn: block ") and ": learned now, from " in line:
+                    finish(current)           # the next block is learned first: this frame is done
+                    finished += 1
+                    current, err = None, [line]
                 else:
                     err.append(line)
             if p.wait():
@@ -594,7 +639,8 @@ def main():
                 p.kill()
                 p.wait()
             log.close()
-        os.remove(lst)
+        for old in extra:   # (the tables stay: a table that does not fit is refused)
+            os.remove(old)
 
     os.makedirs(os.path.dirname(out), exist_ok=True)
     if a.still is not None:

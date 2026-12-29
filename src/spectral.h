@@ -436,18 +436,7 @@ struct Fluorescence {
 	}
 };
 
-// mrt-202: a measuring switch of the dyes, on unless the environment has NAME=0 (CPU and card, read once)
-inline bool dyeSwitch( const char* name ){
-	const char* e = getenv( name );
-	return !( e && e[0] == '0' );
-}
-// MRT_DYE_LANES: past a dye's re-emission each of the path's wavelengths goes on, from a source wavelength of
-//  its own (the way the light goes and every density on it hold no wavelength). 0: the hero alone, as mrt-102 had it
-inline bool dyeLanes( void ){ static const bool on = dyeSwitch( "MRT_DYE_LANES" );  return on; }
-// MRT_DYE_KINDS: what a dye's incoming wavelength is drawn from (LampDraw::build). 0: every dye in an equal part
-inline bool dyeKinds( void ){ static const bool on = dyeSwitch( "MRT_DYE_KINDS" );  return on; }
-
-///////////// the wavelengths drawn from the lamps (`lamp_wavelengths`, mrt-185) //
+///////////// the wavelengths drawn from the lamps (a merged picture, mrt-185) //
 
 // Drawn from the eye's curves alone, a wavelength misses a sodium lamp's lines 19 times in 20
 // and is then 134 times too bright: a dot. Here it is drawn in proportion to the eye times
@@ -463,20 +452,18 @@ inline bool dyeKinds( void ){ static const bool on = dyeSwitch( "MRT_DYE_KINDS" 
 // that the yellow lets pass. So each different emission band counts once, by the share of it that is taken in
 // (at most 1 for all of them); and FLAT of a source goes to a(l) l alone, so that every wavelength this dye takes
 // in has a chance, whatever sends it
-// mrt-202, `--even-sets`: the camera's draw shaped so that the wavelengths a path carries, together, are nearly white. A path's four stand a
+// mrt-202: the camera's draw shaped so that the wavelengths a path carries, together, are nearly white. A path's four stand a
 //  quarter of the draw apart. By p above every single one is worth the same in R + G + B, but the four of a set are not white together: on
 //  grey their colour was off by .40 of the brightness, so that whatever noise a pixel had in brightness it had in colour too, as a haze of
 //  coloured grain. Any p > 0 gives the same mean. So p s / Z is drawn, with s smooth and found for the scene's own lamps (evenShape): on
-//  grey under daylight .05 is left, for no more work a path. Which p is no matter of this switch: without `lamp_wavelengths` it is the eye's
+//  grey under daylight .05 is left, for no more work a path. Which p is no matter of this: in a picture that is not merged it is the eye's
 //  curves' own (LampDraw::eye), and the dyes and what judges a path stay as they are there. s is part of g in the table, so the draw, its density and plain() all have it,
 //  on the card too; the dyes' own tables are as they were. EVEN_LEAST of p stays everywhere: no wavelength's worth grows by more than 1 over it.
 //  A path that must go on with one of its four does so with one drawn as if there were no s: lamp_draw.h loneLane
-inline bool evenSets = false;
-inline bool topLane = false;		// `--top-lane`: a lamp path goes on past a surface by its strongest wavelength (lamp.h lanesTop)
 struct LampDraw {
 	typedef std::vector<float> Table;		// lamp_draw.h
 	Table camera;
-	bool eye = false;						// mrt-202, --even-sets without lamp_wavelengths: p is the eye's own (cameraWavelength's), no tables for the dyes
+	bool eye = false;						// mrt-202, in a picture that is not merged: p is the eye's own (cameraWavelength's), no tables for the dyes
 	Table shape;							// evenShape's, at the ends of the steps (lamp_draw.h loneLane); empty: none
 	std::vector<std::pair<const Fluorescence*, Table>> dyes;
 	int sources = 0;						// M, at the camera
@@ -630,7 +617,7 @@ struct LampDraw {
 
 	// false: no source reaches the camera's wavelengths
 	static constexpr double FLAT = 0.05;
-	bool build( const std::vector<const Curve*>& lamps, bool rgb, const std::vector<const Fluorescence*>& fl, int lanes = 1, bool byEye = false, bool kinds = dyeKinds() ){
+	bool build( const std::vector<const Curve*>& lamps, bool rgb, const std::vector<const Fluorescence*>& fl, int lanes = 1, bool byEye = false ){
 		eye = byEye;
 		static_assert( mrt::lampdraw::N == N, "lamp_draw.h's tables are as long as a Curve" );
 		std::vector<const Curve*> all( lamps ), src;
@@ -643,7 +630,7 @@ struct LampDraw {
 		};
 		for( const Curve* c : all ) once( src, c );
 		std::vector<const Curve*> bands;		// what the dyes give out
-		if( kinds ) for( const Fluorescence* f : fl ) once( bands, &f->e );
+		for( const Fluorescence* f : fl ) once( bands, &f->e );
 		Curve flat;
 		std::fill( flat.v, flat.v + N, 1.0f );
 		std::vector<Curve> glow;				// what each dye gives out, seen by the camera
@@ -651,19 +638,16 @@ struct LampDraw {
 			Builder b;
 			for( int i = 0; i + 1 < N; i++ ) b.h[i] = f->seg[i];
 			for( const Curve* c : src ) b.add( *c, 1.0 );
-			if( kinds ){
-				std::vector<double> taken;
-				double sum = 0.0;
-				for( const Curve* e : bands ){
-					double t = 0.0;
-					for( int i = 0; i + 1 < N; i++ ) t += 0.5 * ( f->a.v[i] * e->v[i] + f->a.v[i + 1] * e->v[i + 1] );		// (e: of area 1)
-					taken.push_back( t );
-					sum += t;
-				}
-				for( size_t k = 0; k < bands.size(); k++ ) if( taken[k] > 0.0 ) b.add( *bands[k], taken[k] / std::max( 1.0, sum ) );
-				b.add( flat, FLAT );
+			std::vector<double> taken;
+			double sum = 0.0;
+			for( const Curve* e : bands ){
+				double t = 0.0;
+				for( int i = 0; i + 1 < N; i++ ) t += 0.5 * ( f->a.v[i] * e->v[i] + f->a.v[i + 1] * e->v[i + 1] );		// (e: of area 1)
+				taken.push_back( t );
+				sum += t;
 			}
-			else for( const Fluorescence* o : fl ) b.add( o->e, 1.0 / fl.size() );
+			for( size_t k = 0; k < bands.size(); k++ ) if( taken[k] > 0.0 ) b.add( *bands[k], taken[k] / std::max( 1.0, sum ) );
+			b.add( flat, FLAT );
 			dyes.push_back( { f, b.table() } );
 			Curve out;
 			for( int i = 0; i < N; i++ )
@@ -688,7 +672,7 @@ struct LampDraw {
 			sources += some;
 		}
 		most = sources;
-		if( evenSets && lanes > 1 ){
+		if( lanes > 1 ){
 			std::vector<const Curve*> lights( src );
 			for( const Curve& c : glow ) lights.push_back( &c );
 			lights.erase( std::remove_if( lights.begin(), lights.end(), [&]( const Curve* c ){ return !( b.integral( *c ) > 1e-20 ); } ), lights.end() );

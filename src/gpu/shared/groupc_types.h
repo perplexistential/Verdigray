@@ -47,7 +47,7 @@ struct GpuSpectral {
 	float        Minv[9];		// and its matrix (row-major)
 	float        k[3];			// the camera's per-channel gains (W comes out 1 1 1)
 	int          draw;			// mrt-185, `lamp_wavelengths`: lamp_draw.h's table for the camera, -1 = off
-	int          shape;			// mrt-202, `--even-sets`: lamp_draw.h loneLane's, -1 = none
+	int          shape;			// mrt-202: lamp_draw.h loneLane's, -1 = none
 	int          eye;			// mrt-202: the table is the eye's own draw, shaped (spectral.h LampDraw::eye)
 	int          dyeLanes;		// mrt-202: every lane goes on past a dye's re-emission (spectral.h dyeLanes); 0: the hero alone
 	const int*            lightSpd;		// per light: its spectrum's offset, -1 = an RGB light
@@ -92,7 +92,7 @@ struct GpuVolume {
 //  the surface) along wi, waiting for its path's end. f: throughput x f cos; pdfB: the
 //  bounce's density that way (0: none follows); est: about what it can bring
 //  mrt-203: s, r, and mrt-211: room: path.cc's (the programs with all of the lamp paths alone)
-struct GpuGlowRay { float3 p, o, wi, f;  float pdfB, est;  int depth, skip;  float s, r;  int room;  int in;  float lc; };	// in, lc: path.cc GlowRay's (in: the glass's surface; -1: none)
+struct GpuGlowRay { float3 p, o, wi, f;  float pdfB, est;  int skip;  float s, r;  int room;  int in;  float lc; };	// in, lc: path.cc GlowRay's (in: the glass's surface; -1: none)
 enum { GLOW_WAIT = 8 };		// path.cc's
 // mrt-201: a spectral scene's glow by wavelength (path.cc GlowLanes): n wavelengths, and what each one's light is
 //  taken times on its way to the camera; ext: the glass's Beer's law there (0: none, mrt-203). The path's four lanes, and the

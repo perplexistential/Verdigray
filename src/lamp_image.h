@@ -49,7 +49,7 @@
 // that shows such a surface gets points as one that shows glass. The body under the mirror ends
 // the way: its light is found by other means. Only where p is the same for a point as for the
 // camera (lamp_paths.h lampImageMirror); by any other mirror share the camera's find keeps its
-// whole weight. MRT_POINT_MIRROR=0, for the check: no way by a mirror share.
+// whole weight.
 //
 // A narrow rough mirror share (`gloss`, up to an alpha of .1: surface.h looksPast) is such a share with a lobe. A glossy table that
 // mirrors a wine glass showed bright dots: light samples do not get through the glass, and lamp paths are not joined at so narrow a
@@ -57,7 +57,7 @@
 // density is then the same factor in both sides' densities and cancels, T takes what the lobe's masking leaves, and S stays as it is.
 // Such a share costs a bounce, and after a bounce the camera takes one way at glass: k goes by alongOne from there, on both sides. A lamp
 // met straight from the lobe is no find of the points: it is the camera's, shared with light samples where the mirror takes them
-// (`gloss_light_samples`, on by default; without them the camera's alone, and noisy). MRT_POINT_LOBES=0, for the check: no way by such a share.
+// (`gloss_light_samples`, on by default; without them the camera's alone, and noisy).
 //
 // mrt-202: the environment map behind the glass. Its bright spots (a studio's lights, a window) are such lamps
 // too, and a camera path that came out at one brought it whole: the wine glass's last bright dots. So a way that
@@ -135,7 +135,7 @@ inline void addTo( std::atomic<double>& a, double v ){ double o = a.load( std::m
 const double LIMIT = 0.02;		// the most one find brings its pixel, of white at the picture's exposure
 const double FAINT = 0.1;		// (sets the cost and the noise, not the limit; at 1, with 2.3 times fewer rays, a faint dot was left)
 const int MOST = 1 << 20;		// points a pixel; a lamp too bright for them has a higher limit, which the report gives
-const int FAR = 1000;			// surfaces (RenderSettings::PATH_SAFETY ends paths at 2048), or as many as `max_bounces` leaves the camera (vertexLimit)
+const int FAR = 1000;			// surfaces (RenderSettings::PATH_SAFETY ends paths at 2048)
 const int LOBES = 255;			// ... and rough mirror shares among them (a byte on the card)
 const double BODY_EACH = 32.0;	// points a camera sample, at most, in a pixel that shows narrow lobes of bodies alone (GUESSED, to be swept): such
 								//  things may fill the frame, where glass seldom does
@@ -146,8 +146,7 @@ const double EDGE = 1e-9;			// mrt-212: a point stays so far inside its pixel, w
 const int LENS_LOOKS = 8;		// mrt-212: with a lens so many times as many, each by a lens point of its own
 const int WAITING = 5;			// ways of one point in the list: 4 and a passing one (above; the card's IMAGE_WAITING); fewer lose light
 // mrt-193: how a pixel's points are shared out between its cells. They move time and noise, never the light on average.
-//  NONE OF THE THREE HAS A SOURCE YET: they were picked by hand on one scene, the wine. For the sweep that is still to be made the
-//  environment gives others (buildLampImages): MRT_POINT_CELLS, MRT_POINT_MARK, MRT_POINT_SHARE
+//  NONE OF THE THREE HAS A SOURCE YET: they were picked by hand on one scene, the wine.
 const int CELLS = 4;			// cells a pixel's side (1, 2, 4 or 8). A lamp found fills its cell and those beside it: more cells fit the lamp's
 								//  image closer and cost fewer rays, but each gets fewer marking points, so a small lamp is missed sooner
 const int MARK = 16;			// of so many of a pixel's points, one is a marking point, traced first to find the lamps. Fewer (a larger number)
@@ -180,10 +179,7 @@ inline double alongMirror( double k, double p, double w, int depth, bool split )
 enum class Kind { LAMP, SKY, GLOW };
 
 // a way through glass alone from a film point to a lamp (LampPaths::lights)
-struct Way { Kind kind;  gmVector3 Le, T;  double k;  bool mirror;  double p;  double e = 0.0;  bool body = false;
-	double lane[4] = {};  gmVector3 LeK[4];  int lanes = 0; };
-	// mrt-202: lane: what each wavelength of a point in a spectral scene is let through; LeK: a lamp with a spectrum, for each (lanes 0: Le for all).
-	//  T, k, p stay plain RGB's: the weights and the marks read them, and the camera's own (path.cc eyeT) is so too
+struct Way { Kind kind;  gmVector3 Le, T;  double k;  bool mirror;  double p;  double e = 0.0;  bool body = false; };
 	// Le: what it sends along this way (mrt-211: a spot's cone is in it)
 	// k: camera branches that keep to it, expected; mirror: or by a sharp mirror share (mrt-193)
 	// p: the chance the points kept it with, share() of its light at the last surface (mrt-203: the lamp may stand in
@@ -193,7 +189,6 @@ struct Way { Kind kind;  gmVector3 Le, T;  double k;  bool mirror;  double p;  d
 // mrt-212: a point's start behind a lens: the camera's ray for a film point, and what its light is worth to which pixel
 struct CamRay {
 	gmVector3 o, d;				// d: unit
-	RayDiff diff;				// the camera ray's differentials there (with material.h reliefPoints; Scene::lampImageStart)
 	int n = 1;					// parts: 1 (its own pixel), or with a traced lens's colours up to 4
 	int pixel[4] = {};
 	gmVector3 w[4];
@@ -202,7 +197,6 @@ struct CamRay {
 // a surface where a point goes on, as path.cc has it: its normal and the one without relief on the side the point came to, and its colour there
 struct PointSide {
 	gmVector3 n, bare, albedo;
-	bool relief, front;		// front: that is the side its own normal points to
 };
 
 // a cell's mark, one bit each. BODY: by a way past a body's narrow lobe, whose image is a blur, wider than a cell, that few marking points
@@ -215,9 +209,8 @@ struct Table {
 	bool sky = false;			// mrt-202: they collect the environment map too
 	bool glow = false;			// mrt-211: and glowing surfaces (Scene::lampImageGlow)
 	double white = 0.0;			// LIMIT, linear: a find of the map or of a glowing surface marks its cell if it would bring more without a mark
-	bool mirror = false;		// mrt-193: the points go by sharp mirror shares too (MRT_POINT_MIRROR=0, a check's switch: not)
 	bool bodies = false;		// and by the narrow lobes of metals, coats, plastics and highlights (lamp_paths.h lampImageBody)
-	bool lobes = false;			// and by narrow rough ones (lamp_paths.h lampImageLobe; MRT_POINT_LOBES=0: not)
+	bool lobes = false;			// and by narrow rough ones (lamp_paths.h lampImageLobe)
 	double n = 0.0;				// camera samples a pixel
 	int points = 0;				// an open pixel's own, if all its cells are marked: full x cells^2
 	double limit = 0.0;			// the most one find brings, linear (in a cell without a mark: x full / few)
@@ -229,7 +222,7 @@ struct Table {
 	int full = 0, few = 0;		// the points of a marked cell, and of any other
 	int markEach = 0;			// marking points a pixel
 	int fullB = 0, markEachB = 0;		// the same in a pixel of bodies alone (few: 0, for by a body no point counts in a cell without a mark)
-	int spreadB = 0;			// BODY_SPREAD (MRT_POINT_SPREAD, for the check)
+	int spreadB = 0;			// BODY_SPREAD
 	std::vector<unsigned char> marked;
 	std::vector<gmVector3> Le;	// each lamp's radiance (LampPaths::lights; a spot's: in the middle of its cone)
 	bool turn = false;			// mrt-211: glare turns the camera's rays, and the finds

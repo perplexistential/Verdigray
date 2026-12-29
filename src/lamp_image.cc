@@ -190,14 +190,14 @@ template< class At, class LitK, class LitP > bool Scene::bodyOn( surface_t* s, r
 	gmVector3 left( 1, 1, 1 );
 	if( m->isReflective() && !m->isMetal() && !m->isLayered() ) for( int ch = 0; ch < 3; ch++ ) left[ch] = 1.0 - std::min( 1.0, std::max( 0.0, m->getReflect()[ch] ) );
 	const gmVector3 kd = mul( albedo, left );
-	const SurfLook look = surfLook( m, settings.shadingPhong, hit.mapRough, hit.mapSpec, hit.bumpVar );
+	const SurfLook look = surfLook( m, hit.mapRough, hit.mapSpec, hit.bumpVar );
 	const bool stack = m->isMetal() || m->isLayered();
 	const gmVector3 f0 = stack ? lin( m->getMetal()->f0 ) : gmVector3();
 	const std::optional<thinfilm::Film> film = stack ? surfFilm( s, m, p, time, f0 ) : std::nullopt;
 	const LwFilm lwFilm{ film ? &*film : nullptr };
 	const SurfColours col = surfColours( m, look, albedo, kd, left, f0, &lwFilm );
 	Surf x;
-	x.init( look, SurfSide{ toLw( p ), toLw( -d ), toLw( nn ), toLw( side.bare ), toLw( nn ), side.relief, false, false }, 0.0,		// (the true face: below)
+	x.init( look, SurfSide{ toLw( p ), toLw( -d ), toLw( nn ), toLw( side.bare ), toLw( nn ), false, false, false }, 0.0,		// (the true face: below)
 		SurfMeans{ surfMean( col.kd ), surfMean( col.ks ), surfTop( col.fuzz ) }, col );
 	x.weighIn( surfPlain( m, look, left, linear ), surfTextured( m ) );
 	Surf::Sampled o;
@@ -226,24 +226,20 @@ lampimage::PointSide Scene::pointSide( surface_t* s, ray_t& ray, hit_t& hit, dou
 	lampimage::PointSide a = {};
 	a.bare = hit.getNormal();
 	a.bare.normalize();
-	const bool maps = material::reliefPoints && lampMapped( s->getMaterial() );
-	if( body || maps ) a.albedo = surfaceAlbedo( s, ray, hit, time );		// (tilts the hit's normal)
+	if( body ) a.albedo = surfaceAlbedo( s, ray, hit, time );		// (tilts the hit's normal)
 	a.n = hit.getNormal();
 	a.n.normalize();
-	a.relief = maps && ( a.n[0] != a.bare[0] || a.n[1] != a.bare[1] || a.n[2] != a.bare[2] );
-	a.front = dot( a.bare, d ) <= 0.0;		// (by the one without relief: path.cc ngFront)
-	if( !a.front ){ a.bare = -a.bare;  a.n = -a.n; }
+	if( !( dot( a.bare, d ) <= 0.0 ) ){ a.bare = -a.bare;  a.n = -a.n; }
 	return a;
 }
-// (`layers weighted` has an f of its own)
 bool Scene::lampImageBodyOn( surface_t* s ) const {
-	return lampImages.bodies && !( settings.layersWeighted && s->getMaterial()->isLayered() ) && lampImageBody( s, settings.shadingPhong ); }
+	return lampImages.bodies && lampImageBody( s ); }
 bool Scene::lampImagePasses( surface_t* s ) const {
-	return ( lampImages.mirror && lampImageMirror( s ) ) || ( lampImages.lobes && lampImageLobe( s, settings.glossCone ) ); }
+	return lampImages.on && ( lampImageMirror( s ) || ( lampImages.lobes && lampImageLobe( s ) ) ); }
 
 // which pixels get points, and how many
 //  mrt-212: focus: the lens's (filmCover); camRay: the camera's own rays (lamp_image.h CamRay)
-void Scene::buildLampImages( double samples, int threads, double focus, const std::function<bool( double, double, double, lampimage::CamRay& )>& camRay, bool mirror, bool bodies ){
+void Scene::buildLampImages( double samples, int threads, double focus, const std::function<bool( double, double, double, lampimage::CamRay& )>& camRay, bool bodies ){
 	lampImages = lampimage::Table();
 	if( !settings.lampImages ){
 		if( lamp.on ) cerr << "lamp images: off (`lamp_images off`)" << endl;
@@ -260,12 +256,8 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 		if( settings.integrator == INTEGRATOR_PATH ) cerr << "lamp images: off (" << ( lamp.on ? "no lamp with a surface, glowing surface or environment that they find" : "they need lamp paths" ) << ")" << endl;
 		return;
 	}
-	if( spectralOn && !imageLanes ){
+	if( spectralOn ){
 		cerr << "lamp images: off (not with spectra)" << endl;
-		return;
-	}
-	if( spectralOn && ( lamp.cam.lens == mrt::lamp::LENS_TRACED || lamp.cam.turn & mrt::lamp::TURN_DIFFRACT ) ){		// mrt-202: a point's pixels there are the lens's own colours, not the lanes'
-		cerr << "lamp images: off (not with a traced lens or diffraction and spectra)" << endl;
 		return;
 	}
 	if( const char* why = cameraWhyNot( lamp.cam ) ){
@@ -278,29 +270,15 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 	for( Light* l : lamp.lights ) Le.push_back( l->isTraced() ? lampRadianceOf( l ) : gmVector3() );		// (no point looks for a `geometry off` lamp)
 	for( const gmVector3& e : Le ) top = std::max( top, max3( e ) );		// (mrt-211: spots too)
 	if( env ) top = std::max( top, env->top() );		// mrt-202
-	if( spectralOn && lampDraw ) top *= lampDraw->most;		// (the most a wavelength drawn from them is worth, over the light's own)
 	if( !( top > 0.0 ) ){ cerr << "lamp images: off (no lamp, glowing surface or environment gives any light)" << endl;  return; }
-	// mrt-193: by sharp mirror shares too (lamp_image.h), or, for the check, as before
-	if( const char* e = getenv( "MRT_POINT_MIRROR" ) ) mirror = mirror && e[0] != '0';
-	bool lobes = mirror && lamp.everywhere;
-	if( const char* e = getenv( "MRT_POINT_LOBES" ) ) lobes = lobes && e[0] != '0';
-	if( lobes ){
-		bool any = false;
-		for( surface_t* s : surfacesInScene ) any = any || lampImageLobe( s, settings.glossCone );
-		lobes = any;
-	}
+	bool lobes = false;		// narrow rough mirror shares (lamp_image.h)
+	for( surface_t* s : surfacesInScene ) lobes = lobes || lampImageLobe( s );
 	// and by the narrow lobes of bodies. Not beside a photon map: what it brings to a coat's or a highlight's body it does not tell apart
-	if( const char* e = getenv( "MRT_POINT_BODIES" ) ) bodies = bodies && e[0] != '0';
-	bodies = bodies && mirror && lamp.everywhere;
 	if( bodies && caustics ){ bodies = false;  cerr << "lamp images: no points by metals, coats and highlights (beside a photon map)" << endl; }
 	// nor where a lens's or the glare's colours give one path several places in the picture, by a way that the marks do not follow
 	if( bodies && ( lamp.cam.lens == mrt::lamp::LENS_TRACED || ( turn && ( lamp.cam.turn & mrt::lamp::TURN_DIFFRACT ) ) ) ){
 		bodies = false;
 		cerr << "lamp images: no points by metals, coats and highlights (through a traced lens, or with glare and diffraction together)" << endl;
-	}
-	if( bodies && spectralOn ){		// (their lobes' weights are RGB's)
-		bodies = false;
-		cerr << "lamp images: no points by metals, coats and highlights (with spectra)" << endl;
 	}
 	lampImages.bodies = bodies;		// (lampImageBodyOn asks it)
 	if( bodies ){
@@ -308,8 +286,8 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 		for( surface_t* s : surfacesInScene ) bodies = bodies || lampImageBodyOn( s );
 		lampImages.bodies = bodies;
 	}
-	auto ends = [&]( surface_t* s ){ return lampGlass( s ) || ( mirror && lampImageMirror( s ) ); };
-	auto shows = [&]( surface_t* s ){ return ends( s ) || lampImageBodyOn( s ) || ( lobes && lampImageLobe( s, settings.glossCone ) ); };
+	auto ends = [&]( surface_t* s ){ return lampGlass( s ) || lampImageMirror( s ); };
+	auto shows = [&]( surface_t* s ){ return ends( s ) || lampImageBodyOn( s ) || ( lobes && lampImageLobe( s ) ); };
 	// does a ray come to glass or a sharp mirror share, perhaps by narrow rough ones? (These alone show no lamp to the points)
 	//  1: it does; 2: only to a body with a narrow lobe; 0: to none
 	auto finds = [&]( const lampimage::CamRay& from, double time ) -> char {
@@ -324,10 +302,9 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 			if( !s ) return seen;
 			if( ends( s ) ) return 1;
 			if( lampImageBodyOn( s ) ) seen = 2;
-			if( !( lobes && lampImageLobe( s, settings.glossCone ) ) ) return seen;
+			if( !( lobes && lampImageLobe( s ) ) ) return seen;
 			gmVector3 wi;
 			d = ray.get_dir_norm();
-			if( !k ) ray.diff = from.diff;
 			if( !( lobeOn( s->getMaterial(), pointSide( s, ray, hit, time, d, false ).n, d, wi ) > 0.0 ) ) return seen;
 			o = ray.get_p();
 			d = wi;
@@ -343,13 +320,7 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 	const int times = anythingMoves() ? 9 : 1;
 	// mrt-209: rays only where and when there may be such a surface: the same pixels, with 9 times in seconds, not half a minute
 	const std::vector<uint16_t> cover = filmCover( *getSurfaceList(), shows, lamp.cam, focus, camMotion, times, byAll );
-	// with --gpu: the CPU's accelerator for the points, made here and dropped after
-	struct Own {
-		Accel*& a;
-		bool made;
-		~Own(){ if( made ){ delete a;  a = NULL; } }
-	} own = { accel, !accel };
-	if( own.made ) accel = makeAccel( defaultAccelName(), *getSurfaceList() );
+	if( std::any_of( cover.begin(), cover.end(), []( uint16_t c ){ return c != 0; } ) ) needAccel();
 	const LampCam& c = lamp.cam;
 	const bool lens = c.lens == mrt::lamp::LENS_TRACED || c.radius > 0.0 || ( c.turn & mrt::lamp::TURN_DIFFRACT );		// mrt-212
 	if( lens || c.distort != 0.0 ) lampImages.camRay = camRay;
@@ -395,7 +366,6 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 	if( lampImages.pixels.empty() ){ lampImages.bodies = false;  return; }
 	lampImages.on = true;
 	lampImages.Le = Le;
-	lampImages.mirror = mirror;
 	lampImages.lobes = lobes;
 	lampImages.sky = env != nullptr;
 	lampImages.glow = glows > 0;
@@ -403,25 +373,10 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 	lampImages.white = lampimage::LIMIT * pow( 2.0, -settings.exposure );
 	lampImages.n = samples;
 	lampImages.points = (int)std::min( (double)lampimage::MOST, std::max( 1.0, ceil( top / lampImages.white ) ) );
-	// mrt-193: the cells (lamp_image.h). The three numbers, or the environment's for a sweep
+	// mrt-193: the cells (lamp_image.h)
 	lampimage::Table& T = lampImages;
-	int mark = lampimage::MARK;
-	double part = lampimage::SHARE;
-	if( const char* e = getenv( "MRT_POINT_CELLS" ) ){
-		const int v = atoi( e );
-		if( v == 1 || v == 2 || v == 4 || v == 8 ) T.cells = v;
-		else cerr << "lamp images: MRT_POINT_CELLS=" << e << " is not 1, 2, 4 or 8: " << T.cells << ", as without it" << endl;
-	}
-	if( const char* e = getenv( "MRT_POINT_MARK" ) ){
-		const int v = atoi( e );
-		if( v >= 1 ) mark = v;
-		else cerr << "lamp images: MRT_POINT_MARK=" << e << " is no count: " << mark << ", as without it" << endl;
-	}
-	if( const char* e = getenv( "MRT_POINT_SHARE" ) ){
-		const double v = atof( e );
-		if( v > 0.0 && v <= 1.0 ) part = v;
-		else cerr << "lamp images: MRT_POINT_SHARE=" << e << " is not over 0 and at most 1: " << part << ", as without it" << endl;
-	}
+	const int mark = lampimage::MARK;
+	const double part = lampimage::SHARE;
 	// (all rounded up: no limit is over what it says)
 	const int cc = T.cells * T.cells;
 	T.full = ( T.points + cc - 1 ) / cc;
@@ -432,7 +387,6 @@ void Scene::buildLampImages( double samples, int threads, double focus, const st
 	T.fullB = (int)std::min( (double)T.full, std::max( 1.0, ceil( lampimage::BODY_EACH * samples / cc ) ) );
 	T.markEachB = ( T.fullB * cc + mark - 1 ) / mark;
 	T.spreadB = lampimage::BODY_SPREAD;
-	if( const char* e = getenv( "MRT_POINT_SPREAD" ) ) T.spreadB = std::max( 0, std::min( 1000, atoi( e ) ) );
 	T.turn = turn;
 	T.turnUnit = top * std::ldexp( 1.0, -53 );		// (LampTracer::start: a pixel may reach 2^10 times the brightest lamp)
 	cerr << "lamp images: " << T.pixels.size() << " pixels show glass; " << T.points << " points in each, so that one find of a lamp brings at most "
@@ -459,7 +413,7 @@ void Scene::markLampImages( uint64_t seed, int threads ){
 	const LampCam& c = lamp.cam;
 	const size_t cw = (size_t)c.w * T.cells, ch = (size_t)c.h * T.cells;
 	counts.points = counts.rays = counts.markPoints = counts.markRays = 0;		// (this picture's)
-	if( T.few == T.full && !T.bodies ){		// every cell is full whatever its mark (MRT_POINT_SHARE=1): the points as before the cells, and no marking points
+	if( T.few == T.full && !T.bodies ){		// every cell is full whatever its mark: no marking points
 		T.marked.assign( cw * ch, lampimage::MARK_FULL );
 		counts.cellsMarked = lampimage::markedCells( T, T.marked, c.w );
 		return;
@@ -531,17 +485,6 @@ bool Scene::lampImageScatters( const gmVector3& o, const gmVector3& d, double t 
 	return false;
 }
 
-// the differentials of the camera ray that leaves the lens at o along d (unit) from film point (fx, fy), as mray.cc's
-static RayDiff lampFilmDiff( const LampCam& c, double fx, double fy, const gmVector3& o, const gmVector3& d ){
-	mrt::mnee::D3 dx, dy;
-	mrt::lamp::lensRays( c, fx, fy, mrt::mnee::d3( o[0], o[1], o[2] ), mrt::mnee::d3( d[0], d[1], d[2] ), dx, dy );
-	RayDiff r;
-	r.ox = r.oy = o;
-	r.dx = gmVector3( dx.x, dx.y, dx.z );
-	r.dy = gmVector3( dy.x, dy.y, dy.z );
-	r.valid = true;
-	return r;
-}
 // a point's camera ray (mrt-212: by the camera's lens, if it has one). false: the lens stops it
 bool Scene::lampImageStart( double fx, double fy, double time, lampimage::CamRay& r ){
 	LampCam moved;
@@ -554,7 +497,6 @@ bool Scene::lampImageStart( double fx, double fy, double time, lampimage::CamRay
 		r.d = r.d / r.d.length();
 		r.w[0] = gmVector3( 1.0, 1.0, 1.0 );
 	}
-	r.diff = material::reliefPoints && texfilter::enabled ? lampFilmDiff( c, fx, fy, r.o, r.d ) : RayDiff();
 	return true;
 }
 
@@ -567,10 +509,9 @@ bool Scene::lampImageStart( double fx, double fy, double time, lampimage::CamRay
 //  mrt-203: from its first dispersive glass on at one wavelength, by the draw uLambda (one for all its branches).
 //  a.T is without that one's colour weight, which what is found gets. The shares: glass_split.h strongest
 // bodies: by their narrow lobes too (not in a cell without a mark, where such ways are not shared)
-//  lam: a spectral scene's, four (mrt-202), and Way::lane is wanted
-int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambda, bool bodies, const std::function<void( const lampimage::Way& )>& give, const double* lam ){
+int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambda, bool bodies, const std::function<void( const lampimage::Way& )>& give ){
 	const double inf = std::numeric_limits<double>::infinity();
-	struct At { gmVector3 from, d, T, W;  double k, p, e;  int len;  bool glass, mirror, coloured, lobe, body;  int bounces;  GlassList in;  RayDiff diff;  double lane[4]; } wait[lampimage::WAITING];		// glass, mirror: it has met one; lobe: and a rough mirror share last, `bounces` of them in all
+	struct At { gmVector3 from, d, T, W;  double k, p, e;  int len;  bool glass, mirror, coloured, lobe, body;  int bounces;  GlassList in; } wait[lampimage::WAITING];		// glass, mirror: it has met one; lobe: and a rough mirror share last, `bounces` of them in all
 	int n = 0;
 	At a;
 	a.from = start.o;
@@ -580,19 +521,16 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 	a.k = a.p = 1.0;  a.e = 0.0;  a.len = 0;
 	a.glass = a.mirror = a.coloured = a.lobe = a.body = false;
 	a.bounces = 0;
-	a.diff = start.diff;
-	for( double& l : a.lane ) l = 1.0;
 	double lambda = 0.0;
 	gmVector3 colour( 1, 1, 1 );
 	auto litK = [&]( const gmVector3& T ){ return max3( a.coloured ? mul( T, colour ) : T ); };		// (k's light; p's)
-	auto litP = [&]( const gmVector3& T ){ return a.coloured && !spectralOn ? T[mrt::split::strongest( colour[0], colour[1], colour[2] )] : max3( T ); };
+	auto litP = [&]( const gmVector3& T ){ return a.coloured ? T[mrt::split::strongest( colour[0], colour[1], colour[2] )] : max3( T ); };
 	auto found = [&]( lampimage::Way w ){
 		if( a.coloured ) w.T = mul( w.T, colour );
-		if( lam ) for( int k = 0; k < 4; k++ ) w.lane[k] = a.lane[k];
 		give( w );
 	};
 	if( beerOn ) glassAroundEye( a.from, time, a.in );		// mrt-203, Beer's law as in tracePath (scene.h GlassList)
-	const int most = std::min( lampimage::FAR, settings.vertexLimit() - 1 );		// surfaces it goes on from: no more than the camera does (path.cc lastVertex)
+	const int most = std::min( lampimage::FAR, RenderSettings::PATH_SAFETY - 1 );		// surfaces it goes on from: no more than the camera does (path.cc lastVertex)
 	for( int rays = 1; ; rays++ ){
 		const double t0 = a.len ? gmEPSILON : 0.0;
 		ray_t ray;
@@ -605,36 +543,26 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 		bool front = false, on = false;
 		Light* lit = tracedLights.empty() ? nullptr : nearestLight( a.from, d, t0, t, tl, front );
 		if( lit ) t = tl;
-		if( a.len ) for( Light* k : lightsInScene )
-			if( k->stops() && !( fireOnce && k->forFire && !a.bounces ) && k->hitBy( a.from, d, tl ) && tl < t && k->emitsToward( a.from ) ){ lit = k;  front = false; }
 		const bool ends = mediaOn && lampImageScatters( a.from, d, t );		// mrt-211
 		auto beerOf = [&]( const gmVector3& b ){ a.T = mul( a.T, b );  a.W = mul( a.W, b ); };
 		auto beerIn = [&]( surface_t* g ){
 			beerOf( beer( g, t, 0.0 ) );
-			if( lam ) for( int k = 0; k < 4; k++ ) a.lane[k] *= beer( g, t, lam[k] )[0];
 		};
 		auto beerAll = [&](){ if( a.in.n ) beerIn( a.in.top() ); };		// mrt-203 (what does not end at a glass's face from inside)
 		const bool finds = a.len && !a.lobe;		// (straight from a lobe: the camera's, and with `gloss_light_samples on` the light samples')
 		if( !ends && !lit && s && finds && lampImages.glow && lampImageGlow( s ) ){		// mrt-211: its front (tracePath's side), and then on
 			gmVector3 n = hit.getNormal();
 			n.normalize();
-			const std::array<double, 4> was = { a.lane[0], a.lane[1], a.lane[2], a.lane[3] };		// (behind it the way's own glass is asked again)
-			if( a.in.n && lam ) for( int k = 0; k < 4; k++ ) a.lane[k] *= beer( a.in.top(), t, lam[k] )[0];
 			if( dot( n, -d ) > 0.0 ) found( { lampimage::Kind::GLOW, s->getMaterial()->getEmission(), a.in.n ? mul( a.T, beer( a.in.top(), t, 0.0 ) ) : a.T, a.k, a.mirror, a.p,
 				a.e > 0.0 ? a.e * emitterPdfArea( s, time ) * t * t / std::max( 1e-9, fabs( dot( hit.hasTrueNormal() ? hit.getTrueNormal() : n, d ) ) ) : 0.0, a.body } );
-			for( int k = 0; k < 4; k++ ) a.lane[k] = was[k];
 		}
 		if( ends ){}
 		else if( lit ){
 			beerAll();
 			// mrt-211: a spot's by its cone, from where the way meets it (path.cc LeK)
 			const double cone = front && finds ? lit->spotToward( -d ) : 0.0;
-			auto lampFound = [&]( size_t l, lampimage::Way w ){
-				if( lam ){ w.lanes = 4;  for( int k = 0; k < 4; k++ ) w.LeK[k] = lampRadianceAt( lamp.lights[l], lam[k] ) * cone; }
-				found( w );
-			};
 			if( cone > 0.0 ) for( size_t l = 0; l < lamp.lights.size(); l++ )
-				if( lamp.lights[l] == lit ) lampFound( l, { lampimage::Kind::LAMP, lampImages.Le[l] * cone, a.T, a.k, a.mirror, a.p, a.e > 0.0 && settings.lightSampling
+				if( lamp.lights[l] == lit ) found( { lampimage::Kind::LAMP, lampImages.Le[l] * cone, a.T, a.k, a.mirror, a.p, a.e > 0.0 && settings.lightSampling
 					? a.e * ( a.bounces == 1 ? lit->gridN() * lit->gridN() : 1 ) * lit->pdfToward( a.from, d, t ) : 0.0, a.body } );
 		}
 		else if( !s && finds && lampImages.sky ) found( { lampimage::Kind::SKY, env->Le( d ), a.T, a.k, a.mirror, a.p, a.e > 0.0 ? a.e * env->pdf( d ) : 0.0, a.body } );		// mrt-202: out to the map
@@ -650,20 +578,12 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 			if( !entering ) beerIn( s );
 			else beerAll();
 			if( m->isDispersive() ){
-				// mrt-202: with spectra at the first of its four, spread evenly over the points as the one of an RGB scene, and with no colour weight of its own
-				gmVector3 unused;
-				if( !( lambda > 0.0 ) ) lambda = !spectralOn ? spectrum::sampleWavelength( uLambda, colour ) : lam ? lam[0] : cameraWavelength( uLambda, unused );
-				if( spectralOn && !a.coloured ) for( int k = 0; k < 4; k++ ) a.lane[k] = k ? 0.0 : 4.0 * a.lane[0];
+				if( !( lambda > 0.0 ) ) lambda = spectrum::sampleWavelength( uLambda, colour );
 				a.coloured = true;
 			}
 			const double ior = m->getRefractIndexAt( lambda ), eta = entering ? 1.0 / ior : ior;
-			const double ci = std::min( 1.0, -dot( d, nn ) ), s2 = eta * eta * std::max( 0.0, 1.0 - ci * ci );
-			double F = 1.0, ct = 0.0;
-			if( s2 < 1.0 ){
-				ct = sqrt( 1.0 - s2 );
-				const double rs = ( eta * ci - ct ) / ( eta * ci + ct ), rp = ( ci - eta * ct ) / ( ci + eta * ct );
-				F = 0.5 * ( rs * rs + rp * rp );
-			}
+			const mrt::Bend<double> bend( std::min( 1.0, -dot( d, nn ) ), eta );
+			const double F = bend.F;
 			const double w = litK( a.W ) / a.k, u = randDouble();
 			const At was = a;
 			// [0] the weaker way, followed now; [1] the other, which waits
@@ -672,21 +592,18 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 				const double share = reflected ? F : 1.0 - F;
 				At b = was;
 				b.T = b.T * share;
-				for( double& l : b.lane ) l *= share;
 				b.W = b.W * share;
 				b.e = 0.0;
 				b.p = lampimage::share( litP( b.W ) );
 				if( !( q ? 1.0 - u < b.p / was.p : u < b.p / was.p ) || !( w > 0.0 ) ) continue;
 				b.k = !was.bounces ? mrt::split::along( was.k, share, w, was.len ) : mrt::split::alongOne( was.k, share, w, was.len );
-				b.d = reflected ? d + nn * ( 2.0 * ci ) : d * eta + nn * ( eta * ci - ct );
+				b.d = bend.way( d, nn, reflected );
 				const double l = b.d.length();
 				if( !( l > gmEPSILON ) || !( b.k > 0.0 ) ) continue;
 				b.d = b.d / l;
 				if( blended && !mrt::lamp::glassWay( reflected, dot( d, gface ), dot( b.d, gface ) ) ) continue;
 				b.from = ray.get_p();
 				b.len = was.len + 1;
-				b.diff = reflected ? texfilter::bounced( was.diff, hit, b.from, nn, facing ? 1.0 : -1.0, texfilter::OffGlass() )
-					: texfilter::bounced( was.diff, hit, b.from, nn, facing ? 1.0 : -1.0, texfilter::IntoGlass{ eta } );
 				b.glass = true;
 				b.lobe = false;
 				if( beerOn && !reflected ){ if( entering ) b.in.enter( s );  else b.in.leave( s ); }
@@ -694,21 +611,17 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 				else if( n < lampimage::WAITING ) wait[n++] = b;		// (always)
 			}
 		}
-		else if( s && a.len < most && a.bounces < std::min( settings.bounceLimit(), lampimage::LOBES ) && ( lampImagePasses( s ) || ( bodies && lampImageBodyOn( s ) ) ) ){
+		else if( s && a.len < most && a.bounces < lampimage::LOBES && ( lampImagePasses( s ) || ( bodies && lampImageBodyOn( s ) ) ) ){
 			// mrt-193: a sharp mirror share, as path.cc's bounce takes it (`c < pMirror`): R and the chance from
-			//  the material's own colour, the reflection off the normal turned to the ray. (bounceLimit: with
-			//  `max_bounces 0` the camera ends at every surface but glass). Or a narrow rough one, by a draw of its lobe
+			//  the material's own colour, the reflection off the normal turned to the ray. Or a narrow rough one, by a draw of its lobe
 			material* m = s->getMaterial();
 			const bool body = bodies && lampImageBodyOn( s );
-			ray.diff = a.diff;
 			const lampimage::PointSide side = pointSide( s, ray, hit, time, d, body );
 			const gmVector3& nn = side.n;
 			beerAll();
 			gmVector3 R = m->getReflect();
 			for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
-			// (without its narrow lobes the camera's own chance, by the colour that it finds there: path.cc pMirror)
-			const double pick = body || !lampMapped( m ) ? lampPlainPick( m, settings.tonemap != TONEMAP_NONE, body )
-				: mirrorPick( mean3( R ), mean3( mul( settings.tonemap != TONEMAP_NONE ? tonemap::srgbDecode( side.albedo ) : side.albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) );
+			const double pick = lampPlainPick( m, settings.tonemap != TONEMAP_NONE, body );
 			const double pm = lampPointPick( m, lampImagePasses( s ), body );
 			At b = a;
 			b.e = 0.0;
@@ -716,7 +629,6 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 				if( bodyOn( s, ray, hit, time, side, d, a.k, pick, pm, a.len, litK, litP, b ) && randDouble() < b.p / a.p ){
 					b.from = ray.get_p();
 					b.len = a.len + 1;
-					b.diff = RayDiff();		// (none after a lobe, the camera's neither)
 					a = b;  on = true;
 				}
 				if( on ) continue;
@@ -728,10 +640,7 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 			b.bounces += b.lobe;
 			b.d = d - nn * ( 2.0 * dot( d, nn ) );
 			const double g = b.lobe ? lobeOn( m, nn, d, b.d ) : 1.0;
-			// (what the terminator leaves under relief: of the light, and not of what the weights read: path.cc surf.through)
-			const double soft = side.relief ? mrt::surf::terminator( toLw( side.bare ), toLw( nn ), mrt::surf::cosBend( toLw( side.bare ), toLw( nn ) ), toLw( b.d ) ) : 1.0;
-			b.T = mul( a.T, R ) * ( g * soft / pm );
-			if( lam ) for( int k = 0; k < 4; k++ ) b.lane[k] = a.lane[k] * ( spectral::reflectance( R, lam[k] )[0] * g * soft / pm );
+			b.T = mul( a.T, R ) * ( g / pm );
 			b.W = mul( a.W, R ) * g;
 			b.p = lampimage::share( litP( b.W ) );
 			// (the camera's throughput after the share, T R / ( k pick ), is what its roulette reads)
@@ -740,12 +649,11 @@ int Scene::glassWays( const lampimage::CamRay& start, double time, double uLambd
 			// mrt-202: to the side of the true face it came from, as the camera's bounce (tracePath `through`)
 			const bool through = hit.hasTrueNormal() && dot( d, hit.getTrueNormal() ) * dot( b.d, hit.getTrueNormal() ) >= 0.0;
 			// (kept with the chance share() gives, as a way at glass)
-			if( randDouble() < b.p / a.p && b.k > 0.0 && l > gmEPSILON && dot( b.d, nn ) > 0.0 && soft > 0.0 && !through ){
+			if( randDouble() < b.p / a.p && b.k > 0.0 && l > gmEPSILON && dot( b.d, nn ) > 0.0 && !through ){
 				b.d = b.d / l;
 				b.from = ray.get_p();
 				b.len = a.len + 1;
 				b.mirror = true;
-				b.diff = b.lobe ? RayDiff() : texfilter::bounced( a.diff, hit, b.from, nn, side.front ? 1.0 : -1.0, texfilter::OffMirror() );
 				a = b;  on = true;
 			}
 		}
@@ -772,15 +680,6 @@ bool lampFilmOf( const LampCam& c, const gmVector3& o, const gmVector3& dir, dou
 	const double by = mrt::lamp::filmSeen( c, mrt::mnee::d3( o[0], o[1], o[2] ), fx, fy );
 	if( seen ) *seen = by;
 	return by > 0.0;
-}
-
-// a camera ray that glare has turned shares its light with the points of the film point it goes on as: with their footprint too
-void Scene::lampTurnedDiff( const gmVector3& o, const gmVector3& d, double time, RayDiff& r ){
-	if( !( material::reliefPoints && lampImages.on && lampImages.turn ) ) return;
-	LampCam moved;
-	const LampCam& c = camMotion.camAt( lamp.cam, time, moved );
-	double fx, fy;
-	if( lampFilmOf( c, o, d, fx, fy ) ) r = lampFilmDiff( c, fx, fy, o, d );
 }
 
 // by a body's narrow lobe the points, the bounce and the light samples share only in a marked cell: how many points a pixel are there
@@ -880,7 +779,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel, LampPicture& turne
 		const int mark = lampImages.marked[( px * cells + cx ) + ( py * cells + cy ) * ( (size_t)lamp.cam.w * cells )];
 		const int count = lampImages.inCell( mark, lampImages.open[pixel] );
 		const double P = lampImages.perPixel( mark, lampImages.open[pixel] );
-		const double u0 = randDouble(), v0 = randDouble(), l0 = lamp.disperses || spectralOn ? randDouble() : 0.0;
+		const double u0 = randDouble(), v0 = randDouble(), l0 = lamp.disperses ? randDouble() : 0.0;
 		for( int i = 0; i < count; i++ ){
 			// evenly spread over the cell (the R2 sequence, Roberts 2018), all shifted by one random step
 			const double u = u0 + i * 0.7548776662466927, v = v0 + i * 0.5698402909980532;
@@ -889,15 +788,10 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel, LampPicture& turne
 			// mrt-203: and its wavelength, evenly over the same points (the golden ratio's sequence)
 			const double l = l0 + i * 0.6180339887498949;
 			if( !lampImageStart( std::min( fx, (double)px + 1 - lampimage::EDGE ), std::min( fy, (double)py + 1 - lampimage::EDGE ), time, start ) ) continue;
-			double lam[4];
-			gmVector3 lb[4];		// mrt-202: a spectral scene: four wavelengths a point, a quarter of the range apart, as the camera's
-			if( spectralOn ) for( int k = 0; k < 4; k++ ) lam[k] = cameraWavelength( optics::heroU( std::min( l - floor( l ), 1.0 - 1e-9 ), k ), lb[k] );
 			rays += glassWays( start, time, l - floor( l ), mark != 0, [&]( const lampimage::Way& w ){
 				const double own = P * w.p, S = lampImages.n * ( w.k + w.e ) + own;
 				const bool sky = w.kind == lampimage::Kind::SKY, glow = w.kind == lampimage::Kind::GLOW;
-				gmVector3 E;
-				if( spectralOn ) for( int k = 0; k < 4; k++ ) E += mul( w.lanes ? w.LeK[k] : w.Le, lb[k] ) * ( w.lane[k] / 4.0 );
-				else E = mul( w.Le, w.T );
+				const gmVector3 E = mul( w.Le, w.T );
 				const gmVector3 e = E / S;
 				for( int i = 0; i < start.n; i++ ){
 					if( start.pixel[i] == (int)pixel || !lampImages.camRay ){ sum += mul( e, start.w[i] );  continue; }
@@ -915,7 +809,7 @@ gmVector3 Scene::lampImagePixel( uint64_t seed, size_t pixel, LampPicture& turne
 					( w.body ? weighedB : weighed ) += mean3( v ) * ( landed - lamp.glare.share );
 					( w.body ? lightB : glow ? lightG : sky ? lightS : w.mirror ? lightM : light ) += alone * ( landed - lamp.glare.share );
 				}
-			}, spectralOn ? lam : nullptr );
+			} );
 		}
 		points += count;
 	}
@@ -957,10 +851,8 @@ void Scene::lampImageReport( void ){
 	cerr << "lamp images: the lamps' light through glass alone, unweighted: by the camera's paths " << counts.byCamera / n << " (" << counts.finds << " finds), by the points "
 		<< counts.byPoints << " (" << counts.hits << "); in pixels without points " << counts.missed / n << " (" << counts.misses << " finds, " << counts.strong << " of them over the limit)" << endl;
 	// mrt-193: the ways that hold a sharp mirror share (not in the line above; the two agree in the mean)
-	if( lampImages.mirror )
-		cerr << "lamp images: the lamps' light by a " << ( lampImages.lobes ? "" : "sharp " ) << "mirror share, with glass or without, unweighted: by the camera's paths " << counts.byCameraM / n << " (" << counts.findsM
+	cerr << "lamp images: the lamps' light by a " << ( lampImages.lobes ? "" : "sharp " ) << "mirror share, with glass or without, unweighted: by the camera's paths " << counts.byCameraM / n << " (" << counts.findsM
 			<< " finds), by the points " << counts.byPointsM << " (" << counts.hitsM << ")" << endl;
-	else cerr << "lamp images: no points by a sharp mirror share (MRT_POINT_MIRROR=0): the camera's alone, as before" << endl;
 	if( lampImages.bodies )
 		cerr << "lamp images: all light by a narrow lobe of a metal, a coat, a plastic or a highlight, in marked cells: by the points unweighted " << counts.byPointsB << " (" << counts.hitsB
 			<< "), with their weights " << counts.pointsWeighedB << "; the rest of it by the camera's bounce and light samples" << endl;
@@ -978,7 +870,7 @@ void Scene::lampImageReport( void ){
 	// mrt-193: what is in the picture, all kinds. The two weights add to 1 at every film point, so the sum is the light (the points' unweighted sums together), for any marks
 	cerr << "lamp images: the same with their weights: the camera's " << counts.camWeighed / n << " + the points' " << counts.pointsWeighed << " = " << counts.camWeighed / n + counts.pointsWeighed
 		<< ", against " << counts.byPoints + counts.byPointsM + counts.byPointsS + counts.byPointsG << endl;
-	// mrt-193: the cells. With every cell full (MRT_POINT_SHARE=1) the counting points are `all` and their rays the method's before the cells
+	// mrt-193: the cells. With every cell full the counting points are `all` and their rays the method's before the cells
 	const lampimage::Table& T = lampImages;
 	const double cellsAll = (double)T.pixels.size() * T.cells * T.cells, all = (double)T.pixels.size() * T.points;
 	const double marked = counts.cellsMarked / cellsAll;

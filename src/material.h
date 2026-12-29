@@ -211,35 +211,6 @@ class material{
 		// what the clear skin of a coat and of a plastic over a matt body lets through (gpu/shared/layered_walk.h Through; NULL: no such skin)
 		const skin::Table* getCoatThrough( void ){ return coatThrough; }
 		const skin::Table* getPlasticThrough( void ){ return plasticThrough; }
-		// a matt body under them is worked out (`--matt-worked`), off: walked, as before. It goes when that is proven (mrt-209)
-		static bool mattWorked;
-		// a rough mirror share (`gloss`) goes on from facet to facet (`--gloss-facets`), off: one facet, as before. It goes when that is proven
-		static bool glossFacets;
-		// ... and rough glass (`blur`; `--blur-facets`). Whitted's has one facet either way
-		static bool blurFacets;
-		// lamp paths join the camera at a hair and go on from it (`--hair-lamps`; gpu/shared/strand.h), off: they end there. It goes when that is proven
-		static bool hairLamps;
-		static bool hairTips;			// ... and `--hair-tips`: a strand's two ends are closed by flat discs, as on the card (hair.cc), off: open; card: a ray that starts inside a strand goes on through its joints and ends at those discs (programs.cu strandDepth), off: each segment is a body with round ends to it
-		static bool farHair;			// ... and `--far-hair`: a ray that comes to hair from so far off that a float's step is wider than a strand looks for strands from their box's edge on (gpu/shared/hair_far.h), off: from its start, as any ray
-		static bool flatFound;			// ... and `--flat-found`: card: a flat colour or a drawing is shaded at the hit the path found (whitted.cuh castRayW), off: the ray is sent again
-		static bool mattLives;			// ... and `--matt-lives`: a lamp path goes on from the body under a sharp mirror share with what is left of it over the chance of its pick, off: with its colour alone (lamp_paths.cc)
-		static bool longLives;			// ... and `--long-lives`: a camera path that loses no light at a surface, a hair or in fog goes on, as at glass and mirrors, off: 5% end at every such bounce (gpu/shared/glass_split.h ends)
-		static bool lampMovers;			// ... and `--moving-lamps`: from glowing spheres that move (scene.h lampStarts)
-		static bool lampsPass;			// ... and `--lamps-pass`: a `geometry off` lamp stops no bounce, as it stops no shadow ray: the path takes its light and goes on (path.cc), off: it ends there, and its share of what is behind is lost
-		static bool fireOnce;			// ... and `--fire-once`: a way of mirrors and glass alone from the eye sees a `light_proxy` fire's own glow and not the lamp that stands for it, any other way that lamp and not the glow (scene.h Light::forFire), off: both by mirrors and glass
-		static bool lampStandIns;		// mrt-206, `--stand-in-lamps`: lamp paths start from `geometry off` lamps too (scene.h standsIn)
-		// lamp paths go by a mirror share under relief too (lamp_paths.h lampReliefMirror; `--relief-mirror`), off: the bounce's alone, as before
-		static bool reliefMirror;
-		// ... and through rough glass under relief (`--relief-glass`), off: the bounce's and the photon map's, as before
-		static bool reliefGlass;
-		// where a walk through wax or skin under relief comes out, the lamp paths' hits are collected too (`--relief-wax`), off: not, as before
-		static bool reliefWax;
-		// the lamp images' points go on where a surface has relief or maps too, read over the pixel as the camera reads them
-		//  (lamp_paths.h lampImageMirror, lampImageLobe (that by `--relief-mirror` too), lampImageBody; `--relief-points`), off: they end there, as before
-		static bool reliefPoints;
-		// a thin-walled sheet under relief is read by that relief by every maker, shadow rays too, and lamp paths pass it (lamp_paths.h lampPane;
-		//  `--relief-panes`), off: shadow rays read the smooth normal and lamp paths end there, as before
-		static bool reliefPanes;
 		double lobeF0( void ){ return skin.on ? skin.f0() : 0.04; }
 
 		// a thin sheet of cloth that lets light through (`cloth F`; cloth.h)

@@ -39,6 +39,8 @@
 #include <limits>
 #include <list>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include "surfaces.h"
 
@@ -62,9 +64,11 @@ class Accel{
 				hit_t& hit, double time ) = 0;
 };
 
-// Builds the named backend ("brute", "bvh", "embree") over the surfaces.
+struct FaceList;
+
+// Builds the named backend ("brute", "bvh", "embree") over the surfaces, whose faces are given.
 // Returns NULL if the name is unknown or the backend is not available.
-Accel* makeAccel( const std::string& kind, std::list<surface_t*>& surfaces );
+Accel* makeAccel( const std::string& kind, std::list<surface_t*>& surfaces, const FaceList& faces );
 
 // "embree" when built with Embree, else "bvh"
 const char* defaultAccelName( void );
@@ -103,6 +107,15 @@ inline bool isClear( surface_t* s ){
 // (edge-shell faces). Bounds are computed and padded.
 void gatherAccelPrims( std::list<surface_t*>& surfaces,
 		std::vector<AccelPrim>& mainPrims, std::vector<AccelPrim>& shellPrims );
+
+// All of that for a whole scene, made once a picture (Scene::faces) for everyone who asks: the
+// tree over it, and all who want a box, a count or a look at each face (mrt-212).
+struct FaceList{
+	std::vector<AccelPrim> prims, shells;
+	std::unordered_map<surface_t*, std::pair<size_t, size_t> > of;	// a surface's prims: from, to
+	double lo[3], hi[3];		// around all prims (lo > hi: there are none)
+	explicit FaceList( std::list<surface_t*>& surfaces );
+};
 
 // Exact (double precision) intersection of one prim, using the same code as
 // the brute loop. Returns the surface hit or NULL.

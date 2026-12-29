@@ -126,11 +126,11 @@ build/gpu/programs_motion_ir.o: build/gpu/programs_motion_ir.c
 # programs.cu with a switch's code, for the pictures that use it; all others keep the IRs above,
 #  without that code (gpu_host.cc makePipeline; topics/gpu-byte-identity-merged-branch-codegen).
 #  _split: both ways at glass (MRT_GLASS_SPLIT, mrt-168). _rough: light samples for rough mirrors
-#  (MRT_GLOSS_LIGHTS, mrt-184; only with _split). _aim: glare_aimed and glare_wavelengths (MRT_CAMERA_AIM,
+#  (MRT_GLOSS_LIGHTS, mrt-184; only with _split). _aim: glare_aimed, and with diffraction the wavelengths shared over the pixel (MRT_CAMERA_AIM,
 #  mrt-186; only with _split). _split_wax_gloss_join_all: every picture with lamp paths (MRT_LAMP_ALL, mrt-180,
 #  with the lamp paths' wax, glossy surfaces, lamp images, lens and rough mirrors: MRT_LAMP_WAX, MRT_LAMP_GLOSS,
 #  MRT_MESH_JOIN, MRT_LAMP_LENS, MRT_GLOSS_LIGHTS; LaunchParams says which are on); _lens: the same for
-#  cameras with stars or glare (MRT_CAMERA_LENS, mrt-179, with _aim's); _spec: the same in a spectral scene (MRT_LAMP_SPECTRAL, mrt-201). _split_wax_gloss_eye: the lamps seen
+#  cameras with stars, glare or diffraction (MRT_CAMERA_LENS, mrt-179, with _aim's); _spec: the same in a spectral scene (MRT_LAMP_SPECTRAL, mrt-201). _split_wax_gloss_eye: the lamps seen
 #  through a lens joined to it (MRT_LAMP_LENS, mrt-181's lens_lamps) in a picture without lamp paths, and a traced lens's
 #  colours each in the pixel they land in (mrt-202); _lens likewise.
 #  The words of a name are its defines. (mrt-193: lamp paths always go everywhere; the programs with some of

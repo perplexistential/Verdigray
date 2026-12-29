@@ -51,7 +51,10 @@ After three photographs (Wikimedia Commons, for looking only): prism_wall1 (Pitt
 a matt pale wall in shade, soft at the edges; prism_sf10 (Hankwang, CC BY 2.5): the prism's proportions, its ground
 edges; prism_flat (Kelvinsong, CC0): the order of the colours, the colourless patch beside them.
 
-For trying out, from the environment: PHOTONS and SUN (above), EXPOSURE, BOUNCES, DIST (how far off the lamp stands)."""
+For trying out, from the environment: PHOTONS and SUN (above), EXPOSURE, DIST (how far off the lamp stands).
+
+THE WIKI'S PICTURE NEEDS COMMIT 05ae1c38, drawn with `--lamp-images off --frost-merged on`. This version has no
+--frost-merged: drawn with it, the frosted ends leave bright dots inside the glass."""
 from common import *
 
 rng = random.Random(71)
@@ -483,7 +486,7 @@ else:
 eye = (12.0, 30.0, 92.0)
 coi = (-2.5, 8.5, 14.0)
 scene("prism.ray", head("prism", "A glass prism between two books: the sun goes in white and comes out as a spectrum on the wall.") + note,
-      ["integrator path", "max_bounces %s" % os.environ.get("BOUNCES", "-1"), "clamp_indirect 0",
+      ["integrator path", "max_bounces -1", "clamp_indirect 0",
        *(["caustics photons", "caustic_photons " + PHOTONS, "caustic_k 1000", "caustic_radius 0.08", "lamp_images off"] if PHOTONS else []),
        "tonemap agx", "exposure %s" % os.environ.get("EXPOSURE", "1.5"), "texture_filter off",
        "environment " + map_, "environment_rotate %.3f" % ROTATE],

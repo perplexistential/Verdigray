@@ -62,9 +62,7 @@ inline mrt::lw::V3<double> toLw( const gmVector3& v ){ return mrt::lw::v3( v[0],
 inline gmVector3 fromLw( const mrt::lw::V3<double>& v ){ return gmVector3( v.x, v.y, v.z ); }
 
 typedef mrt::surf::Surface<double, 3, LwFilm> Surf;
-struct SurfMirror : mrt::surf::RoughMirror<double> {		// (a plain name again when `--gloss-facets` goes)
-	void init( const mrt::lw::V3<double>& n, const mrt::lw::V3<double>& to, double alpha ){ mrt::surf::RoughMirror<double>::init( n, to, alpha, material::glossFacets ); }
-};
+typedef mrt::surf::RoughMirror<double> SurfMirror;
 typedef mrt::surf::RoughGlass<double, LwFilm> SurfGlass;
 typedef mrt::surf::Look<double> SurfLook;
 typedef mrt::surf::Side<double> SurfSide;
@@ -75,8 +73,7 @@ inline Surf::C toCols( const gmVector3& c ){ Surf::C r;  for( int i = 0; i < 3; 
 inline gmVector3 fromCols( const Surf::C& c ){ return gmVector3( c.c[0], c.c[1], c.c[2] ); }
 
 // mapRough, mapSpec, bumpVar: hit.h's (what roughness_map, specular_map and bump_roughness say there)
-extern bool lampLanes;		// (lamp_paths.h)
-inline SurfLook surfLook( material* m, bool shadingPhong, double mapRough = -1.0, double mapSpec = 1.0, double bumpVar = 0.0 ){
+inline SurfLook surfLook( material* m, double mapRough = -1.0, double mapSpec = 1.0, double bumpVar = 0.0 ){
 	SurfLook k = {};
 	if( m->isCloth() ){ k.kind = mrt::surf::SHEET;  k.farShare = m->getCloth()->through;  return k; }		// (whatever else it is told to be)
 	const layer_params& L = *m->getLayers();
@@ -94,7 +91,6 @@ inline SurfLook surfLook( material* m, bool shadingPhong, double mapRough = -1.0
 		k.conductor = m->isMetal();
 		k.plastic = L.plastic;
 		k.seen = L.seen;
-		k.worked = material::mattWorked;
 		k.ior = L.ior;
 		k.coat = L.coat;  k.coatA = L.coatAlpha;
 		const skin::Table* tc = m->getCoatThrough(), * tp = m->getPlasticThrough();
@@ -104,9 +100,9 @@ inline SurfLook surfLook( material* m, bool shadingPhong, double mapRough = -1.0
 		return k;
 	}
 	const double ks = m->getSpecularStrength() * mapSpec;
-	if( shadingPhong || !( ks > 0.0 || m->hasLobes() ) ){ k.kind = mrt::surf::MATT;  return k; }
+	if( !( ks > 0.0 || m->hasLobes() ) ){ k.kind = mrt::surf::MATT;  return k; }
 	k.ks = std::min( 1.0, ks );
-	k.wide = lampLanes && m->getFluorescence();
+	k.wide = m->getFluorescence();
 	if( !m->hasLobes() ){
 		k.kind = mrt::surf::GLOSS;
 		k.alpha = m->getSpecAlpha();

@@ -4,7 +4,7 @@
 begin_frame
 
   integrator path
-  max_bounces 8
+  max_bounces -1
   clamp_indirect 0
   tonemap agx
   exposure 0

@@ -255,9 +255,9 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 			}
 			const double eta = entering ? 1.0 / ior : ior;
 			const gmVector3 nn = dot( d, n ) < 0.0 ? n : -n;
-			// blur: a rough GGX dielectric, as path.cc (mrt-95), unless `gloss_cone on`
+			// blur: a rough GGX dielectric, as path.cc (mrt-95)
 			const double blurK = m->getBlur();
-			const bool rough = blurK > 0.0 && !settings.glossCone;
+			const bool rough = blurK > 0.0;
 			const double roughA = rough ? ggx::blurAlpha( blurK, ior ) : 0.0;
 			gmVector3 nm = nn;
 			if( rough ){
@@ -268,28 +268,11 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 			const double cosI = std::min( 1.0, -dot( d, nm ) );
 			if( rough && cosI <= 0.0 )
 				return;
-			const double sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
-			double F = 1.0, cosT = 0.0;
-			if( sin2T < 1.0 ){
-				cosT = sqrt( 1.0 - sin2T );
-				double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
-				double rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
-				F = 0.5 * ( rs * rs + rp * rp );
-			}
-			gmVector3 wi;
-			bool reflected = false;
+			const mrt::Bend<double> bend( cosI, eta );
+			bool reflected = randDouble() < bend.F;
+			gmVector3 wi = bend.way( d, nm, reflected );
 			if( rough ){
-				const bool refl = randDouble() < F;
-				reflected = refl;
-				wi = refl ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
-				// what does not leave there goes on to other facets (surface.h RoughGlass; without a film, as F above)
-				if( !material::blurFacets ){		// (one facet, as before)
-					const double w = ggx::roughWeight( d, wi, nn, roughA, !refl );
-					if( w <= 0.0 )
-						return;
-					phi = phi * w;
-				}
-				else{
+				// what does not leave there goes on to other facets (surface.h RoughGlass; without a film, as bend.F)
 				SurfGlass frost;
 				frost.init( toLw( nn ), toLw( -d ), roughA, eta, nullptr );
 				mrt::lw::V3<double> way = toLw( wi ), took;
@@ -297,21 +280,6 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 				if( !frost.onward( way, reflected, took, facets ) )
 					return;
 				wi = fromLw( way );
-				}
-			}
-			else if( randDouble() < F ){
-				reflected = true;
-				wi = d + nn * ( 2.0 * cosI );
-			}
-			else{
-				wi = d * eta + nn * ( eta * cosI - cosT );
-				double blur = m->getBlur();
-				if( blur > 0.0 ){
-					gmVector3 a, b;
-					wi.normalize();
-					frameAroundP( wi, a, b );
-					wi = wi + a * ( blur * ( randDouble() - 0.5 ) ) + b * ( blur * ( randDouble() - 0.5 ) );
-				}
 			}
 			if( wi.length() <= gmEPSILON )
 				return;
@@ -320,8 +288,8 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 			wi.normalize();
 			if( beerOn && !reflected && !m->isThinWalled() ){ if( entering ) inside.enter( s );  else inside.leave( s ); }
 			specularCount++;
-			if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
-			if( mapsOnly( s, settings.glossCone ) ) only = true;
+			if( photonFallbackCaster( m ) ) fallback = true;
+			if( mapsOnly( s ) ) only = true;
 			o = p;  d = wi;
 			continue;
 		}
@@ -353,8 +321,7 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 			: surfaceAlbedo( s, ray, h2, 0.0 );
 		const gmVector3 kd = mulv( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aR = mean3v( R ), aD = mean3v( kd );
-		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0
-			: std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
+		const double pMirror = mrt::split::mirrorPick( aR, aD );
 		if( randDouble() >= pMirror )
 			return;
 		const gmVector3 ns = dot( n, d ) < 0.0 ? n : -n;
@@ -375,8 +342,8 @@ void Scene::tracePhoton( gmVector3 o, gmVector3 d, gmVector3 phi, bool unfold, b
 		if( max3v( phi ) <= 0.0 )
 			return;
 		specularCount++;
-		if( photonFallbackCaster( m, settings.glossCone ) ) fallback = true;
-		if( mapsOnly( s, settings.glossCone ) ) only = true;
+		if( photonFallbackCaster( m ) ) fallback = true;
+		if( mapsOnly( s ) ) only = true;
 		o = p;  d = wi;
 	}
 }
@@ -398,7 +365,7 @@ const char* Scene::causticMapNot( bool& skips ){
 		polygon* poly = dynamic_cast<polygon*>( s );
 		if( ( poly && !poly->getNumFaces() ) || !isCausticCaster( s->getMaterial() ) ) continue;
 		casters = true;
-		onlyMaps = onlyMaps || mapsOnly( s, settings.glossCone );
+		onlyMaps = onlyMaps || mapsOnly( s );
 	}
 	if( !casters ) return "caustics: no glass, liquid or mirror to aim photons at; off";
 	if( lightsInScene.empty() && !stillEmitters() ) return "caustics: no lights; off";
@@ -422,8 +389,7 @@ void Scene::buildCausticMap( int numThreads, uint64_t seed ){
 	auto t0 = std::chrono::steady_clock::now();
 
 	// what to aim at: the bounding sphere of the glass, liquid and mirror surfaces
-	std::vector<AccelPrim> prims, shells;
-	gatherAccelPrims( surfacesInScene, prims, shells );
+	const std::vector<AccelPrim>& prims = faces().prims;
 	double lo[3], hi[3], slo[3], shi[3];
 	for( int a = 0; a < 3; a++ ){
 		lo[a] = slo[a] = std::numeric_limits<double>::infinity();

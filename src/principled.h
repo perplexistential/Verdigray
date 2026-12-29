@@ -35,22 +35,11 @@
 //              and energy-conserving (a cheap stand-in for Kulla-Conty).
 //              Otherwise (a Phong material with a coat or sheen): Lambertian Rd/pi.
 //
-// Sampling: one lobe is picked by its estimated albedo from wo (spec and coat get
-// at least 15% each), then its direction: VNDF for the GGX lobes (Heitz 2018),
-// cosine-weighted for the diffuse and the sheen. The weight is the whole f cos
-// over the mixture pdf (one-sample MIS over lobes, as pbrt-v3's BSDF::Sample_f).
+// Thin film (thin_film.h, `thin_film D N`): on the clearcoat if there is one, else on the metal or plastic base's
+// specular.
 //
-// Thin film (thin_film.h, `thin_film D N`): on the clearcoat if there is one (its
-// Fresnel becomes the film's, over the coat's index 1.5; what the coat lets
-// through, 1 - W F_film, is then per channel, so the base takes the complementary
-// tint), else on the metal or plastic base's specular. Lobe picking uses the
-// film's mean reflectance.
-//
-// Traced layers (mrt-97, the default; `layers weighted` keeps the sum above):
-// the coat and the plastic interface are rough dielectrics the light refracts
-// through and bounces under (Guo et al. 2018; pbrt-v4 LayeredBxDF), evaluated by
-// the stochastic walk in gpu/shared/layered_walk.h, CPU and GPU. The weighted sum
-// is what `layers weighted` renders.
+// The coat and the plastic interface are rough dielectrics the light refracts through and bounces under (Guo et al.
+// 2018; pbrt-v4 LayeredBxDF), evaluated by the stochastic walk in gpu/shared/layered_walk.h, CPU and GPU.
 //
 // Not done: multiple-scattering energy compensation of rough GGX (Kulla-Conty;
 // a very rough plastic or coat reads slightly dark), coat absorption/tint
@@ -65,7 +54,7 @@
 //                           (plastic, clearcoat), as in Blender's Principled. Without it they are
 //                           the matt body's under the skin, which traps light: a dark one looks
 //                           less than half as bright, white stays white. (layered_walk.h underSkin;
-//                           nothing on a metal; `layers weighted` shows the seen colour anyway)
+//                           nothing on a metal)
 //   clearcoat W             0..1 coat strength (default 0 = none)
 //   clearcoat_roughness R   0..1 (default 0.03)
 //   sheen W                 0..1 sheen strength (default 0 = none)
@@ -88,12 +77,6 @@
 namespace principled {
 
 inline double clamp01( double x ){ return std::min( 1.0, std::max( 0.0, x ) ); }
-
-// Schlick for a scalar F0
-inline double schlick1( double f0, double c ){
-	double m = std::pow( std::max( 0.0, 1.0 - c ), 5.0 );
-	return f0 + ( 1.0 - f0 ) * m;
-}
 
 // Charlie sheen D and the Neubelt-Pettineo visibility (see the top)
 inline double charlieD( double cosH, double a ){
@@ -195,151 +178,5 @@ struct layer_params {
 		return sheenE[i] * ( 1.0 - t ) + sheenE[i + 1] * t;
 	}
 };
-
-namespace principled {
-
-// The layered BSDF at one shading point, in the local frame (z = the normal on
-// wo's side, x = the metal's tangent). Built once per vertex.
-struct Layered {
-	// base
-	bool metal, plastic;
-	gmVector3 f0;			// metal F0 (linear), or the plastic's grey F0
-	double ax, ay;			// base GGX alpha
-	gmVector3 kd;			// diffuse albedo (0 for a metal)
-	// layers
-	double coat, coatA;
-	double sheen, sheenA;
-	gmVector3 csheen;
-	gmVector3 wo;
-	double above;			// what reaches the base: (1 - coat F)(1 - sheen E)
-	double pSpec, pDiff, pCoat, pSheen;
-	// thin film (thin_film.h): on the coat, or (no coat) on the metal/plastic base
-	thinfilm::Film fl;
-	bool filmCoat = false, filmBase = false;
-	gmVector3 aboveV;		// filmCoat: `above` per channel
-
-	// film: the thin film at this point (its base index set for the layer it is
-	//  on: coat 1.5, plastic_ior, or the metal's), or NULL
-	// fuzz: the sheen's colour, white to the base colour's hue (Burley 2012; surface_look.h: a lane's in a spectral scene);
-	//  fuzzTop: the largest of its RGB, for the sheen's albedo
-	Layered( const layer_params& L, bool isMetal, const gmVector3& metalF0, double ax_, double ay_,
-			const gmVector3& albedo, const gmVector3& fuzz, double fuzzTop, const gmVector3& woL, const thinfilm::Film* film = nullptr )
-		: metal( isMetal ), plastic( !isMetal && L.plastic ), ax( ax_ ), ay( ay_ ),
-		  coat( L.coat ), coatA( L.coatAlpha ), sheen( L.sheen ), sheenA( L.sheenAlpha ), csheen( fuzz ), wo( woL ){
-		if( film ){
-			fl = *film;
-			filmCoat = coat > 0.0;
-			filmBase = !filmCoat && ( metal || plastic );
-		}
-		double F0p = L.plasticF0();
-		f0 = metal ? metalF0 : gmVector3( F0p, F0p, F0p );
-		kd = metal ? gmVector3() : albedo;
-		const double co = wo[2];
-		double Fc = coat * schlick1( 0.04, co );
-		gmVector3 FcV;
-		if( filmCoat ){
-			FcV = fl.R( co ) * coat;
-			Fc = thinfilm::Film::mean( FcV );
-		}
-		double Es = sheen > 0.0 ? sheen * std::min( 1.0, fuzzTop )
-			* L.sheenAlbedo( co ) : 0.0;
-		above = ( 1.0 - Fc ) * ( 1.0 - Es );
-		if( filmCoat )
-			aboveV = ( gmVector3( 1, 1, 1 ) - FcV ) * ( 1.0 - Es );
-		const double Ffilm = filmBase ? thinfilm::Film::mean( fl.R( co ) ) : 0.0;
-		// lobe weights: their albedos seen from wo
-		double wCoat = Fc, wSheen = ( 1.0 - Fc ) * Es, wSpec, wDiff;
-		double mkd = ( kd[0] + kd[1] + kd[2] ) / 3.0;
-		if( metal ){
-			gmVector3 F = ggx::schlick( f0, co );
-			wSpec = above * ( filmBase ? Ffilm : ( F[0] + F[1] + F[2] ) / 3.0 );
-			wDiff = 0.0;
-		}
-		else if( plastic ){
-			double F = filmBase ? Ffilm : schlick1( F0p, co );
-			wSpec = above * F;
-			wDiff = above * mkd * ( 1.0 - F );
-		}
-		else{
-			wSpec = 0.0;
-			wDiff = above * mkd;
-		}
-		double sum = wCoat + wSheen + wSpec + wDiff;
-		if( sum <= 0.0 ){ pSpec = pDiff = pCoat = pSheen = 0.0; return; }
-		// the narrow lobes get at least 15% each, so highlights are found by the bounce too
-		if( wCoat > 0.0 ) wCoat = std::max( wCoat, 0.15 * sum );
-		if( wSpec > 0.0 ) wSpec = std::max( wSpec, 0.15 * sum );
-		sum = wCoat + wSheen + wSpec + wDiff;
-		pCoat = wCoat / sum;  pSheen = wSheen / sum;  pSpec = wSpec / sum;  pDiff = wDiff / sum;
-	}
-
-	bool valid( void ) const { return pCoat + pSheen + pSpec + pDiff > 0.0; }
-
-	// f(wo, wi) cos(theta_i)
-	gmVector3 evalCos( const gmVector3& wi ) const {
-		if( wi[2] <= 0.0 || wo[2] <= 0.0 ) return gmVector3();
-		gmVector3 base;
-		if( filmBase ){
-			double cosH;
-			const double k = ggx::evalCosNoF( wo, wi, ax, ay, cosH );
-			if( k > 0.0 ) base = fl.R( cosH ) * k;
-		}
-		else if( metal || plastic )
-			base = ggx::evalCos( f0, wo, wi, ax, ay );
-		if( plastic ){
-			double a = 1.0 - std::pow( 1.0 - 0.5 * wi[2], 5.0 ), b = 1.0 - std::pow( 1.0 - 0.5 * wo[2], 5.0 );
-			base += kd * ( 28.0 / ( 23.0 * M_PI ) * ( 1.0 - f0[0] ) * a * b * wi[2] );
-		}
-		else if( !metal )
-			base += kd * ( wi[2] / M_PI );
-		gmVector3 f = filmCoat ? gmVector3( base[0] * aboveV[0], base[1] * aboveV[1], base[2] * aboveV[2] )
-		                       : base * above;
-		if( sheen > 0.0 )
-			f += csheen * ( sheen * ( 1.0 - ( filmCoat ? thinfilm::Film::mean( fl.R( wo[2] ) ) * coat
-			                                          : coat * schlick1( 0.04, wo[2] ) ) ) * sheenCos( wo, wi, sheenA ) );
-		if( filmCoat ){
-			double cosH;
-			const double k = ggx::evalCosNoF( wo, wi, coatA, coatA, cosH );
-			if( k > 0.0 ) f += fl.R( cosH ) * ( k * coat );
-		}
-		else if( coat > 0.0 )
-			f += ggx::evalCos( gmVector3( 0.04, 0.04, 0.04 ), wo, wi, coatA, coatA ) * coat;
-		return f;
-	}
-
-	// the mixture pdf (solid angle) of sample()
-	double pdf( const gmVector3& wi ) const {
-		if( wi[2] <= 0.0 ) return 0.0;
-		double p = ( pDiff + pSheen ) * wi[2] / M_PI;
-		if( pSpec > 0.0 ) p += pSpec * ggx::pdfVNDF( wo, wi, ax, ay );
-		if( pCoat > 0.0 ) p += pCoat * ggx::pdfVNDF( wo, wi, coatA, coatA );
-		return p;
-	}
-
-	// a direction wi (local) for u, v, c in [0,1); false if it went below
-	bool sample( double u, double v, double c, gmVector3& wi ) const {
-		if( c < pSpec || c < pSpec + pCoat ){
-			double a = c < pSpec ? ax : coatA, b = c < pSpec ? ay : coatA;
-			gmVector3 wm = ggx::sampleVNDF( wo, a, b, u, v );
-			wi = wm * ( 2.0 * dot( wo, wm ) ) - wo;
-			return wi[2] > 0.0;
-		}
-		// cosine-weighted (diffuse, sheen): Malley's method on the concentric disc
-		double x, y;
-		{
-			double sx = 2.0 * u - 1.0, sy = 2.0 * v - 1.0, r, th;
-			if( sx == 0.0 && sy == 0.0 ){ x = y = 0.0; }
-			else{
-				if( std::fabs( sx ) > std::fabs( sy ) ){ r = sx; th = ( M_PI / 4.0 ) * ( sy / sx ); }
-				else{ r = sy; th = M_PI / 2.0 - ( M_PI / 4.0 ) * ( sx / sy ); }
-				x = r * std::cos( th );  y = r * std::sin( th );
-			}
-		}
-		wi = gmVector3( x, y, std::sqrt( std::max( 0.0, 1.0 - x * x - y * y ) ) );
-		return wi[2] > 0.0;
-	}
-};
-
-} // namespace principled
 
 #endif

@@ -66,6 +66,24 @@ double Light::pdfToward( const gmVector3& p, const gmVector3& wi, double dist ){
 	return dist * dist / ( a * c );
 }
 
+gmVector3 Light::normalAt( const gmVector3& p, const gmVector3& y ){
+	const gmVector3 n = isRect() ? sampleNormal( p ) : y - position;
+	const double len = n.length();
+	return len > 0.0 ? n / len : n;
+}
+
+bool Light::seenAt( const gmVector3& p, const gmVector3& y, LightSample& s ){
+	s.l = this;
+	s.y = y;
+	s.wi = y - p;
+	s.dist = s.wi.length();
+	if( s.dist <= gmEPSILON ) return false;
+	s.wi = s.wi / s.dist;
+	s.reach = s.dist - gmEPSILON;
+	s.pdf = pdfToward( p, s.wi, s.dist );
+	return s.pdf > 0.0;
+}
+
 // does the ray p + t wi (wi unit) hit the light's shape? t > 0 on a hit
 bool Light::hitBy( const gmVector3& p, const gmVector3& wi, double& t ){
 	// traced (only Whitted metal asks; path.cc skips them): a sphere's outside, and both
@@ -178,18 +196,15 @@ gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
 		gmVector3 Le = C * ( M_PI / light->solidAngle( p ) );
 		gmVector3 sum;
 		for( int k = 0; k < nL; k++ ){
-			gmVector3 d = light->samplePoint( p, k ) - p;
-			double dist = d.length();
-			if( dist <= gmEPSILON ) continue;
-			gmVector3 wi = d / dist, wiL = toLocal( wi );
+			LightSample s;
+			if( !light->seenAt( p, light->samplePoint( p, k ), s ) ) continue;
+			gmVector3 wiL = toLocal( s.wi );
 			gmVector3 fc = ggx::evalCos( f0, woL, wiL, ax, ay );
 			if( fc[0] + fc[1] + fc[2] <= 0.0 ) continue;
-			double pl = light->pdfToward( p, wi, dist );
-			if( pl <= 0.0 ) continue;
-			shadowRay.set_dir( wi );
-			if( occluded( shadowRay, gmEPSILON, dist - gmEPSILON, time ) ) continue;
-			double w = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0;
-			sum += mul( fc, Le ) * ( w / pl );
+			shadowRay.set_dir( s.wi );
+			if( occluded( shadowRay, gmEPSILON, s.reach, time ) ) continue;
+			double w = nB > 0 ? mrt::lamp::share( nL * s.pdf, nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0;
+			sum += mul( fc, Le ) * ( w / s.pdf );
 		}
 		color += sum / (double)nL;
 	}
@@ -211,7 +226,7 @@ gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
 		double tLight = inf;
 		for( list<Light*>::iterator it = lightsInScene.begin(); it != lightsInScene.end(); it++ ){
 			double tl;
-			if( material::lampsPass && !(*it)->isTraced() ) continue;		// (below)
+			if( !(*it)->isTraced() ) continue;		// (below)
 			if( (*it)->hitBy( p, wi, tl ) && tl < tLight ){ tLight = tl; hitLight = *it; }
 		}
 		shadowRay.set_dir( wi );
@@ -219,12 +234,12 @@ gmVector3 Scene::calcMetalColor(surface_t* surface, material* surfaceMat,
 			int nL = l->gridN() * l->gridN();
 			double pl = l->pdfToward( p, wi, t ),
 			       pb = ggx::pdfVNDF( woL, wiL, ax, ay );
-			double w = nB * pb / ( nL * pl + nB * pb );
+			double w = mrt::lamp::share( nB * pb, nL * pl );
 			gmVector3 Le = l->getColor() * ( M_PI / l->solidAngle( p ) );
 			refl += mul( weight, Le ) * w;
 		};
-		// mrt-206, `--lamps-pass`: it takes the light of each `geometry off` lamp on its way and goes on, as in tracePath
-		if( material::lampsPass ) for( Light* l : lightsInScene ){
+		// mrt-206: it takes the light of each `geometry off` lamp on its way and goes on, as in tracePath
+		for( Light* l : lightsInScene ){
 			double t;
 			if( !l->isTraced() && l->hitBy( p, wi, t ) && t < tLight && !occluded( shadowRay, gmEPSILON, t - gmEPSILON, time ) ) lit( l, t );
 		}

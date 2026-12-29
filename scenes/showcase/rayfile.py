@@ -166,7 +166,7 @@ def ember(nits):
 
 
 def flame(wax, cm, nits, spectral=False):
-    """The flame over this point of the molten wax; the scene needs `glow_along_ray on` and `aim_at_glow on`. cm: scene
+    """The flame over this point of the molten wax; the scene needs `glow_along_ray on`. cm: scene
     units in a centimetre; nits: cd/m^2 in one unit of radiance. spectral: its light by wavelength (`spectrum
     temperature`).
 

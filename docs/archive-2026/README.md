@@ -2,7 +2,7 @@
 
 47 images and clips, copied unchanged from how they were posted. All were rendered before Verdigray traced these effects (pull requests #18 to #20), so read them as approximations. The images posted on the wiki have [their own index](https://github.com/perplexistential/Verdigray/wiki/2026-renders,-made-with-approximations).
 
-Source scenes come from the render scripts, the captions and the commit messages. Nothing was re-rendered to confirm them.
+Source scenes come from the render scripts, the captions and the commit messages. Nothing was re-rendered to confirm them. The commands are those of the time: some of their switches are gone.
 
 ## gallery-2026
 

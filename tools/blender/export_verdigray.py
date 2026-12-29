@@ -1078,8 +1078,8 @@ class Exporter:
             warn("view look '%s' ignored" % vs.look)
         lines = ["  integrator path",
                  # no limit, no clamp and no denoiser: the renderer's defaults, so the picture is what the paths
-                 #  bring (a limit and a clamp darken, a denoiser paints; decisions/verdigray-no-hacks). The scene's
-                 #  `verdigray` property can still ask for any of them
+                 #  bring (a limit and a clamp darken, a denoiser paints). The scene's `verdigray` property can still
+                 #  ask for the denoiser
                  "  tonemap agx",
                  "  exposure " + num(vs.exposure)]
         # the scene's own `verdigray` property: frame settings that replace (or add to) these

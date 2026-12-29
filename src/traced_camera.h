@@ -49,8 +49,8 @@
 //                      wide film (a pinhole with image-space lens words gets the
 //                      traced stand-in lens, autoTracedLens: f/16 unless lens_fstop). Default: off, for
 //                      every scene (a step over the finished
-//                      picture may hide what the tracer gets wrong). Never with `diffraction on` or traced `glare`,
-//                      which trace the same pattern, nor with `glare_image`. CLI: --film-diffraction on|off.
+//                      picture may hide what the tracer gets wrong). Never with `diffraction on` or `glare`,
+//                      which trace the same pattern. CLI: --film-diffraction on|off.
 //                      Off: the picture is the same, byte for byte, as without it.
 // *****************************************************************************
 

@@ -820,7 +820,7 @@ for name, (what, spectrum, lamps, lumens, glass, more) in SCENES.items():
              "Here the meter reads %.3g lux. The white balance stays at daylight." % lux]
           + ([] if spectrum else ["The flames are the only light, %g candela each, by wavelength." % FLAME_CD]),
           ["integrator path", "max_bounces -1", "clamp_indirect 0", "tonemap agx", "exposure %.3f" % stops, "texture_filter off"]
-          + ([] if spectrum else ["glow_along_ray on", "aim_at_glow on"]),
+          + ([] if spectrum else ["glow_along_ray on"]),
           "".join(lit(spectrum, **l) for l in lamps if spectrum) + body + more,
           view(eye, coi, 57.0, 1.5, (0, 1, 0), .22, math.dist(eye, (0, 6, 1)), "lens_model thin"))
 print("triangles", count)

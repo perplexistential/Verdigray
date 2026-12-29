@@ -21,7 +21,7 @@
 //     displace_scale 1       # relief (displace.h): the surface is moved by
 //                            #   displace_scale x bump / scale x (value - 0.5),
 //                            #   the height field whose slope is the bump's tilt
-//                            #   (default 1); `relief bump` keeps the 2007 bump
+//                            #   (default 1)
 //     displace_edge 0        # relief: the longest triangle edge in world units
 //                            #   (default 0: a quarter of the finest feature,
 //                            #   widened to keep a surface near a million triangles)

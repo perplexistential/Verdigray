@@ -24,7 +24,6 @@
 #include "gpu/shared/layered_walk.h"
 #include "gpu/shared/surface.h"
 #include "gpu/shared/sss_walk.h"
-extern bool clothDye;		// (lamp_paths.h)
 
 // A material ends by tabulating its highlight's and its sheen's directional albedo, about
 //  10 ms each. A table depends only on the numbers it is made from, so each is worked out
@@ -115,11 +114,6 @@ material::material( void ){
 }
 
 material::~material( void ){}
-
-bool material::mattWorked = false, material::glossFacets = false, material::blurFacets = false, material::hairLamps = false, material::hairTips = false, material::farHair = false, material::lampsPass = false, material::fireOnce = false, material::flatFound = false, material::mattLives = false, material::longLives = false, material::lampStandIns = false, material::lampMovers = false;
-bool mrt::lw::facetsBothEnds = false;		// (gpu/shared/facets.h)
-double mrt::surf::mergeLimitSet = 25.0;		// (gpu/shared/surface.h WIDE)
-bool material::reliefMirror = false, material::reliefGlass = false, material::reliefWax = false, material::reliefPoints = false, material::reliefPanes = false;
 
 // true if the next word on this line is a number (it is not read)
 static bool numberNext( std::istream& ins ){
@@ -820,14 +814,13 @@ void material::read( std::istream& ins ){
 		bShadingOn = true;
 		specAlpha = skin.a1;
 	}
-	// mrt-194 (cloth.h): a sheet of cloth is matt on both sides and nothing else (but a dye with `--cloth-dye on`, mrt-202)
+	// mrt-194 (cloth.h): a sheet of cloth is matt on both sides and nothing else but a dye (mrt-202)
 	if( cloth.on ){
 		if( skin.on || metal.on || layers.on() || bIsDielectric || bIsReflective || hair.on || bHasSubsurface
-			|| ( fluor && !clothDye ) || roughMap || specMap || bumpRough )
-			std::cerr << "material: `cloth` with skin / metal / plastic / clearcoat / sheen / refraction / reflect / hair / subsurface " << ( clothDye ? "" : "/ fluorescence " ) << "/ roughness_map / specular_map / bump_roughness words: those are ignored" << std::endl;
+			|| roughMap || specMap || bumpRough )
+			std::cerr << "material: `cloth` with skin / metal / plastic / clearcoat / sheen / refraction / reflect / hair / subsurface / roughness_map / specular_map / bump_roughness words: those are ignored" << std::endl;
 		skin.on = false;  metal.on = false;  layers = layer_params();  layers.finish();
 		bIsDielectric = false;  bIsReflective = false;  hair.on = false;  bHasSubsurface = false;  sssMirror = false;  sssIor = 0.0;
-		if( !clothDye ) fluor = nullptr;
 		roughMap = specMap = nullptr;  bumpRough = false;
 		specStrength = 0.0;  sssStrength = 0.0;
 		bShadingOn = true;
@@ -853,7 +846,7 @@ void material::read( std::istream& ins ){
 	}
 	// what a clear skin over a matt body lets through, one table for an index (gpu/shared/layered_walk.h). Read where the body is worked
 	//  out, and by `seen_color`, whose colour comes from them either way
-	if( ( mattWorked || layers.seen ) && !metal.on && ( layers.plastic || layers.coat > 0.0 ) ){
+	if( !metal.on && ( layers.plastic || layers.coat > 0.0 ) ){
 		static TableCache<skin::Table> skins;
 		auto through = [&]( double ior ){ return &skins.get( ior, 0.0, [&]{
 			skin::Table n;

@@ -47,13 +47,12 @@ Put that folder on `LD_LIBRARY_PATH`. This worked with a 610.57.01 driver and th
 - **The first run is slow.** The driver compiles the program for your card, which can take many minutes, and once more for
   scenes that need another variant (motion, lamp paths, spectra ...). The result is kept in OptiX's cache on disk, so later
   runs start at once.
-- **Each set of switches is a program of its own.** What stays the same for a whole picture (no hair, no edge shells, no spectra, and the values of
-  `--flat-found`, `--matt-lives`, `--long-lives`, `--relief-panes`, `--relief-points`, `--fire-once`, `--facets-both-ends`, `--merge-limit`,
-  `--fog-rays`, `--near-all`, `--near-mirror`) is compiled in as constants, which makes the program smaller and faster. So another value of one
-  of these means another compile, and so does the first scene with fog when `--fog-rays` is on. The log names the constants.
-  `MRT_GPU_BOUND=0` turns this off: one program for every value. It is slower (one test scene took 66 s instead of 47), and motion with lamp paths did not
+- **Some kinds of scene get a program of their own.** What stays the same for a whole picture (no hair, no edge shells; with lamp paths: spectra
+  or none, a fire that lamps stand for, fog or volumes behind highlights) is compiled in as constants, which makes the program smaller and faster.
+  So the first scene of another kind means another compile. The log names the constants.
+  `MRT_GPU_BOUND=0` turns this off: one program for every kind. It is slower (one test scene took 66 s instead of 47), and motion with lamp paths did not
   compile within 14 GB of memory that way.
-- Measured, with two threads and the switches of the wiki's pictures (the most memory the process held):
+- Measured on an earlier version of the same programs, with two threads (the most memory the process held):
 
   | the scene has | compile | memory |
   |---|---|---|

@@ -12,7 +12,6 @@ begin_frame
   exposure -2.051
   texture_filter off
   glow_along_ray on
-  aim_at_glow on
 
   begin_scene
     background 0 0 0

@@ -18,21 +18,20 @@ if (mirrors, floor) != (2, 1):
     sys.exit(f"bloom_sheet: expected 2 mirrors and 1 floor, found {mirrors} and {floor}")
 open(sys.argv[2], "w").write(t)
 PY
-BLOOM="--bloom 0.4 --bloom-threshold 2"
+BLOOM="--bloom 0.4"
 panel() {	# file, title, mray flags
 	t0=$(date +%s.%N)
 	MRAY_FLAGS="$3" ./render.sh "$tmp/no_lobe.ray" "$tmp/$1.png" $threads >/dev/null 2>"$tmp/$1.log"
 	secs=$(printf '%.1f' "$(echo "$(date +%s.%N) - $t0" | bc)")
-	post=$(sed -n 's/^bloom\/glare: \([0-9.]*\) ms$/\1/p' "$tmp/$1.log")
-	if [ -n "$post" ]; then note="render $secs s, of which post $(printf '%.0f' "$post") ms"; else note="render $secs s"; fi
+	note="render $secs s"
 	echo "$2: $note"
 	args="$args -label \"$2\n$note\" $tmp/$1.png"
 }
 threads=$1
 args=""
 panel 1_plain "no bloom (floor and mirror Phong off)" ""
-panel 2_bloom "bloom 0.4, threshold 2" "$BLOOM"
-panel 3_glare "+ glare 0.35, 6 streaks" "$BLOOM --glare 0.35 --glare-streaks 6"
+panel 2_bloom "bloom 0.4" "$BLOOM"
+panel 3_glare "+ glare 0.35" "$BLOOM --glare 0.35"
 eval magick montage $args -tile 3x1 -geometry +6+6 -pointsize 15 -background white docs/notes/bloom.png
 echo "wrote docs/notes/bloom.png ($(nproc) threads, ${1:-all})"
 rm -rf "$tmp"

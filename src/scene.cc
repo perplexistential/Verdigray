@@ -16,6 +16,7 @@
 #include "photon.h"
 #include "functions.h"
 #include <gmMat4.h>
+#include "options.h"
 #include "input_line.h"
 #include "spectrum.h"
 #include "sampler.h"
@@ -391,6 +392,20 @@ Scene::Scene(){ hasTwoBGColors = false; }
 
 // which lights are traced geometry (mrt-86) and how strong they are; called once the
 //  view and the integrator are known
+void Scene::needAccel( void ){
+	if( accel ) return;
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool listed = faceList != nullptr;
+	accel = makeAccel( accelKind, surfacesInScene, faces() );
+	if( !listed ) facesDone();
+	if( !accel ){
+		cerr << "unknown or unavailable --accel '" << accelKind << "'; use " << availableAccelNames() << endl;
+		exit( 2 );
+	}
+	cerr << "accel: " << accel->name() << ", built in "
+		<< std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
+}
+
 bool Scene::prepareLights( const gmVector3& coi, const gmVector3& eye, bool picture ){
 	tracedLights.clear();
 	bool ok = true;
@@ -431,6 +446,22 @@ bool Scene::lightBlocks( ray_t& ray, double t0, double t1 ){
 	return false;
 }
 
+// the path tracer takes a material for a shaded one only by `ambient` and `phong` (or metal, layers, hair): without both it is a
+//  flat colour, whatever else it says
+void Scene::sayFlatMaterials( void ){
+	int n = 0;
+	const char* first = nullptr;
+	for( surface_t* s : surfacesInScene ){
+		material* m = s->getMaterial();
+		if( m->hasShadingOn() || m->isMetal() || m->isLayered() || ( m->isHair() && !strcmp( s->name(), "hair" ) ) ) continue;
+		if( m->hasHatches() || m->hasStipple() || m->hasNprEdges() || m->hasToneShadingOn() ) continue;		// (a drawing)
+		if( !( m->isDielectric() || m->getRefractIndex() > 0.0 || m->isReflective() || m->hasSubsurface() || m->hasEmission() ) ) continue;
+		if( !n++ ) first = m->isDielectric() || m->getRefractIndex() > 0.0 ? "glass" : m->isReflective() ? "a mirror" : m->hasSubsurface() ? "wax" : "a glow";
+	}
+	if( n ) cerr << "warning: " << n << " surface(s) with the words of glass, a mirror, wax or a glow are drawn as a flat colour: their material needs both"
+		" `ambient` and `phong` (the first: " << first << ")" << endl;
+}
+
 Light* Scene::nearestLight( const gmVector3& o, const gmVector3& d, double t0, double t1,
 		double& t, bool& front ){
 	Light* hit = NULL;
@@ -442,6 +473,19 @@ Light* Scene::nearestLight( const gmVector3& o, const gmVector3& d, double t0, d
 	return hit;
 }
 
+// words that are no more. Still read, with one value, so an old scene draws; named in a warning, unless the value is
+//  what is now always so
+static const std::map<std::string, const char*> goneWords = {
+	// always on now
+	{ "wax_lamp_paths", "on" }, { "gloss_lamp_paths", "on" }, { "lamp_paths_everywhere", "on" }, { "glass_split", "on" }, { "glare_wavelengths", "on" },
+	// ways of before, beside what took their place
+	{ "gloss_cone", "off" }, { "layers", "traced" }, { "relief", "displace" }, { "spectral_lanes", "4" }, { "max_bounces", "-1" }, { "clamp_indirect", "0" },
+	{ "bloom_image", "off" }, { "glare_image", "off" }, { "bloom_radius", "" }, { "bloom_threshold", "" }, { "glare_streaks", "" },
+	// never turned on
+	{ "aim_at_glow", "off" }, { "even_light_samples", "off" }, { "lamp_wavelengths", "off" },
+	{ "guiding", "off" }, { "guiding_train", "" }, { "guiding_spatial", "" },
+	{ "lamp_aim", "" }, { "glass_join", "" }, { "mesh_join", "" }, { "mesh_join_fill", "" } };
+
 bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSettings& rs ){
 	std::string v;
 	if( cmd == "integrator" ){
@@ -450,11 +494,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "whitted" )	rs.integrator = INTEGRATOR_WHITTED;
 		else cerr << "warning: scene line " << sceneInputLine() << ": integrator: whitted or path, not '" << v << "'" << endl;
 	}
-	else if( cmd == "max_bounces" ){
-		int b = 4;
-		ins >> b;
-		if( !ins.fail() ) rs.maxBounces = std::max( -1, std::min( b, RenderSettings::PATH_SAFETY ) );	// -1: no limit
-	}
 	else if( cmd == "tonemap" ){
 		ins >> v;
 		if( v == "none" )		rs.tonemap = TONEMAP_NONE;
@@ -462,34 +501,13 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "agx" )	rs.tonemap = TONEMAP_AGX;
 		else cerr << "warning: scene line " << sceneInputLine() << ": tonemap: none, aces or agx, not '" << v << "'" << endl;
 	}
-	else if( cmd == "spectral_lanes" ){
-		int n = 4;
-		ins >> n;
-		if( !ins.fail() && ( n == 1 || n == 4 ) ) rs.spectralLanes = n;
-		else cerr << "warning: scene line " << sceneInputLine() << ": spectral_lanes: 1 or 4" << endl;
-	}
-	else if( cmd == "clamp_indirect" ){
-		double c = 10.0;
-		ins >> c;
-		if( !ins.fail() ) rs.clampIndirect = std::max( 0.0, c );
-	}
 	else if( cmd == "exposure" ){
 		double ev = 0.0;
 		ins >> ev;
 		if( !ins.fail() ) rs.exposure = ev;
 	}
 	// bloom and glare (bloom.h)
-	// mrt-92: `bloom eye`: the eye's scattered share; bloom_image / glare_image on: the
-	//  image-space versions (otherwise both are traced in the camera)
-	else if( cmd == "bloom_image" || cmd == "glare_image" ){
-		std::string w;
-		ins >> w;
-		const bool on = w == "on" || w == "1" || w == "true";
-		if( !on && w != "off" && w != "0" && w != "false" )
-			cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << ": on or off, not " << w << endl;
-		else if( cmd == "bloom_image" ) rs.post.image = on;
-		else rs.post.glareImage = on;
-	}
+	// mrt-92: `bloom eye`: the eye's scattered share
 	else if( cmd == "bloom" ){
 		std::string w;
 		ins >> w;
@@ -499,22 +517,10 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( !w.empty() && end && *end == '\0' ){ rs.post.bloom = std::max( 0.0, d );  rs.post.bloomEye = false; }
 		else cerr << "warning: scene line " << sceneInputLine() << ": bloom: a strength or `eye`, not " << w << endl;
 	}
-	else if( cmd == "bloom_radius" || cmd == "bloom_threshold" || cmd == "glare" ){
+	else if( cmd == "glare" ){
 		double d = 0.0;
 		ins >> d;
-		if( !ins.fail() ){
-			d = std::max( 0.0, d );
-			if( cmd == "bloom_radius" )	rs.post.bloomRadius = std::min( d, 1.0 );
-			else if( cmd == "bloom_threshold" )	rs.post.bloomThreshold = d;
-			else								rs.post.glare = d;
-		}
-	}
-	else if( cmd == "glare_streaks" ){
-		int k = 6;
-		ins >> k;
-		if( ins.fail() ){}
-		else if( k == 4 || k == 6 || k == 8 )	rs.post.glareStreaks = k;
-		else cerr << "warning: scene line " << sceneInputLine() << ": glare_streaks: 4, 6 or 8, not " << k << endl;
+		if( !ins.fail() ) rs.post.glare = std::max( 0.0, d );
 	}
 	// fog (path.cc): extinction per scene unit, single-scattering albedo, HG anisotropy
 	else if( cmd == "fog" ){
@@ -588,24 +594,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.textureFilter = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": texture_filter: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "gloss_cone" ){
-		ins >> v;
-		if( v == "on" )			rs.glossCone = true;
-		else if( v == "off" )	rs.glossCone = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_cone: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "layers" ){
-		ins >> v;
-		if( v == "weighted" )		rs.layersWeighted = true;
-		else if( v == "traced" )	rs.layersWeighted = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": layers: weighted or traced, not '" << v << "'" << endl;
-	}
-	else if( cmd == "relief" ){
-		ins >> v;
-		if( v == "bump" )			rs.reliefBump = true;
-		else if( v == "displace" )	rs.reliefBump = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": relief: bump or displace, not '" << v << "'" << endl;
-	}
 	else if( cmd == "shading" ){
 		ins >> v;
 		if( v == "phong" )		rs.shadingPhong = true;
@@ -642,12 +630,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glossLightSamples = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": gloss_light_samples: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "glare_wavelengths" ){
-		string v;  ins >> v;
-		if( v == "on" )			rs.glareWavelengths = true;
-		else if( v == "off" )	rs.glareWavelengths = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": glare_wavelengths: on or off, not '" << v << "'" << endl;
-	}
 	else if( cmd == "glare_lamp_paths" ){
 		string v;  ins >> v;
 		if( v == "on" )			rs.glareLampPaths = true;
@@ -659,20 +641,6 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		if( v == "on" )			rs.glareAimed = true;
 		else if( v == "off" )	rs.glareAimed = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glare_aimed: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "even_light_samples" ){
-		ins >> v;
-		if( v == "on" )			rs.evenLightSamples = true;
-		else if( v == "off" )	rs.evenLightSamples = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": even_light_samples: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "wax_lamp_paths" || cmd == "gloss_lamp_paths" || cmd == "lamp_paths_everywhere" || cmd == "glass_split" ){		// always on now
-		ins >> v;
-		if( v != "on" ) cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is always on; '" << v << "' ignored" << endl;
-	}
-	else if( cmd == "lamp_aim" || cmd == "glass_join" || cmd == "mesh_join" || cmd == "mesh_join_fill" ){		// mrt-193: gone with the light method (topics/verdigray-light-method)
-		ins >> v;
-		cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone (mrt-193); ignored" << endl;
 	}
 	else if( cmd == "lamp_images" ){
 		ins >> v;
@@ -692,28 +660,12 @@ bool readRenderSetting( const std::string& cmd, std::istream& ins, RenderSetting
 		else if( v == "off" )	rs.glowAlongRay = false;
 		else cerr << "warning: scene line " << sceneInputLine() << ": glow_along_ray: on or off, not '" << v << "'" << endl;
 	}
-	else if( cmd == "aim_at_glow" ){
+	else{
+		const auto g = goneWords.find( cmd );
+		if( g == goneWords.end() ) return false;
 		ins >> v;
-		if( v == "on" )			rs.aimAtGlow = true;
-		else if( v == "off" )	rs.aimAtGlow = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": aim_at_glow: on or off, not '" << v << "'" << endl;
+		if( !options::stillSo( v, g->second ) ) cerr << "warning: scene line " << sceneInputLine() << ": " << cmd << " is gone; " << v << " ignored" << endl;
 	}
-	else if( cmd == "lamp_wavelengths" ){
-		ins >> v;
-		if( v == "on" )			rs.lampWavelengths = true;
-		else if( v == "off" )	rs.lampWavelengths = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": lamp_wavelengths: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "guiding" ){
-		ins >> v;
-		if( v == "on" )			rs.guiding = true;
-		else if( v == "off" )	rs.guiding = false;
-		else cerr << "warning: scene line " << sceneInputLine() << ": guiding: on or off, not '" << v << "'" << endl;
-	}
-	else if( cmd == "guiding_train" ){ ins >> rs.guidingTrain;  rs.guidingTrain = std::max( 0, rs.guidingTrain ); }
-	else if( cmd == "guiding_spatial" ){ ins >> rs.guidingSpatial;  rs.guidingSpatial = std::max( 0.0, rs.guidingSpatial ); }
-	else
-		return false;
 	return true;
 }
 
@@ -747,15 +699,11 @@ void Scene::freeContents( void ){
 	env = NULL;
 }
 
-// relief (displace.h): unless `relief bump`, every surface whose procedural texture
+// relief (displace.h): every surface whose procedural texture
 //  has a bump is replaced by its displaced copy, before the accelerators and the
 //  GPU see the scene. The source is kept (replacedSurfaces): a hair block read
 //  after it may point at it (on_previous)
 void Scene::applyRelief( void ){
-	if( settings.reliefBump ){
-		if( pool ) pool->noCopies();
-		return;
-	}
 	for( auto it = surfacesInScene.begin(); it != surfacesInScene.end(); ++it ){
 		surface_t* s = *it;
 		if( s->getMaterial()->getProcTexture()->getBump() == 0.0 ) continue;
@@ -862,7 +810,7 @@ void Scene::read( istream& ins ){
 			light->read( ins );
 			lightsInScene.push_back(light);
 		}
-		// integrator / max_bounces / tonemap / exposure (RenderSettings)
+		// integrator / tonemap / exposure (RenderSettings)
 		else if( readRenderSetting( cmd, ins, settings ) ){}
 		// sound source, listener, sound_scale, sound_air (acoustics.h)
 		else if( sound.read( cmd, ins ) ){}
@@ -1601,8 +1549,8 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		// the ray's weight: G2/G1 for a rough surface (microfacet.h), else 1
 		double weight = 1.0;
 
-		// a glossy material is a rough GGX mirror (mrt-95), unless `gloss_cone on`
-		if( glossIndex > 0 && !settings.glossCone ){
+		// a glossy material is a rough GGX mirror (mrt-95)
+		if( glossIndex > 0 ){
 			const gmVector3 nf = dot( dirNorm, normal ) < 0.0 ? normal : -normal;
 			const double a = ggx::glossAlpha( glossIndex );
 			const double u1 = randDouble();
@@ -1610,54 +1558,6 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			const gmVector3 wm = ggx::sampleRoughNormal( dirNorm, nf, a, u1, u2 );
 			rPrime = dirNorm - 2 * ( dot( dirNorm, wm ) ) * wm;
 			weight = ggx::roughWeight( dirNorm, rPrime, nf, a, false );
-		}
-		// the 2007 cone
-		else if( glossIndex > 0 ){
-
-			// calculate the 
-			gmVector3 w = r / r.length();
-
-			// get u and v
-			gmVector3 t = w;
-
-			// determine the lowest magnitude coord in t and set it to "1"
-			if( t[0] < t[1] ){
-
-				if( t[0] < t[2] )
-					t[0] = 1.0;
-				else
-					t[2] = 1.0;
-			}
-			else if( t[2] < t[1] ){
-
-				if( t[2] < t[0] )
-					t[2] = 1.0;
-				else
-					t[0] = 1.0;
-			}
-			else
-				t[1] = 1;
-
-			// calculate the orthonormal vectors
-			gmVector3 theCross = cross(t,w);
-			gmVector3 u = theCross / theCross.length();
-			gmVector3 v = cross( w, u );
-
-			// jitter t of the reflection ray
-			double xRand, 
-				   yRand;
-
-			do { // Rejection sampling
-				xRand = randDouble();
-				yRand = randDouble();
-			}while( ((xRand*xRand) + (yRand*yRand)) > 1 );
-
-			// calculate the coefficient to the u and v vectors
-			double uCoeff = -(glossIndex/2) + (xRand*glossIndex);
-			double vCoeff = -(glossIndex/2) + (yRand*glossIndex);
-
-			//cerr << "inhere" << endl;
-			rPrime = r + u*uCoeff + v*vCoeff;
 		}
 		else{
 			//cerr << "gothere" << endl;
@@ -1704,7 +1604,7 @@ gmVector3 Scene::calcReflectColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			//  background); dropping them brightened a glossy reflection of an
 			//  object against the background. Path mode adds the background
 			//  colour instead, so the two agree only on a black background
-			if( !( glossIndex > 0 && !settings.glossCone ) )
+			if( !( glossIndex > 0 ) )
 				rayModifier++;
 			// add 0 color to the average color
 			tempColor = gmVector3();
@@ -1836,9 +1736,9 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 		double weight = 1.0;
 		bool microTIR = false;
 
-		// a blurry material is a rough GGX dielectric (mrt-95), unless `gloss_cone on`:
+		// a blurry material is a rough GGX dielectric (mrt-95):
 		//  the incoming ray refracts about a sampled visible microfacet normal
-		if( blurIndex > 0 && !settings.glossCone ){
+		if( blurIndex > 0 ){
 			const gmVector3 d = ray.get_dir_norm();
 			const gmVector3 nf = dDOTn < 0 ? hit.getNormal() : -hit.getNormal();
 			const double a = ggx::blurAlpha( blurIndex, surfaceMat->getRefractIndex() );
@@ -1854,53 +1754,6 @@ gmVector3 Scene::calcRefractColor(material* surfaceMat, ray_t& ray, hit_t& hit,
 			}
 			else
 				microTIR = true;
-		}
-		// the 2007 cone
-		else if( blurIndex > 0 ){
-
-			// calculate the 
-			gmVector3 w = t / t.length();
-
-			// get u and v
-			gmVector3 r = w;
-
-			// determine the lowest magnitude coord in t and set it to "1"
-			if( r[0] < r[1] ){
-
-				if( r[0] < r[2] )
-					r[0] = 1.0;
-				else
-					r[2] = 1.0;
-			}
-			else if( r[2] < r[1] ){
-
-				if( r[2] < r[0] )
-					r[2] = 1.0;
-				else
-					r[0] = 1.0;
-			}
-			else
-				r[1] = 1;
-
-			// calculate the orthonormal vectors
-			gmVector3 crossProd = cross(r,w);
-			gmVector3 u = crossProd / gmVector3(crossProd).length();
-			gmVector3 v = cross( w, u );
-
-			// jitter t of the reflection ray
-			double xRand, 
-				   yRand;
-
-			do { // Rejection sampling
-				xRand = randDouble();
-				yRand = randDouble();
-			}while( ((xRand*xRand) + (yRand*yRand)) > 1 );
-
-			// calculate the coefficient to the u and v vectors
-			double uCoeff = -(blurIndex/2) + (xRand*blurIndex);
-			double vCoeff = -(blurIndex/2) + (yRand*blurIndex);
-
-			tPrime = t + u*uCoeff + v*vCoeff;
 		}
 		//else //tRay.dir is already set properly
 

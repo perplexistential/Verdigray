@@ -36,10 +36,6 @@ MRT_HD float3 schlick( float3 f0, float c ){
 	float m = powf( fmaxf_( 0.0f, 1.0f - c ), 5.0f );
 	return f3( f0.x + ( 1.0f - f0.x ) * m, f0.y + ( 1.0f - f0.y ) * m, f0.z + ( 1.0f - f0.z ) * m );
 }
-MRT_HD float schlick1( float f0, float c ){
-	float m = powf( fmaxf_( 0.0f, 1.0f - c ), 5.0f );
-	return f0 + ( 1.0f - f0 ) * m;
-}
 // Heitz 2018, listing 1
 MRT_HD float3 sampleVNDF( float3 wo, float ax, float ay, float u1, float u2 ){
 	float3 vh = normalize( f3( ax * wo.x, ay * wo.y, wo.z ) );
@@ -60,18 +56,6 @@ MRT_HD float pdfVNDF( float3 wo, float3 wi, float ax, float ay ){
 	wm = wm / len;
 	return G1( wo, ax, ay ) * D( wm, ax, ay ) / ( 4.0f * wo.z );
 }
-// GGX without its Fresnel (microfacet.h evalCosNoF): D G2 / (4 cos_o), and cos(wo, wm)
-//  for a Fresnel the caller supplies (a thin film's)
-MRT_HD float evalCosNoF( float3 wo, float3 wi, float ax, float ay, float& cosH ){
-	cosH = 0.0f;
-	if( wi.z <= 0.0f || wo.z <= 0.0f ) return 0.0f;
-	float3 wm = wo + wi;
-	float len = length( wm );
-	if( len <= 1e-12f ) return 0.0f;
-	wm = wm / len;
-	cosH = dot( wo, wm );
-	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0f * wo.z );
-}
 MRT_HD float3 evalCos( float3 f0, float3 wo, float3 wi, float ax, float ay ){
 	if( wi.z <= 0.0f || wo.z <= 0.0f ) return f3( 0 );
 	float3 wm = wo + wi;
@@ -86,8 +70,7 @@ MRT_HD float3 evalCos( float3 f0, float3 wo, float3 wi, float ax, float ay ){
 /////////// mrt-95: `gloss` and `blur` as rough microfacet surfaces ///////////
 // microfacet.h's ggx::glossAlpha ... roughWeight, in floats (the derivation and the
 //  citations are there): a visible normal about nf (the normal facing the incoming d),
-//  the ray reflected or refracted about it, weighted G2/G1. `gloss_cone on`
-//  (LaunchParams::glossCone) keeps the 2007 cone in their place.
+//  the ray reflected or refracted about it, weighted G2/G1.
 
 MRT_HD float glossAlpha( float g ){
 	return fminf_( 1.0f, tanf( 0.5f * atanf( 0.365f * g ) ) );
@@ -132,12 +115,6 @@ MRT_HD float roughWeight( float3 d, float3 wi, float3 nf, float alpha, bool tran
 	w = w / len;
 	if( transmitted ? w.z >= 0.0f : w.z <= 0.0f ) return 0.0f;
 	return G2( wo, w, alpha, alpha ) / G1( wo, alpha, alpha );
-}
-// mrt-207 (microfacet.h): where a path goes on from rough glass, ( the camera's density toward the light over its cosine ) over
-//  ( a lamp path's toward the camera over its own ), but for the index's square
-MRT_HD float roughWay( float3 eye, float3 light, float3 nf, float alpha ){
-	const RoughFrame fr( nf );
-	return G1( normalize( fr.toLocal( eye ) ), alpha, alpha ) / G1( normalize( fr.toLocal( light ) ), alpha, alpha );
 }
 
 } // namespace ggx

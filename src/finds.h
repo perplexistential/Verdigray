@@ -56,7 +56,7 @@ extern thread_local Way lampWay;		// the lamp path that this thread is on, from 
 
 // before a picture of `samples` camera samples; lampPart: what a lamp path's light is multiplied by to be the pixel's
 void start( double samples, int perPixel, double lampPart );
-void lampPart( double of );		// (learnAims, --lamp-learn: when it has chosen how many lamp paths there are)
+void lampPart( double of );		// (learnAims: when it has chosen how many lamp paths there are)
 // said after it, with the finished picture
 void report( const std::vector<gmVector3>& picture );
 

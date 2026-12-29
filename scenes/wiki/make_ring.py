@@ -35,7 +35,10 @@ at a sheet (lampGlass) the caustic is left to lucky bounces: bright dots.
 
 The colour is that of 2700 K. The picture is DEVELOPED for a camera set to 3200 K (its lamp-light setting), so that paper reads as
 warm paper: the renderer has no white balance yet, so this is done on the linear picture, a Bradford transform from 3200 K to
-6504 K before the tone curve. For trying out, from the environment: EXPOSURE, GLASS."""
+6504 K before the tone curve. For trying out, from the environment: EXPOSURE, GLASS.
+
+THIS SCENE NEEDS COMMIT 05ae1c38 and `--second-look on --lamp-learn all` for its cleanest picture. This version has no
+--second-look: drawn with it, the page beside the ring keeps coloured dots."""
 import subprocess
 from common import *
 

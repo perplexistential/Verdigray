@@ -19,9 +19,7 @@ begin_frame
   environment_visible off
 
   bloom 0.3
-  bloom_threshold 1.2
   glare 0.14
-  glare_streaks 6
 
   caustic_photons 12000000
   caustic_k 90

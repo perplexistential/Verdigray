@@ -75,7 +75,7 @@ template<class T> MRT_LD T draw( const float* t, T u, T l ){
 	return x < l ? x : l;
 }
 
-// mrt-202, `--even-sets` (spectral.h evenShape): the shape by which the table's g was multiplied, N values
+// mrt-202 (spectral.h evenShape): the shape by which the table's g was multiplied, N values
 template<class T> MRT_LD T shapeAt( const float* shape, T l ){
 	T f;
 	const int i = stepOf( l, f );

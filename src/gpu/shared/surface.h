@@ -29,7 +29,7 @@
 //
 // Not in here: the factor of Veach 1997, 5.3.2 for a normal that is not the face's (lamp::tilt); Russian roulette; a sharp mirror share (pMirror comes in, for the densities; a rough one:
 // RoughMirror, below);
-// hair, `layers weighted`, `shading phong`'s highlight, dyes and the walk through a body, which are their
+// hair, `shading phong`'s highlight, dyes and the walk through a body, which are their
 // callers'. A dye reads body() and Sampled::scale.
 // *****************************************************************************
 
@@ -38,6 +38,7 @@
 
 #include "layered_walk.h"
 #include "lamp.h"
+#include "fresnel.h"
 
 namespace mrt {
 namespace surf {
@@ -136,7 +137,6 @@ template< class R > struct Look {
 	bool conductor, plastic, seen;	// seen: the body's colour is the one seen through its skin (`seen_color`)
 	bool wide;				// GLOSS, LOBES over a dye: class 0 whatever way (narrow()): past a dye a camera's path has other wavelengths than its pass,
 							//  so no surface behind this one can collect the lamp paths for it (mrt-202)
-	bool worked;			// `--matt-worked`: a matt body under a clear skin is worked out, else walked. It goes when that is proven
 	R ior, coat, coatA;
 	const R* coatT, * coatM, * plasticT, * plasticM;	// what their skins let through (layered_walk.h Through): the first row, the means; row and step above
 	R farShare;				// SHEET: the part of its light that leaves on the far side
@@ -144,15 +144,9 @@ template< class R > struct Look {
 // mrt-212: under WIDE a lobe is wide: pi f, which is 1 for a white matt surface and 1 / ( 4 alpha^2 ) in a metal's lobe seen straight on (more at a
 //  slant): 25 for an alpha of .1. LEAST: a coat's lobe that is narrower is followed at least so often (1 in 4 or its Fresnel's 1 in 25: a find in it counts
 //  4 times, not 25, and the body under it has an eighth more grain). Both move noise and time, no light. CHOICES
-// `--merge-limit`, 25 unless it is given: at 6 a rough metal's finds of light that came by another surface are gathered there and not at the metal (copper
-//  ball, 16 samples: a fifth of the dots left, the same time). One number for the camera, the light samples and the lamp paths, or light is counted twice or lost
-#ifdef MRT_MERGE_LIMIT_PARAM
-MRT_LW float mergeLimit( void );			// (programs.cu, after its params: LaunchParams::mergeLimit)
-#else
-extern double mergeLimitSet;				// (material.cc holds it, mray.cc reads the flag)
-MRT_LW double mergeLimit( void ){ return mergeLimitSet; }
-#endif
-template< class R > MRT_LW R WIDE( void ){ return R( mergeLimit() ); }
+// 6 and not 25: a rough metal's finds of light that came by another surface are gathered there and not at the metal (copper ball, 16 samples: a fifth of
+//  the dots left, the same time). One number for the camera, the light samples and the lamp paths, or light is counted twice or lost
+template< class R > MRT_LW R WIDE( void ){ return R( 6 ); }
 template< class R > MRT_LW bool looksPast( R alpha );
 template< class R > MRT_LW R LEAST( void ){ return R( 0.25 ); }
 
@@ -361,10 +355,9 @@ template< class R, int N, class Film > struct Surface {
 		return m->sheen > R( 0 ) ? m->sheen * minr( R( 1 ), fuzzTop ) * sheenAlbedo( mu ) : R( 0 ); }
 	// a matt body under a clear skin: worked out where it can be, and its colour as the material means it (`seen_color`)
 	MRT_LW void underSkin( lw::Stack<R, Film>& k, const R* T, const R* M ) const {
-		if( !m->worked && !m->seen ) return;		// (material.cc makes no table then)
 		k.through.init( T, M, m->row, m->step, R( sqrt( k.top.ax * k.top.ay ) ) );
 		const R out = k.through.out( k.top.eta );
-		k.even = m->worked && !k.top.film && k.top.ax == k.top.ay;
+		k.even = !k.top.film && k.top.ax == k.top.ay;
 		k.seen = m->seen ? k.bottom.kd : lw::seenOf( k.bottom.kd, out );
 		if( m->seen ) k.bottom.kd = lw::bodyOf( k.bottom.kd, out );
 	}
@@ -374,7 +367,6 @@ template< class R, int N, class Film > struct Surface {
 		stack.wo = woL;
 		stack.W = m->coat;
 		stack.coat.even = stack.plastic.even = false;
-		stack.coat.top.weighed = stack.plastic.top.weighed = !m->worked;
 		stack.coat.top.eta = R( 1.5 );  stack.coat.top.ax = stack.coat.top.ay = m->coatA;  stack.coat.top.film = coat ? c.film : nullptr;
 		stack.coat.bottom.conductor = m->conductor;  stack.coat.bottom.kd = kd;  stack.coat.bottom.f0 = f0;
 		stack.coat.bottom.ax = m->ax;  stack.coat.bottom.ay = m->ay;
@@ -435,10 +427,10 @@ template< class R, int N, class Film > struct Surface {
 		return lobed() ? share * ci / pi<R>() * coupling( ci ) : share * ci / pi<R>();
 	}
 	// ... of a dye's light, which comes from under the fuzz as the body's own does: with what the fuzz leaves of it toward wo, as f() and the
-	//  bounce (sample()) have it. (mrt-202: the light samples left that out, so a dye under a fuzz was too bright. `wide`: with `--lamp-lanes off` they still do)
+	//  bounce (sample()) have it.
 	MRT_LW R dyed( V3<R> wi, R share ) const {
 		const R b = body( wi, share );
-		return m->wide && m->kind == LOBES && m->sheen > R( 0 ) ? b * keep : b;
+		return m->kind == LOBES && m->sheen > R( 0 ) ? b * keep : b;
 	}
 	MRT_LW C plainF( V3<R> wi, const CC& c, R share ) const {
 		C r;
@@ -499,6 +491,26 @@ template< class R, int N, class Film > struct Surface {
 		const R ci = dotv( s.n, wi );
 		if( m->kind == MATT ) return ci > R( 0 ) ? R( 1 ) : R( 0 );
 		return lobed() ? lamp::glossySeen( R( 1 ), pOwn, ci, lobesPdf( toLocal( wi ) ) ) : lamp::glossySeen( R( 1 ), R( 1 ), ci, pdf( wi ) );
+	}
+
+	// where a path goes on from it, beside lamp::tilt of the way toward the light (mrt-219): ( the camera's density toward wi over its cosine ) over
+	//  ( a lamp path's toward wo over its own by the true face ). A lobe is drawn about the shading normal, so by the face its density is
+	//  |n.wo| / |face.wo| times as great, and the light that a path carries on is over that (Veach 1997, 5.3.2; leaves()): unbounded where wo grazes n.
+	//  What onward() draws about the face has no such factor. The lobes' two densities are taken as equal over their cosines, as dens() has it.
+	//  With n the face: 1. 0: no lamp path goes that way
+	MRT_LW R way( V3<R> wi, V3<R> face ) const {
+		if( m->kind == MATT || m->kind == SHEET || ( s.n.x == face.x && s.n.y == face.y && s.n.z == face.z ) ) return R( 1 );
+		const R least = sizeof( R ) > 4 ? R( 1e-9 ) : R( 1e-6 ), by = dotv( s.wo, face ), n = dotv( s.wo, s.n ), even = drawnEvenly();
+		if( !( by > least ) ) return R( 0 );
+		if( !( even > R( 0 ) ) ) return lamp::tilt( by, n, least );
+		const R all = dens( wi );
+		return all > R( 0 ) ? all / ( even + maxr( R( 0 ), all - even ) * maxr( R( 0 ), n ) / by ) : R( 0 );
+	}
+	// the part of dens() that onward() draws about the true face: the body beside a highlight, the fuzz over a stack, a stack's bare matt body
+	MRT_LW R drawnEvenly( void ) const {
+		if( m->kind == METAL ) return R( 0 );
+		if( m->kind == LAYERS ) return stack.pSheen + ( stack.base == lw::BASE_LAMBERT ? stack.pBase : R( 0 ) );
+		return R( 1 ) - pOwn;
 	}
 
 	// the class of the way from wi to wo: narrowness() of pi f of the lobes, white ones by Fresnel's grey (above). Not the
@@ -798,16 +810,14 @@ template< class R > struct RoughMirror {
 	};
 	V3<R> x, y, z, wo;
 	R a;				// alpha
-	bool facets;		// `--gloss-facets`: on from facet to facet, else one facet's light alone, as before. It goes when that is proven
-	R seen;				// ... G1( wo ), for that
-	MRT_LW void init( V3<R> n, V3<R> to, R alpha, bool on ){
+	R seen;				// G1( wo )
+	MRT_LW void init( V3<R> n, V3<R> to, R alpha ){
 		z = n;
 		frame( z, x, y );
 		wo = local( to );
 		wo.z = maxr( wo.z, R( 1e-6 ) );
 		wo = unit( wo );
 		a = alpha;
-		facets = on;
 		seen = lw::ggxG1( wo, a, a );
 	}
 	MRT_LW V3<R> local( V3<R> v ) const { return v3( dotv( v, x ), dotv( v, y ), dotv( v, z ) ); }
@@ -815,17 +825,13 @@ template< class R > struct RoughMirror {
 	//  true one where light met several facets; noise, not light)
 	MRT_LW R f( V3<R> wi, R& p ) const {
 		const V3<R> i = local( wi );
-		if( !facets ){
-			p = pdfVNDF( wo, i, a, a );
-			return p > R( 0 ) ? p * lw::ggxG2( wo, i, a, a ) / seen : R( 0 );
-		}
 		p = lw::metalPdf( wo, i, a, a );
 		return p > R( 0 ) ? lw::metalCos( wo, i, a, a, White() ) : R( 0 );
 	}
 	// that density as the shared weights take it (Surface::dens): over cos / pi
 	MRT_LW R dens( V3<R> wi ) const {
 		const V3<R> i = local( wi );
-		return i.z > R( 1e-9 ) ? pi<R>() * ( facets ? lw::metalPdf( wo, i, a, a ) : pdfVNDF( wo, i, a, a ) ) / i.z : R( 0 );
+		return i.z > R( 1e-9 ) ? pi<R>() * ( lw::metalPdf( wo, i, a, a ) ) / i.z : R( 0 );
 	}
 	// the class of the way (narrowness, above), without its reflectance
 	MRT_LW int narrow( V3<R> wi ) const { return narrowness( lobe( wi ) ); }
@@ -839,19 +845,12 @@ template< class R > struct RoughMirror {
 	// where a path goes on from it: ( the camera's density toward wi over its cosine ) over ( a lamp path's toward wo over its own )
 	MRT_LW R way( V3<R> wi ) const {
 		const V3<R> i = local( wi );
-		if( !facets ) return seen / lw::ggxG1( i, a, a );
 		const R back = lw::metalPdf( i, wo, a, a ) * i.z;
 		return back > R( 0 ) ? lw::metalPdf( wo, i, a, a ) * wo.z / back : R( 0 );
 	}
 	// a bounce, either way; returns f cos / ( R x density ): 1, or 0 where it never left the facets
 	MRT_LW R sample( R u, R v, V3<R>& wi ) const {
 		V3<R> i;
-		if( !facets ){
-			i = mirrored( wo, sampleVNDF( wo, a, a, u, v ) );
-			if( !( i.z > R( 0 ) ) ) return R( 0 );
-			wi = x * i.x + y * i.y + z * i.z;
-			return lw::ggxG2( wo, i, a, a ) / seen;
-		}
 		R all = R( 1 ), first;
 		int n;
 		if( !lw::metalWalk( wo, a, a, u, v, White(), i, all, first, n ) || !( i.z > R( 0 ) ) ) return R( 0 );
@@ -941,14 +940,9 @@ template< class R, class Film > struct RoughGlass {
 		return p * lw::ggxG2( wo, i, a, a ) / seen;
 	}
 	// Fresnel's reflectance for the cosine c at m
-	MRT_LW R fresnel( R c ) const {
-		const R s2 = eta * eta * maxr( R( 0 ), R( 1 ) - c * c );
-		if( !( s2 < R( 1 ) ) ) return R( 1 );
-		const R t = sqrt( R( 1 ) - s2 ), rs = ( eta * c - t ) / ( eta * c + t ), rp = ( c - eta * t ) / ( c + eta * t );
-		return R( 0.5 ) * ( rs * rs + rp * rp );
-	}
-	// f's density pb as the shared weights take it (Surface::dens): over cos / pi. chance: with `--blur-facets off`, what pb is still over
-	MRT_LW R dens( V3<R> wi, R pb, R chance = R( 1 ) ) const { return pi<R>() * pb * chance / maxr( R( 1e-9 ), lw::absr( dotv( wi, z ) ) ); }
+	MRT_LW R fresnel( R c ) const { return Bend<R>( c, eta ).F; }
+	// f's density pb as the shared weights take it (Surface::dens): over cos / pi. 
+	MRT_LW R dens( V3<R> wi, R pb ) const { return pi<R>() * pb / maxr( R( 1e-9 ), lw::absr( dotv( wi, z ) ) ); }
 	// the class of the way (narrowness, above), by Fresnel's own chance under a film too, and by one facet's light alone (RoughMirror::lobe)
 	MRT_LW int narrow( V3<R> wi ) const { return narrowness( lobe( wi ) ); }
 	MRT_LW bool fogTakes( V3<R> wi ) const { return lobe( wi ) > FOGGY<R>(); }

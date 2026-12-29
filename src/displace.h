@@ -42,8 +42,7 @@
 // Kept bump-only (with a warning): moving surfaces (time_xform, motion_*), 2007
 //  texture maps (`texture`), UV maps (texture_map / normal_map: the copy has no
 //  UVs), 2007 edge lines, and faces that are not planar and convex. normal_map
-//  holds normals, not heights, so it is never displaced. `relief bump` (a frame
-//  or scene setting) keeps every bump as the 2007 shading-only tilt.
+//  holds normals, not heights, so it is never displaced.
 //
 // The colour pattern is evaluated where the displaced surface is hit, so it
 //  shifts by up to the relief's height from where the bump-only surface showed it.

@@ -281,7 +281,7 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 		const double eta = vx[i].entering ? 1.0 / vx[i].ior : vx[i].ior;
 		double cosI = fmin( 1.0, fabs( ci ) ), gw = 1.0;
 		if( vx[i].alpha > 0.0 ){		// rough: Fresnel about m, and W / (1 - F) (mnee.h)
-			gw = mn::roughG( vx[i], din * -1.0, dout, ( m.cures & CURE_BLUR ) != 0 );
+			gw = mn::roughG( vx[i], din * -1.0, dout );
 			if( !( gw > 0.0 ) ) return zero;
 			cosI = fmin( 1.0, -mn::dot( din, mn::roughM( vx[i] ) ) );
 		}
@@ -310,7 +310,7 @@ static __forceinline__ __device__ float3 mneeContrib( const GpuLight& Lt, int li
 
 // mrt-156: path.cc MneeFrom and mneeTakes: glass object j's chains from there to y on the
 //  light are the solver's; else the bounce's
-struct MneeFrom { float3 p, ns; bool all; int rdepth; };
+struct MneeFrom { float3 p, ns; bool all; };
 static __forceinline__ __device__ bool mneeTakes( const GpuLight& Lt, const MneeFrom& from, float3 y, int j ){
 	const GpuMneeGlass& G = params.mneeGlass[j];
 	if( from.all ) return true;
@@ -364,24 +364,18 @@ struct MneeOut {
 	int n;
 	int flat[2];	// MNEE_*: by a flat mirror whose light the chain keeps, which is the caller's to ask (path.cc `kept`, `mine`); 0: another
 	float3 wi[2], w[2];
+	int prism[2];	// mrt-202: through dispersive glass, so at one wavelength
 	int own[2];		// image_body.cuh: over 0: every surface of it is one the lamp images' points go by: twice their number, and 1 more for a mirror
 };
 
-// another lamp in the way p, q, y stops a bounce and a lamp path (path.cc contrib)
+// a traced lamp on the way p, q stops a bounce and a lamp path (path.cc contrib)
 //  gn, off: at p. The way starts clear of the surface, as the bounce's: a lamp may lie in its plane
-static __device__ __noinline__ bool mneeLampBetween( float3 p, float3 gn, float off, float3 q, float3 y, int li, bool area ){
-	const float far1 = length( q - p ), far2 = length( y - q );
-	const float3 w = ( q - p ) / far1, v = ( y - q ) / far2;
+static __device__ __noinline__ bool mneeLampBetween( float3 p, float3 gn, float off, float3 q ){
+	const float far1 = length( q - p );
+	const float3 w = ( q - p ) / far1;
 	float tl;
 	bool front;
-	if( params.numTraced > 0 && nearestTracedLight( params, leave( p, gn, w, off ), w, 0.0f, far1, tl, front ) >= 0 ) return true;
-	if( area ) for( int i = 0; i < params.numStops; i++ ){
-		const GpuLight& Lt = params.lights[i];
-		if( Lt.traced ) continue;
-		if( lightHitBy( Lt, p, w, tl ) && tl < far1 && lightEmitsToward( Lt, p ) ) return true;
-		if( i != li && lightHitBy( Lt, q, v, tl ) && tl < far2 && lightEmitsToward( Lt, q ) ) return true;
-	}
-	return false;
+	return params.numTraced > 0 && nearestTracedLight( params, leave( p, gn, w, off ), w, 0.0f, far1, tl, front ) >= 0;
 }
 
 // the mirror that a chain from p (true normal gn) to y is seeded on, -1: none can be; K: 1 / the pick's chance (path.cc mneeDirect). A flat one by the
@@ -615,7 +609,7 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 				const bool left = shared || ( kind & CHAIN_FAINT );
 				if( left && !in->wide ) break;
 				if( in->wide ) flat = MNEE_KEPT | ( left ? MNEE_LEFT : 0 )
-					| ( mneeLampBetween( in->p, in->gn, in->off, mnF( wx[0].p ), mnF( y ), in->li, area ) ? MNEE_BLOCKED : 0 );
+					| ( mneeLampBetween( in->p, in->gn, in->off, mnF( wx[0].p ) ) ? MNEE_BLOCKED : 0 );
 			}
 			else if( shared ) break;
 			have = true;
@@ -641,6 +635,8 @@ extern "C" __device__ void __continuation_callable__mnee( const MneeIn* in, Rng*
 #endif
 			out->wi[out->n] = wi;
 			out->w[out->n] = w * ( K * L );
+			out->prism[out->n] = 0;
+			for( int i = 0; i < k; i++ ) if( vx[i].ior > 0.0 && params.materials[own[i]].glass.abbe > 0.0f ) out->prism[out->n] = 1;
 			out->n++;
 		}
 	}

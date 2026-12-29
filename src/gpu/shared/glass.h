@@ -13,18 +13,12 @@
 #include "hd.h"
 #include "ggx.h"
 #include "lamp.h"
+#include "fresnel.h"
 
 namespace mrt {
 
 enum { LAMBDA_BINS = 470 };		// spectrum.h BINS: 1 nm from 360 nm
 constexpr float LAMBDA_MIN_NM = 360.0f;
-
-// path.cc fresnelDielectric
-MRT_HD float fresnelDielectric( float cosI, float cosT, float eta ){
-	const float rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT );
-	const float rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
-	return 0.5f * ( rs * rs + rp * rp );
-}
 
 // spectrum.h cauchyIOR: n(lambda) through n_d with n_F - n_C = (n_d - 1) / V
 MRT_HD float cauchyIOR( float nd, float V, float lambdaNm ){
@@ -70,42 +64,23 @@ MRT_HD bool blendedOver( float3 n, float3 g ){
 //  normal (outward), g the true face's (mrt-193: the side goes by g, the way by n turned
 //  to the ray, and a way to the wrong side of g is lost: lamp::glassWay), ior already
 //  at the path's wavelength. c picks reflection by
-//  Fresnel; u, v jitter the refracted ray by `blur` (the 2007 cone, `gloss_cone on`).
-//  Returns false if the new direction is degenerate. wi is not normalised (blur), as
-//  on the CPU. Kept literally as before mrt-95 so smooth glass and the cone compile
-//  to the same float code (byte-identical images); rough glass is glassFirstFacet.
+//  Fresnel. Returns false if the new direction is degenerate. wi is not normalised, as
+//  on the CPU. Smooth glass alone; rough glass is glassFirstFacet.
 //  mrt-202: by: the F it picked by, for who needs the chance of the way it took
-MRT_HD bool glassScatter( float3 d, float3 n, float3 g, float ior, float blur, float u, float v, float c,
+MRT_HD bool glassScatter( float3 d, float3 n, float3 g, float ior, float c,
 		float3& wi, bool& reflected, float* by = nullptr ){
 	const bool entering = dot( d, g ) < 0.0f;
 	const float eta = entering ? 1.0f / ior : ior;
 	const float3 nn = dot( d, n ) < 0.0f ? n : -n;		// faces the incoming ray
-	const float cosI = fminf_( 1.0f, -dot( d, nn ) );
-	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
-	float F = 1.0f, cosT = 0.0f;
-	if( sin2T < 1.0f ){
-		cosT = sqrtf( 1.0f - sin2T );
-		F = fresnelDielectric( cosI, cosT, eta );
-	}
-	if( by ) *by = F;
-	reflected = c < F;
-	if( reflected )
-		wi = d + nn * ( 2.0f * cosI );
-	else{
-		wi = d * eta + nn * ( eta * cosI - cosT );
-		if( blur > 0.0f ){
-			float3 a, b;
-			wi = normalize( wi );
-			frameAround( wi, a, b );
-			wi = wi + a * ( blur * ( u - 0.5f ) ) + b * ( blur * ( v - 0.5f ) );
-		}
-	}
+	const Bend<float> bend( fminf_( 1.0f, -dot( d, nn ) ), eta );
+	if( by ) *by = bend.F;
+	reflected = c < bend.F;
+	wi = bend.way( d, nn, reflected );
 	if( blendedOver( n, g ) && !lamp::glassWay( reflected, dot( d, g ), dot( wi, g ) ) ) return false;
 	return length( wi ) > 1e-10f;
 }
 
-// The same interface as a rough GGX dielectric (mrt-95; ggx.h), blur > 0 without
-//  `gloss_cone on`: u, v pick a visible normal, Fresnel at that normal picks R or T.
+// The same interface as a rough GGX dielectric (mrt-95; ggx.h), blur > 0: u, v pick a visible normal, Fresnel at that normal picks R or T.
 //  That is the first facet: from there on it is surface.h RoughGlass::onward's, and the
 //  true face g is asked where the ray leaves (programs.cu frostOn). False: the microfacet faces away.
 MRT_HD bool glassFirstFacet( float3 d, float3 n, float3 g, float ior, float blur, float u, float v, float c,
@@ -117,29 +92,22 @@ MRT_HD bool glassFirstFacet( float3 d, float3 n, float3 g, float ior, float blur
 	const float3 nm = ggx::sampleRoughNormal( d, nn, ra, u, v );
 	const float cosI = fminf_( 1.0f, -dot( d, nm ) );
 	if( cosI <= 0.0f ) return false;		// a back-facing microfacet
-	const float sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
-	float F = 1.0f, cosT = 0.0f;
-	if( sin2T < 1.0f ){
-		cosT = sqrtf( 1.0f - sin2T );
-		F = fresnelDielectric( cosI, cosT, eta );
-	}
-	reflected = c < F;
-	if( reflected )
-		wi = d + nm * ( 2.0f * cosI );
-	else
-		wi = d * eta + nm * ( eta * cosI - cosT );
+	const Bend<float> bend( cosI, eta );
+	reflected = c < bend.F;
+	wi = bend.way( d, nm, reflected );
 	return length( wi ) > 1e-10f;
 }
 
-// where a ray along d meets such glass, on its face or on the microfacet that u, v pick (rough): the cosine there, the index on the ray's side
-//  over the other's (the side by the true face g, as glassScatter), the refraction's sine squared. False: total reflection, or a microfacet that faces away
-MRT_HD bool glassMeets( float3 d, float3 n, float3 g, float ior, bool rough, float blur, float u, float v, float& cosI, float& eta, float& sin2T ){
-	eta = dot( d, g ) < 0.0f ? 1.0f / ior : ior;
+// where a ray along d meets such glass, on its face or on the microfacet that u, v pick (rough): the cosine there, and the share
+//  that is mirrored (the side by the true face g, as glassScatter). False: total reflection, or a microfacet that faces away
+MRT_HD bool glassMeets( float3 d, float3 n, float3 g, float ior, bool rough, float blur, float u, float v, float& cosI, float& F ){
+	const float eta = dot( d, g ) < 0.0f ? 1.0f / ior : ior;
 	const float3 nn = dot( d, n ) < 0.0f ? n : -n;
 	const float3 nm = rough ? ggx::sampleRoughNormal( d, nn, ggx::blurAlpha( blur, ior ), u, v ) : nn;
 	cosI = fminf_( 1.0f, -dot( d, nm ) );
-	sin2T = eta * eta * fmaxf_( 0.0f, 1.0f - cosI * cosI );
-	return cosI > 0.0f && sin2T < 1.0f;
+	const Bend<float> bend( cosI, eta );
+	F = bend.F;
+	return cosI > 0.0f && bend.sin2T < 1.0f;
 }
 
 #ifdef MRT_GLASS_SPLIT
@@ -147,8 +115,8 @@ MRT_HD bool glassMeets( float3 d, float3 n, float3 g, float ior, bool rough, flo
 //  (glass_split.h): then c = -1 asks them for the reflection, 2 for the refraction. 1:
 //  total reflection, or a rough glass's microfacet that faces away. rough: glassFirstFacet's
 MRT_HD float glassReflectance( float3 d, float3 n, float3 g, float ior, bool rough, float blur, float u, float v ){
-	float cosI, eta, sin2T;
-	return glassMeets( d, n, g, ior, rough, blur, u, v, cosI, eta, sin2T ) ? fresnelDielectric( cosI, sqrtf( 1.0f - sin2T ), eta ) : 1.0f;
+	float cosI, F;
+	return glassMeets( d, n, g, ior, rough, blur, u, v, cosI, F ) ? F : 1.0f;
 }
 #endif
 

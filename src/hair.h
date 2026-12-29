@@ -139,12 +139,6 @@ class hairSurface : public surface_t{
 		bool colorAt( hit_t& hit, gmVector3& c ) const;
 		// this point of the strand as seen along unit wo (its material's, with that colour if it has one)
 		hairbsdf::At at( hit_t& hit, const gmVector3& wo );
-		// a ray along unit d that struck a strand from outside: where it leaves it again (gpu/shared/strand.h leaves), t further
-		//  on. False: not found there. out: as that point's hit, but its T counts from the crossing before
-		bool leaves( hit_t& hit, const gmVector3& p, const gmVector3& d, double time, hit_t& out ) const;
-		// the true face at a hit: the tube's normal, on an end's disc (material::hairTips; the hit's V is 1 there) along the strand
-		static gmVector3 face( hit_t& hit );
-
 		// the curves as built, read-only (mray --gpu copies them; gpu/gpu_host.cc):
 		//  control points x y z radius (B-spline, phantom ends included), and per
 		//  segment its first control point and its strand. NULL without Embree.

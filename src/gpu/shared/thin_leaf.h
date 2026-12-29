@@ -25,8 +25,8 @@ typedef uint64_t Code;
 
 // what the card's camera found by such a way behind a lens or with motion (lamp_thin.h Table::views): its share needs the marks of that
 //  view, which the CPU makes (Scene::lampThinFinds). from, dir: the camera's ray; (x, y): its film point; e: the light at weight 1;
-//  n pixels take it, times `by` each (a traced lens's wavelengths); deep: not at the first point (clamp_indirect)
-struct Find { float from[3], dir[3], e[3], by[4][3], time;  double x, y;  Code code;  unsigned pixel[4];  int n, deep; };
+//  n pixels take it, times `by` each (a traced lens's wavelengths)
+struct Find { float from[3], dir[3], e[3], by[4][3], time;  double x, y;  Code code;  unsigned pixel[4];  int n; };
 const Code START = 1, THIN = (Code)1 << 63, BENT = (Code)1 << 62, PLAIN = BENT - 1;
 enum { STEPS = 61 };
 MRT_TL Code step( Code c, bool mirrored, bool sheet, bool film ){

@@ -32,7 +32,7 @@
 // The CPU traces the marks and the points for both renderers, before the camera's samples: the card's camera paths carry the
 // way's name and read the marks (mesh_join.cuh thinWeight).
 //
-// With a lens of some width, or with motion (mrt-202, `--thin-moves`): an image is still so small, but it moves over the film with the point
+// With a lens of some width, or with motion (mrt-202): an image is still so small, but it moves over the film with the point
 // of the lens and the time, so a mark on the film for all of them would be nearly empty. So a point picks these two first, evenly as the
 // camera's samples do, and the marks are made for that view alone, by random numbers that only the pixel sets: they are one function of
 // pixel, lens point and time. Nothing is kept: where the camera finds such a light it makes the marks of its own view again (seldom:
@@ -44,8 +44,7 @@
 //
 // The camera's alone, as before: a way with any other surface in it (a sharp mirror, dispersive or rough glass, relief); the
 // lights straight through sheets, which are as large as without them; lights wider than WIDE; glowing surfaces, which nothing looks for
-// (a mark's points do find one that lies on their way); spectral scenes. With clamp_indirect on the camera's finds are cut and the points are not, as in lamp_image.h: the mean is then
-// nearer the true one, not the same. MRT_POINT_THIN=0 in the environment: all of it off.
+// (a mark's points do find one that lies on their way); spectral scenes.
 // *****************************************************************************
 
 #ifndef LAMP_THIN_H

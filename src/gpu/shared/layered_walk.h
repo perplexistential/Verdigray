@@ -210,7 +210,6 @@ enum { ALL = 3, REFL = 1, TRANS = 2 };
 template< class R, class Film > struct Dielectric {
 	R eta, ax, ay;
 	const Film* film;		// NULL: the plain dielectric Fresnel
-	bool weighed;			// sample(): a way without a density is none (`--matt-worked off`, before mrt-209; Stack's alone, goes with that switch)
 
 	// Fresnel per channel for wo.wm = cosI (signed)
 	MRT_LW V3<R> fresnel( R cosI ) const {
@@ -231,7 +230,7 @@ template< class R, class Film > struct Dielectric {
 	}
 	MRT_LW V3<R> evalMore( V3<R> wo, V3<R> wi, bool radiance, Rng& rng ) const {
 		if( wo.z == R( 0 ) || wi.z == R( 0 ) || !facetsGoOn( ax, ay ) ) return v3s( R( 0 ) );
-		const V3<R> f = bothEnds() ? skinEnds( wo, wi, ax, ay, *this, rng ) : skinMore( wo, wi, ax, ay, *this, rng );
+		const V3<R> f = skinEnds( wo, wi, ax, ay, *this, rng );
 		return radiance && wo.z * wi.z < R( 0 ) ? f * scaled( wo ) : f;
 	}
 	MRT_LW V3<R> evalCos( V3<R> wo, V3<R> wi, bool radiance, Rng& rng ) const { return evalOne( wo, wi, radiance ) + evalMore( wo, wi, radiance, rng ); }
@@ -299,7 +298,7 @@ template< class R, class Film > struct Dielectric {
 		b = onward( so, th, w, tau, ( th ? v3s( R( 1 ) ) - F : F ) * ( R( 1 ) / ( th ? pt : pr ) ), rng );
 		if( !b.ok || !( flags & ( b.reflect ? REFL : TRANS ) ) ) return noSample<R>();
 		if( radiance && !b.reflect ) b.w = b.w * scaled( wo );
-		b.ok = !zero( b.w ) && ( !weighed || pdf( wo, b.wi, flags, least ) > R( 0 ) );
+		b.ok = !zero( b.w );
 		return b;
 	}
 	// from the first facet, met on side so at the depth tau, until it leaves: it went mirrored or through (th), along w (in the frame of the

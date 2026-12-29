@@ -32,6 +32,13 @@
 namespace mrt {
 namespace lamp {
 
+// a lamp path goes on from a vertex as often as it `brings` light on (the strongest channel or lane of its factor there), at most always, and is
+//  divided by that chance, `live`. u: gives a random number in [0, 1)
+template<class R, class Draw> MRT_LP bool livesOn( R brings, R& live, Draw&& u ){
+	live = brings >= R( 1 ) ? R( 1 ) : brings;
+	return live > R( 0 ) && u() < live;
+}
+
 // mrt-202: a lamp path in a spectral scene carries a number for each wavelength (its lanes). How much more than their mean the strongest
 //  of the lanes with light takes (w, the factors): a path goes on past a surface by that one, as without spectra by the strongest channel.
 //  By the mean, few went on from a red ball, and each with some three times the light in one colour
@@ -75,7 +82,7 @@ template<class R> MRT_LP int laneAlone( R* lane, int lanes, R u ){
 	return j;
 }
 
-// ... at a dispersive glass (mrt-202, `--rainbow-lanes`): one of those that have light, all as likely, as the camera's path picks its own there.
+// ... at a dispersive glass (mrt-202): one of those that have light, all as likely, as the camera's path picks its own there.
 //  (Not by the light: a lane under a bright line of the lamp is drawn the more often for it already.) -1: none has any
 template<class R> MRT_LP int laneEven( R* lane, int lanes, R u ){
 	int n = 0, j = -1;
@@ -591,7 +598,9 @@ MRT_LP R ratio( R pixels, R pA, R pw, R cosL, R seen ){
 	if( !( seen > R( 0 ) && cosL > R( 0 ) ) ) return R( 0 );
 	return pixels * pA * pw * R( 3.141592653589793 ) / ( cosL * seen );
 }
-// a lamp path's share, r / ( one + r ). Always made first: through hundreds of surfaces F, and with it
+// A maker's share of a path that others make too: what it has of it over what all have, r / ( one + r ). A lamp path's: one is 1 for the
+//  bounce, and s with it, sampledRatio(), where light samples are taken; of two makers with the densities a and b: share( a, b ).
+//  Always made first: through hundreds of surfaces F, and with it
 //  1 / r, may leave a float's range, and x * r / ( one + r ) is then infinite, a white dot (mrt-179)
 template<class R>
 MRT_LP R share( R r, R one ){
@@ -600,6 +609,12 @@ MRT_LP R share( R r, R one ){
 // a light sample's share, s / ( one + s + r ), s: sampledRatio() (none: 0, as where one and r are 0 too)
 template<class R>
 MRT_LP R sampleShare( R s, R rest ){ return s > R( 0 ) ? s / ( rest + s ) : R( 0 ); }
+// ... and the shares of the other two where all three make it (the lamp path's: share( r, 1 + s )): the bounce's, and the light sample's (over: how
+//  much more often than s the light samples of another kind make it, the fog's equi-angular draw)
+template<class R>
+MRT_LP R bounceShare( R s, R r ){ return R( 1 ) / ( R( 1 ) + s + r ); }
+template<class R>
+MRT_LP R lightShare( R s, R r, R over = R( 0 ) ){ return s / ( R( 1 ) + s * ( R( 1 ) + over ) + r ); }
 
 // mrt-169, a glossy x1 (the Phong highlight's GGX lobe over a coupled diffuse, path.cc ggxSpec):
 //  the camera's bounce there is not cos / pi but (1 - pS) cos / pi + pS D(wi), so its density

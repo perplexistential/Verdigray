@@ -41,16 +41,15 @@ struct GpuCameraIn {
 	double    glareF = 0;
 	bool      glareNee = false;
 	const GlareTable* glare = nullptr;
-	// mrt-186: `glare_aimed`; `glare_wavelengths`, its sums (NULL: off)
+	// mrt-186: `glare_aimed`
 	bool      glareAimed = false;
-	const std::vector<double>* psfSums = nullptr;
+	const std::vector<double>* psfSums = nullptr;		// mrt-186 (mray.cc psfSums): with diffraction; NULL: none
 	bool      lensWide = false;		// mrt-202 (mray.cc): a ray's wavelengths each in the pixel they land in
 };
 
 struct GpuRenderOptions {
 	int      samples = 16;		// per pixel (the scene's n x n)
 	uint64_t seed = 1;
-	bool     stratify = true;
 	bool     wantAov = false;	// fill albedo / normal for the denoiser
 	bool     adaptive = false;	// mray.cc's two passes (BASE_SAMPLES, then refine); needs samples > 4
 	uint64_t pilotSeed = 0;		// adaptive: the pilot's seed (mray.cc pilotSeed; independent of seed's samples)

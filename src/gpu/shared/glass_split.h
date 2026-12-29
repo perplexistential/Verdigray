@@ -57,15 +57,31 @@ enum { MAX_WAITING = 8, LONG = 16, ROUND = 512, BRANCH_BYTES = 192, POOL_PIXELS 
 template<class R> MRT_GS R pickChance( R mean ){
 	return !( mean > R( 0.001 ) ) ? R( 0.001 ) : mean > R( 0.999 ) ? R( 0.999 ) : mean; }
 
+// the chance of a sharp mirror share over a body (path.cc pMirror), by the means of what the two reflect, aR and aD. bodyToo: the body is
+//  followed at times where it is black as well: a dye of it gives out light, or the lamp images' points come by a narrow lobe of it
+template<class R> MRT_GS R mirrorPick( R aR, R aD, bool bodyToo = false ){
+	const R LEAST = R( 0.05 ), MOST = R( 0.95 );
+	if( aR <= R( 0 ) ) return R( 0 );
+	if( aD <= R( 0 ) ) return bodyToo ? MOST : R( 1 );
+	const R p = aR / ( aR + aD );
+	return !( p > LEAST ) ? LEAST : p > MOST ? MOST : p;
+}
+
 // the least share of the paths that end at glass or a mirror, vertex number depth
 template<class R> MRT_GS R least( int depth ){ return depth < ROUND ? R( 0 ) : R( 0.05 ); }
-// mrt-206: ... and at any other surface, hair or fog. all (`--long-lives on`, material.h longLives): none, ever. A path that loses nothing goes
+// mrt-206: ... and at any other surface, hair or fog: none, ever. A path that loses nothing goes
 //  on, and is not made 1 / 0.95 stronger at each bounce for those that ended: white fur, a white room and dense white fog lead light round
 //  as total reflection does. No 5% from vertex ROUND on either: in white fur (.99) one path in 500 gets to vertex 1024, with all its light,
 //  and those left would be 1e11 times too strong there. The limit itself ends them; it counts and reports them (PATH_SAFETY).
 //  A lobe followed at least so often, whatever it gives (surface.h LEAST, a mirror share under 5%), still makes the other way's paths stronger.
-//  Off: at least 5% end there at every bounce. sharp: glass or a mirror
-template<class R> MRT_GS R ends( int depth, bool sharp, bool all ){ return sharp ? least<R>( depth ) : all ? R( 0 ) : R( 0.05 ); }
+//  sharp: glass or a mirror
+template<class R> MRT_GS R ends( int depth, bool sharp ){ return sharp ? least<R>( depth ) : R( 0 ); }
+// Russian roulette, from vertex 3 on: the chance that a path of throughput w (its brightest channel) ends at vertex number depth. Those that go
+//  on are divided by the rest of it
+template<class R> MRT_GS R roulette( R w, int depth, bool sharp ){
+	const R q = R( 1 ) - w, fewest = ends<R>( depth, sharp );
+	return depth < 3 ? R( 0 ) : q > fewest ? q : fewest;
+}
 
 // the chance a branch of throughput w (its brightest channel) has to go on; depth: of this vertex.
 //  Everything that needs it reads it here: keep(), and along() for the weights of lamp_image.h

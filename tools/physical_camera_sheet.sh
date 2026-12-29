@@ -3,7 +3,8 @@
 # option (left: the pinhole plus that one word, applied to the finished picture) beside the
 # traced camera that produces it in the ray tracer (right), same scene (lens_wine plus one
 # bright tiny lamp, scenes/make_physical_camera.py --effects) and the same view, with each
-# render's wall time under it. One render per panel; the traced dgauss50 f/2 render serves
+# render's wall time under it. (The glare stars are the exception: the traced camera twice, without and
+# with the diffraction.) One render per panel; the traced dgauss50 f/2 render serves
 # the CA, vignette and bokeh boards, since the glass makes all three at once.
 #   tools/physical_camera_sheet.sh [outdir] [xres] [n] [threads]
 # The traced camera follows four wavelengths per ray (hero-wavelength sampling, mrt-85).
@@ -41,7 +42,7 @@ render() {	# name
 	echo "$1 $secs" >> "$out/times.txt"
 	eval "t_$1=$secs"
 }
-for s in ca_image vignette_image bokeh_image glare_image grain_image lens_traced stars_traced grain_traced; do
+for s in ca_image vignette_image bokeh_image grain_image lens_traced stars_traced grain_traced; do
 	render $s
 done
 w=$xres; h=$(magick identify -format %h "$out/lens_traced.png")
@@ -64,7 +65,7 @@ row 1 "Chromatic aberration (top-left corner, 4x)" \
 	ca_image_crop "image-space: chromatic_aberration 0.004 (lateral only): ${t_ca_image} s" \
 	ca_traced_crop "traced: dgauss50 f/2 glass, 4 wavelengths per ray, lateral + longitudinal: ${t_lens_traced} s"
 row 2 "Glare stars around the bright lamp" \
-	glare_image "image-space: glare 0.25, 6 streaks (bloom.h convolution): ${t_glare_image} s" \
+	lens_traced "traced: dgauss50 f/2, without the diffraction: ${t_lens_traced} s" \
 	stars_traced "traced: dgauss50 f/16, Fraunhofer PSF, lamps sampled through it: ${t_stars_traced} s"
 row 3 "Vignette" \
 	vignette_image "image-space: vignette 0.55 (artistic falloff formula): ${t_vignette_image} s" \
@@ -77,6 +78,6 @@ row 5 "Film grain (centre, 4x)" \
 	grain_traced_crop "film_grains 0.1 0.3: grains exposed in the film (one-hit), scanned: ${t_grain_traced} s"
 magick "$out/row_1.png" "$out/row_2.png" "$out/row_3.png" "$out/row_4.png" "$out/row_5.png" -append \
 	-gravity north -background white -pointsize 28 -splice 0x44 \
-	-annotate +0+6 "Verdigray: image-space (left) vs traced (right), ${xres} px, $((n * n)) spp fixed, $(nproc) cpus" \
+	-annotate +0+6 "Verdigray: image-space (left) vs traced (right; stars: without vs with diffraction), ${xres} px, $((n * n)) spp fixed, $(nproc) cpus" \
 	+repage "$out/sheet.png"
 echo "wrote $out/sheet.png"

@@ -878,8 +878,6 @@ begin_frame
   tonemap %s
   exposure %g
   bloom %g
-  bloom_radius 0.5
-  bloom_threshold 1.4
   environment %ssky_%s.hdr
   environment_intensity %g
   environment_visible on

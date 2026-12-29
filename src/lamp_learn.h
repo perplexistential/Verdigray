@@ -1,7 +1,7 @@
 // *****************************************************************************
 //    file: lamp_learn.h
-// purpose: where the lamp paths are sent, learned from the picture itself (mrt-203; `--lamp-learn on`,
-//          and `all`: from the lamps, spots and glowing gas in the scene too; off by default; with --gpu the passes run on the processor first). In the place of the lists for them: the glass and the mirrors, the bright highlights, the
+// purpose: where the lamp paths are sent, learned from the picture itself (mrt-203; `--lamp-learn all`:
+//          from the lamps, spots and glowing gas in the scene too; with --gpu the passes run on the processor first). In the place of the lists for them: the glass and the mirrors, the bright highlights, the
 //          small things (Scene::buildLampPaths), and the balls about what the camera sees (lamp_reach.cc).
 //
 // A white dot is a path that none of its makers was likely to make. For light from far away the lamp paths' start decides:
@@ -53,6 +53,7 @@ struct LampAims {
 	double share = 0.0;		// of the paths, at a ball; the rest evenly
 	int found = 0, seen = 0, listed = 0;		// (for the report) balls of each kind, and the finds' share
 	double learned = 0.0, give[3] = { 0.0, 0.0, 0.0 };	// give: of those that are not learned: to the lists' things, where the camera's paths went, evenly
+	std::vector<LampAim> places;	// the learned balls alone, p against each other: with `learned` and `give` all that is of use to another picture (Learner::again)
 	double across( const mrt::mnee::D3& p, const mrt::mnee::D3& w, double sceneR ) const {		// lamp.h acrossPdf
 		const double f = tree.empty() ? 0.0 : mrt::lamp::acrossAims( tree.data(), 0, (int)tree.size(), p, w );
 		return ( share * f + ( 1.0 - share ) / ( sceneR * sceneR ) ) * 0.3183098861837907;
@@ -87,8 +88,7 @@ struct Own { Start at;  uint32_t pixel;  float v, w, count; };	// a find of the 
 struct Seen { float at[3];  float v; };					// a place that a camera path has met, and its throughput
 struct Part { std::vector<Hit> hits;  std::vector<Own> own;  std::vector<Seen> seen;  uint64_t rays = 0; };
 
-extern bool asked;						// --lamp-learn on or all
-extern bool near;						// all: NEAR's table too, still under proof
+extern bool near;						// `--lamp-learn all`: NEAR's table too, still under proof
 extern thread_local Part* here;			// this thread's part of a pass that teaches; null: none is running
 extern thread_local uint32_t path;		// the lamp path it is on
 extern thread_local double weight;		// the weight of the last join of it
@@ -117,6 +117,7 @@ class Learner {
 	std::vector<Seen> places;
 	std::vector<LampAim> listed;
 	int passes = 0;
+	std::vector<LampAim> meets( double sceneR ) const;		// the balls about `places`
 	void share( From of, double* give, const std::vector<LampAim>& met, double paths, double sceneR, double more ) const;
 public:
 	// before the first pass: what a look through the camera has met, and the things there are, with their chances against each other
@@ -125,6 +126,8 @@ public:
 	void add( std::vector<Part>& parts, const std::vector<float>& bright );
 	// paths: a pass's of that kind, `more` times as many as when it was taught
 	LampAims settle( From of, double paths, double sceneR, double more = 1.0 ) const;
+	// mrt-212 (lamp_table.h): the places and shares that another picture has learned, with this one's own things and look ( start() ) beside them
+	LampAims again( const LampAims& taught, double sceneR ) const;
 	size_t finds( From of ) const { return items[of].size(); }
 };
 

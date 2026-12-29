@@ -8,7 +8,6 @@
 //  on the faces alone if the `shape` is the same (mesh.h). All others are freed before anything is read. Hair
 //  may stand on the surface listed before it: it is kept only if that one is.
 //  A surface that relief displaced is kept with its displaced copy.
-//  MRT_KEEP=0 (environment, for comparing): no surface is taken from the last picture unless all are.
 // *************************************************************************
 
 #ifndef SURFACE_POOL_H
@@ -28,8 +27,6 @@
 
 class SurfacePool {
 	public:
-		static bool allowed( void ){ const char* e = getenv( "MRT_KEEP" );  return !e || strcmp( e, "0" ); }
-
 		// a picture with these blocks is about to be read
 		void begin( std::vector<std::string>& blocks ){
 			std::vector<Item> old;
@@ -37,7 +34,7 @@ class SurfacePool {
 			items.resize( blocks.size() );
 			at = keptCount = againCount = 0;
 			std::multimap<std::string, size_t> byText;
-			for( size_t k = 0; k < old.size() && allowed(); k++ ) if( old[k].read ) byText.emplace( old[k].text, k );
+			for( size_t k = 0; k < old.size(); k++ ) if( old[k].read ) byText.emplace( old[k].text, k );
 			std::vector<char> used( old.size(), 0 );
 			size_t before = none;			// the block a hair block may stand on
 			for( size_t i = 0; i < blocks.size(); i++ ){
@@ -63,7 +60,7 @@ class SurfacePool {
 			for( size_t k = 0; k < old.size(); k++ ){
 				if( used[k] ) continue;
 				if( old[k].copy ) delete old[k].copy;
-				if( allowed() && k < items.size() && !items[k].kept && old[k].read && is( items[k].text, "begin_mesh" ) && is( old[k].text, "begin_mesh" ) )
+				if( k < items.size() && !items[k].kept && old[k].read && is( items[k].text, "begin_mesh" ) && is( old[k].text, "begin_mesh" ) )
 					items[k].again = (meshSurface*)old[k].read;
 				else delete old[k].read;
 			}
@@ -98,7 +95,6 @@ class SurfacePool {
 		// relief: s's displaced copy, if it is still there (Scene::applyRelief); and a new one
 		surface_t* copyOf( surface_t* s ){ Item* it = find( s );  return it ? it->copy : NULL; }
 		void copied( surface_t* s, surface_t* copy ){ if( Item* it = find( s ) ) it->copy = copy; }
-		void noCopies( void ){ for( Item& it : items ){ delete it.copy;  it.copy = NULL; } }
 
 		// the picture is read. False: Scene::read did not meet the blocks this was given
 		bool end( void ){
@@ -111,6 +107,11 @@ class SurfacePool {
 		void free( void ){
 			for( Item& it : items ){ delete it.copy;  delete it.read;  delete it.again; }
 			forget();
+		}
+		filestamp::Stamps files( void ) const {		// all that these surfaces were read from
+			filestamp::Stamps all;
+			for( const Item& it : items ) all.insert( it.files.begin(), it.files.end() );
+			return all;
 		}
 		size_t size( void ) const { return items.size(); }
 		size_t kept( void ) const { return keptCount; }

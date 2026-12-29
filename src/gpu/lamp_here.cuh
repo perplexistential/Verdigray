@@ -95,11 +95,11 @@
 #endif
 #ifdef MRT_NEAR
 			// mrt-212 (path.cc nearTo): x1 was joined to places here, and this is not matt: the density toward the lamp's side is in that too
-			if( params.places.all && lampOn > 0.0f && !lampSeenHere && !( bits & LAMP_MATT ) && NEAR_HERE ){
+			if( lampOn > 0.0f && !lampSeenHere && !( bits & LAMP_MATT ) && NEAR_HERE ){
 				const float at = nearAt( nearX1, p, dot( lampG, wo ) );
 				if( at > 0.0f ) nearHereK = nearK * params.places.K[nearjoin::OTHER] / at;
 			}
-			if( params.places.mirror && roughQ > 0.0f && !lampSeenHere && NEAR_HERE ){		// ... nor by its rough mirror share (nearRoughTo)
+			if( roughQ > 0.0f && !lampSeenHere && NEAR_HERE ){		// ... nor by its rough mirror share (nearRoughTo)
 				const float at = nearAt( nearX1, p, dot( lampG, wo ) );
 				if( at > 0.0f ) nearRoughK = nearK * params.places.K[nearjoin::OTHER] / at;
 			}

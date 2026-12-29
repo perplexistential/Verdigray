@@ -16,8 +16,7 @@
 // Kept as the CPU has them (2007), so the images match: the highlight's "eye" is the
 // eye's position normalized; the exit refraction uses +dDOTn with the flipped normal;
 // directions keep the CPU's lengths where the edge test reads them (ray.get_dir() is
-// not unit). gloss and blur are rough GGX surfaces (mrt-95, ggx.h); with `gloss_cone
-// on` they jitter the ray in the 2007 cone, drawn from the quarter disc [0,1)^2.
+// not unit). gloss and blur are rough GGX surfaces (mrt-95, ggx.h).
 // Included by programs.cu (it uses its tracing helpers and params).
 // *****************************************************************************
 
@@ -101,31 +100,6 @@ static __forceinline__ __device__ float powW( float x, float e ){
 	if( e == 0.0f ) return 1.0f;
 	if( x <= 0.0f ) return 0.0f;
 	return powf( x, e );
-}
-
-// calcReflectColor / calcRefractColor's jitter: a frame around w (the CPU's own way of
-//  picking the helper axis), then a point of the quarter disc [0,1)^2 (rejection)
-static __device__ float3 jitterW( float3 r, float g, Rng& rng ){
-	const float3 w = r / length( r );
-	float3 t = w;
-	if( t.x < t.y ){
-		if( t.x < t.z ) t.x = 1.0f;
-		else t.z = 1.0f;
-	}
-	else if( t.z < t.y ){
-		if( t.z < t.x ) t.z = 1.0f;
-		else t.x = 1.0f;
-	}
-	else t.y = 1.0f;
-	const float3 cr = cross( t, w );
-	const float3 u = cr / length( cr );
-	const float3 v = cross( w, u );
-	double x, y;
-	do {
-		x = rng.uniformD();
-		y = rng.uniformD();
-	} while( x * x + y * y > 1.0 );
-	return r + u * (float)( -( g / 2.0 ) + x * g ) + v * (float)( -( g / 2.0 ) + y * g );
 }
 
 // Leister's sawtooth and union (scene.cc)
@@ -358,22 +332,18 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 		float3 sum = f3( 0 );
 		for( int k = 0; k < nL; k++ ){
 			const float u = ( k % g + rng.uniform() ) / g, v = ( k / g + rng.uniform() ) / g;
-			const float3 y = lightPointAt( Lt, p, u, v );
-			float3 dd = y - p;
-			const float dist = length( dd );
-			if( dist <= 1e-10f ) continue;
-			const float3 wi = dd / dist, wiL = toLocal( wi );
+			LightSample s;
+			if( !lightSeenAt( Lt, p, lightPointAt( Lt, p, u, v ), s ) ) continue;
+			const float3 wiL = toLocal( s.wi );
 			const float3 fc = ggx::evalCos( f0, woL, wiL, ax, ay );
 			if( sum3( fc ) <= 0.0f ) continue;
-			const float pl = lightPdfToward( Lt, p, wi, dist );
-			if( pl <= 0.0f ) continue;
 			// aimed at y from the offset origin (shadowToward)
-			const float3 o = leave( p, gn, wi, off );
+			const float3 o = leave( p, gn, s.wi, off );
 			float3 ws;
-			const float ts = shadowToward( o, y, ws );
+			const float ts = shadowToward( o, s.y, ws );
 			if( !( ts > 0.0f ) || !clearW( st.time, o, ws, ts ) ) continue;
-			const float wgt = nB > 0 ? nL * pl / ( nL * pl + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0f;
-			sum += mul( fc, Le ) * ( wgt / pl );
+			const float wgt = nB > 0 ? nL * s.pdf / ( nL * s.pdf + nB * ggx::pdfVNDF( woL, wiL, ax, ay ) ) : 1.0f;
+			sum += mul( fc, Le ) * ( wgt / s.pdf );
 		}
 		color += sum / (float)nL;
 	}
@@ -391,7 +361,7 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 		float tLight = INF;
 		for( int li = 0; li < params.numLights; li++ ){
 			float tl;
-			if( !params.numStops && !params.lights[li].traced ) continue;		// (below)
+			if( !params.lights[li].traced ) continue;		// (below)
 			if( lightHitBy( params.lights[li], p, wi, tl ) && tl < tLight ){ tLight = tl;  hl = li; }
 		}
 		// aimed at the light's point p + wi tLight from the offset origin (shadowToward)
@@ -408,7 +378,7 @@ static __device__ float3 metalW( const GpuMaterial& m, float3 p, float3 gn, floa
 			refl += mul( weight, Lt.color * ( PI / lightSolidAngle( Lt, p ) ) ) * wgt;
 			return true;
 		};
-		if( !params.numStops ) for( int li = 0; li < params.numLights; li++ ){		// mrt-206, `--lamps-pass` (metal.cc)
+		for( int li = 0; li < params.numLights; li++ ){		// mrt-206 (metal.cc)
 			float t;
 			if( !params.lights[li].traced && lightHitBy( params.lights[li], p, wi, t ) && t < tLight ) lit( li, t );
 		}
@@ -433,10 +403,10 @@ static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, fl
 	int misses = 0;
 	for( int k = 0; k < numRays; k++ ){
 		// gloss: a rough GGX mirror (mrt-95, ggx.h), weight G2/G1; a ray below the
-		//  surface carries nothing but still counts. `gloss_cone on`: the 2007 cone
+		//  surface carries nothing but still counts
 		float3 rp = r;
 		float w = 1.0f;
-		if( m.gloss > 0.0f && !params.glossCone ){
+		if( m.gloss > 0.0f ){
 			const float3 nf = dot( d, normal ) < 0.0f ? normal : -normal;
 			const float a = ggx::glossAlpha( m.gloss );
 			const float u1 = (float)st.ps->rng.uniformD();
@@ -446,11 +416,9 @@ static __device__ float3 reflectW( const GpuMaterial& m, float3 p, float3 gn, fl
 			w = ggx::roughWeight( d, rp, nf, a, false );
 			if( w <= 0.0f ) continue;
 		}
-		else if( m.gloss > 0.0f )
-			rp = jitterW( r, m.gloss, st.ps->rng );
 		float3 c = castRayW( leave( p, gn, rp, off ), rp, recDepth, st, rdiff );
 		if( c.x == params.bgW.x && c.y == params.bgW.y && c.z == params.bgW.z ){
-			if( !( m.gloss > 0.0f && !params.glossCone ) )
+			if( m.gloss <= 0.0f )
 				misses++;		// 2007: not in the average; a rough mirror keeps it (black)
 			c = f3( 0 );
 		}
@@ -508,7 +476,7 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 	const float tl = length( tdir );
 	const float3 t = tl > 0.0f ? tdir / tl : tdir;
 	const bool entering = dDOTn < 0.0f;
-	const bool rough = m.w.blur > 0.0f && !params.glossCone;
+	const bool rough = m.w.blur > 0.0f;
 	for( int k = 0; k < numRays; k++ ){
 		float3 tc;
 		if( rough ){
@@ -531,10 +499,8 @@ static __device__ float3 refractW( const GpuMaterial& m, float3 p, float3 gn, fl
 				tc = w > 0.0f ? castRayW( leave( p, gn, tp, off ), tp, recDepth, st, tdiff ) * w : f3( 0 );
 			}
 		}
-		else{
-			const float3 tp = m.w.blur > 0.0f ? jitterW( t, m.w.blur, st.ps->rng ) : t;
-			tc = castRayW( leave( p, gn, tp, off ), tp, recDepth, st, tdiff );
-		}
+		else
+			tc = castRayW( leave( p, gn, t, off ), t, recDepth, st, tdiff );
 		avg += f3( kr * ( R * reflectCol.x + ( 1.0f - R ) * tc.x ),
 		           kg * ( R * reflectCol.y + ( 1.0f - R ) * tc.y ),
 		           kb * ( R * reflectCol.z + ( 1.0f - R ) * tc.z ) );

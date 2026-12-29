@@ -23,7 +23,7 @@
 //  - once found it stays, unless the passes come to take over twice, or under half, the time.
 // The first pass begins small and grows launch by launch.
 // Where passes are not alike (the noisy pixels' lists, pixels that are finished early) a launch is judged
-// by itself, as all were before: over the limit half, under `few` double. MRT_GPU_LAUNCH_RULE=0: everywhere.
+// by itself, as all were before: over the limit half, under `few` double.
 //
 // The picture does not depend on it: a launch's place is added to the pixel's or the
 // path's number, and all random numbers come from those.

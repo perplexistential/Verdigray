@@ -12,7 +12,7 @@ XRES = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 N = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 
 
-def save(name, body, eye, coi, focal, aspect, what, exposure=0.0, bounces=8, background=(0, 0, 0), background2=None,
+def save(name, body, eye, coi, focal, aspect, what, exposure=0.0, bounces=-1, background=(0, 0, 0), background2=None,
          aperture=0.0, extra=(), n=32, notes=()):
     settings = ["integrator path", "max_bounces %d" % bounces, "clamp_indirect 0", "tonemap agx",
                 "exposure %g" % exposure, "texture_filter off"] + list(extra)
@@ -459,7 +459,7 @@ def candle():
     lux = math.sqrt(rim * 43)
     save("candle", body, (1.15, 2.75, 5.0), (-.28, .72, -.2), 1.85, 1.35,
          "A candle on a table at nightfall.", exposure=round(math.log2(NITS * math.pi / lux), 3), bounces=-1,
-         aperture=.06, extra=["glow_along_ray on", "aim_at_glow on"],
+         aperture=.06, extra=["glow_along_ray on"],
          notes=["Light: the flame's own soot, 1.5 cd (inside the range measured on candles, not on this one), the wick's",
                 "glowing tip, and dusk in a window. No lamps. Exposure from %.0f lux (make_sss.py: sources). 1 unit = 6 cm, 1 radiance = %g cd/m^2."
                 % (lux, NITS)])

@@ -40,7 +40,6 @@
 
 #include "scene.h"
 #include "clock_log.h"
-#include "guiding.h"
 #include "env.h"
 #include "hair.h"
 #include "procedural_texture.h"
@@ -121,33 +120,9 @@ static double launchMost( void ){
 	const char* e = getenv( "MRT_GPU_LAUNCH_MS" );
 	return e && atof( e ) > 0.0 ? std::min( 1200.0, std::max( 50.0, atof( e ) ) ) : 1000.0 * BAND_SECONDS;
 }
-// MRT_GPU_LAUNCH_RULE=0 (environment, mrt-212): the size of a launch by the rule before launch_size.h
-static bool launchRuleBefore( void ){
-	const char* e = getenv( "MRT_GPU_LAUNCH_RULE" );
-	return e && !strcmp( e, "0" );
-}
-// mrt-193, the card kept full. MRT_REORDER (environment, for measuring only): 0: the paths' threads are not put in order by
-//  what they hit (programs.cu traceClosestAs: the same calls but optixReorder), to time one against the other. The picture is the same.
-//  The motion programs never do (traceClosestAs says why)
-static bool reorderOn( void ){
-	const char* e = getenv( "MRT_REORDER" );
-	return !e || strcmp( e, "0" ) != 0;
-}
-// MRT_IMAGE_LANES (environment, for a sweep): the most lanes the lamp images' points are traced in (mrt-182, traceImages), 131072
-//  without it: 32 at least and 4194304 at most (each keeps IMAGE_LANE_BYTES on the device), up to a whole number of the 32
-//  threads the card runs together. The lanes take the jobs as they come, and a job brings the same whatever lane had it
-static size_t imageLaneMost( void ){
-	const size_t usual = (size_t)1 << 17, most = (size_t)1 << 22;
-	const char* e = getenv( "MRT_IMAGE_LANES" );
-	if( !e ) return usual;
-	char* end = nullptr;
-	const long n = strtol( e, &end, 10 );
-	if( end == e || *end || n < 1 ){
-		cerr << "gpu: MRT_IMAGE_LANES=" << e << " is no number of lanes: " << usual << ", as without it" << endl;
-		return usual;
-	}
-	return ( std::min( (size_t)n, most ) + 31 ) / 32 * 32;
-}
+// the most lanes the lamp images' points are traced in (mrt-182, traceImages; each keeps IMAGE_LANE_BYTES on the device).
+//  The lanes take the jobs as they come, and a job brings the same whatever lane had it
+static const size_t IMAGE_LANES = (size_t)1 << 17;
 
 #define CUDA_CHECK( call ) do{ cudaError_t e_ = ( call ); if( e_ != cudaSuccess ){ \
 	cerr << "gpu: " #call " failed: " << cudaGetErrorString( e_ ) << " (" << __FILE__ << ":" << __LINE__ << ")" << endl; \
@@ -276,7 +251,6 @@ class GpuSceneBuilder {
 		std::vector<float>               glowData;		// each one's cdf and rho, one after the other
 		GpuSpectral                      spec{};		// pointers set by gpuRender
 		GpuMedia                         media{};
-		double                           clampScale = 1.0;	// Scene::spectralClampScale
 		// group D: hatch and stipple blocks (GpuWhitted indexes them)
 		std::vector<GpuHatch>            hatches;
 		std::vector<GpuLamina>           laminae;		// in the hatches' order
@@ -315,7 +289,6 @@ class GpuSceneBuilder {
 		std::vector<int>                 lensOfSurf, lensOfLight;
 		std::vector<GpuLampSurf>         lampSurf;
 		std::vector<float>               lampLightPA;
-		bool                             imageMapped = false;		// a surface with a map or a texture that lamp images' points go on from
 		std::vector<GpuLampLight>        lampLights;
 		std::vector<GpuLampTarget>       lampTargets;
 		std::vector<GpuLampAim>          lampAims;		// mrt-203: LampTracer::aims, one tree after the other
@@ -532,9 +505,7 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.hasBrushCenter = mp->hasBrushCenter;  g.brushCenter = F3( mp->brushCenter );
 	layer_params* L = m->getLayers();
 	g.plastic = L->plastic;  g.seen = L->seen;
-	g.cures = ( material::mattWorked ? CURE_MATT : 0 ) | ( material::glossFacets ? CURE_GLOSS : 0 ) | ( material::blurFacets ? CURE_BLUR : 0 )
-		| ( lampLanes && m->getFluorescence() && !m->isMetal() && !m->isLayered() ? LOOK_WIDE : 0 )
-		| ( filmLanes && m->isMetal() && m->hasThinFilm() ? LOOK_FILM : 0 );
+	g.looks = ( m->getFluorescence() && !m->isMetal() && !m->isLayered() ? LOOK_WIDE : 0 );
 	g.ior = (float)L->ior;
 	g.coat = (float)L->coat;  g.coatAlpha = (float)L->coatAlpha;
 	g.coatThrough = m->getCoatThrough() ? addLobeTable( m->getCoatThrough() ) : -1;
@@ -575,10 +546,10 @@ GpuMaterial GpuSceneBuilder::exportMaterial( surface_t* s, Scene& scene ){
 	g.glass.blur = (float)m->getBlur();
 	g.glass.ext = F3( m->getRefractExtinction() );
 	g.causticCaster = isCausticCaster( m );
-	g.mneeGlass = ::mneeGlass( m, scene.settings.glossCone ) ? 1 : 0;
+	g.mneeGlass = ::mneeGlass( m ) ? 1 : 0;
 	g.mneeMirror = !g.mneeGlass && ::mneeMirror( m ) ? 1 : 0;
 	g.mneeChain = ( scene.flatMirror( s ) ? CHAIN_FLAT | ( g.mneeMirror ? 0 : CHAIN_FAINT ) : 0 ) | ( !scene.mneeKept.empty() && lampChainAt( s ) ? CHAIN_AT : 0 );
-	g.photonFallback = !photonFallbackCaster( m, scene.settings.glossCone ) ? 0 : mapsOnly( s, scene.settings.glossCone ) ? PHOTON_FALLBACK | PHOTON_ONLY : PHOTON_FALLBACK;
+	g.photonFallback = !photonFallbackCaster( m ) ? 0 : mapsOnly( s ) ? PHOTON_FALLBACK | PHOTON_ONLY : PHOTON_FALLBACK;
 	{
 		auto it = mneeIds.find( m );
 		g.mneeId = it != mneeIds.end() ? it->second : ( mneeIds[m] = (int)mneeIds.size() );
@@ -1003,7 +974,7 @@ void GpuSceneBuilder::build( Scene& scene ){
 		const LampTracer& T = scene.lamp;
 		lamps.on = 1;
 		throughWax = T.wax;
-		everywhere = T.everywhere;
+		everywhere = true;
 		lamps.allGlass = T.allGlass;
 		auto f = []( const mrt::mnee::D3& v ){ return make_float3( (float)v.x, (float)v.y, (float)v.z ); };
 		lampAll = { (float)T.aimShare, T.gloss ? 1 : 0, 0, 0, (float)T.each, (float)T.envShare, f( T.envC ), (float)T.envR, T.behind ? 1 : 0, (float)( 1.0 - T.bareShare ), (int)T.bare.size(),
@@ -1037,39 +1008,35 @@ void GpuSceneBuilder::build( Scene& scene ){
 			lampLights.push_back( { at, (float)( 1.0 - T.bareShare + T.bareShare * T.bareUpTo[i] ), lampLightPA[at] } );
 		}
 		lampSurf.assign( materials.size(), GpuLampSurf{ 0, 0.0f, 0.0f, 0.0f } );		// (an edge shell: none)
-		auto lobed = [&]( ::material* m ){ return m->hasLobes() && !scene.settings.shadingPhong; };		// (never matt: lamp_paths.cc `lobed`)
+		auto lobed = [&]( ::material* m ){ return m->hasLobes(); };		// (never matt: lamp_paths.cc `lobed`)
 		size_t i = 0;
 		for( surface_t* s : *scene.getSurfaceList() ){
 			::material* m = s->getMaterial();
 			const GpuMaterial& g = materials[i];
 			GpuLampSurf& o = lampSurf[i++];
 			o.pA = (float)scene.lampDensity( s );
-			if( T.passes( s ) ) o.bits = LAMP_GLASS | ( T.startsAt( s ) ? LAMP_AIMED : 0 ) | ( lampGlass( s ) ? LAMP_CLEAR : 0 ) | ( reliefFree( m ) ? LAMP_EVEN : 0 )
-				| ( T.everywhere && lampFrostWide( s, scene.settings.glossCone ) ? LAMP_FROST : 0 ) | ( T.everywhere && lampFrostKept( s, scene.settings.glossCone ) ? LAMP_FROST_KEPT : 0 );
+			if( T.passes( s ) ) o.bits = LAMP_GLASS | LAMP_AIMED | ( lampGlass( s ) ? LAMP_CLEAR : 0 ) | ( reliefFree( m ) ? LAMP_EVEN : 0 )
+				| ( lampFrostWide( s ) ? LAMP_FROST : 0 );
 			else if( g.kind == MAT_SHEET ) o.bits = lampPane( s ) ? LAMP_PANE : 0;		// mrt-211
 			else if( g.kind == MAT_PHONG && !g.glass.on && !g.w.pathWhitted )
 				o.bits = LAMP_BASE | ( m->getSpecularStrength() <= 0.0 && !m->hasSubsurface() && !lobed( m ) ? LAMP_MATT
 					: !m->hasSubsurface() || m->subsurfaceWalk() ? LAMP_GLOSSY : 0 )
 					| ( T.wax && lampWax( s ) ? LAMP_WAX : 0 )
-					| ( reliefFree( m ) ? LAMP_EVEN : 0 ) | ( lampWalkLook( s ) ? LAMP_WALK_LOOK : 0 )		// (path.cc waxLook: the CPU's own question)
-					| ( T.everywhere && lampMirror( s, scene.settings.glossCone ) ? LAMP_MIRROR : 0 )
-					| ( T.everywhere && lampReliefMirror( s ) ? LAMP_RELIEF : 0 )
-					| ( T.everywhere && lampRough( s, scene.settings.glossCone ) ? LAMP_ROUGH : 0 );
-			else if( ( g.kind == MAT_METAL || ( g.kind == MAT_LAYERED && !scene.settings.layersWeighted ) )
+					| ( reliefFree( m ) ? LAMP_EVEN : 0 )
+					| ( lampMirror( s ) ? LAMP_MIRROR : 0 )
+					| ( lampReliefMirror( s ) ? LAMP_RELIEF : 0 )
+					| ( lampRough( s ) ? LAMP_ROUGH : 0 );
+			else if( ( g.kind == MAT_METAL || g.kind == MAT_LAYERED )
 					&& !g.glass.on && !g.w.pathWhitted )
 				o.bits = LAMP_GLOSSY | ( reliefFree( m ) ? LAMP_EVEN : 0 );		// mrt-169
-			else if( g.kind == MAT_HAIR ) o.bits = T.everywhere && lampHair( s ) ? LAMP_HAIR : 0;
+			else if( g.kind == MAT_HAIR ) o.bits = 0;		// (they end there)
 			else if( g.kind == MAT_CLOTH ) o.bits = LAMP_GLOSSY | ( reliefFree( m ) ? LAMP_EVEN : 0 );		// mrt-207 (surface.h SHEET)
-			// mrt-201: in a spectral scene, with `--lamp-lanes off`, lamp paths end at a dye, wax, a metal or layers, and nothing is shared there (lamp_paths.cc)
-			if( scene.spectralOn && !( o.bits & ( LAMP_GLASS | LAMP_PANE | LAMP_HAIR ) ) && lampSpectralEnd( m ) ) o.bits = 0;
 			if( scene.spectralOn && ( o.bits & LAMP_BASE || g.kind == MAT_CLOTH ) && ( o.bits & LAMP_GLOSSY ) && lampAnyBody( m ) ) o.bits |= LAMP_BODY;		// mrt-202 (cloth: a dyed one, black at a path's wavelengths)
 			if( T.gloss && ( o.bits & LAMP_BASE ) && ( o.bits & LAMP_GLOSSY ) ) onFromGloss = true;
 			// mrt-193: the lamp images' points go by its mirror share, sharp or narrow (the CPU's own question; the card's bounce there is MAT_PHONG's mirror lobe)
 			if( scene.lampImages.on && g.kind == MAT_PHONG && scene.lampImagePasses( s ) ){
 				o.bits |= LAMP_IMAGE_MIRROR;
-				if( scene.spectralOn ) o.pick = (float)lampPlainPick( m, scene.settings.tonemap != TONEMAP_NONE, false );		// mrt-202 (path.cc ptsPick)
 			}
-			imageMapped = imageMapped || ( lampMapped( m ) && ( scene.lampImagePasses( s ) || scene.lampImageBodyOn( s ) ) );
 			// and by a narrow lobe of its body (lamp_paths.h lampPlainPick, lampPointPick: the camera's chance of the mirror share beside it, and the points')
 			if( scene.lampImages.on && scene.lampImageBodyOn( s ) && ( o.bits & ( LAMP_BASE | LAMP_GLOSSY ) ) ){
 				o.bits |= LAMP_IMAGE_BODY;
@@ -1173,8 +1140,7 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 	memset( &spec, 0, sizeof( spec ) );
 	spec.draw = spec.shape = -1;
 	spec.on = scene.spectralOn;
-	spec.dyeLanes = ::spectral::dyeLanes();
-	clampScale = scene.spectralOn ? scene.spectralClampScale : 1.0;
+	spec.dyeLanes = true;
 	if( scene.spectralOn ){
 		static_assert( ::spectral::N == SPEC_N, "groupc_types.h's curve length is spectral.h's" );
 		const ::spectral::Reference& ref = ::spectral::reference();
@@ -1215,11 +1181,11 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 				fluors.push_back( f );
 			}
 			matSpec.push_back( g );
-			filmed += filmLanes && m->isMetal() && m->hasThinFilm();
+			filmed += m->isMetal() && m->hasThinFilm();
 		}
 		if( !scene.lampDyes.empty() ) lampDyes = addCurve( scene.lampDyes.data(), lampdraw::SIZE );		// mrt-202
 		for( int k = 0; k < numShells; k++ ) matSpec.push_back( GpuMatSpectral{ -1, -1, -1 } );	// edge shells
-		cerr << "gpu: spectral: " << specPool.size() << " curve values, " << fluors.size() << " dye(s), " << filmed << " film(s) over a metal by wavelength; clamp_indirect x " << clampScale << endl;
+		cerr << "gpu: spectral: " << specPool.size() << " curve values, " << fluors.size() << " dye(s), " << filmed << " film(s) over a metal by wavelength" << endl;
 	}
 	// the fog and the volumes (Scene::buildFog chose the fog's box)
 	memset( &media, 0, sizeof( media ) );
@@ -1263,12 +1229,11 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 	media.numVolumes = (int)volumes.size();
 	for( const GpuVolume& g : volumes ) if( g.emits && rs.glowAlongRay ) media.glowAlongRay = 1;
 	media.hued = scene.glowHued;
-	const bool aimed = media.glowAlongRay && !scene.glowGrids.empty();
-	for( size_t i = 0; ( aimed || scene.lamp.gasShare > 0.0 ) && i < scene.gasGrids.size(); i++ ){		// mrt-167; mrt-203: or for lamp paths
+	for( size_t i = 0; scene.lamp.gasShare > 0.0 && i < scene.gasGrids.size(); i++ ){		// mrt-203: for lamp paths
 		glowGrids.push_back( scene.gasGrids[i] );
 		glowData.insert( glowData.end(), scene.glowGridData[i].begin(), scene.glowGridData[i].end() );
 	}
-	media.numGrids = aimed ? (int)glowGrids.size() : 0;
+	media.numGrids = 0;		// (none is aimed at)
 	if( fire ){		// spectrum.h blackbodyRGB's table, as the CPU builds it
 		const spectrum::BlackbodyTable& bb = spectrum::blackbodyTable();
 		static_assert( spectrum::BlackbodyTable::N == BLACKBODY_N, "groupc_types.h's table size is spectrum.h's" );
@@ -1490,13 +1455,9 @@ static bool buildCaustics( Scene& scene, const GpuSceneBuilder& B, LaunchParams&
 // mrt-209: the switches that a launch hands on as they are (switchesOf), each by its LaunchParams' name: what picks a way in the
 //  code, and is the same in every launch of a picture. No number of the scene's: each other value is a program of its own
 struct Switches {
-	int whittedAt = 0, mattLives = 0, longLives = 0, reliefPanes = 0, fireOnce = 0, facetsBothEnds = 0;
-	float mergeLimit = 0.0f;		// (--merge-limit, the command line's)
-	int maps = 0, fogRays = 0, placesAll = 0, placesMirror = 0;		// only the programs of `all`: lampSeen.maps, fogRays.on, places.all, places.mirror
-	bool operator==( const Switches& o ) const {
-		return whittedAt == o.whittedAt && mattLives == o.mattLives && longLives == o.longLives && reliefPanes == o.reliefPanes && fireOnce == o.fireOnce
-			&& facetsBothEnds == o.facetsBothEnds && mergeLimit == o.mergeLimit && maps == o.maps && fogRays == o.fogRays && placesAll == o.placesAll && placesMirror == o.placesMirror;
-	}
+	int fireOnce = 0;				// Scene::fireOnce: has it a fire that lamps stand for?
+	int fogRays = 0;				// only the programs of `all`: fogRays.on
+	bool operator==( const Switches& o ) const { return fireOnce == o.fireOnce && fogRays == o.fogRays; }
 };
 // a compiled pipeline: the module, its program groups and the linked pipeline, for one
 //  (motion blur, hair, trace depth); mray --sequence keeps them from frame to frame
@@ -1513,7 +1474,7 @@ struct PipeSet {
 	bool all = false;		// mrt-180: lamp paths towards everything (MRT_LAMP_ALL; with split and join)
 	bool rough = false;		// mrt-184: light samples for rough mirrors (MRT_GLOSS_LIGHTS)
 	bool spec = false;		// mrt-201: `all` in a spectral scene (MRT_LAMP_SPECTRAL)
-	bool aim = false;		// mrt-186: glare_aimed, glare_wavelengths (MRT_CAMERA_AIM)
+	bool aim = false;		// mrt-186: glare_aimed, and wavelengths shared over the pixel (MRT_CAMERA_AIM)
 	unsigned depth = 1;
 	// mrt-209 (boundOf): what this program was told of its launches, so that the code of the rest is left out
 	bool bound = false;		// MRT_GPU_BOUND
@@ -1701,26 +1662,15 @@ static bool boundOn( void ){
 	return !e || strcmp( e, "0" );
 }
 // as gpuRender sets them in LaunchParams (boundHolds compares the two at each launch)
-static Switches switchesOf( const Scene& scene, bool everywhere, bool lamps, bool imaging ){
+static Switches switchesOf( const Scene& scene, bool everywhere, bool lamps ){
 	Switches w;
-	w.whittedAt = material::flatFound ? 1 : 0;
-	w.mattLives = material::mattLives ? 1 : 0;
-	w.longLives = material::longLives ? 1 : 0;
-	w.reliefPanes = material::reliefPanes ? 1 : 0;
 	w.fireOnce = scene.fireOnce ? 1 : 0;
-	w.facetsBothEnds = mrt::lw::facetsBothEnds ? 1 : 0;
-	w.mergeLimit = (float)mrt::surf::mergeLimitSet;
-	if( !everywhere ) return w;
-	const bool merging = scene.merges.on && lamps;
-	w.maps = imaging && material::reliefPoints ? 1 : 0;
-	w.fogRays = merging && scene.merges.rays && scene.merges.classes() ? 1 : 0;
-	w.placesAll = merging && nearAll ? 1 : 0;
-	w.placesMirror = merging && nearAll && nearMirror ? 1 : 0;
+	w.fogRays = everywhere && lamps && scene.merges.on && scene.merges.rays && scene.merges.classes() ? 1 : 0;
 	return w;
 }
 struct Bound { size_t at, bytes;  const char* name; };
 // which ones, for this kind of program, and in V their values. Only what the PipeSet itself says: programs are kept by it
-//  (WarmGas's frames). lampSeen, fogRays and places: only the programs of `all` have those members
+//  (WarmGas's frames). fogRays: only the programs of `all` have that member
 static std::vector<Bound> boundOf( const PipeSet& P, LaunchParams& V ){
 	std::vector<Bound> b;
 	memset( &V, 0, sizeof( V ) );
@@ -1732,19 +1682,8 @@ static std::vector<Bound> boundOf( const PipeSet& P, LaunchParams& V ){
 	}
 	if( !P.shells ) BIND( hasShells, 0 );
 	if( P.all ) BIND( spectral.on, P.spec ? 1 : 0 );		// (the other programs run both sorts of scene)
-	BIND( whittedAt, P.ways.whittedAt );
-	BIND( mattLives, P.ways.mattLives );
-	BIND( longLives, P.ways.longLives );
-	BIND( reliefPanes, P.ways.reliefPanes );
 	BIND( fireOnce, P.ways.fireOnce );
-	BIND( facetsBothEnds, P.ways.facetsBothEnds );
-	BIND( mergeLimit, P.ways.mergeLimit );
-	if( P.all ){
-		BIND( lampSeen.maps, P.ways.maps );
-		BIND( fogRays.on, P.ways.fogRays );
-		BIND( places.all, P.ways.placesAll );
-		BIND( places.mirror, P.ways.placesMirror );
-	}
+	if( P.all ) BIND( fogRays.on, P.ways.fogRays );
 #undef BIND
 	return b;
 }
@@ -1773,9 +1712,7 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 		modOpt.numBoundValues = (unsigned)boundValues.size();
 		cerr << "gpu: the program is compiled for";
 		for( const auto& e : boundValues ){
-			cerr << " " << e.annotation << "=";
-			if( e.pipelineParamOffsetInBytes == offsetof( LaunchParams, mergeLimit ) ) cerr << boundTo.mergeLimit;
-			else cerr << *(const int*)e.boundValuePtr;
+			cerr << " " << e.annotation << "=" << *(const int*)e.boundValuePtr;
 		}
 		cerr << " as constants (MRT_GPU_BOUND)" << endl;
 	}
@@ -1800,16 +1737,16 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	const struct { const unsigned char* ir; size_t len; } irs[2][2] = {		// [split][motion]
 		{ { mrt_programs_ir, mrt_programs_ir_len }, { mrt_programs_motion_ir, mrt_programs_motion_ir_len } },
 		{ { mrt_programs_split_ir, mrt_programs_split_ir_len }, { mrt_programs_motion_split_ir, mrt_programs_motion_split_ir_len } } };
-	const struct { const unsigned char* ir; size_t len; } allIrs[2][2] = {		// [stars or glare][motion]
+	const struct { const unsigned char* ir; size_t len; } allIrs[2][2] = {		// [stars, glare or diffraction][motion]
 		{ { mrt_programs_split_wax_gloss_join_all_ir, mrt_programs_split_wax_gloss_join_all_ir_len },
 		  { mrt_programs_motion_split_wax_gloss_join_all_ir, mrt_programs_motion_split_wax_gloss_join_all_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_all_lens_ir, mrt_programs_split_wax_gloss_join_all_lens_ir_len },
 		  { mrt_programs_motion_split_wax_gloss_join_all_lens_ir, mrt_programs_motion_split_wax_gloss_join_all_lens_ir_len } } };
-	const struct { const unsigned char* ir; size_t len; } eyeIrs[2][2] = {		// [stars or glare][motion]
+	const struct { const unsigned char* ir; size_t len; } eyeIrs[2][2] = {		// [stars, glare or diffraction][motion]
 		{ { mrt_programs_split_wax_gloss_eye_ir, mrt_programs_split_wax_gloss_eye_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_ir, mrt_programs_motion_split_wax_gloss_eye_ir_len } },
 		{ { mrt_programs_split_wax_gloss_eye_lens_ir, mrt_programs_split_wax_gloss_eye_lens_ir_len }, { mrt_programs_motion_split_wax_gloss_eye_lens_ir, mrt_programs_motion_split_wax_gloss_eye_lens_ir_len } } };
 	const bool lens = P.stars || P.glare || P.aim;
-	const struct { const unsigned char* ir; size_t len; } specIrs[2][2] = {		// [stars or glare][motion]
+	const struct { const unsigned char* ir; size_t len; } specIrs[2][2] = {		// [stars, glare or diffraction][motion]
 		{ { mrt_programs_split_wax_gloss_join_all_spec_ir, mrt_programs_split_wax_gloss_join_all_spec_ir_len },
 		  { mrt_programs_motion_split_wax_gloss_join_all_spec_ir, mrt_programs_motion_split_wax_gloss_join_all_spec_ir_len } },
 		{ { mrt_programs_split_wax_gloss_join_all_lens_spec_ir, mrt_programs_split_wax_gloss_join_all_lens_spec_ir_len },
@@ -1975,11 +1912,11 @@ static void hairBoxesOf( const GpuSceneBuilder& B, LaunchParams& P ){
 	std::vector<HairBox> boxes;
 	float thin = INF;		// the thinnest strand's radius (hair_far.h)
 	for( const auto& s : of ){ boxes.push_back( grownHairBox( s.second.first, s.second.second ) );  if( s.second.second > 0.0f ) thin = std::min( thin, s.second.second ); }
-	P.hairFar = material::farHair && thin < INF ? hairFarFrom( thin ) : INF;
+	P.hairFar = thin < INF ? hairFarFrom( thin ) : INF;
 	joinHairBoxes( boxes );
 	P.numHairBoxes = (int)boxes.size();
 	std::copy( boxes.begin(), boxes.end(), P.hairBoxes );
-	cerr << "gpu: hair: a ray asks whether it starts inside a strand in " << boxes.size() << " box(es) round " << of.size() << " hair surface(s)" << ( material::farHair ? "; one that comes to such a box from over " + std::to_string( P.hairFar ) + " off looks for strands from there on" : std::string() ) << endl;
+	cerr << "gpu: hair: a ray asks whether it starts inside a strand in " << boxes.size() << " box(es) round " << of.size() << " hair surface(s); one that comes to such a box from over " << P.hairFar << " off looks for strands from there on" << endl;
 }
 
 // mray.cc refineTile's test, between the passes: a pixel takes the rest of its samples
@@ -2091,7 +2028,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const bool whitted = scene.settings.integrator != INTEGRATOR_PATH;
 	GpuSceneBuilder B;
 	static tieFaces::Kept tieKept;
-	if( opt.warm && SurfacePool::allowed() ) B.tieKept = &tieKept;
+	if( opt.warm ) B.tieKept = &tieKept;
 	B.build( scene );
 	clocklog::mark( "the scene laid out for the card" );
 	// Whitted's shadow rays are occluded(): a thin-walled sheet blocks them as anything does
@@ -2165,7 +2102,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	WarmWalk ownWalk;
 	WarmWalk& walk = opt.warm ? warm.walk : ownWalk;
 	const bool hasCurves = !B.curveSegs.empty();
-	// hair.cc's curves are Embree round B-splines, open at both ends, with a flat disc there too (material::hairTips)
+	// hair.cc's curves are Embree round B-splines, open at both ends, which hair.cc closes with flat discs
 	const unsigned curveEndcaps = OPTIX_CURVE_ENDCAP_ON;
 	// any-hit only with thin-walled sheets (shadow rays pass them; programs.cu
 	//  shadowAnyHit), once per primitive so a sheet's 1 - R is taken once per crossing
@@ -2489,22 +2426,22 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  of both ways at glass (never run without glass), and the wax's only with the gloss's. The programs
 	//  of `everywhere` and of a lens have it, with all the others
 	bool roughLights = false;
-	if( !whitted && scene.settings.glossLightSamples && !scene.settings.glossCone )
+	if( !whitted && scene.settings.glossLightSamples )
 		for( const GpuMaterial& m : B.materials )
 			if( m.kind == MAT_PHONG && !m.glass.on && !m.w.pathWhitted && m.gloss > 0.0f && fmaxf( m.reflect.x, fmaxf( m.reflect.y, m.reflect.z ) ) > 0.0f ) roughLights = true;
 	if( roughLights && !everywhere && !lampLens ) bothWays = true;
-	// mrt-186: glare_aimed, glare_wavelengths. Their IRs have the code of both ways at glass, and none
-	//  of the lamp paths' (the program of `everywhere` for a camera with stars or glare has both)
+	// mrt-186: glare_aimed, and with diffraction the wavelengths shared over the pixel. Their IRs have the code of both ways at glass, and none
+	//  of the lamp paths' (the program of `everywhere` for a camera with stars, glare or diffraction has both)
 	bool aim = !whitted && ( ( glare && camIn.glareAimed ) || ( camIn.diffract && camIn.psfSums ) );
 	if( aim && !everywhere && !lampLens ){
 		if( joining || B.throughWax ){
-			cerr << "glare_aimed, glare_wavelengths: off (with --gpu they need lamp_paths off here)" << endl;
+			cerr << "glare_aimed, and a ray's wavelengths shared over the pixel: off (with --gpu they need lamp_paths off here)" << endl;
 			aim = false;
 		}
 		else bothWays = true;
 	}
 	const bool bound = boundOn(), boundShells = bound && B.shellBase < (int)B.triangles.size(), lampsOn = B.lamps.on != 0;		// mrt-209 (boundOf)
-	const Switches ways = bound ? switchesOf( scene, everywhere, lampsOn, imaging ) : Switches();
+	const Switches ways = bound ? switchesOf( scene, everywhere, lampsOn ) : Switches();
 	for( PipeSet& w : warm.pipes )
 		if( w.bound == bound && w.shells == boundShells && w.ways == ways && w.motion == hasMotion && w.curves == hasCurves && w.curveMotion == ( B.curveKeys > 1 ) && w.depth == traceDepth && w.stars == camIn.stars
 				&& w.glare == glare && w.split == bothWays && w.join == joinCode && w.all == everywhere && w.spec == lampSpec && w.lens == lampLens && w.rough == roughLights && w.aim == aim && w.wax == wax && w.gloss == gloss ) ps = &w;
@@ -2762,7 +2699,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.lampAll.rough = roughLights ? 1 : 0;
 	P.sampleCount = std::max( 1, opt.samples );
 	P.seed = opt.seed;
-	P.stratify = !opt.stratify ? 0 : scene.settings.evenLightSamples ? 2 : 1;
+	P.stratify = 1;
 	P.wantAov = opt.wantAov;
 	GpuCamera& C = P.cam;
 	C.numX = camIn.numX;  C.numY = camIn.numY;
@@ -2798,7 +2735,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	DevBuf dPsfSums;
 	if( aim && camIn.diffract && camIn.psfSums ){		// mrt-186
-		if( !dPsfSums.upload( *camIn.psfSums ) ){ cerr << "gpu: out of device memory (glare_wavelengths)" << endl;  return false; }
+		if( !dPsfSums.upload( *camIn.psfSums ) ){ cerr << "gpu: out of device memory (the diffraction pattern's sums)" << endl;  return false; }
 		P.camAim.psfSums = dPsfSums.as<double>();
 	}
 	P.handle = hTop;
@@ -2814,13 +2751,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.curvePointCount = (int)B.curvePointCount;
 	P.perm = dPerm.as<int>();
 	P.thinShells = B.thinShells;
-	P.whittedAt = material::flatFound ? 1 : 0;
-	P.mattLives = material::mattLives ? 1 : 0;
-	P.longLives = material::longLives ? 1 : 0;
-	P.reliefPanes = material::reliefPanes ? 1 : 0;
-	P.curveInside = hair.hIn ? 1 : 0;  P.hairTips = material::hairTips ? 1 : 0;
+	P.curveInside = hair.hIn ? 1 : 0;
 	hairBoxesOf( B, P );
-	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();  P.numStops = material::lampsPass ? 0 : P.numLights;  P.fireOnce = scene.fireOnce ? 1 : 0;
+	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();  P.fireOnce = scene.fireOnce ? 1 : 0;
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
 	P.env = B.env;
@@ -2830,26 +2763,21 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.numTraced = 0;
 	for( const GpuLight& g : B.lights ) P.numTraced += g.traced ? 1 : 0;
 	P.lightSampling = scene.settings.lightSampling;
-	P.maxBounces = scene.settings.bounceLimit();
-	P.maxVertices = scene.settings.vertexLimit();
+	P.maxBounces = RenderSettings::PATH_SAFETY;
+	P.maxVertices = RenderSettings::PATH_SAFETY;
 	DevBuf dCut;		// the paths the safety limit cut: their number (unsigned), their throughput (float)
 	P.cutPaths = nullptr;  P.cutLeft = nullptr;
-	if( !whitted && scene.settings.maxBounces < 0 ){
+	if( !whitted ){
 		if( !dCut.alloc( 8 ) ){ cerr << "gpu: out of device memory (path count)" << endl;  return false; }
 		CUDA_CHECK( cudaMemset( dCut.p, 0, dCut.bytes ) );
 		P.cutPaths = dCut.as<unsigned>();  P.cutLeft = dCut.as<float>() + 1;
 	}
-	P.clampIndirect = (float)scene.settings.clampIndirect;
 	P.linear = scene.settings.tonemap != TONEMAP_NONE;
 	P.bgBottom = F3( scene.backgroundToward( gmVector3( 0, -1, 0 ) ) );
 	P.bgTop = F3( scene.backgroundToward( gmVector3( 0, 1, 0 ) ) );
 	P.lambdaW = dLambdaW.as<float>();  P.lambdaCdf = dLambdaCdf.as<float>();
 	P.images = dImages.as<GpuImage>();
 	P.texFilter = texfilter::enabled ? 1 : 0;
-	P.glossCone = scene.settings.glossCone ? 1 : 0;
-	P.layersWeighted = scene.settings.layersWeighted ? 1 : 0;
-	P.facetsBothEnds = mrt::lw::facetsBothEnds ? 1 : 0;
-	P.mergeLimit = (float)mrt::surf::mergeLimitSet;
 	P.spectralLanes = scene.spectralLanes();		// mrt-102: hero-wavelength lanes (1: the hero alone)
 	P.shadingPhong = scene.settings.shadingPhong ? 1 : 0;
 	P.procTex = dProcs.as<GpuProcTex>();
@@ -2904,8 +2832,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	P.media.grids = P.lampAll.gas = dGlowGrids.as<GlowGrid>();
 	P.media.glowRays = dGlowRays.as<GpuGlowRay>();
-	// a spectral scene's clamp is scaled as path.cc's (Scene::spectralClampScale)
-	P.clampIndirect = (float)( scene.settings.clampIndirect * B.clampScale );
 	// group D: Whitted, NPR
 	SceneBuf dLaminae, dHatches, dStipples;
 	DevBuf dInk;
@@ -2999,14 +2925,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets, dLampAims;
 	DevBuf dLampOut;
 	P.lamp = B.lamps;
-	P.lamp.reorder = reorderOn() && !hasMotion ? 1 : 0;		// mrt-193 (GpuLamps::reorder: the camera's paths read it too); the motion programs do not (traceSorted)
-	if( getenv( "MRT_REORDER" ) ){		// a measuring run: what ran, and whether this card reorders at all
-		unsigned sorts = 0;
-		const OptixResult r = optixDeviceContextGetProperty( ctx, OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING, &sorts, sizeof( sorts ) );
-		cerr << "gpu: thread reordering " << ( P.lamp.reorder ? "on" : "off" ) << " (MRT_REORDER); the card "
-			<< ( r != OPTIX_SUCCESS ? "does not say whether it reorders"
-				: ( sorts & OPTIX_DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD ) ? "reorders" : "does not reorder (optixReorder does nothing on it)" ) << endl;
-	}
+	P.lamp.reorder = !hasMotion ? 1 : 0;		// mrt-193 (GpuLamps::reorder: the camera's paths read it too); the motion programs do not (traceClosestAs)
 	if( P.lamp.on ){
 		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
 				|| !put( dLampTargets, "LampTargets", B.lampTargets ) || !put( dLampAims, "LampAims", B.lampAims ) || !dLampOut.alloc( numPix * 3 * sizeof( long long ) ) ){
@@ -3030,17 +2949,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// lamps seen through glass alone (mrt-182, mesh_join.cuh)
 	SceneBuf dImageOpen, dImagePixels;
-	DevBuf dImageCounts, dImagePixSum, dImageState, dImageLanes, dImageDiffs, dImageMarks, dImageTurn, dImageClocks, dImageOrder, dImageJobRays, dImageSm;
+	DevBuf dImageCounts, dImagePixSum, dImageState, dImageLanes, dImageMarks, dImageTurn, dImageOrder, dImageJobRays;
 	// mrt-199: the jobs dealt to the lanes from a list (GpuImages::order): pixels in Z order, so that the jobs at work at a time
 	//  lie in a compact patch of the picture and not along two rows; the counting points' with the marked cells' jobs first (the
-	//  longest first: the last ones dealt are short). Each lane takes the next as it comes. MRT_IMAGE_ORDER (to time them): 0 by
-	//  number, as before; 2 the list in rounds (lane i takes i, i + width, ...). The picture is the same: a job's points are traced
-	//  by one lane, in their order, with its own random numbers, whatever lane and whenever. 3: the counting jobs the costliest
-	//  first (by their points and the rays a marking point of their pixel took: buckets of 2x, each in the order of 1), so that the
-	//  last jobs dealt are short and the card does not run with a few long jobs alone at the end (the tail: imageTail).
-	//  The default is 3 (measured, 480 wine, g4, o/j7.win: counting 27.65 s against 29.96 by 1, the same bytes)
-	const int imageOrderMode = getenv( "MRT_IMAGE_ORDER" ) ? atoi( getenv( "MRT_IMAGE_ORDER" ) ) : 3;
-	const bool imageOrder = imageOrderMode != 0;
+	//  longest first: the last ones dealt are short). Each lane takes the next as it comes. The picture is the same for any order: a
+	//  job's points are traced by one lane, in their order, with its own random numbers. The counting jobs go the costliest
+	//  first (by their points and the rays a marking point of their pixel took: buckets of 2x, each in the order above), so that the
+	//  last jobs dealt are short and the card does not run with a few long jobs alone at the end
 	// the open pixels' numbers (lampimage::Table::pixels) in Z order of their place
 	auto imageZ = [&]( const lampimage::Table& T, size_t w ){
 		auto spread16 = []( uint32_t v ){ v &= 0xffff;  v = ( v | ( v << 8 ) ) & 0x00ff00ff;  v = ( v | ( v << 4 ) ) & 0x0f0f0f0f;
@@ -3057,21 +2972,21 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( imaging ){
 		const lampimage::Table& T = B.lampImages;
 		// mrt-193 (types.h): a job is points of one cell; with 1 cell, the jobs of before the cells. mrt-199: each point has its own
-		//  random numbers, so a job may hold any number of them: jobPoints (MRT_IMAGE_JOB, at most IMAGE_JOB, to time it; 64: 480
+		//  random numbers, so a job may hold any number of them: jobPoints (64: 480
 		//  wine, 10.19 s against 12.36 at 256 and 27.38 at 2048), so that the long jobs no longer hold the card at the end of the
 		//  phase. With very many points it doubles until the jobs are at most 2^28 (the order and the jobs' rays, 4 B a job each;
 		//  the picture is the same for every size)
 		const int cc = T.cells * T.cells;
-		int jobPoints = getenv( "MRT_IMAGE_JOB" ) ? std::max( 1, std::min( (int)IMAGE_JOB, atoi( getenv( "MRT_IMAGE_JOB" ) ) ) ) : 64;
+		int jobPoints = 64;
 		while( jobPoints < (int)IMAGE_JOB && T.pixels.size() * cc * (size_t)( ( T.full + jobPoints - 1 ) / jobPoints ) > (size_t)1 << 28 ) jobPoints = std::min( 2 * jobPoints, (int)IMAGE_JOB );
 		const int parts = ( T.full + jobPoints - 1 ) / jobPoints, each = cc * parts;
 		const size_t jobs = T.pixels.size() * each;
 		if( jobs >= (size_t)1 << 30 ){ cerr << "gpu: lamp images: too many points" << endl;  return false; }
-		imageLanes = std::min( jobs, imageLaneMost() );		// (mrt-193: MRT_IMAGE_LANES)
+		imageLanes = std::min( jobs, IMAGE_LANES );
 		if( !put( dImageOpen, "ImageOpen", T.open ) || !put( dImagePixels, "ImagePixels", T.pixels ) || !dImageCounts.alloc( IMAGE_COUNTS * sizeof( unsigned long long ) )
-				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * ( lampSpec ? IMAGE_LANE_SPEC : IMAGE_LANE_BYTES ) )
+				|| !dImageState.alloc( 2 * sizeof( unsigned ) ) || !dImageLanes.alloc( imageLanes * IMAGE_LANE_BYTES )
 				|| !dImagePixSum.alloc( T.pixels.size() * 3 * sizeof( unsigned long long ) )
-				|| !dImageMarks.alloc( ( T.open.size() * cc + 3 ) & ~(size_t)3 ) || ( imageOrder && !dImageOrder.alloc( jobs * sizeof( unsigned ) ) ) ){
+				|| !dImageMarks.alloc( ( T.open.size() * cc + 3 ) & ~(size_t)3 ) || !dImageOrder.alloc( jobs * sizeof( unsigned ) ) ){
 			cerr << "gpu: out of device memory (lamp images)" << endl;
 			return false;
 		}
@@ -3079,17 +2994,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemset( dImageMarks.p, 0, dImageMarks.bytes ) );
 		P.lampSeen = { 1, 0, (float)T.n, (float)T.limit, T.points, 0, (unsigned)jobs, each, dImageOpen.as<char>(), dImagePixels.as<int>(),
 			dImageCounts.as<unsigned long long>(), dImageState.as<unsigned>(), dImageLanes.as<char>(), dImagePixSum.as<unsigned long long>(),
-			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), T.mirror ? 1 : 0,
+			T.cells, T.full, T.few, parts, T.markEach, 0, dImageMarks.as<unsigned char>(), 1,
 			T.sky ? (float)( T.white * T.perPixel( false ) ) : 0.0f, (float)( T.white * T.perPixel( false ) ) };
 		P.lampSeen.jobPoints = jobPoints;
 		P.lampSeen.bodies = T.bodies ? 1 : 0;  P.lampSeen.fullB = T.fullB;  P.lampSeen.markEachB = T.markEachB;
 		P.lampSeen.white = (float)T.white;
-		// mrt-209: the differentials of the points' ways, only where they come to a surface with a texture or a map that the camera filters by them
-		P.lampSeen.maps = material::reliefPoints ? 1 : 0;
-		if( P.lampSeen.maps && texfilter::enabled && B.imageMapped ){
-			if( !dImageDiffs.alloc( imageLanes * ( 1 + IMAGE_WAITING ) * sizeof( RayDiffG ) ) ){ cerr << "gpu: out of device memory (lamp images' differentials)" << endl;  return false; }
-			P.lampSeen.diffs = dImageDiffs.as<RayDiffG>();
-		}
 		P.lampSeen.disperses = scene.lampsDisperse();
 		P.lampSeen.lens = T.camRay ? 1 : 0;		// mrt-212
 		P.lampSeen.glare = T.turn ? 1 : 0;
@@ -3102,23 +3011,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			P.lampSeen.turnPart = (float)( T.white / lampimage::LIMIT * lampimage::TURN_STEP );
 		}
 		cerr << "gpu: lamp images: " << jobPoints << " points a job, each point its own random numbers, the light summed by pixel in fixed point" << endl;
-		cerr << "gpu: lamp images: " << ( dImagePixSum.bytes + dImageLanes.bytes + dImageDiffs.bytes + dImageMarks.bytes + dImageOrder.bytes + dImageTurn.bytes ) / 1048576.0 << " MiB on the device" << endl;
-		// mrt-199 (measuring only): each lane's clock counts (types.h IMAGE_CLOCKS), reported by phase (imageClocks below)
-		if( getenv( "MRT_IMAGE_CLOCKS" ) && !strcmp( getenv( "MRT_IMAGE_CLOCKS" ), "1" ) ){
-			if( !dImageClocks.alloc( imageLanes * IMAGE_CLOCKS * sizeof( unsigned long long ) ) ){ cerr << "gpu: out of device memory (lamp images' clocks)" << endl;  return false; }
-			CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
-			P.lampSeen.clocks = dImageClocks.as<unsigned long long>();
-			// and the lanes at work on each SM at once (mesh_join.cuh imageRun; 128 SMs at most, %smid & 127)
-			if( !dImageSm.alloc( 256 * sizeof( unsigned ) ) ){ cerr << "gpu: out of device memory (lamp images' SM counts)" << endl;  return false; }
-			CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
-			P.lampSeen.smLanes = dImageSm.as<unsigned>();
-		}
-		// mrt-199: each job's rays (ORDER 3 reads the marking jobs'; with the clocks, both phases' are reported)
-		if( imageOrderMode == 3 || P.lampSeen.clocks ){
-			if( !dImageJobRays.alloc( jobs * sizeof( unsigned ) ) ){ cerr << "gpu: out of device memory (lamp images' job rays)" << endl;  return false; }
-			CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
-			P.lampSeen.jobRays = dImageJobRays.as<unsigned>();
-		}
+		cerr << "gpu: lamp images: " << ( dImagePixSum.bytes + dImageLanes.bytes + dImageMarks.bytes + dImageOrder.bytes + dImageTurn.bytes ) / 1048576.0 << " MiB on the device" << endl;
+		// mrt-199: each marking job's rays, for the counting jobs' order
+		if( !dImageJobRays.alloc( jobs * sizeof( unsigned ) ) ){ cerr << "gpu: out of device memory (lamp images' job rays)" << endl;  return false; }
+		CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
+		P.lampSeen.jobRays = dImageJobRays.as<unsigned>();
 	}
 	// mrt-202: the marks of lamp_thin.h, read by the camera's paths; their points are the CPU's, and in the picture below
 	SceneBuf dThinLeaves, dThinAt, dThinLights;
@@ -3239,7 +3136,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	DevBuf dPhotons;
 	stage( "launch parameters set" );
 	if( ps->bound && everywhere ){		// (set with the store below, after the photons: their program was told of them too)
-		P.fogRays.on = ps->ways.fogRays;  P.places.all = ps->ways.placesAll;  P.places.mirror = ps->ways.placesMirror;
+		P.fogRays.on = ps->ways.fogRays;
 	}
 	if( !boundHolds( boundValues, boundTo, P ) ) return false;		// (the photons' launches)
 	if( !whitted && !buildCaustics( scene, B, P, pipeline, sbt, dRgPhotons, dParams, paramsSize, dPhotons ) )
@@ -3265,7 +3162,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const auto tRender = clock::now();
 	// the first launch is small (a long first launch could already trip the watchdog)
 	const unsigned rowBand = std::min( maxBand, std::max( 8u, 32768u / std::max( 1u, camIn.numX ) ) );
-	const double ruleBefore = launchRuleBefore() ? fewMs : 0.0;
 	cudaEvent_t e0, e1;
 	CUDA_CHECK( cudaEventCreate( &e0 ) );
 	CUDA_CHECK( cudaEventCreate( &e1 ) );
@@ -3315,7 +3211,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  kept hits fill the store on the card (GpuMerge), then one camera sample a pixel, which looks in it. The paths
 	//  are the same ones, by their numbers, as when they are all traced after the camera's samples
 	const bool merging = scene.merges.on && P.lamp.on && everywhere;
-	P.lampSpec = { nullptr, -1.0f, spectral::topLane, B.lampDyes, nullptr };
+	P.lampSpec = { nullptr, -1.0f, B.lampDyes, nullptr };
 	const unsigned long long mergeEach = (unsigned long long)numPix * scene.lampPathsEach();		// lamp paths a pass
 	DevBuf dMergeHits, dMergeHead, dMergeCount, dMergeCounts, dMergeLanes;
 	unsigned long long mergeKept = 0;
@@ -3449,10 +3345,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	if( merging ){
 		const ::merge::Store& S = scene.merges;
-		// MRT_MERGE_ROOM: the store's first size in hits (a test of its growing); else a quarter of a hit a lamp path
-		const char* room = getenv( "MRT_MERGE_ROOM" );
+		// the store's first size: a quarter of a hit a lamp path
 		const unsigned long long zero[MERGE_COUNTS] = {};
-		if( !mergeRoom( room ? strtoull( room, nullptr, 10 ) : mergeEach / 4 ) || !dMergeCount.alloc( sizeof( unsigned ) ) || !dMergeCounts.alloc( sizeof( zero ) ) ){
+		if( !mergeRoom( mergeEach / 4 ) || !dMergeCount.alloc( sizeof( unsigned ) ) || !dMergeCounts.alloc( sizeof( zero ) ) ){
 			cerr << "gpu: out of device memory (--merge)" << endl;
 			return false;
 		}
@@ -3461,7 +3356,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.merge.ref = (float)S.ref;  P.merge.eye = make_float3( (float)S.eye[0], (float)S.eye[1], (float)S.eye[2] );
 		P.merge.paths = (float)mergeEach;  P.merge.again = 0;
 		P.merge.widest = S.classes() ? 1 : 0;
-		P.merge.second = scene.looksTwice() ? (float)::merge::FAR_LOOK : 0.0f;  P.merge.secondWide = (float)::merge::WIDE_LOOK;
 		P.merge.passTime = -1.0f;
 		P.merge.passLambda = 0.0f;
 		P.fogRays.on = S.rays && S.classes() && everywhere ? 1 : 0;
@@ -3469,11 +3363,10 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( !dFogCount.alloc( sizeof( unsigned ) ) || !fogRoom( mergeEach / 16 ) ) return false;
 			P.fogRays.count = dFogCount.as<unsigned>();
 		}
-		pathSize.start( mostMs, ruleBefore, (size_t)1 << 18, 1024, (size_t)1 << 28 );
+		pathSize.start( mostMs, 0.0, (size_t)1 << 18, 1024, (size_t)1 << 28 );
 		// mrt-212 (mray.cc renderMerged)
 		P.places.every = (unsigned)scene.lampPathsEach() * nearjoin::THIN;
 		P.places.ask = (float)scene.nearAsk();
-		P.places.all = nearAll ? 1 : 0;  P.places.mirror = nearAll && nearMirror ? 1 : 0;
 		P.places.paths = (float)( ( mergeEach + P.places.every - 1 ) / P.places.every );
 		if( P.places.ask > 0.0f ){
 			if( !dPlaceCount.alloc( sizeof( unsigned ) ) || !placeRoom( 2 * (unsigned long long)P.places.paths ) ) return false;
@@ -3595,8 +3488,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// lamps seen through glass alone (mrt-182): what the pixels' own points bring, into imagePic
 	std::vector<gmVector3> imagePic;
 	int imageLaunches = 0;
-	double imageTailMs = 0.0;		// mrt-199: of the launches' time, that of the launches begun with every job given out
-	int imageTail = 0;
 	// launches over the points until all of L's jobs are done (mrt-193: the marking points' jobs too)
 	auto launchImages = [&]( LaunchParams& L ) -> bool {
 		CUDA_CHECK( cudaMemset( dImageState.p, 0, dImageState.bytes ) );
@@ -3621,7 +3512,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			CUDA_CHECK( cudaMemset( dImageState.as<unsigned>() + 1, 0, sizeof( unsigned ) ) );
 			if( !timedLaunch( L, apart ? ps->images : pipeline, apart ? sbtFew : sbt, (unsigned)imageLanes, 1, L.lampSeen.order ? "lamp images' points, in order" : "lamp images' points",
 				dealt ? std::min( 1.0, (double)state[0] / dealt ) : 1.0, launchMs ) ) return false;
-			if( state[0] >= dealt ){ imageTailMs += launchMs;  imageTail++; }
 			CUDA_CHECK( cudaMemcpy( state, dImageState.p, sizeof( state ), cudaMemcpyDeviceToHost ) );
 			if( launchMs > mostMs && L.lampSeen.rays > 8 ) L.lampSeen.rays /= 2;
 			else if( launchMs < fewMs && L.lampSeen.rays < 1 << 14 ) L.lampSeen.rays *= 2;
@@ -3629,58 +3519,16 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		sbt.raygenRecord = dRg.dptr();
 		return true;
 	};
-	// mrt-199 (MRT_IMAGE_CLOCKS=1, measuring only): the lanes' clock counts of a phase, summed, then set to 0. Resident: the lanes
-	//  at work on an SM at a time, on average, from the cycles counted over the phase's time at the clock the card reports
-	auto imageClocks = [&]( const char* phase, double phaseMs ) -> bool {
-		if( !dImageClocks.p ) return true;
-		std::vector<unsigned long long> all( dImageClocks.bytes / sizeof( unsigned long long ) );
-		CUDA_CHECK( cudaMemcpy( all.data(), dImageClocks.p, dImageClocks.bytes, cudaMemcpyDeviceToHost ) );
-		CUDA_CHECK( cudaMemset( dImageClocks.p, 0, dImageClocks.bytes ) );
-		double c[IMAGE_CLOCKS] = {};
-		for( size_t i = 0; i < all.size(); i++ ) c[i % IMAGE_CLOCKS] += (double)all[i];
-		int khz = 0, sms = 0;
-		cudaDeviceGetAttribute( &khz, cudaDevAttrClockRate, 0 );  cudaDeviceGetAttribute( &sms, cudaDevAttrMultiProcessorCount, 0 );
-		const double rays = std::max( 1.0, c[IMAGE_CLK_RAYS] ), cyc = std::max( 1.0, c[IMAGE_CLK_ALL] );
-		cerr << "image clocks, " << phase << ": " << c[IMAGE_CLK_RAYS] << " rays, " << c[IMAGE_CLK_POINTS] << " points, " << c[IMAGE_CLK_CALLS] << " lane runs; lane cycles a ray "
-			<< cyc / rays << ": trace " << c[IMAGE_CLK_TRACE] / cyc << ", lamps' tests " << c[IMAGE_CLK_LIGHTS] / cyc << ", the rest of the ray " << c[IMAGE_CLK_SHADE] / cyc
-			<< ", outside imageRay " << 1.0 - ( c[IMAGE_CLK_TRACE] + c[IMAGE_CLK_LIGHTS] + c[IMAGE_CLK_SHADE] ) / cyc << "; lanes of 32 together, at the loop's top "
-			<< c[IMAGE_CLK_ACTIVE] / rays << ", after the trace " << c[IMAGE_CLK_ACTIVE_TRACE] / rays << "; resident lanes an SM (at " << khz / 1000 << " MHz, " << sms << " SMs) "
-			<< cyc / ( phaseMs * 1e-3 * khz * 1e3 * sms ) << "; tail launches " << imageTail << ", " << (int)imageTailMs << " ms" << endl;
-		if( dImageSm.p ){		// the most lanes at work on an SM at once: the occupancy the points' raygen gets (its registers' limit)
-			std::vector<unsigned> sm( 256 );
-			CUDA_CHECK( cudaMemcpy( sm.data(), dImageSm.p, dImageSm.bytes, cudaMemcpyDeviceToHost ) );
-			CUDA_CHECK( cudaMemset( dImageSm.p, 0, dImageSm.bytes ) );
-			unsigned most = 0, least = ~0u, seen = 0;  double all = 0.0;
-			for( int k = 0; k < 128; k++ ) if( sm[2 * k + 1] ){ most = std::max( most, sm[2 * k + 1] );  least = std::min( least, sm[2 * k + 1] );  all += sm[2 * k + 1];  seen++; }
-			cerr << "image clocks, " << phase << ": the most lanes at work on an SM at once: " << most << " (least of the SMs " << ( seen ? least : 0 ) << ", mean "
-				<< ( seen ? all / seen : 0.0 ) << ", over " << seen << " SMs)" << endl;
-		}
-		cerr << "image clocks, " << phase << ", points by rays (2^b to 2^(b+1)-1), b = 0..15:";
-		for( int b = 0; b < 16; b++ ) cerr << " " << (unsigned long long)c[IMAGE_CLK_HIST + b];
-		cerr << endl;
-		imageTailMs = 0.0;  imageTail = 0;
-		return true;
-	};
 	// mrt-193 (lamp_image.h, Scene::markLampImages): the marking points, now: the camera's weight reads the marks from its first sample on
 	unsigned long long imageMarkRays = 0, imageMarkPoints = 0, imageCellsMarked = 0;
 	int imageMarkLaunches = 0;
 	double imageMarkMs = 0.0;		// (in tCamera below; taken out where the camera's time is reported)
 	std::vector<unsigned char> imageMarksHost;		// mrt-199: the marks as the counting points read them, for their order
-	std::vector<float> imageRaysAPoint;			// mrt-199 (ORDER 3): by open pixel (T.pixels), the rays a marking point of it took
-	// mrt-199 (measuring): a phase's jobs by their rays (GpuImages::jobRays): the longest, and the share of all rays in the longest 1%, 0.1%
-	auto imageJobRays = [&]( const char* phase, unsigned count, std::vector<unsigned>* keep ) -> bool {
-		if( !dImageJobRays.p || ( !keep && !P.lampSeen.clocks ) ) return true;		// (mrt-199: with small jobs, many: only when read)
-		std::vector<unsigned> r( count );
+	std::vector<float> imageRaysAPoint;			// mrt-199: by open pixel (T.pixels), the rays a marking point of it took
+	auto imageJobRays = [&]( unsigned count, std::vector<unsigned>& r ) -> bool {		// GpuImages::jobRays
+		r.resize( count );
 		CUDA_CHECK( cudaMemcpy( r.data(), dImageJobRays.p, count * sizeof( unsigned ), cudaMemcpyDeviceToHost ) );
 		CUDA_CHECK( cudaMemset( dImageJobRays.p, 0, dImageJobRays.bytes ) );
-		if( keep ) *keep = r;
-		if( !P.lampSeen.clocks ) return true;
-		std::sort( r.begin(), r.end(), std::greater<unsigned>() );
-		double all = 0.0, top1 = 0.0, top01 = 0.0;
-		for( size_t i = 0; i < r.size(); i++ ){ all += r[i];  if( i < r.size() / 100 ) top1 += r[i];  if( i < r.size() / 1000 ) top01 += r[i]; }
-		cerr << "image job rays, " << phase << ": " << count << " jobs, the longest " << ( count ? r[0] : 0 ) << ", the 10th " << ( count > 10 ? r[9] : 0 )
-			<< ", the 1000th " << ( count > 1000 ? r[999] : 0 ) << ", median " << ( count ? r[count / 2] : 0 ) << "; the longest 1% " << top1 / std::max( all, 1.0 )
-			<< " of their rays, 0.1% " << top01 / std::max( all, 1.0 ) << endl;
 		return true;
 	};
 	if( imaging ){
@@ -3695,13 +3543,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.lampSeen.marking = 1;
 			L.lampSeen.jobsEach = ( std::max( T.markEach, T.bodies ? T.markEachB : 0 ) + P.lampSeen.jobPoints - 1 ) / P.lampSeen.jobPoints;
 			L.lampSeen.jobs = (unsigned)( T.pixels.size() * L.lampSeen.jobsEach );
-			if( imageOrder ){		// mrt-199: in their own order, dealt in rounds
-				std::vector<unsigned> order;
-				order.reserve( L.lampSeen.jobs );
-				for( unsigned q : imageZ( T, w ) ) for( int r = 0; r < L.lampSeen.jobsEach; r++ ) order.push_back( q * L.lampSeen.jobsEach + r );
-				CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
-				L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = L.lampSeen.jobs;  L.lampSeen.rounds = imageOrderMode == 2;
-			}
+			// mrt-199: in their own order
+			std::vector<unsigned> order;
+			order.reserve( L.lampSeen.jobs );
+			for( unsigned q : imageZ( T, w ) ) for( int r = 0; r < L.lampSeen.jobsEach; r++ ) order.push_back( q * L.lampSeen.jobsEach + r );
+			CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = L.lampSeen.jobs;
 			if( !launchImages( L ) ) return false;
 			CUDA_CHECK( cudaMemcpy( marks.data(), dImageMarks.p, marks.size(), cudaMemcpyDeviceToHost ) );
 			CUDA_CHECK( cudaMemcpy( &imageMarkRays, dImageCounts.as<unsigned long long>() + IMAGE_RAYS, sizeof( imageMarkRays ), cudaMemcpyDeviceToHost ) );
@@ -3711,9 +3558,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lampimage::spread( T, marks, w, h );
 			cerr << "lamp images: " << lampimage::markedCells( T, marks, w ) << " of " << T.pixels.size() * T.cells * T.cells << " cells marked (in " << found
 				<< " a marking point found a light, the others are beside one), " << imageMarkRays << " rays in " << imageLaunches << " launches, " << (int)( imageMarkMs = ms( tRender ) - tMark ) << " ms" << endl;
-			if( !imageClocks( "marking", imageMarkMs ) ) return false;
 			std::vector<unsigned> jr;
-			if( !imageJobRays( "marking", L.lampSeen.jobs, imageOrderMode == 3 ? &jr : nullptr ) ) return false;
+			if( !imageJobRays( L.lampSeen.jobs, jr ) ) return false;
 			if( !jr.empty() ){
 				imageRaysAPoint.assign( T.pixels.size(), 0.0f );
 				for( size_t q = 0; q < T.pixels.size(); q++ ){
@@ -3729,51 +3575,48 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	auto traceImages = [&]() -> bool {
 		LaunchParams L = P;
-		if( imageOrder ){
-			// mrt-199: the jobs that have points, those of marked cells first (the long ones, which then share warps), each kind in
-			//  the order of before, by pixel and cell; a job without points is not dealt and brings 0
-			const lampimage::Table& T = B.lampImages;
-			const size_t w = (size_t)P.lamp.cam.w;
-			const int cc = T.cells * T.cells, parts = L.lampSeen.parts, each = L.lampSeen.jobsEach;
-			std::vector<unsigned> order, rest;
-			order.reserve( T.pixels.size() * cc );		// (mrt-199: the slots are many more than the jobs listed)
-			for( unsigned q : imageZ( T, w ) ){
-				const size_t pixel = (size_t)T.pixels[q];
-				for( int c = 0; c < cc; c++ ){
-					const int mark = imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )];
-					const int count = T.inCell( mark, T.open[pixel] );
-					for( int r = 0; r < parts; r++ ) if( r * L.lampSeen.jobPoints < count ) ( mark & lampimage::MARK_FULL ? order : rest ).push_back( (unsigned)( q * each + c * parts + r ) );
-				}
+		// mrt-199: the jobs that have points, those of marked cells first (the long ones, which then share warps), each kind in
+		//  the order of before, by pixel and cell; a job without points is not dealt and brings 0
+		const lampimage::Table& T = B.lampImages;
+		const size_t w = (size_t)P.lamp.cam.w;
+		const int cc = T.cells * T.cells, parts = L.lampSeen.parts, each = L.lampSeen.jobsEach;
+		std::vector<unsigned> order, rest;
+		order.reserve( T.pixels.size() * cc );		// (mrt-199: the slots are many more than the jobs listed)
+		for( unsigned q : imageZ( T, w ) ){
+			const size_t pixel = (size_t)T.pixels[q];
+			for( int c = 0; c < cc; c++ ){
+				const int mark = imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )];
+				const int count = T.inCell( mark, T.open[pixel] );
+				for( int r = 0; r < parts; r++ ) if( r * L.lampSeen.jobPoints < count ) ( mark & lampimage::MARK_FULL ? order : rest ).push_back( (unsigned)( q * each + c * parts + r ) );
 			}
-			cerr << "gpu: lamp images: " << order.size() << " jobs of cells marked by a lamp through glass or a mirror, then " << rest.size() << " others, of " << L.lampSeen.jobs << ", pixels in Z order, "
-				<< ( imageOrderMode == 2 ? "in rounds" : "each lane the next" ) << endl;
-			order.insert( order.end(), rest.begin(), rest.end() );
-			if( imageOrderMode == 3 && !imageRaysAPoint.empty() ){		// the costliest first, in buckets of 2x, each in the order above
-				std::vector<std::pair<int, unsigned>> key( order.size() );
-				int most = 0;
-				for( size_t i = 0; i < order.size(); i++ ){
-					const unsigned jb = order[i], q = jb / each;
-					const int c = (int)( jb % each ) / parts, r = (int)( jb % each ) % parts;
-					const size_t pixel = (size_t)T.pixels[q];
-					const int count = T.inCell( imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )], T.open[pixel] );
-					const double cost = (double)std::min( L.lampSeen.jobPoints, count - r * L.lampSeen.jobPoints ) * imageRaysAPoint[q];
-					const int b = cost < 1.0 ? 0 : 1 + (int)std::log2( cost );
-					key[i] = { -b, jb };
-					most = std::max( most, b );
-				}
-				std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
-				for( size_t i = 0; i < order.size(); i++ ) order[i] = key[i].second;
-				cerr << "gpu: lamp images: the counting jobs the costliest first (MRT_IMAGE_ORDER=3: their points x the rays of their pixel's marking points; the first about 2^"
-					<< most - 1 << " rays)" << endl;
-			}
-			CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
-			L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();  L.lampSeen.rounds = imageOrderMode == 2;
 		}
+		cerr << "gpu: lamp images: " << order.size() << " jobs of cells marked by a lamp through glass or a mirror, then " << rest.size() << " others, of " << L.lampSeen.jobs << ", pixels in Z order, "
+			<< "each lane the next" << endl;
+		order.insert( order.end(), rest.begin(), rest.end() );
+		if( !imageRaysAPoint.empty() ){		// the costliest first, in buckets of 2x, each in the order above
+			std::vector<std::pair<int, unsigned>> key( order.size() );
+			int most = 0;
+			for( size_t i = 0; i < order.size(); i++ ){
+				const unsigned jb = order[i], q = jb / each;
+				const int c = (int)( jb % each ) / parts, r = (int)( jb % each ) % parts;
+				const size_t pixel = (size_t)T.pixels[q];
+				const int count = T.inCell( imageMarksHost[( pixel % w * T.cells + c % T.cells ) + ( pixel / w * T.cells + c / T.cells ) * ( w * T.cells )], T.open[pixel] );
+				const double cost = (double)std::min( L.lampSeen.jobPoints, count - r * L.lampSeen.jobPoints ) * imageRaysAPoint[q];
+				const int b = cost < 1.0 ? 0 : 1 + (int)std::log2( cost );
+				key[i] = { -b, jb };
+				most = std::max( most, b );
+			}
+			std::stable_sort( key.begin(), key.end(), []( const std::pair<int, unsigned>& x, const std::pair<int, unsigned>& y ){ return x.first < y.first; } );
+			for( size_t i = 0; i < order.size(); i++ ) order[i] = key[i].second;
+			cerr << "gpu: lamp images: the counting jobs the costliest first (their points x the rays of their pixel's marking points; the first about 2^"
+				<< most - 1 << " rays)" << endl;
+		}
+		CUDA_CHECK( cudaMemcpy( dImageOrder.p, order.data(), order.size() * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+		L.lampSeen.order = dImageOrder.as<unsigned>();  L.lampSeen.orderCount = (unsigned)order.size();
 		CUDA_CHECK( cudaMemset( dImagePixSum.p, 0, dImagePixSum.bytes ) );
 		if( dImageTurn.p ) CUDA_CHECK( cudaMemset( dImageTurn.p, 0, dImageTurn.bytes ) );
-		if( !L.lampSeen.clocks ) L.lampSeen.jobRays = nullptr;		// (mrt-199: the counting jobs' rays are read only with the clocks)
+		L.lampSeen.jobRays = nullptr;		// (only the marking jobs' are read)
 		if( !launchImages( L ) ) return false;
-		if( !imageJobRays( "counting", L.lampSeen.jobs, nullptr ) ) return false;
 		imagePic.assign( numPix, gmVector3() );
 		// mrt-199: the pixels' sums in fixed point (2^-32): the same whatever the jobs and their order
 		std::vector<unsigned long long> sum( B.lampImages.pixels.size() * 3 );
@@ -3796,15 +3639,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	LaunchSize camSize, listSize, aimSize;
 	unsigned long long listLaunches = 0;
 	bool listLed = false;
-	camSize.start( mostMs, P.adaptive || P.noiseMode ? fewMs : ruleBefore, rowBand, 8, maxBand );		// (those two finish pixels early: no two passes are alike)
+	camSize.start( mostMs, P.adaptive || P.noiseMode ? fewMs : 0.0, rowBand, 8, maxBand );		// (those two finish pixels early: no two passes are alike)
 	listSize.start( mostMs, fewMs, rowBand, 8, maxBand );		// (nor are two lists)
-	aimSize.start( mostMs, ruleBefore, rowBand, 8, maxBand );
+	aimSize.start( mostMs, 0.0, rowBand, 8, maxBand );
 	auto launchRows = [&]( LaunchParams& L, auto&& after ) -> bool {
 		const unsigned rows = L.noise.list ? ( L.noise.listed + camIn.numX - 1 ) / camIn.numX : camIn.numY;
-		LaunchSize& size = L.noise.list ? listSize : L.camAim.hits && !( ruleBefore > 0.0 ) ? aimSize : camSize;
+		LaunchSize& size = L.noise.list ? listSize : L.camAim.hits ? aimSize : camSize;
 		const int passes = L.camAim.hits ? optics::aimPassSamples( P.sampleCount ) : L.pilot ? ADAPT_BASE : P.sampleCount;
 		const char* const work = L.camAim.hits ? "the glare's first pass" : L.pilot ? "the pilot's camera paths" : L.noise.list ? "camera paths, the noisy pixels' extra ones" : "camera paths";
-		if( L.noise.list && !( ruleBefore > 0.0 ) ){		// (where one long path takes the time, a list's launches may be as long as the camera's own)
+		if( L.noise.list ){		// (where one long path takes the time, a list's launches may be as long as the camera's own)
 			size.most = std::max( mostMs, LaunchSize::HARDLY * camSize.usual );
 			size.few = std::max( fewMs, 0.5 * camSize.usual );
 			if( camSize.settled && !listLed ){ listLed = true;  size.now = std::max( size.now, camSize.now / 4 ); }		// (its pixels are the dearer ones)
@@ -3826,7 +3669,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	auto thinWork = [&](){
 		const auto t = clock::now();
 		if( thinPic.empty() ) thinPic.assign( numPix, gmVector3() );
-		scene.lampThinFinds( thinFinds, P.clampIndirect, thinPic );
+		scene.lampThinFinds( thinFinds, thinPic );
 		thinDone += thinFinds.size();
 		thinFinds.clear();
 		thinMs += ms( t );
@@ -4075,8 +3918,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< " of the camera's samples looked, " << ( c[MERGE_WAX_ASKED] ? (double)c[MERGE_WAX_TAKEN] / (double)c[MERGE_WAX_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		cerr << "gpu merge: past narrow surfaces, at the path's widest" << ": "
 			<< (double)c[MERGE_LATER_ASKED] / n << " looks a camera sample, " << ( c[MERGE_LATER_ASKED] ? (double)c[MERGE_LATER_TAKEN] / (double)c[MERGE_LATER_ASKED] : 0.0 ) << " hits taken a look" << endl;
-		if( secondLook ) cerr << "gpu merge: the second look: " << ( P.merge.second > 0.0f ? "" : "OFF (spectra, fog, a volume, --gloss-light-samples off, or no lamp paths everywhere); " ) << (double)c[MERGE_SECOND_ASKED] / n
-			<< " looks a camera sample, " << ( c[MERGE_SECOND_ASKED] ? (double)c[MERGE_SECOND_TAKEN] / (double)c[MERGE_SECOND_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		if( scene.isSpectralOn() ) cerr << "gpu lamp paths: with spectra, met a pass: metal or layers " << (double)c[MERGE_LANES_LAYER] / passesMade << ", wax or skin " << (double)c[MERGE_LANES_BODY] / passesMade
 			<< ", dyes that gave out light " << (double)c[MERGE_LANES_DYE] / passesMade << ", fog or volumes " << (double)c[MERGE_LANES_FOG] / passesMade << ", dispersive glass " << (double)c[MERGE_LANES_RAINBOW] / passesMade << endl;		// (mrt-202, LampLaneCounts)
 		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
@@ -4090,7 +3931,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< "; the trees took " << (long long)fogMs << " ms" << endl;
 		if( P.places.ask > 0.0f ) cerr << "gpu merge: first points close to the eye: " << (double)placesKept[nearjoin::EVEN] / passesMade << " lit places on matt surfaces and in fog and " << (double)placesKept[nearjoin::OTHER] / passesMade << " on others kept a pass (" << ( dPlaces.bytes + dPlacePath.bytes + dPlaceOrder.bytes + dPlaceLanes.bytes ) / ( 1024 * 1024 )
 			<< " MiB), " << (double)c[MERGE_NEAR_ASKED] / n << " joins tried a camera sample, " << ( c[MERGE_NEAR_ASKED] ? (double)c[MERGE_NEAR_LIT] / (double)c[MERGE_NEAR_ASKED] : 0.0 ) << " of those brought light" << endl;
-		else cerr << "gpu merge: first points close to the eye are not joined to lit places (" << ( scene.isSpectralOn() && !lampLanes ? "a spectral scene" : "it needs lamp paths everywhere" ) << ")" << endl;
+		else cerr << "gpu merge: first points close to the eye are not joined to lit places (it needs lamp paths)" << endl;
 	}
 	// mrt-195: made once a picture: with pieces a file of its own
 	const bool once = !opt.pieces || !opt.pieces->have( -1 );
@@ -4098,7 +3939,6 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const double tLamps = ms( tRender );
 	if( once && imaging ){		// (lampImageReport)
 		if( !traceImages() ) return false;
-		if( !imageClocks( "counting", ms( tRender ) - tLamps ) ) return false;
 		unsigned long long c[IMAGE_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dImageCounts.p, dImageCounts.bytes, cudaMemcpyDeviceToHost ) );
 		const double n = P.lampSeen.n * 1024.0;
@@ -4107,10 +3947,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		cerr << "gpu: lamp images: " << c[IMAGE_RAYS] - imageMarkRays << " rays in " << imageLaunches - imageMarkLaunches << " launches of " << imageLanes << " lanes, " << (int)( ms( tRender ) - tLamps )
 			<< " ms; the marking points before the camera's samples: " << imageMarkRays << " rays in " << imageMarkLaunches << " launches, " << (int)imageMarkMs << " ms" << endl;
 		// mrt-193: the ways that hold a sharp mirror share (not in the line above), then both kinds as they are in the picture
-		if( P.lampSeen.mirror )
-			cerr << "lamp images: the lamps' light by a sharp mirror share, with glass or without, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA_M] / n << " (" << c[IMAGE_FINDS_M]
+		cerr << "lamp images: the lamps' light by a sharp mirror share, with glass or without, unweighted: by the camera's paths " << c[IMAGE_BY_CAMERA_M] / n << " (" << c[IMAGE_FINDS_M]
 				<< " finds), by the points " << c[IMAGE_BY_POINTS_M] / 1048576.0 << " (" << c[IMAGE_HITS_M] << ")" << endl;
-		else cerr << "lamp images: no points by a sharp mirror share (MRT_POINT_MIRROR=0): the camera's alone, as before" << endl;
 		if( P.lampSeen.bodies )
 			cerr << "lamp images: all light by a narrow lobe of a metal, a coat, a plastic or a highlight, in marked cells: by the points unweighted " << c[IMAGE_BY_POINTS_B] / 4294967296.0 << " (" << c[IMAGE_HITS_B]
 				<< "), with their weights " << c[IMAGE_POINTS_WEIGHED_B] / 4294967296.0 << "; the rest of it by the camera's bounce and light samples" << endl;

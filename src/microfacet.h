@@ -117,25 +117,12 @@ inline gmVector3 evalCos( const gmVector3& f0, const gmVector3& wo,
 	return schlick( f0, dot( wo, wm ) ) * k;
 }
 
-// evalCos without its Fresnel: D G2 / (4 cos_o), and wo.wm for another Fresnel
-//  (the thin film of thin_film.h), so the caller multiplies by F(cosH)
-inline double evalCosNoF( const gmVector3& wo, const gmVector3& wi, double ax, double ay, double& cosH ){
-	cosH = 0.0;
-	if( wi[2] <= 0.0 || wo[2] <= 0.0 ) return 0.0;
-	gmVector3 wm = wo + wi;
-	double len = wm.length();
-	if( len <= 1e-12 ) return 0.0;
-	wm = wm / len;
-	cosH = dot( wo, wm );
-	return D( wm, ax, ay ) * G2( wo, wi, ax, ay ) / ( 4.0 * wo[2] );
-}
-
 /////////// mrt-97: the Phong highlight as a GGX lobe (traced audit #3) ///////////
 //
 // A Phong material's `specular ks` / `phong n` highlight is, by default, an
 // isotropic GGX lobe of a dielectric interface (F0 0.04, IOR 1.5: a varnish or
-// plastic skin) on top of the diffuse, sampled and lit like any other lobe
-// (`shading phong` keeps the 2007 direct-light highlight). Its width: the
+// plastic skin) on top of the diffuse, sampled and lit like any other lobe.
+// (Whitted: `shading phong` keeps the 2007 highlight.) Its width: the
 // Blinn-Phong exponent n_b and a microfacet alpha agree when alpha = sqrt(2 /
 // (n_b + 2)) (Walter et al. 2007, section 5.2, the Phong <-> Beckmann
 // equivalence, which holds as well for GGX near the peak), and a reflection-
@@ -185,8 +172,8 @@ inline double albedoAt( const double* E, double mu ){
 /////////// mrt-95: `gloss` and `blur` as rough microfacet surfaces ///////////
 //
 // The 2007 knobs `gloss` (a Phong mirror's reflection) and `blur` (a dielectric's
-// refraction) once jittered the mirror / refracted ray in a square cone
-// (`gloss_cone on` still does). By default they are now an isotropic GGX surface:
+// refraction) once jittered the mirror / refracted ray in a square cone.
+// They are an isotropic GGX surface:
 // a visible normal wm is sampled about the normal facing the incoming ray (Heitz
 // 2018), the ray reflects or refracts about wm, and its weight is G2/G1 (Walter et
 // al. 2007, "Microfacet Models for Refraction through Rough Surfaces"; pbrt-v4
@@ -258,15 +245,6 @@ inline double roughWeight( const gmVector3& d, const gmVector3& wi, const gmVect
 	w = w / len;
 	if( transmitted ? w[2] >= 0.0 : w[2] <= 0.0 ) return 0.0;
 	return G2( wo, w, alpha, alpha ) / G1( wo, alpha, alpha );
-}
-
-// mrt-207: where a path goes on from rough glass, either way: ( the camera's density toward the light over its cosine ) over ( a
-//  lamp path's toward the camera over its own ), but for the index's square. Normals, half vector and Fresnel's pick are the same
-//  both ways, only the masking differs. eye, light: from the surface, on either side of nf
-inline double roughWay( const gmVector3& eye, const gmVector3& light, const gmVector3& nf, double alpha ){
-	const RoughFrame fr( nf );
-	auto seen = [&]( gmVector3 w ){ w = fr.toLocal( w );  w.normalize();  return G1( w, alpha, alpha ); };
-	return seen( eye ) / seen( light );
 }
 
 } // namespace ggx

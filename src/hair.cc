@@ -118,54 +118,6 @@ static mrt::lw::V3<double> tubeNormal( mrt::lw::V3<double> e, mrt::lw::V3<double
 	e = e - T * ( mrt::lw::dotv( e, T ) / max( 1e-300, mrt::lw::dotv( T, T ) ) );
 	return mrt::lw::dotv( e, e ) > 0.0 ? mrt::lw::normalizev( e ) : other;
 }
-gmVector3 hairSurface::face( hit_t& hit ){
-	gmVector3 n = hit.getV() > 0.5 ? hit.getU() > 0.5 ? hit.getTangent() : -hit.getTangent() : hit.getNormal();
-	n.normalize();
-	return n;
-}
-bool hairSurface::leaves( hit_t& hit, const gmVector3& p, const gmVector3& d, double time, hit_t& out ) const {
-	if( !impl ) return false;
-	const int prim = hit.getHitFaceIndex(), strand = impl->segStrand[prim];
-	const int s0 = impl->strandFirstSeg[strand], ns = impl->strandFirstSeg[strand+1] - s0;
-	double u = max( 0.0, min( 1.0, hit.getU() * max( 1, ns ) - ( prim - s0 ) ) ), t;
-	int k;
-	const gmVector3 n0 = hit.getNormal(), f0 = face( hit );
-	mrt::lw::V3<double> n = mrt::lw::v3( f0[0], f0[1], f0[2] );
-	int tip = hit.getV() > 0.5 ? hit.getU() > 0.5 ? 1 : -1 : 0;
-	// (about the crossing: the middle line at u, out by the radius, against the taper's part of the normal)
-	float P[16];
-	double x[3] = { 0, 0, 0 };
-	{
-		impl->pointsAt( prim, time, P );
-		const double v = 1 - u, w[4] = { v*v*v / 6, ( 3*u*u*u - 6*u*u + 4 ) / 6, ( -3*u*u*u + 3*u*u + 3*u + 1 ) / 6, u*u*u / 6 };
-		const gmVector3 T = hit.getTangent();
-		gmVector3 a = n0 - T * ( dot( n0, T ) / max( 1e-300, dot( T, T ) ) );
-		a.normalize();
-		double r = 0;
-		for( int i = 0; i < 4; i++ ) r += w[i] * P[4*i+3];
-		for( int c = 0; c < 3; c++ ){ for( int i = 0; i < 4; i++ ) x[c] += w[i] * P[4*i+c];  x[c] = tip ? p[c] : x[c] + a[c] * r; }
-	}
-	auto piece = [&]( int step, mrt::strand::Piece<double>& Q ){
-		if( prim + step < s0 || prim + step >= s0 + ns ) return false;
-		impl->pointsAt( prim + step, time, P );
-		for( int i = 0; i < 4; i++ ){ Q.c[i] = mrt::lw::v3( P[4*i] - x[0], P[4*i+1] - x[1], P[4*i+2] - x[2] );  Q.r[i] = P[4*i+3]; }
-		return true;
-	};
-	if( !mrt::strand::leaves( piece, mrt::lw::v3( d[0], d[1], d[2] ), n, u, t, k, tip, material::hairTips ) ) return false;
-	mrt::strand::Piece<double> Q;
-	piece( k, Q );
-	mrt::lw::V3<double> c, T, c2;
-	double r, r1;
-	mrt::strand::middle( Q, u, c, T, c2, r, r1 );
-	out = hit;
-	out.setT( t );
-	if( tip ) n = tubeNormal( mrt::lw::v3( d[0], d[1], d[2] ) * t - c, T, mrt::lw::v3( -d[0], -d[1], -d[2] ) );
-	out.setNormal( gmVector3( n.x, n.y, n.z ) );
-	out.setHitFaceIndex( prim + k );
-	out.setUV( ( ( prim + k - s0 ) + u ) / max( 1, ns ), tip ? 1.0 : 0.0 );
-	out.setTangent( gmVector3( T.x, T.y, T.z ), 1.0 );
-	return true;
-}
 bool hairSurface::colorAt( hit_t& hit, gmVector3& c ) const {
 	if( !impl || impl->col.empty() ) return false;
 	const int prim = hit.getHitFaceIndex();
@@ -937,7 +889,7 @@ void hairSurface::read( istream& ins, surface_t* previous ){
 		}
 	}
 	vertexKeys = K > 1 ? K : 0;		// surface_t: the strands move within the shutter
-	impl->farFrom = material::farHair ? mrt::hairFarFrom( wide ) : 1e30;
+	impl->farFrom = mrt::hairFarFrom( wide );
 
 	RTCDevice dev = hairDevice();
 	impl->scene = rtcNewScene( dev );
@@ -957,25 +909,24 @@ void hairSurface::read( istream& ins, surface_t* previous ){
 	rtcCommitGeometry( g );
 	rtcAttachGeometryByID( impl->scene, g, SIDES );
 	rtcReleaseGeometry( g );
-	if( material::hairTips ){		// mrt-206: Embree's round curves are open at both ends, OptiX's are closed by flat discs (OPTIX_CURVE_ENDCAP_ON)
-		RTCGeometry e = rtcNewGeometry( dev, RTC_GEOMETRY_TYPE_ORIENTED_DISC_POINT );
-		const size_t ends = 2 * ( impl->strandFirstSeg.size() - 1 );
-		if( K > 1 ) rtcSetGeometryTimeStepCount( e, K );
-		for( int k = 0; k < K; k++ ){
-			const vector<float>& c = k == 0 ? impl->cp : impl->cpKey[k-1];
-			float* vb = (float*)rtcSetNewGeometryBuffer( e, RTC_BUFFER_TYPE_VERTEX, k, RTC_FORMAT_FLOAT4, 4 * sizeof(float), ends );
-			float* nb = (float*)rtcSetNewGeometryBuffer( e, RTC_BUFFER_TYPE_NORMAL, k, RTC_FORMAT_FLOAT3, 3 * sizeof(float), ends );
-			for( size_t i = 0; i < ends; i++ ){
-				const float* P = &c[ 4 * (size_t)impl->segFirst[ endSegment( impl->strandFirstSeg.data(), (int)i ) ] ] + ( i & 1 ? 4 : 0 );
-				for( int a = 0; a < 4; a++ ) vb[4*i+a] = ( P[a] + 4 * P[4+a] + P[8+a] ) / 6;
-				for( int a = 0; a < 3; a++ ) nb[3*i+a] = ( P[8+a] - P[a] ) * ( i & 1 ? 0.5f : -0.5f );
-			}
+	// mrt-206: Embree's round curves are open at both ends, OptiX's are closed by flat discs (OPTIX_CURVE_ENDCAP_ON)
+	RTCGeometry e = rtcNewGeometry( dev, RTC_GEOMETRY_TYPE_ORIENTED_DISC_POINT );
+	const size_t ends = 2 * ( impl->strandFirstSeg.size() - 1 );
+	if( K > 1 ) rtcSetGeometryTimeStepCount( e, K );
+	for( int k = 0; k < K; k++ ){
+		const vector<float>& c = k == 0 ? impl->cp : impl->cpKey[k-1];
+		float* vb = (float*)rtcSetNewGeometryBuffer( e, RTC_BUFFER_TYPE_VERTEX, k, RTC_FORMAT_FLOAT4, 4 * sizeof(float), ends );
+		float* nb = (float*)rtcSetNewGeometryBuffer( e, RTC_BUFFER_TYPE_NORMAL, k, RTC_FORMAT_FLOAT3, 3 * sizeof(float), ends );
+		for( size_t i = 0; i < ends; i++ ){
+			const float* P = &c[ 4 * (size_t)impl->segFirst[ endSegment( impl->strandFirstSeg.data(), (int)i ) ] ] + ( i & 1 ? 4 : 0 );
+			for( int a = 0; a < 4; a++ ) vb[4*i+a] = ( P[a] + 4 * P[4+a] + P[8+a] ) / 6;
+			for( int a = 0; a < 3; a++ ) nb[3*i+a] = ( P[8+a] - P[a] ) * ( i & 1 ? 0.5f : -0.5f );
 		}
-		rtcSetGeometryIntersectFilterFunction( e, hairFilter );
-		rtcCommitGeometry( e );
-		rtcAttachGeometryByID( impl->scene, e, ENDS );
-		rtcReleaseGeometry( e );
 	}
+	rtcSetGeometryIntersectFilterFunction( e, hairFilter );
+	rtcCommitGeometry( e );
+	rtcAttachGeometryByID( impl->scene, e, ENDS );
+	rtcReleaseGeometry( e );
 	rtcCommitScene( impl->scene );
 	const double secs = chrono::duration<double>( chrono::steady_clock::now() - tStart ).count();
 	cerr << "hair: " << nStrands << " strands, " << impl->segFirst.size() << " curve segments";

@@ -63,6 +63,8 @@ using namespace std;
 #include "displace.h"
 #include "finds.h"
 #include "lamp_learn.h"
+#include "options.h"
+#include "lamp_table.h"
 #include <random>
 #include <memory>
 #ifdef MRAY_HAVE_GPU
@@ -111,12 +113,10 @@ static std::vector<gmVector3> baseVar;			// pilot sample variances (pilotNoise)
 static std::vector<uint8_t>   refineFlag;		// the pixel's pilot samples disagreed
 static std::atomic<long>   refinedPixels(0);
 
-// --stratify on (default): lens, area-light and SSS samples stratified over each
-// pixel's samples (sampler.h). --denoise (or `denoise on` in the scene): Open Image
+// Lens, area-light and SSS samples are stratified over each pixel's samples (sampler.h). --denoise (or `denoise on` in the scene): Open Image
 // Denoise on the float image, guided by the first-hit albedo and normal averaged
 // over each pixel's samples; pixels whose first hit is ink (hatching, stippling,
 // edges) keep their own colour (see denoise.cc).
-static bool                stratify = true;
 // --gpu: the path-traced image on an NVIDIA GPU (gpu/gpu_render.h; make GPU=1)
 static bool                useGpu = false;
 static int                 denoiseOpt = -1;		// -1: as the scene says; 0 off; 1 on
@@ -174,8 +174,9 @@ static const double STAR_CORE = optics::STAR_CORE;
 static Camera cam;
 static TracedLens tracedLens;	// cam.traced
 static PsfTable   psfTable;		// cam.diffract
-// mrt-186 `glare_wavelengths`: its running sums (psfPixelDensity); empty: off
+// mrt-186: its running sums (camera_optics.h psfPixelDensity), by which a camera ray's wavelengths share it; empty: by the ray's one film point (cameraInit)
 static std::vector<double> psfSums;
+static const double* psfSat( void ){ return psfSums.empty() ? nullptr : psfSums.data(); }
 static int        psfBlades = -1;	// the table's blades and rotation, kept from frame to frame
 static double     psfRot = 0;
 static GlareTable glareTable;	// cam.glareF > 0, built once
@@ -300,15 +301,15 @@ static void cameraInit( const char* design = nullptr ){
 					std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
 		}
 	}
-	// mrt-92: `glare S` is the traced stars, i.e. diffraction (glare_image on: image-space)
+	// mrt-92: `glare S` is the traced stars, i.e. diffraction
 	const BloomSettings& post = scene.settings.post;
-	const bool tracedStars = post.glare > 0.0 && !post.glareImage;
+	const bool tracedStars = post.glare > 0.0;
 	psfSums.clear();
 	if( ts.diffraction || tracedStars ){
 		if( !cam.traced && cam.aperture > 0.0 ) cam.diffD = 2.0 * cam.aperture * ts.mmPerUnit;
 		if( cam.diffD <= 0.0 )
 			cerr << ( ts.diffraction ? "diffraction: needs `lens` or an `aperture`; ignored"
-				: "glare: the traced stars need `lens` or an `aperture` (or `glare_image on`); ignored" ) << endl;
+				: "glare: the traced stars need `lens` or an `aperture`; ignored" ) << endl;
 		else{
 			cam.diffract = cam.pickLambda = true;
 			const int b = cam.blades >= 3 ? cam.blades : 0;
@@ -334,12 +335,11 @@ static void cameraInit( const char* design = nullptr ){
 			}
 			else cam.kPsf = 1e-6 / cam.diffD * -cam.wr;
 			// mrt-186: the point drawn in the pixel is averaged away, so nothing else may use it
-			if( scene.settings.glareWavelengths ){
-				const char* user = view.getFilmGrains().on() && !view.getFilmGrains().fromImage ? "film_grains"
-					: cam.lens.distortion != 0.0 ? "lens_distortion" : cam.lens.catEye > 0.0 ? "bokeh_cat_eye" : nullptr;
-				if( user ) cerr << "glare_wavelengths: ignored (" << user << " uses the sample's own point in the pixel)" << endl;
-				else buildPsfSums( psfTable, psfSums );
-			}
+			const char* user = view.getFilmGrains().on() && !view.getFilmGrains().fromImage ? "film_grains"
+				: cam.lens.distortion != 0.0 ? "lens_distortion" : cam.lens.catEye > 0.0 ? "bokeh_cat_eye" : nullptr;
+			const bool path = scene.settings.integrator == INTEGRATOR_PATH;		// (`whitted` by the one point, on both sides)
+			if( path && !user ) buildPsfSums( psfTable, psfSums );
+			if( path && user ) cerr << "diffraction: most camera rays count for one wavelength (" << user << " uses the sample's own point in the pixel)" << endl;
 			cerr << "diffraction: pupil " << cam.diffD << " mm; lambda / D at 550 nm = "
 				<< 550e-6 / cam.diffD << " rad, " << 550.0 * cam.kPsf << ( cam.traced ? " mm" : " units" )
 				<< " on the film" << ( ts.diffraction ? "" : " (glare: traced stars)" ) << endl;
@@ -376,15 +376,14 @@ static void cameraInit( const char* design = nullptr ){
 
 	// mrt-92: veiling glare, the optics' scatter PSF on each camera ray (bloom.h)
 	cam.glareF = 0.0;
-	if( post.bloom > 0.0 && !post.image ){
+	if( post.bloom > 0.0 ){
 		if( glareTable.n == 0 ){
 			buildGlareTable( glareTable );
 			cerr << "bloom: the eye's scatter PSF (Vos 1984), wings " << glareTable.wingMass
 				<< " of the light" << endl;
 		}
 		cam.glareF = std::min( post.bloomEye ? glareTable.wingMass : post.bloom, 1.0 );
-		cerr << "bloom: traced veiling glare, " << cam.glareF << " of each pixel's light scattered"
-			" by the eye's PSF wings (bloom_radius and bloom_threshold are image-space only)" << endl;
+		cerr << "bloom: traced veiling glare, " << cam.glareF << " of each pixel's light scattered by the eye's PSF wings" << endl;
 	}
 }
 
@@ -520,15 +519,14 @@ static optics::LensFrame<double> lensFrame( const Camera& cam ){
 //  rays by the balance heuristic (starWeight; theirs is starSkip)
 static gmVector3 starNee( const Camera& cam, const double* rect, double fx0, double fy0, const double* lams, const double* lbs, double u, double v, double time ){
 	double e0, e1, e2, unused;
-	if( pixSamp.stratify ){ stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  stratified2D( DIM_STAR_B, 0, 1, e0, unused ); }
-	else{ e0 = randDouble();  e1 = randDouble();  e2 = randDouble(); }
+	stratified2D( DIM_STAR_A, 0, 1, e1, e2 );  stratified2D( DIM_STAR_B, 0, 1, e0, unused );
 	gmVector3 y, ny, E;
 	double pA;
 	if( !scene.starEmitter( e0, e1, e2, y, ny, pA, E ) || !( pA > 0.0 ) ) return gmVector3();
 	const optics::LensSystem& L = *cam.glass;
 	double area0;
 	// mrt-186: with the pixel's averages, all from the pixel's middle (heroLens's StarTail the same)
-	const double* sat = psfSums.empty() ? nullptr : psfSums.data();
+	const double* sat = psfSat();
 	if( sat ) fx0 = 0.5 * ( rect[0] + rect[2] ), fy0 = 0.5 * ( rect[1] + rect[3] );
 	const optics::V3<double> pr = optics::sampleExitPupil<double>( L, fx0, fy0, u, v, area0 );
 	auto V = []( const gmVector3& a ){ return optics::v3<double>( a[0], a[1], a[2] ); };
@@ -596,8 +594,7 @@ static gmVector3 glareDirect( const gmVector3& o, const gmVector3& w0, double la
 	gmVector3 sum;
 	// one point on the lamps
 	double e0, e1, e2, unused;
-	if( pixSamp.stratify ){ stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  stratified2D( DIM_GLARE_B, 0, 1, e0, unused ); }
-	else{ e0 = randDouble();  e1 = randDouble();  e2 = randDouble(); }
+	stratified2D( DIM_GLARE_A, 0, 1, e1, e2 );  stratified2D( DIM_GLARE_B, 0, 1, e0, unused );
 	gmVector3 y, Le;
 	double pNee;
 	if( scene.glareLamp( o, lambda, e0, e1, e2, y, pNee, Le, time ) && pNee > 0.0 ){
@@ -612,11 +609,10 @@ static gmVector3 glareDirect( const gmVector3& o, const gmVector3& w0, double la
 				sum += Le * ( cam.glareF * g / ( M * g + pNee ) );
 		}
 	}
-	// ... and one of the environment, a sun in it above all
+	// mrt-202: ... and one of the environment, a sun in it above all
 	if( scene.glareSkyOn() ){
 		double u, v;
-		if( pixSamp.stratify ) stratified2D( DIM_GLARE_SKY, 0, 1, u, v );
-		else{ u = randDouble();  v = randDouble(); }
+		stratified2D( DIM_GLARE_SKY, 0, 1, u, v );
 		gmVector3 wi;
 		if( scene.glareSkyPoint( u, v, wi, pNee, Le ) ){
 			const double g = optics::glarePdf<double>( G, optics::glareHav<double>( w0d, v3d( wi ) ) );
@@ -630,7 +626,7 @@ static gmVector3 glareDirect( const gmVector3& o, const gmVector3& w0, double la
 	for( int j = 0; j < optics::GLARE_RAYS; j++ ){
 		double u, v, g;
 		// mrt-186, with glare_aimed: spread evenly over all of the pixel's lamp rays
-		if( pixSamp.stratify && aimMap.on() ) stratified2D( DIM_GLARE_RAYS, j, optics::GLARE_RAYS, u, v );
+		if( aimMap.on() ) stratified2D( DIM_GLARE_RAYS, j, optics::GLARE_RAYS, u, v );
 		else{ u = randDouble();  v = randDouble(); }
 		const optics::V3<double> w = optics::glareScatter<double>( G, w0d, u, v, g );
 		if( !( g > 0.0 ) ) continue;
@@ -727,7 +723,7 @@ static void frame_read( istream& ins )
 			string v;  ins >> v;
 			if( !readNoiseSamples( v, sceneNoiseSamples ) ) cerr << "noise_samples: on, off or M[,GRAIN] (M: most samples a pixel and pass, 1 to " << mrt::noise::MOST << "), not '" << v << "'" << endl;
 		}
-		// integrator / max_bounces / tonemap / exposure, also allowed in the frame
+		// integrator / tonemap / exposure, also allowed in the frame
 		else if( readRenderSetting( cmd, ins, scene.settings ) ) {}
 		// Read in the thread options
 		else if( cmd == "") {
@@ -759,19 +755,8 @@ static void readPicture( std::istringstream& in, const std::string& text ){
 	readCounted( in );
 }
 
-#ifdef MRAY_HAVE_GPU
-// --pieces: a number for all that makes a picture's light: the scene's text, the size and times of every file read for
-//  it, this program, the options and the MRT_ switches (but those that name outputs, or say how it runs and not what
-//  it draws). The seed, the passes and the size stand in the pieces' own names and heads
-static uint64_t pictureKey( int argc, char* argv[], const std::string& text ){
-	pieces::Key key;
-	key.add( text );
-	filestamp::Stamps files = filestamp::seen;
-	files["/proc/self/exe"] = filestamp::look( "/proc/self/exe" );
-	if( !scene.settings.envPath.empty() ) files[scene.settings.envPath] = filestamp::look( scene.settings.envPath );
-	const std::string lens = view.getTraced().lens;
-	if( !lens.empty() ) files[lens] = filestamp::look( lens );
-	for( const auto& f : files ){ key.add( f.first );  key.add( f.second.size );  key.add( f.second.mtime );  key.add( f.second.ctime ); }
+// the options and the MRT_ switches (but those that name outputs, or say how it runs and not what it draws)
+static void addOptions( pieces::Key& key, int argc, char* argv[] ){
 	for( int i = 1; i < argc; i++ ){
 		const std::string a = argv[i];
 		if( a == "--sequence" || a == "--linear-out" || a == "--threads" || a == "--seed" || a == "--pieces" || a == "--grain-frame" ){ i++;  continue; }
@@ -782,19 +767,49 @@ static uint64_t pictureKey( int argc, char* argv[], const std::string& text ){
 	for( char** e = environ; e && *e; e++ ) if( !strncmp( *e, "MRT_", 4 ) && strncmp( *e, "MRT_GPU_", 8 ) ) env.push_back( *e );
 	std::sort( env.begin(), env.end() );
 	for( const std::string& e : env ) key.add( e );
+}
+// mrt-212 (lamp_table.h): the block of frames that this picture belongs to, by its line of the --sequence
+struct LearnBlock {
+	std::string from, to, path;	// the scenes of its first and its last frame; the table's file
+	long long block = 0;
+	bool only = false;			// this turn of the loop learns it, and draws nothing
+	bool last = false;			// ... by its last frame: only how many lamp paths that one wants
+	uint64_t made = 0;
+	LampTable table;
+	bool on( void ) const { return !from.empty(); }
+};
+static LearnBlock learnBlockOf;
+static uint64_t learnBlockSeed( long long block ){
+	pieces::Key k;
+	k.add( std::string( "a block's places" ) );
+	k.add( block );
+	return k.h;
+}
+#ifdef MRAY_HAVE_GPU
+// --pieces: a number for all that makes a picture's light: the scene's text, the size and times of every file read for
+//  it, this program and its options. The seed, the passes and the size stand in the pieces' own names and heads
+static uint64_t pictureKey( int argc, char* argv[], const std::string& text ){
+	pieces::Key key;
+	key.add( text );
+	filestamp::Stamps files = filestamp::seen;
+	files["/proc/self/exe"] = filestamp::look( "/proc/self/exe" );
+	if( !scene.settings.envPath.empty() ) files[scene.settings.envPath] = filestamp::look( scene.settings.envPath );
+	const std::string lens = view.getTraced().lens;
+	if( !lens.empty() ) files[lens] = filestamp::look( lens );
+	for( const auto& f : files ){ key.add( f.first );  key.add( f.second.size );  key.add( f.second.mtime );  key.add( f.second.ctime ); }
+	addOptions( key, argc, argv );
+	if( learnBlockOf.on() ) key.add( LampTable::sum( learnBlockOf.table.text() ) );		// (the places a block's frames share)
 	return key.h;
 }
 #endif
 
 // mray --sequence: the last picture's surfaces, out of the scene while the next one is
 //  read, with what tells whether that one has the same: their part of the scene file
-//  (scene_text.h), the files they were read from (file_stamp.h), and whether bumps were
-//  made into relief. accel (CPU): the tree over them.
+//  (scene_text.h), the files they were read from (file_stamp.h). accel (CPU): the tree over them.
 struct KeptSurfaces {
 	bool valid = false;
 	std::string text;
 	filestamp::Stamps files;
-	bool reliefBump = false;
 	std::list<surface_t*> surfaces;
 	std::vector<surface_t*> replaced;
 	Accel* accel = NULL;
@@ -971,7 +986,7 @@ static void aimSample( const Camera& cam, ray_t& r, double time, const PathLanes
 //  weight where the lens spreads colour by more than a pixel. The hero's film point is even over the whole picture
 //  (the same total weight from every pixel in a pass), so the balance heuristic of Wilkie et al. 2014 (eq. 8 to 10) has one film
 //  density for all four: 1 inside the picture (camera_optics.h heroLens). What only the hero can carry stays at its pixel.
-//  lensOut: where a sample puts light for other pixels; null (a pilot, the guide, adaptive sampling): each stays at home
+//  lensOut: where a sample puts light for other pixels; null (a pilot, adaptive sampling): each stays at home
 static bool lensWide = false;
 typedef std::unordered_map<size_t, gmVector3> LensLight;
 static thread_local LensLight* lensOut = nullptr;
@@ -984,8 +999,6 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	rngSeed( sd, (uint64_t)py * cam.numX + px, (uint64_t)k + 1 );
 
 	// the camera ray's first hit: stratified across the pixel, AOVs noted
-	pixSamp.stratify = stratify;
-	pixSamp.even = scene.settings.evenLightSamples;
 	pixSamp.primary = true;
 	pixSamp.seed = sd;   pixSamp.pixel = (uint64_t)py * cam.numX + px;
 	pixSamp.k = k;   pixSamp.count = count > 0 ? count : noiseMode ? noiseMax : nSqrd;
@@ -995,8 +1008,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	double x, y;
 	if( noiseMode ){		// the sub-pixel point from its own Sobol dimension
 		double u, v;
-		if( stratify ) stratified2D( DIM_PIXEL, 0, 1, u, v );
-		else{ u = randDouble();  v = randDouble(); }
+		stratified2D( DIM_PIXEL, 0, 1, u, v );
 		x = px + u;   y = py + v;
 	}
 	else{
@@ -1011,9 +1023,9 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	double time = ( jitter + slice ) / nSqrd;
 	// path mode: the shutter time from the Sobol sampler, so any 2^m samples from a
 	// multiple of 2^m (the adaptive pass's first 4 too) cover the whole shutter
-	if( stratify && scene.settings.integrator == INTEGRATOR_PATH && nSqrd > 1 )
+	if( scene.settings.integrator == INTEGRATOR_PATH && nSqrd > 1 )
 		time = shutterTimeStratified( jitter );
-	if( noiseMode ) time = stratify ? shutterTimeStratified( jitter ) : jitter;
+	if( noiseMode ) time = shutterTimeStratified( jitter );
 	if( scene.passTime >= 0.0 ) time = scene.passTime;		// mrt-206: merging: the pass's (merge.h passTimes)
 
 	// mrt-209: from here on `cam` is the camera at this sample's time
@@ -1049,18 +1061,11 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	int hero0 = 0;
 	if( cam.pickLambda ){
 		double u, v;
-		if( stratify ){
-			stratified2D( DIM_CAMLAMBDA, 0, 1, u, v );
-			// mrt-106: the path lanes' offset stratified (camera_optics.h heroStratU)
-			if( lone ) u = scene.loneU( passSet ? scene.passU : u / optics::HERO_N, v, often );
-			else if( passSet ) hero0 = merge::passHero( scene.passU, scene.spectralLanes(), v ), u = v;
-			else if( camLanes ) u = optics::heroStratU( u, v );
-		}
-		else{
-			u = randDouble();
-			if( lone ) u = scene.loneU( passSet ? scene.passU : fmod( u, 1.0 / optics::HERO_N ), randDouble(), often );
-			else if( passSet ) hero0 = merge::passHero( scene.passU, scene.spectralLanes(), u );
-		}
+		stratified2D( DIM_CAMLAMBDA, 0, 1, u, v );
+		// mrt-106: the path lanes' offset stratified (camera_optics.h heroStratU)
+		if( lone ) u = scene.loneU( passSet ? scene.passU : u / optics::HERO_N, v, often );
+		else if( passSet ) hero0 = merge::passHero( scene.passU, scene.spectralLanes(), v ), u = v;
+		else if( camLanes ) u = optics::heroStratU( u, v );
 		if( lone && passSet ) hero0 = std::min( optics::HERO_N - 1, (int)( ( u - scene.passU ) * optics::HERO_N + 0.5 ) );
 		lambda = scene.cameraWavelength( u, lbeta );
 		for( int k = 0; k < optics::HERO_N; k++ ){
@@ -1079,8 +1084,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	int aimBin = 0;
 	if( cam.glareF > 0.0 && !aimRay ){
 		double uSel;
-		if( stratify ) stratified2D( DIM_GLARE, 0, 1, uSel, glV );
-		else{ uSel = randDouble();  glV = randDouble(); }
+		stratified2D( DIM_GLARE, 0, 1, uSel, glV );
 		if( !aimMap.on() ){
 			glScat = uSel < cam.glareF;
 			if( glScat ) glU = uSel / cam.glareF;
@@ -1107,15 +1111,13 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	const bool starsHere = cam.stars && !glScat && !aimRay;
 	double su = 0.0, sv = 0.0;		// the diffraction draw
 	if( cam.diffract ){
-		if( stratify ) stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
-		else{ su = randDouble();  sv = randDouble(); }
+		stratified2D( DIM_DIFFRACT, 0, 1, su, sv );
 	}
 	const optics::PsfView psfView = { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit };
 	// the traced lens: from the film point through the glass (camera_optics.h heroLens)
 	if( cam.traced ){
 		double u, v;
-		if( stratify ) pupilStratified( u, v );
-		else{ u = randDouble();  v = randDouble(); }
+		pupilStratified( u, v );
 		// the pixel on the film (mm; the film is the image turned over)
 		const double ur0 = cam.llu + px * cam.ru, vr0 = cam.llv + py * cam.rv;
 		const double rect[4] = { -( ur0 + cam.ru ) * cam.filmScale, -( vr0 + cam.rv ) * cam.filmScale,
@@ -1129,7 +1131,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		if( starsHere ) stars = starNee( cam, rect, fx0, fy0, lams, lbs, u, v, time );
 		if( !optics::heroLens<double>( *cam.glass, cam.diffract ? &psfView : nullptr, cam.kPsf,
 				fx0, fy0, wide ? film : rect, lams, lbs, u, v, su, sv, lo, ld, camWeight, wh, wm, starsHere ? STAR_CORE : 0.0, starsHere ? &tail : nullptr,
-				camLanes || wide ? wLane : nullptr, psfSums.empty() ? nullptr : psfSums.data(), wide ? land : nullptr, lone ? often : nullptr ) )
+				camLanes || wide ? wLane : nullptr, psfSat(), wide ? land : nullptr, lone ? often : nullptr ) )
 			return stars * glW;	// the lens blocks it: vignetting
 		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
 		const double s = 1.0 / cam.glass->mmPerUnit, zp = cam.glass->pupilZ;
@@ -1144,7 +1146,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 		const double ur0 = cam.llu + px * cam.ru, vr0 = cam.llv + py * cam.rv;
 		const double rect[4] = { ur0, vr0, ur0 + cam.ru, vr0 + cam.rv };
 		optics::heroPsf<double>( psfView, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, camLanes ? wLane : nullptr,
-			psfSums.empty() ? nullptr : psfSums.data(), rect, ur, vr, lone ? often : nullptr );
+			psfSat(), rect, ur, vr, lone ? often : nullptr );
 		wHero = gmVector3( wh[0], wh[1], wh[2] );   wMis = gmVector3( wm[0], wm[1], wm[2] );
 		thisRay.set_dir( ( ur + dx )*cam.U + ( vr + dy )*cam.V + cam.wr*cam.W );
 	}
@@ -1155,8 +1157,7 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 	// after the time, so scenes without an aperture draw exactly the numbers they always did.
 	if( !cam.traced && cam.aperture > 0 ){
 		double lx, ly;
-		if( stratify ) lensPointStratified( lx, ly );
-		else           lensPoint( lx, ly );
+		lensPointStratified( lx, ly );
 		throughBarrel( cam, fx, fy, lx, ly );
 		gmVector3 focusPt = cam.eye + thisRay.get_dir() * ( cam.focusDist / cam.wr * -1.0 );
 		gmVector3 o = cam.eye + ( lx * cam.aperture ) * cam.U + ( ly * cam.aperture ) * cam.V;
@@ -1233,7 +1234,6 @@ static gmVector3 samplePixel( unsigned px, unsigned py, int cell, int slice, int
 				};
 				thisRay.diff.dx = turn( thisRay.diff.dx );
 				thisRay.diff.dy = turn( thisRay.diff.dy );
-				scene.lampTurnedDiff( thisRay.get_origin(), wg, time, thisRay.diff );
 			}
 		}
 	}
@@ -1315,9 +1315,6 @@ static void initBaseCount( void ){
 // film_grains (mrt-96, film_grains.h): every camera sample is also kept by where it
 //  hit the film, for the grains it lands on
 static FilmSamples filmSamples;
-// mrt-121: the guiding passes' per-pixel sums and samples, kept in the frame (trainGuide)
-static std::vector<gmVector3> guideSum;
-static int guideN = 0;
 static gmVector3 filmSample( unsigned px, unsigned py, int cell, int slice, int k ){
 	const gmVector3 c = samplePixel( px, py, cell, slice, k );
 	if( filmSamples.on() )
@@ -1423,8 +1420,7 @@ static void renderTile( int tile ){
 				sum += filmSample( px, py, cell, slice, k );
 				if( wantAov ){ alb += pixSamp.albedo;  nor += pixSamp.normal;  ink += pixSamp.ink; }
 			}
-			// mrt-121: with guiding, the training passes' samples too (see trainGuide)
-			finalImage[i] = guideN ? ( sum + guideSum[i] ) / (double)( nSqrd + guideN ) : sum / (double)nSqrd;
+			finalImage[i] = sum / (double)nSqrd;
 			if( wantAov ){
 				aovAlbedo[i] = alb / (double)nSqrd;
 				aovNormal[i] = nor / (double)nSqrd;
@@ -1595,96 +1591,6 @@ static void runTiles( int numThreads, int numTiles, const char* what, void (*wor
 static bool heavyCheck = false;		// --heavy-check (finds.h)
 static bool tilesQuiet = false;		// no progress lines (mrt-193: a picture of many short passes)
 
-// mrt-118 path guiding (guiding.h): the training passes before the frame. Pass k takes
-//  2^k samples per pixel from its own seed (never the image's, nor the pilot's); tracePath
-//  records their bounces into the SD-tree.
-//
-// mrt-121: guideSum keeps each pixel's sum of the passes' samples (guideN of them), and
-//  with fixed sampling the frame is (its samples + these) / (nSqrd + guideN): every pass
-//  is an unbiased estimate of the pixel (pass k's samples given the tree the earlier
-//  passes built, whatever it is), so a sum with fixed weights is too. Otherwise (adaptive,
-//  noise target, film grains, merged with lamp paths) they are thrown away.
-//  The weights are the sample counts. Mueller et al. 2017 weigh the passes by their
-//  inverse variance, but a variance estimated from the same samples correlates the
-//  weights with the values (a small bias), and an unguided first pass is only 1 spp of
-//  T anyway. Between passes guidePixelEst (3 x 3 box of the mean, mean of RGB) becomes
-//  scene.guidePixel for the next pass's and the frame's adjoint-driven roulette.
-static int guideK0 = 0, guideK1 = 0;
-static uint64_t guideSeed = 0;
-static std::vector<float> guidePixelEst;
-static void guideTile( int tile ){
-	const int tilesX = ( cam.numX + TILE - 1 ) / TILE;
-	const unsigned x0 = ( tile % tilesX ) * TILE,   y0 = ( tile / tilesX ) * TILE;
-	const unsigned x1 = std::min( x0 + TILE, cam.numX ),   y1 = std::min( y0 + TILE, cam.numY );
-	// these samples are kept in the frame and there are fewer of them than strata, so
-	//  each takes a random one (two of samplePlan's permutations, for the sub-pixel cell and the
-	//  shutter slice): cell k would cover only the pixel's left edge and bias the frame
-	for( unsigned py = y0; py < y1; py++ )
-		for( unsigned px = x0; px < x1; px++ )
-			for( int k = guideK0; k < guideK1; k++ ){
-				int row, cell, slice;
-				samplePlan( px, py, k % nSqrd, row, cell, guideSeed );
-				samplePlan( px, py, k % nSqrd, row, slice, ~guideSeed );
-				guideSum[px + (size_t)py*cam.numX] += samplePixel( px, py, cell, slice, k, guideSeed );
-			}
-}
-static void guideEstimate( void ){
-	const int W = cam.numX, H = cam.numY;
-	guidePixelEst.assign( (size_t)W * H, 0.0f );
-	for( int y = 0; y < H; y++ )
-		for( int x = 0; x < W; x++ ){
-			double s = 0.0;
-			int c = 0;
-			for( int dy = -1; dy <= 1; dy++ )
-				for( int dx = -1; dx <= 1; dx++ ){
-					const int qx = x + dx, qy = y + dy;
-					if( qx < 0 || qy < 0 || qx >= W || qy >= H ) continue;
-					const gmVector3& g = guideSum[qx + (size_t)qy*W];
-					const double m = ( g[0] + g[1] + g[2] ) / 3.0;
-					if( std::isfinite( m ) ) s += m;
-					c++;
-				}
-			guidePixelEst[x + (size_t)y*W] = (float)( s / ( (double)c * guideN ) );
-		}
-	scene.guidePixel = guidePixelEst.data();
-	scene.guidePixels = guidePixelEst.size();
-}
-
-// train the scene's guide: passes of 1, 2, 4, ... samples per pixel, T in all (the
-//  scene's guiding_train, else a quarter of the frame's samples, at least 3)
-static void trainGuide( guiding::SDTree& tree, int numThreads, int numTiles ){
-	double lo[3], hi[3];
-	scene.sceneBox( lo, hi );
-	tree.init( lo, hi );
-	if( scene.settings.guidingSpatial > 0.0 ) tree.setSpatialC( scene.settings.guidingSpatial );
-	const int perPixel = noiseMode ? noiseMax : nSqrd;
-	const int T = scene.settings.guidingTrain > 0 ? scene.settings.guidingTrain : std::max( 3, perPixel / 4 );
-	scene.guide = &tree;
-	scene.guideRecord = true;
-	guideSum.assign( (size_t)cam.numX * cam.numY, gmVector3() );
-	guideN = 0;
-	int done = 0;
-	for( int k = 0; done + ( 1 << k ) <= T; k++ ){
-		guideK0 = done;  guideK1 = done + ( 1 << k );
-		guideSeed = seed ^ 0x6D72742D313138ULL ^ (uint64_t)k;
-		char what[64];
-		snprintf( what, sizeof( what ), "guiding pass %d (%d spp)", k + 1, 1 << k );
-		runTiles( numThreads, numTiles, what, guideTile );
-		tree.refine();
-		done = guideK1;
-		guideN = done;
-		guideEstimate();
-	}
-	scene.guideRecord = false;
-	// the frame takes the passes' samples with fixed sampling only (adaptive and the noise
-	//  target decide per pixel how many samples it takes; film grains keep each sample). mrt-212: nor with merging: these
-	//  samples ran before any lamp path, so what they leave to the lamp paths' hits nobody brought them
-	if( adaptive || noiseMode || filmSamples.on() || scene.merges.on ) guideN = 0;
-	cerr << "guiding: " << tree.passes() << " training passes, " << done << " samples per pixel"
-		<< ( guideN ? " (kept in the frame)" : "" ) << "; "
-		<< tree.leaves() << " spatial leaves (C " << tree.spatialCValue() << "), " << tree.sampleNodes() << " directional nodes" << endl;
-}
-
 // mrt-186, `glare_aimed`: the first pass. Its rays have their own seed and only make the map
 //  (glare_aim.h): none is added to the picture, so the picture's mean does not depend on it.
 static std::vector<std::vector<optics::AimHit>> aimHits;		// a tile's
@@ -1697,7 +1603,7 @@ static void aimTile( int tile ){
 	for( unsigned py = y0; py < y1; py++ )
 		for( unsigned px = x0; px < x1; px++ )
 			for( int k = 0; k < aimPerPixel; k++ ){
-				int row, cell, slice;		// as guideTile: a random stratum each
+				int row, cell, slice;		// a random stratum each: there are fewer of them than strata, and cell k would be the pixel's left edge
 				samplePlan( px, py, k % nSqrd, row, cell, sd );
 				samplePlan( px, py, k % nSqrd, row, slice, ~sd );
 				AimRay r;
@@ -1761,7 +1667,6 @@ static void traceLampPaths( int count, int numThreads ){
 //  through glass. The same lamp paths and camera samples as without, in another order
 static double mergeStart = 2.0;		// --merge X: rad at the first pass, in pixel widths (0: off). mrt-193: on by default, c = 2
 static bool mergeAsked = false;		// --merge given: a picture that cannot merge is an error, not a note
-static std::string mergeTagsOut;	// --merge-tags F: a pixel's light of merge::TAGS kinds, floats, rows top to bottom
 static int mergePass = 0;
 static uint64_t mergeEach = 0;		// lamp paths a pass
 static std::vector<learn::Part> learnParts;	// (learnAims) what a pass leaves: its chunks of lamp paths, then its tiles; empty: no such pass
@@ -1833,7 +1738,7 @@ static void learnTile( int tile ){
 			px = std::min( cam.numX - 1, (unsigned)( ( bx + randDouble() ) * learnBlock ) );
 			py = std::min( cam.numY - 1, (unsigned)( ( by + randDouble() ) * learnBlock ) );
 		}
-		int row, cell, slice;		// as guideTile: a random stratum each
+		int row, cell, slice;		// a random stratum each
 		samplePlan( px, py, mergePass % nSqrd, row, cell, learnSeed );
 		samplePlan( px, py, mergePass % nSqrd, row, slice, ~learnSeed );
 		learnSum[bx + (size_t)by*learnX] += samplePixel( px, py, cell, slice, mergePass, learnSeed );
@@ -1844,7 +1749,8 @@ static void learnTile( int tile ){
 // a few chunks more, evenly out of a pass, with the table as it will be: what one of its lamp paths costs
 static int learnStride = 1;
 static void learnCost( int k ){ mergeLampChunk( k * learnStride + learnStride / 2 ); }
-static void learnAims( int numThreads ){
+//  taught (mrt-212, lamp_table.h): nothing is learned: this picture has these places, and one pass says how many lamp paths it wants with them
+static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 	const size_t pixels = finalImage.size();
 	learnBlock = (unsigned)std::ceil( std::sqrt( (double)pixels / learn::PIXELS ) );
 	learnX = ( cam.numX + learnBlock - 1 ) / learnBlock;   learnY = ( cam.numY + learnBlock - 1 ) / learnBlock;
@@ -1852,8 +1758,9 @@ static void learnAims( int numThreads ){
 	const int numTiles = (int)( ( learnX + TILE - 1 ) / TILE ) * (int)( ( learnY + TILE - 1 ) / TILE );
 	const double all = scene.lampPathsFrom( learn::SKY ) + scene.lampPathsFrom( learn::SUN ) + scene.lampPathsFrom( learn::NEAR );
 	if( !( all > 0.0 ) ){ cerr << "lamp learn: off (no lamp path here starts from what it teaches)" << endl;  return; }
+	scene.needAccel();
 	const auto t0 = std::chrono::steady_clock::now();
-	const int passes = std::min( 8, std::max( 1, nSqrd / 8 ) );		// (an eighth of the picture's, of a part of its pixels: with two, a small bright place that few paths find is met by luck, and dots stay)
+	const int passes = taught ? 1 : std::min( 8, std::max( 1, nSqrd / 8 ) );		// (an eighth of the picture's, of a part of its pixels: with two, a small bright place that few paths find is met by luck, and dots stay. With a table from an earlier picture: one)
 	const bool check = lampCheck.on, heavy = finds::on;
 	lampCheck.on = finds::on = false;
 	std::vector<unsigned char> marks = scene.lampMarksAll();
@@ -1868,14 +1775,13 @@ static void learnAims( int numThreads ){
 	const double pixWas = scene.merges.pix;
 	scene.merges.pix *= learnBlock;
 	scene.merges.ask = scene.nearAsk();
-	scene.merges.second = false;		// (the table is the same with it and without)
 	{
 		const uint64_t every = (uint64_t)scene.lampPathsEach() * mrt::nearjoin::THIN;
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
 	}
 	learn::Learner learner;
 	scene.lampLearnFrom( learner );
-	scene.lampAims( learner );
+	if( taught ) scene.lampAims( taught ); else scene.lampAims( learner );
 	double thinking = 0.0, eyeRays = 0.0;
 	tilesQuiet = true;
 	for( mergePass = 0; mergePass < passes; mergePass++ ){
@@ -1918,8 +1824,7 @@ static void learnAims( int numThreads ){
 		eyeRays = 0.0;
 		for( int k = 0; k < numTiles; k++ ) eyeRays += (double)learnParts[chunks + k].rays / (double)size;		// (a camera sample's, by the last table but one)
 		const auto t1 = std::chrono::steady_clock::now();
-		learner.add( learnParts, bright );
-		scene.lampAims( learner );
+		if( !taught ){ learner.add( learnParts, bright );  scene.lampAims( learner ); }
 		thinking += std::chrono::duration<double>( std::chrono::steady_clock::now() - t1 ).count();
 	}
 	const int probes = std::min( chunks, std::max( 16, chunks / 16 ) ), eachWas = scene.lampPathsEach();
@@ -1936,7 +1841,7 @@ static void learnAims( int numThreads ){
 	lampRays /= paths;
 	if( !( scene.settings.lampPathsEach > 0 ) && lampRays > 0.0 ){
 		scene.lampPathsEach( std::min( eachWas, std::max( learn::FEW, (int)std::lround( learn::WORK * eyeRays / lampRays ) ) ) );
-		scene.lampAims( learner, scene.lampPathsEach() / (double)eachWas );
+		if( !taught ) scene.lampAims( learner, scene.lampPathsEach() / (double)eachWas );
 	}
 	tilesQuiet = false;
 	std::vector<learn::Part>().swap( learnParts );
@@ -1952,16 +1857,65 @@ static void learnAims( int numThreads ){
 	lampCheck.on = check;
 	finds::on = heavy;
 	finds::lampPart( 1.0 / ( (double)pixels * nSqrd * scene.lampPathsEach() ) );
-	cerr << "lamp learn: " << passes << " passes thrown away, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s (" << thinking << " of them for the places); ";
-	for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) if( scene.lampPathsFrom( of ) > 0.0 ) cerr << ( of == learn::SKY ? "the sky's: " : of == learn::SUN ? "the suns': " : "the lamps': " ) << scene.lampAimsSay( of ) << " by " << learner.finds( of ) << " finds; ";
-	cerr << "then fixed" << endl << "lamp learn: " << eyeRays << " rays a camera sample, " << lampRays << " a lamp path: " << scene.lampPathsEach() << " lamp paths a camera sample (" << eachWas << " in the passes thrown away)" << endl;
+	if( !taught ) cerr << "lamp learn: " << passes << " passes thrown away, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s (" << thinking << " of them for the places); ";
+	if( !taught ) for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) if( scene.lampPathsFrom( of ) > 0.0 ) cerr << ( of == learn::SKY ? "the sky's: " : of == learn::SUN ? "the suns': " : "the lamps': " ) << scene.lampAimsSay( of ) << " by " << learner.finds( of ) << " finds; ";
+	if( !taught ) cerr << "then fixed" << endl;
+	cerr << "lamp learn: " << eyeRays << " rays a camera sample, " << lampRays << " a lamp path: " << scene.lampPathsEach() << " lamp paths a camera sample (" << eachWas << " in the passes thrown away)" << endl;
+}
+// mrt-212 (lamp_table.h): what the learning of this picture hangs on beside its lamps
+static std::string learnSettings( void ){
+	std::ostringstream o;
+	o << cam.numX << "x" << cam.numY << ", " << nSqrd << " samples, --lamp-learn " << ( learn::near ? "all" : "on" )
+		<< ", " << scene.spectralLanes() << " lanes, lamp_paths_each " << scene.settings.lampPathsEach;
+	return o.str();
+}
+// the places for this picture: learned now, or its block's
+static void learnOrRead( int numThreads ){
+	LearnBlock& B = learnBlockOf;
+	if( !B.on() ){ learnAims( numThreads );  return; }
+	uint64_t where = 0;
+	const std::string settings = learnSettings(), lamps = scene.lampList( where );
+	if( !B.only || B.last ){
+		LampTable& T = B.table;
+		const auto t0 = std::chrono::steady_clock::now();
+		const char* const KIND[learn::KINDS] = { "sky", "suns", "lamps" };
+		const char* dark = nullptr;		// light of a kind that the first frame had none of: nobody has learned where it goes
+		for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) if( scene.lampPathsFrom( of ) > 0.0 && !T.aims[of].on ) dark = KIND[of];
+		const char* what = T.settings != settings ? "settings" : T.lamps != lamps ? "lamps" : nullptr;
+		if( !what && !dark ){
+			if( B.last ){		// (its last frame: how many lamp paths does that one want?)
+				if( scene.lampPathsOn() && scene.merges.on && scene.lampPathsFrom( learn::SKY ) + scene.lampPathsFrom( learn::SUN ) + scene.lampPathsFrom( learn::NEAR ) > 0.0 ){
+					learnAims( numThreads, T.aims );
+					T.each = std::max( T.each, scene.lampPathsEach() );
+				}
+				return;
+			}
+			scene.lampAims( T.aims );
+			if( T.each > 0 ) scene.lampPathsEach( std::min( T.each, scene.lampPathsEach() ) );
+			finds::lampPart( 1.0 / ( (double)finalImage.size() * nSqrd * scene.lampPathsEach() ) );
+			cerr << "lamp learn: block " << B.block << ": its table is read, " << scene.lampPathsEach() << " lamp paths a camera sample, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
+			if( T.where != where ) cerr << "lamp learn: block " << B.block << ": the lamps stand or shine otherwise than in its first frame: the table stays (more noise at most)" << endl;
+			return;
+		}
+		if( B.last ){ cerr << "lamp learn: block " << B.block << ": its last frame has other " << ( what ? what : dark ) << " than its first and learns for itself: the first alone says how many lamp paths there are" << endl;  return; }
+		if( !what ) cerr << "lamp learn: block " << B.block << ": its first frame had no light from the " << dark << ", which this one has: this frame learns for itself. A new block should begin here" << endl;
+		else cerr << "lamp learn: block " << B.block << ": its table does NOT fit this frame, which learns for itself. Other " << what << ": '" << ( T.settings != settings ? settings : lamps )
+			<< "', in the block's first frame '" << ( T.settings != settings ? T.settings : T.lamps ) << "'. A new block should begin here" << endl;
+	}
+	const bool any = scene.lampPathsOn() && scene.merges.on;		// (a block may begin in the dark: then its table says that it knows nothing)
+	if( !B.only || any ) learnAims( numThreads );
+	if( !B.only ) return;
+	LampTable& T = B.table;
+	T = LampTable();
+	T.made = B.made;  T.where = where;  T.settings = settings;  T.lamps = lamps;  T.each = any ? scene.lampPathsEach() : 0;
+	for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) T.aims[of] = scene.lampAims( of );
 }
 // the camera's samples and the lamp paths of a picture of nSqrd samples a pixel; lampPixel() is added after.
 //  lamps false (mrt-202, `noise_samples` where no lamp paths are): the camera's passes alone
 static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	const uint64_t size = finalImage.size();
 	scene.lampLists();
-	if( lamps && learn::asked ) learnAims( numThreads );
+	if( lamps ) learnOrRead( numThreads );
 	std::vector<gmVector3> sum;		// noise_samples: the passes so far; finalImage is then the pass's own
 	if( noiseRule.most > 1 ){
 		noisePlan.begin( (int)cam.numX, (int)cam.numY, nSqrd, noiseRule );
@@ -1985,9 +1939,6 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	{		// mrt-212 (near_join.h)
 		const uint64_t every = (uint64_t)scene.lampPathsEach() * mrt::nearjoin::THIN;
 		scene.merges.ask = lamps ? scene.nearAsk() : 0.0;
-		scene.merges.second = lamps && !lampCheck.on && scene.looksTwice();
-		scene.merges.looks2 = scene.merges.took2 = 0;
-		scene.merges.nearAll = nearAll;  scene.merges.nearMirror = nearAll && nearMirror;
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
 		scene.merges.joined = scene.merges.joinedLit = 0;
 		for( int l = 0; l < mrt::nearjoin::LISTS; l++ ){ scene.merges.placesKept[l] = 0;  scene.merges.lit[l].clear(); }
@@ -2032,7 +1983,7 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	scene.passTime = -1.0;
 	lensGather();
 	for( size_t i = 0; i < size; i++ ){
-		finalImage[i] = guideN ? ( finalImage[i] + guideSum[i] ) / (double)( nSqrd + guideN ) : finalImage[i] / (double)nSqrd;
+		finalImage[i] = finalImage[i] / (double)nSqrd;
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / (double)nSqrd;  aovNormal[i] = aovNormal[i] / (double)nSqrd;  aovInk[i] = aovInk[i] / nSqrd; }
 	}
 	const merge::Store& m = scene.merges;
@@ -2053,15 +2004,13 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 	if( n != (double)size * nSqrd ) cerr << "merge: (noise samples: the means below are of a camera sample, so a noisy pixel counts more than once)" << endl;
 	if( m.ask > 0.0 ) cerr << "merge: first points close to the eye: " << (double)m.placesKept[mrt::nearjoin::EVEN] / nSqrd << " lit places on matt surfaces and in fog and "
 		<< (double)m.placesKept[mrt::nearjoin::OTHER] / nSqrd << " on others kept a pass, " << (double)m.joined / n << " joins tried a camera sample, " << ( m.joined ? (double)m.joinedLit / (double)m.joined : 0.0 ) << " of those brought light" << endl;
-	else cerr << "merge: first points close to the eye are not joined to lit places (" << ( scene.isSpectralOn() && !lampLanes ? "a spectral scene" : "it needs lamp paths everywhere" ) << ")" << endl;
+	else cerr << "merge: first points close to the eye are not joined to lit places (it needs lamp paths)" << endl;
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
 	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
 	cerr << "merge: the same with a sharp mirror share before the first surface: by the camera's bounce " << m.byBounceM / n << " (" << m.byBounceWM / n << " of it with a weight under 1), merged " << m.byMergeM / n << endl;
 	cerr << "merge: eye, glass or mirror, wax, its walk's exit, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounceX / n << " (" << m.byBounceWX / n << " of it with a weight under 1), merged at the exit " << m.byMergeX / n << endl;
 	if( scene.isSpectralOn() ) cerr << "lamp paths: with spectra, met a pass: metal or layers " << lampLaneCounts.layer.exchange( 0 ) / nSqrd << ", wax or skin " << lampLaneCounts.body.exchange( 0 ) / nSqrd
 		<< ", dyes that gave out light " << lampLaneCounts.dye.exchange( 0 ) / nSqrd << ", fog or volumes " << lampLaneCounts.fog.exchange( 0 ) / nSqrd << ", dispersive glass " << lampLaneCounts.rainbow.exchange( 0 ) / nSqrd << endl;		// (mrt-202)
-	if( secondLook ) cerr << "merge: the second look: " << ( m.second ? "" : "OFF (spectra, fog, a volume, --gloss-light-samples off, --lamp-check, or no lamp paths everywhere); " ) << (double)m.looks2 / n
-		<< " looks a camera sample, " << ( m.looks2 ? (double)m.took2 / (double)m.looks2 : 0.0 ) << " hits taken a look" << endl;
 	cerr << "merge: past narrow surfaces, at the path's widest" << ": " << (double)m.looksN / n
 		<< " looks a camera sample; unweighted, mean of a pixel: by the camera's bounce " << m.byBounceN / n << ", merged " << m.byMergeN / n << endl;
 	if( m.rays ) cerr << "merge: in the fog and the volumes, along whole rays behind highlights" << ": " << (double)m.raysN / n << " looks a camera sample, "
@@ -2096,7 +2045,6 @@ static bool imageCamRay( double x, double y, double time, lampimage::CamRay& r )
 	}
 	if( cam.diffract ){ su = randDouble();  sv = randDouble(); }
 	const optics::PsfView psf = { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit };
-	const double* sums = psfSums.empty() ? nullptr : psfSums.data();
 	r.n = 1;
 	r.pixel[0] = (int)( (size_t)py * cam.numX + px );
 	if( cam.traced ){
@@ -2106,7 +2054,7 @@ static bool imageCamRay( double x, double y, double time, lampimage::CamRay& r )
 		double weight, wLane[optics::HERO_N], land[2 * optics::HERO_N];
 		optics::V3<double> lo, ld;
 		if( !optics::heroLens<double>( *cam.glass, cam.diffract ? &psf : nullptr, cam.kPsf, -ur * S, -vr * S, lensWide ? film : rect, lams, lbs, u, v, su, sv,
-				lo, ld, weight, wh, wm, 0.0, nullptr, lensWide ? wLane : nullptr, sums, lensWide ? land : nullptr ) ) return false;
+				lo, ld, weight, wh, wm, 0.0, nullptr, lensWide ? wLane : nullptr, psfSat(), lensWide ? land : nullptr ) ) return false;
 		const double s = 1.0 / cam.glass->mmPerUnit;
 		r.o = cam.eye + ( cam.U * lo.x + cam.V * lo.y + cam.W * ( lo.z - cam.glass->pupilZ ) ) * s;
 		r.d = cam.U * ld.x + cam.V * ld.y + cam.W * ld.z;
@@ -2124,7 +2072,7 @@ static bool imageCamRay( double x, double y, double time, lampimage::CamRay& r )
 		double dx = 0.0, dy = 0.0;
 		if( cam.diffract ){
 			const double rect[4] = { ur0, vr0, ur0 + cam.ru, vr0 + cam.rv };
-			optics::heroPsf<double>( psf, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, nullptr, sums, rect, ur, vr );
+			optics::heroPsf<double>( psf, cam.kPsf, lams, lbs, su, sv, dx, dy, wh, wm, nullptr, psfSat(), rect, ur, vr );
 		}
 		r.o = cam.eye;
 		r.d = cam.U * ( ur + dx ) + cam.V * ( vr + dy ) + cam.W * cam.wr;
@@ -2251,7 +2199,6 @@ static void filmDiffraction( RenderSettings& rs, int numThreads ){
 	if( asked == 0 ) off = cliFilmDiffraction == 0 ? "--film-diffraction off" : "`film_diffraction off`";
 	else if( asked < 0 ) off = "the default; `film_diffraction on` or --film-diffraction on for it";
 	else if( cam.diffract ) off = "the camera traces it (`diffraction on` or `glare`)";
-	else if( rs.post.glareImage && rs.post.glare > 0.0 ) off = "`glare_image` draws the aperture's stars";
 	if( off || !( cam.filmPxPerNm > 0.0 ) ){
 		cerr << "film diffraction: off (" << ( off ? off : "no f-number" ) << ")" << endl;
 		return;
@@ -2306,15 +2253,6 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 	//  lens, so with the chromatic aberration, before bloom (the eye or a filter after it)
 	filmDiffraction( rs, numThreads );
 
-	// bloom and glare (bloom.h): after the denoiser, before the tone map
-	//  only when asked for (bloom_image, glare_image): mrt-92 traces them in the camera
-	if( rs.post.imageSpace().on() ){
-		auto t0 = std::chrono::steady_clock::now();
-		applyBloomGlare( finalImage, cam.numX, cam.numY, rs.post.imageSpace(), rs.exposure, numThreads );
-		cerr << "bloom/glare: " << std::chrono::duration<double, std::milli>(
-				std::chrono::steady_clock::now() - t0 ).count() << " ms" << endl;
-	}
-
 	if( cam.lens.vignette > 0.0 || cam.lens.naturalVignette > 0.0 )
 		applyVignette( finalImage, cam.numX, cam.numY, cam.lens, cam.halfDiag / -cam.wr );
 
@@ -2360,28 +2298,22 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //   --threads N    worker threads (default: one per hardware thread)
 //   --seed S       random seed; the same seed gives the same image for any N
 //   --sampling     fixed (default): n x n samples in every pixel;
-//                  adaptive: n x n only where 4 pilot samples disagree, 4 elsewhere: quicker
+//                  adaptive (`integrator whitted`): n x n only where 4 pilot samples disagree, 4 elsewhere: quicker
 //                  on flat pictures, but it can leave dark specks where light is rare
 //   --threshold T  adaptive: the colour difference (0..1) that triggers full sampling
 //   --accel A      ray queries: brute (every object), bvh (ours), embree
 //                  (default: embree, or bvh when built without Embree)
-//   --stratify     on (default): lens, area-light and SSS samples stratified over
-//                  each pixel's samples; off: independent samples, as before
 //   --denoise      Open Image Denoise the image (also `denoise on` in the scene);
 //                  --no-denoise overrides the scene. If mray was built without it,
 //                  --denoise is an error, and a scene's `denoise on` a warning (the
 //                  image is written as rendered)
 //   --integrator   path (default): path tracing (path.cc), or whitted; overrides
-//                  the scene's `integrator`. --max-bounces N: its `max_bounces`;
-//                  --clamp-indirect X: its `clamp_indirect` (0 = off, the default);
-//                  --spectral-lanes 1|4: its `spectral_lanes` (wavelengths per path)
+//                  the scene's `integrator`
 //   --tonemap      none (default), aces or agx; --exposure EV (tonemap.h);
 //                  override the scene's `tonemap` / `exposure`
 //   --bloom S|eye  veiling glare traced in the camera (0 = off, the default; eye:
 //                  the eye's scattered share). --glare S: traced aperture stars
-//                  (diffraction). --bloom-image / --glare-image: the image-space
-//                  post-process instead, with --bloom-radius R, --bloom-threshold
-//                  T, --glare-streaks 4|6|8 (bloom.h); override the scene
+//                  (diffraction; bloom.h); override the scene
 //   --lens-model traced|thin  traced (default): a view with the thin-lens or
 //                  image-space lens words and no `lens` gets a traced lens
 //                  (autoTracedLens, traced_camera.h); thin: the old shortcuts, the
@@ -2423,19 +2355,14 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //                  Overrides the scene's `texture_filter`
 //   --grain-frame N  the frame number the film grain is hashed from (with --seed);
 //                  movie.py passes it (lens.h, film_grains.h)
-//   --noise-target T  sample each pixel until its noise estimate is under T (e.g.
+//   --noise-target T  (`integrator whitted`) sample each pixel until its noise estimate is under T (e.g.
 //                  0.01; 0 = off), up to --max-samples M (default 1024); overrides
-//                  the frame's `noise_target` / `max_samples` (renderNoiseTarget).
-//                  Not with lamp paths: mray stops with an error (mrt-194)
+//                  the frame's `noise_target` / `max_samples` (renderNoiseTarget)
 //   --noise-samples on|off|M[,GRAIN]  (default on: 8,0.03) 1 to M camera samples a pixel in
 //                  each of the n x n passes, more where the passes before are noisy around it,
 //                  until a pixel's grain in the finished picture is about GRAIN of its light;
-//                  overrides the frame's `noise_samples` (gpu/shared/noise_samples.h). Takes the
-//                  place of a scene's `sampling adaptive`; not with a noise target, film
-//                  grains, guiding or the checks --lamp-check and --merge-tags
-//   --relief bump|displace  a procedural texture's `bump`: displace (default) makes
-//                  it geometry at load, bump keeps the shading-only tilt (displace.h);
-//                  overrides the scene's `relief`
+//                  overrides the frame's `noise_samples` (gpu/shared/noise_samples.h). Not
+//                  with film grains or the check --lamp-check
 //   --relief-check  for each displaced surface that was one flat plane: cast 10000
 //                  rays straight down onto it and compare the hit's height with the
 //                  height field (max and RMS error), then exit (no image)
@@ -2447,16 +2374,10 @@ int main( int argc, char* argv[] )
 	if( argc > 2 && !strcmp( argv[1], "--pack-mesh" ) ) return packMesh( argv[2], std::vector<std::string>( argv + 3, argv + argc ) );
 	acoustics::IROptions ir;
 	int cliLampEach = 0;
-	int cliIntegrator = -1, cliMaxBounces = -2, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliGlowAlongRay = -1, cliAimAtGlow = -1, cliGlossLightSamples = -1, cliEvenLightSamples = -1, cliGlareAimed = -1, cliGlareWavelengths = -1, cliLampImages = -1;
-	int cliGuiding = -1, cliGuidingTrain = -1;	// --guiding on|off, --guiding-train T (mrt-118)
-	double cliGuidingSpatial = -1.0;			// --guiding-spatial C
-	int cliRelief = -1;			// --relief: -1 as the scene says; 0 displace; 1 bump
+	int cliIntegrator = -1, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliGlowAlongRay = -1, cliGlossLightSamples = -1, cliGlareAimed = -1, cliLampImages = -1;
 	bool reliefCheck = false;	// --relief-check
-	double cliExposure = NAN, cliClamp = NAN;
-	int cliLanes = 0;		// --spectral-lanes (0: the scene's)
-	int cliLampWavelengths = -1;	// --lamp-wavelengths (-1: the scene's)
-	double cliBloom = NAN, cliBloomRadius = NAN, cliBloomThreshold = NAN, cliGlare = NAN;
-	int cliGlareStreaks = 0, cliBloomImage = -1, cliGlareImage = -1;
+	double cliExposure = NAN;
+	double cliBloom = NAN, cliGlare = NAN;
 	bool cliBloomEye = false;
 	uint64_t grainFrame = 0;		// film grain differs from frame to frame of a movie
 	double cliNoiseTarget = -1.0;	// --noise-target (-1: as the frame says)
@@ -2465,459 +2386,147 @@ int main( int argc, char* argv[] )
 	int cliPieces = 0;				// --pieces (0: off)
 	std::string sequencePath;		// --sequence: frames listed in a file, one process
 	std::string accelName = defaultAccelName();
-	for( int i = 1; i < argc; i++ ){
-		string a = argv[i];
-		if( a == "--threads" && i+1 < argc )	numThreads = parallel::threads = atoi( argv[++i] );
-		else if( a == "--seed" && i+1 < argc )	seed = strtoull( argv[++i], NULL, 10 );
-		else if( a == "--sampling" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "fixed" )			adaptive = false;
-			else if( m == "adaptive" )	adaptive = true;
-			else { cerr << "--sampling: fixed or adaptive" << endl; return 1; }
-		}
-		else if( a == "--threshold" && i+1 < argc )	thrSample = thrNeighbour = atof( argv[++i] );
-		else if( a == "--denoise" )		denoiseOpt = 1;
-		else if( a == "--gpu" ){
+	using namespace options;
+	const std::vector<Option> known = {
+		value( "--threads", "N", [&]( Values v ){ numThreads = parallel::threads = atoi( v[0] ); } ),
+		value( "--seed", "S", [&]( Values v ){ seed = strtoull( v[0], NULL, 10 ); } ),
 #ifdef MRAY_HAVE_GPU
-			useGpu = true;
+		flag( "--gpu", useGpu ),
 #else
-			cerr << "--gpu: this mray was built without GPU support (make GPU=1 OPTIX_DIR=...; src/gpu/README.md)" << endl;
-			return 1;
+		{ "--gpu", "", []( Values ){ cerr << "--gpu: this mray was built without GPU support (make GPU=1 OPTIX_DIR=...; src/gpu/README.md)" << endl;  return false; } },
 #endif
-		}
-		else if( a == "--no-denoise" )	denoiseOpt = 0;
-		else if( a == "--film-diffraction" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliFilmDiffraction = 1;
-			else if( m == "off" )	cliFilmDiffraction = 0;
-			else { cerr << "--film-diffraction: on or off" << endl; return 1; }
-		}
-		else if( a == "--develop" && i+1 < argc )	developIn = argv[++i];
-		else if( a == "--pieces" && i+1 < argc ){
-			cliPieces = atoi( argv[++i] );
-			if( cliPieces < 1 ){ cerr << "--pieces: the passes a piece, at least 1" << endl; return 1; }
-		}
-		else if( a == "--print-mean" )						printMean = true;
-		else if( a == "--linear-out" && i+1 < argc )		linearOut = argv[++i];
-		else if( a == "--mean-rect" && i+4 < argc ){
-			for( int k = 0; k < 4; k++ ) meanRects.push_back( atoi( argv[++i] ) );
-		}
-		else if( a == "--relief" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "bump" )			cliRelief = 1;
-			else if( m == "displace" )	cliRelief = 0;
-			else { cerr << "--relief: bump or displace" << endl; return 1; }
-		}
-		else if( a == "--relief-check" )	reliefCheck = true;
-		else if( a == "--texture-filter" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliTexFilter = 1;
-			else if( m == "off" )	cliTexFilter = 0;
-			else { cerr << "--texture-filter: on or off" << endl; return 1; }
-		}
-		else if( a == "--matt-worked" && i+1 < argc ){		// mrt-209: material.h mattWorked
-			string m = argv[++i];
-			if( m == "on" )			material::mattWorked = true;
-			else if( m == "off" )	material::mattWorked = false;
-			else { cerr << "--matt-worked: on or off" << endl; return 1; }
-		}
-		else if( a == "--gloss-facets" && i+1 < argc ){		// mrt-209: material.h glossFacets
-			string m = argv[++i];
-			if( m == "on" )			material::glossFacets = true;
-			else if( m == "off" )	material::glossFacets = false;
-			else { cerr << "--gloss-facets: on or off" << endl; return 1; }
-		}
-		else if( a == "--blur-facets" && i+1 < argc ){		// mrt-209: material.h blurFacets
-			string m = argv[++i];
-			if( m == "on" )			material::blurFacets = true;
-			else if( m == "off" )	material::blurFacets = false;
-			else { cerr << "--blur-facets: on or off" << endl; return 1; }
-		}
-		else if( a == "--relief-mirror" && i+1 < argc ){		// mrt-209: material.h reliefMirror
-			string m = argv[++i];
-			if( m == "on" )			material::reliefMirror = true;
-			else if( m == "off" )	material::reliefMirror = false;
-			else { cerr << "--relief-mirror: on or off" << endl; return 1; }
-		}
-		else if( a == "--relief-glass" && i+1 < argc ){		// mrt-209: material.h reliefGlass
-			string m = argv[++i];
-			if( m == "on" )			material::reliefGlass = true;
-			else if( m == "off" )	material::reliefGlass = false;
-			else { cerr << "--relief-glass: on or off" << endl; return 1; }
-		}
-		else if( a == "--relief-wax" && i+1 < argc ){		// mrt-209: material.h reliefWax
-			string m = argv[++i];
-			if( m == "on" )			material::reliefWax = true;
-			else if( m == "off" )	material::reliefWax = false;
-			else { cerr << "--relief-wax: on or off" << endl; return 1; }
-		}
-		else if( a == "--relief-points" && i+1 < argc ){		// mrt-209: material.h reliefPoints
-			string m = argv[++i];
-			if( m == "on" )			material::reliefPoints = true;
-			else if( m == "off" )	material::reliefPoints = false;
-			else { cerr << "--relief-points: on or off" << endl; return 1; }
-		}
-		else if( a == "--relief-panes" && i+1 < argc ){		// mrt-209: material.h reliefPanes
-			string m = argv[++i];
-			if( m == "on" )			material::reliefPanes = true;
-			else if( m == "off" )	material::reliefPanes = false;
-			else { cerr << "--relief-panes: on or off" << endl; return 1; }
-		}
-		else if( a == "--facets-both-ends" && i+1 < argc ){		// mrt-209: gpu/shared/facets.h
-			string m = argv[++i];
-			if( m == "on" )			mrt::lw::facetsBothEnds = true;
-			else if( m == "off" )	mrt::lw::facetsBothEnds = false;
-			else { cerr << "--facets-both-ends: on or off" << endl; return 1; }
-		}
-		else if( a == "--merge-limit" && i+1 < argc ){		// mrt-212: gpu/shared/surface.h WIDE
-			const double x = atof( argv[++i] );
-			if( !( x >= 1.0 && x <= 1000.0 ) ){ cerr << "--merge-limit: a number from 1 to 1000 (25)" << endl;  return 1; }		// (1: a white matt surface)
-			mrt::surf::mergeLimitSet = x;
-		}
-		else if( a == "--stand-in-lamps" && i+1 < argc ){		// mrt-206: material.h lampStandIns
-			string m = argv[++i];
-			if( m == "on" )			material::lampStandIns = true;
-			else if( m == "off" )	material::lampStandIns = false;
-			else{ cerr << "--stand-in-lamps: on or off" << endl;  return 1; }
-		}
-		else if( a == "--lamps-pass" && i+1 < argc ){		// mrt-206: material.h lampsPass
-			string m = argv[++i];
-			if( m == "on" )			material::lampsPass = true;
-			else if( m == "off" )	material::lampsPass = false;
-			else{ cerr << "--lamps-pass: on or off" << endl;  return 1; }
-		}
-		else if( a == "--fire-once" && i+1 < argc ){		// mrt-206: material.h fireOnce
-			string m = argv[++i];
-			if( m == "on" )			material::fireOnce = true;
-			else if( m == "off" )	material::fireOnce = false;
-			else{ cerr << "--fire-once: on or off" << endl;  return 1; }
-		}
-		else if( a == "--moving-lamps" && i+1 < argc ){		// mrt-206: material.h lampMovers
-			string m = argv[++i];
-			if( m == "on" )			material::lampMovers = true;
-			else if( m == "off" )	material::lampMovers = false;
-			else{ cerr << "--moving-lamps: on or off" << endl;  return 1; }
-		}
-		else if( a == "--hair-lamps" && i+1 < argc ){		// mrt-206: material.h hairLamps
-			string m = argv[++i];
-			if( m == "on" )			material::hairLamps = true;
-			else if( m == "off" )	material::hairLamps = false;
-			else { cerr << "--hair-lamps: on or off" << endl; return 1; }
-		}
-		else if( a == "--hair-tips" && i+1 < argc ){		// mrt-206: material.h hairTips
-			string m = argv[++i];
-			if( m == "on" )			material::hairTips = true;
-			else if( m == "off" )	material::hairTips = false;
-			else { cerr << "--hair-tips: on or off" << endl; return 1; }
-		}
-		else if( a == "--far-hair" && i+1 < argc ){		// mrt-206: material.h farHair
-			string m = argv[++i];
-			if( m == "on" )			material::farHair = true;
-			else if( m == "off" )	material::farHair = false;
-			else { cerr << "--far-hair: on or off" << endl; return 1; }
-		}
-		else if( a == "--flat-found" && i+1 < argc ){		// mrt-206: material.h flatFound
-			string m = argv[++i];
-			if( m == "on" )			material::flatFound = true;
-			else if( m == "off" )	material::flatFound = false;
-			else { cerr << "--flat-found: on or off" << endl; return 1; }
-		}
-		else if( a == "--matt-lives" && i+1 < argc ){		// mrt-206: material.h mattLives
-			string m = argv[++i];
-			if( m == "on" )			material::mattLives = true;
-			else if( m == "off" )	material::mattLives = false;
-			else { cerr << "--matt-lives: on or off" << endl; return 1; }
-		}
-		else if( a == "--long-lives" && i+1 < argc ){		// mrt-206: material.h longLives
-			string m = argv[++i];
-			if( m == "on" )			material::longLives = true;
-			else if( m == "off" )	material::longLives = false;
-			else { cerr << "--long-lives: on or off" << endl; return 1; }
-		}
-		else if( a == "--top-lane" && i+1 < argc ){		// mrt-202: spectral.h topLane
-			string m = argv[++i];
-			if( m != "on" && m != "off" ){ cerr << "--top-lane: on or off" << endl; return 1; }
-			spectral::topLane = m == "on";
-		}
-		else if( a == "--even-sets" && i+1 < argc ){		// mrt-202: spectral.h evenSets
-			string m = argv[++i];
-			if( m == "on" )			spectral::evenSets = true;
-			else if( m == "off" )	spectral::evenSets = false;
-			else { cerr << "--even-sets: on or off" << endl; return 1; }
-		}
-		else if( a == "--image-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h imageLanes
-			string m = argv[++i];
-			if( m == "on" )			imageLanes = true;
-			else if( m == "off" )	imageLanes = false;
-			else { cerr << "--image-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--second-look" && i+1 < argc ){		// merge.h
-			string m = argv[++i];
-			if( m == "on" )			secondLook = true;
-			else if( m == "off" )	secondLook = false;
-			else { cerr << "--second-look: on or off" << endl; return 1; }
-		}
-		else if( a == "--film-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h filmLanes
-			string m = argv[++i];
-			if( m == "on" )			filmLanes = true;
-			else if( m == "off" )	filmLanes = false;
-			else { cerr << "--film-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--diffract-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h diffractLanes
-			string m = argv[++i];
-			if( m == "on" )			diffractLanes = true;
-			else if( m == "off" )	diffractLanes = false;
-			else { cerr << "--diffract-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--lens-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h lensLanes
-			string m = argv[++i];
-			if( m == "on" )			lensLanes = true;
-			else if( m == "off" )	lensLanes = false;
-			else { cerr << "--lens-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--glare-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h glareLanes
-			string m = argv[++i];
-			if( m == "on" )			glareLanes = true;
-			else if( m == "off" )	glareLanes = false;
-			else { cerr << "--glare-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--cloth-dye" && i+1 < argc ){		// mrt-202: lamp_paths.h clothDye
-			string m = argv[++i];
-			if( m == "on" )			clothDye = true;
-			else if( m == "off" )	clothDye = false;
-			else { cerr << "--cloth-dye: on or off" << endl; return 1; }
-		}
-		else if( a == "--fog-rays" && i+1 < argc ){		// mrt-212: lamp_paths.h fogRays
-			string m = argv[++i];
-			if( m == "on" )			fogRays = true;
-			else if( m == "off" )	fogRays = false;
-			else { cerr << "--fog-rays: on or off" << endl; return 1; }
-		}
-		else if( a == "--near-all" && i+1 < argc ){		// mrt-212: lamp_paths.h nearAll
-			string m = argv[++i];
-			if( m == "on" )			nearAll = true;
-			else if( m == "off" )	nearAll = false;
-			else { cerr << "--near-all: on or off" << endl; return 1; }
-		}
-		else if( a == "--near-mirror" && i+1 < argc ){		// mrt-212: lamp_paths.h nearMirror
-			string m = argv[++i];
-			if( m == "on" )			nearMirror = true;
-			else if( m == "off" )	nearMirror = false;
-			else { cerr << "--near-mirror: on or off" << endl; return 1; }
-		}
-		else if( a == "--eye-fog" && i+1 < argc ){		// mrt-212: lamp_paths.h eyeFog
-			string m = argv[++i];
-			if( m == "on" )			eyeFog = true;
-			else if( m == "off" )	eyeFog = false;
-			else { cerr << "--eye-fog: on or off" << endl; return 1; }
-		}
-		else if( a == "--glare-sky" && i+1 < argc ){		// lamp_paths.h glareSky
-			string m = argv[++i];
-			if( m == "on" )			glareSky = true;
-			else if( m == "off" )	glareSky = false;
-			else { cerr << "--glare-sky: on or off" << endl; return 1; }
-		}
-		else if( a == "--frost-merged" && i+1 < argc ){		// lamp_paths.h frostMerged
-			string m = argv[++i];
-			if( m == "on" )			frostMerged = true;
-			else if( m == "off" )	frostMerged = false;
-			else { cerr << "--frost-merged: on or off" << endl; return 1; }
-		}
-		else if( a == "--rainbow-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h rainbowLanes
-			string m = argv[++i];
-			if( m == "on" )			rainbowLanes = true;
-			else if( m == "off" )	rainbowLanes = false;
-			else { cerr << "--rainbow-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--thin-moves" && i+1 < argc ){		// mrt-202: lamp_paths.h lampThinMoves
-			string m = argv[++i];
-			if( m == "on" )			lampThinMoves = true;
-			else if( m == "off" )	lampThinMoves = false;
-			else { cerr << "--thin-moves: on or off" << endl; return 1; }
-		}
-		else if( a == "--lamp-lanes" && i+1 < argc ){		// mrt-202: lamp_paths.h lampLanes
-			string m = argv[++i];
-			if( m == "on" )			lampLanes = true;
-			else if( m == "off" )	lampLanes = false;
-			else { cerr << "--lamp-lanes: on or off" << endl; return 1; }
-		}
-		else if( a == "--stratify" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			stratify = true;
-			else if( m == "off" )	stratify = false;
-			else { cerr << "--stratify: on or off" << endl; return 1; }
-		}
-		else if( a == "--integrator" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "path" )			cliIntegrator = INTEGRATOR_PATH;
-			else if( m == "whitted" )	cliIntegrator = INTEGRATOR_WHITTED;
-			else { cerr << "--integrator: whitted or path" << endl; return 1; }
-		}
-		else if( a == "--caustics" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "traced" )			cliCaustics = CAUSTICS_TRACED;
-			else if( m == "photons" )	cliCaustics = CAUSTICS_PHOTONS;
-			else { cerr << "--caustics: traced or photons" << endl; return 1; }
-		}
-		else if( a == "--lamp-paths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliLampPaths = 1;
-			else if( m == "off" )	cliLampPaths = 0;
-			else { cerr << "--lamp-paths: on or off" << endl; return 1; }
-		}
-		else if( a == "--merge" && i+1 < argc ){		// mrt-193: X: rad at the first pass, in pixel widths; off
-			string m = argv[++i];
-			mergeStart = m == "off" ? 0.0 : atof( m.c_str() );
+		{ "--accel", availableAccelNames(), [&]( Values v ){ accelName = v[0];  return true; }, 1 },
+		// the light
+		word( "--integrator", cliIntegrator, { { "whitted", INTEGRATOR_WHITTED }, { "path", INTEGRATOR_PATH } } ),
+		word( "--caustics", cliCaustics, { { "traced", CAUSTICS_TRACED }, { "photons", CAUSTICS_PHOTONS } } ),
+		onOff( "--lamp-paths", cliLampPaths ),
+		value( "--lamp-paths-each", "N", [&]( Values v ){ cliLampEach = std::max( 0, atoi( v[0] ) ); } ),		// lamp paths a camera sample
+		{ "--lamp-learn", "on|all", []( Values v ){		// lamp_learn.h
+			const string m = v[0];
+			learn::near = m == "all";
+			if( m == "off" ) cerr << "warning: --lamp-learn off is gone; ignored" << endl;
+			else if( m != "on" && !learn::near ) cerr << "--lamp-learn: on or all" << endl;
+			return learn::near || m == "on" || m == "off";
+		} },
+		{ "--merge", "X|off", [&]( Values v ){		// X: the radius at the first pass, in pixel widths
+			const string m = v[0];
+			mergeStart = m == "off" ? 0.0 : atof( v[0] );
 			mergeAsked = true;
-			if( !( mergeStart >= 0.0 ) || ( mergeStart == 0.0 && m != "off" && m != "0" ) ){ cerr << "--merge: off, or the first pass's radius in pixel widths" << endl; return 1; }
-		}
-		else if( a == "--merge-tags" && i+1 < argc ) mergeTagsOut = argv[++i];
-		else if( a == "--lamp-images" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliLampImages = 1;
-			else if( m == "off" )	cliLampImages = 0;
-			else { cerr << "--lamp-images: on or off" << endl; return 1; }
-		}
-		else if( a == "--lamp-lens" && i+1 < argc ){		// mrt-171
-			string m = argv[++i];
-			if( m == "on" )			cliLampLens = 1;
-			else if( m == "off" )	cliLampLens = 0;
-			else { cerr << "--lamp-lens: on or off" << endl; return 1; }
-		}
-		else if( a == "--lens-lamps" && i+1 < argc ){		// mrt-181
-			string m = argv[++i];
-			if( m == "on" )			cliLensLamps = 1;
-			else if( m == "off" )	cliLensLamps = 0;
-			else { cerr << "--lens-lamps: on or off" << endl; return 1; }
-		}
-		else if( a == "--gloss-light-samples" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlossLightSamples = 1;
-			else if( m == "off" )	cliGlossLightSamples = 0;
-			else { cerr << "--gloss-light-samples: on or off" << endl; return 1; }
-		}
-		else if( a == "--glare-wavelengths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlareWavelengths = 1;
-			else if( m == "off" )	cliGlareWavelengths = 0;
-			else { cerr << "--glare-wavelengths: on or off" << endl; return 1; }
-		}
-		else if( a == "--glare-lamp-paths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlareLampPaths = 1;
-			else if( m == "off" )	cliGlareLampPaths = 0;
-			else { cerr << "--glare-lamp-paths: on or off" << endl; return 1; }
-		}
-		else if( a == "--glare-aimed" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlareAimed = 1;
-			else if( m == "off" )	cliGlareAimed = 0;
-			else { cerr << "--glare-aimed: on or off" << endl; return 1; }
-		}
-		else if( a == "--even-light-samples" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliEvenLightSamples = 1;
-			else if( m == "off" )	cliEvenLightSamples = 0;
-			else { cerr << "--even-light-samples: on or off" << endl; return 1; }
-		}
-		else if( a == "--glow-along-ray" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGlowAlongRay = 1;
-			else if( m == "off" )	cliGlowAlongRay = 0;
-			else { cerr << "--glow-along-ray: on or off" << endl; return 1; }
-		}
-		else if( a == "--aim-at-glow" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliAimAtGlow = 1;
-			else if( m == "off" )	cliAimAtGlow = 0;
-			else { cerr << "--aim-at-glow: on or off" << endl; return 1; }
-		}
-		else if( a == "--lamp-wavelengths" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliLampWavelengths = 1;
-			else if( m == "off" )	cliLampWavelengths = 0;
-			else { cerr << "--lamp-wavelengths: on or off" << endl; return 1; }
-		}
-		else if( a == "--lamp-paths-each" && i+1 < argc ) cliLampEach = std::max( 0, atoi( argv[++i] ) );		// lamp paths a camera sample
-		else if( a == "--lamp-learn" && i+1 < argc ) learn::near = !strcmp( argv[++i], "all" ), learn::asked = learn::near || !strcmp( argv[i], "on" );		// lamp_learn.h; `on`, `all` or `off`
-		else if( a == "--heavy-check" ) heavyCheck = true;		// (CPU) the heaviest finds by path kind (finds.h)
-		else if( a == "--lamp-check" ) lampCheck.on = true;		// (CPU) the shared light by each of its makers alone
-		else if( a == "--guiding" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "on" )			cliGuiding = 1;
-			else if( m == "off" )	cliGuiding = 0;
-			else { cerr << "--guiding: on or off" << endl; return 1; }
-		}
-		else if( a == "--guiding-train" && i+1 < argc )	cliGuidingTrain = std::max( 0, atoi( argv[++i] ) );
-		else if( a == "--guiding-spatial" && i+1 < argc )	cliGuidingSpatial = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--max-bounces" && i+1 < argc )	cliMaxBounces = std::max( -1, std::min( atoi( argv[++i] ), RenderSettings::PATH_SAFETY ) );
-		else if( a == "--tonemap" && i+1 < argc ){
-			string m = argv[++i];
-			if( m == "none" )		cliTonemap = TONEMAP_NONE;
-			else if( m == "aces" )	cliTonemap = TONEMAP_ACES;
-			else if( m == "agx" )	cliTonemap = TONEMAP_AGX;
-			else { cerr << "--tonemap: none, aces or agx" << endl; return 1; }
-		}
-		else if( a == "--exposure" && i+1 < argc )	cliExposure = atof( argv[++i] );
-		else if( a == "--bloom" && i+1 < argc ){
-			const std::string w = argv[++i];
-			cliBloomEye = w == "eye";
-			cliBloom = cliBloomEye ? 1.0 : std::max( 0.0, atof( w.c_str() ) );
-		}
-		else if( a == "--bloom-image" )						cliBloomImage = 1;
-		else if( a == "--lens-model" && i+1 < argc ){
-			const std::string m = argv[++i];
-			if( m == "traced" )		cliLensModel = 0;
-			else if( m == "thin" )	cliLensModel = 1;
-			else { cerr << "--lens-model: traced or thin" << endl; return 1; }
-		}
-		else if( a == "--glare-image" )						cliGlareImage = 1;
-		else if( a == "--bloom-radius" && i+1 < argc )		cliBloomRadius = std::max( 0.0, std::min( atof( argv[++i] ), 1.0 ) );
-		else if( a == "--bloom-threshold" && i+1 < argc )	cliBloomThreshold = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--glare" && i+1 < argc )				cliGlare = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--glare-streaks" && i+1 < argc ){
-			cliGlareStreaks = atoi( argv[++i] );
-			if( cliGlareStreaks != 4 && cliGlareStreaks != 6 && cliGlareStreaks != 8 ){
-				cerr << "--glare-streaks: 4, 6 or 8" << endl; return 1; }
-		}
-		else if( a == "--grain-frame" && i+1 < argc )	grainFrame = strtoull( argv[++i], NULL, 10 );
-		else if( a == "--noise-target" && i+1 < argc )	cliNoiseTarget = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--max-samples" && i+1 < argc )	cliNoiseMax = std::max( 1, atoi( argv[++i] ) );
-		else if( a == "--noise-samples" && i+1 < argc ){
-			if( !readNoiseSamples( argv[++i], cliNoiseSamples ) ){ cerr << "--noise-samples: on, off or M[,GRAIN] (M: most samples a pixel and pass, 1 to " << mrt::noise::MOST << "; GRAIN: 0 to 1)" << endl; return 1; }
-		}
-		else if( a == "--sequence" && i+1 < argc )	sequencePath = argv[++i];
-		else if( a == "--clamp-indirect" && i+1 < argc )	cliClamp = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--spectral-lanes" && i+1 < argc ){
-			cliLanes = atoi( argv[++i] );
-			if( cliLanes != 1 && cliLanes != 4 ){ cerr << "--spectral-lanes: 1 or 4" << endl; return 1; }
-		}
-		else if( a == "--accel" && i+1 < argc )	accelName = argv[++i];
-		else if( a.compare( 0, 8, "--accel=" ) == 0 )	accelName = a.substr( 8 );
-		// sound instead of an image (acoustics.h)
-		else if( a == "--impulse-response" && i+1 < argc )	ir.path = argv[++i];
-		else if( a == "--ir-rays" && i+1 < argc )		ir.rays = std::max( 1L, atol( argv[++i] ) );
-		else if( a == "--ir-seconds" && i+1 < argc )	ir.seconds = std::max( 0.0, atof( argv[++i] ) );
-		else if( a == "--ir-order" && i+1 < argc )		ir.order = std::max( 0, std::min( atoi( argv[++i] ), 8 ) );
-		else if( a == "--ir-radius" && i+1 < argc )		ir.receiverRadius = std::max( 0.0, atof( argv[++i] ) );
-		else if( i == 1 && atoi( argv[i] ) > 0 )	numThreads = atoi( argv[i] );
-		else {
-			cerr << "usage: mray [--threads N] [--seed S] [--sampling fixed|adaptive] [--threshold T]\n"
-				"            [--accel " << availableAccelNames() << "] [--stratify on|off] [--denoise|--no-denoise]\n"
-				"            [--integrator whitted|path] [--max-bounces N] [--clamp-indirect X] [--caustics traced|photons] [--lamp-paths on|off] [--matt-worked on|off] [--lamp-lanes on|off] [--image-lanes on|off] [--lamps-pass on|off] [--fire-once on|off] [--far-hair on|off] [--thin-moves on|off] [--rainbow-lanes on|off] [--glare-sky on|off] [--film-lanes on|off] [--second-look on|off] [--frost-merged on|off] [--cloth-dye on|off] [--glare-lanes on|off] [--lens-lanes on|off] [--diffract-lanes on|off] [--fog-rays on|off] [--near-all on|off] [--near-mirror on|off] [--eye-fog on|off] [--gloss-facets on|off] [--blur-facets on|off] [--relief-mirror on|off] [--relief-glass on|off] [--relief-wax on|off] [--relief-points on|off] [--relief-panes on|off] [--facets-both-ends on|off] [--hair-lamps on|off] [--lamp-lens on|off] [--glare-lamp-paths on|off] [--lens-lamps on|off] [--glow-along-ray on|off] [--aim-at-glow on|off] [--lamp-paths-each N] [--lamp-check] [--merge X|off] [--merge-limit X] [--gloss-light-samples on|off] [--even-light-samples on|off] [--glare-aimed on|off] [--glare-wavelengths on|off] [--lamp-images on|off]\n"
-				"            [--spectral-lanes 1|4] [--lamp-wavelengths on|off] [--even-sets on|off] [--top-lane on|off] [--guiding on|off] [--guiding-train T] [--guiding-spatial C]\n"
-				"            [--tonemap none|aces|agx] [--exposure EV]\n"
-				"            [--bloom S|eye] [--bloom-radius R] [--bloom-threshold T] [--glare S] [--glare-streaks 4|6|8]\n"
-				"            [--lens-model traced|thin] [--film-diffraction on|off] [--develop F.pfm]\n"
-				"            [--bloom-image] [--glare-image] [--print-mean] [--mean-rect X0 Y0 X1 Y1] [--linear-out F.pfm]\n"
-				"            [--texture-filter on|off] [--grain-frame N] [--gpu] [--sequence LIST]\n"
-				"            [--relief bump|displace] [--relief-check]\n"
-				"            [--noise-target T [--max-samples M]] [--noise-samples on|off|M[,GRAIN]]\n"
-				"            [--impulse-response OUT.wav [--ir-rays N] [--ir-seconds S] [--ir-order K] [--ir-radius M]]\n"
-				"            < scene.ray > image.ppm" << endl;
-			return 1;
-		}
-	}
+			const bool right = mergeStart > 0.0 || ( mergeStart == 0.0 && ( m == "off" || m == "0" ) );
+			if( !right ) cerr << "--merge: off, or the first pass's radius in pixel widths" << endl;
+			return right;
+		} },
+		onOff( "--lamp-images", cliLampImages ),
+		onOff( "--lamp-lens", cliLampLens ),
+		onOff( "--lens-lamps", cliLensLamps ),
+		onOff( "--glare-lamp-paths", cliGlareLampPaths ),
+		onOff( "--glare-aimed", cliGlareAimed ),
+		onOff( "--gloss-light-samples", cliGlossLightSamples ),
+		onOff( "--glow-along-ray", cliGlowAlongRay ),
+		// ways of before, and what was never turned on
+		options::gone( "--max-bounces", "N", "-1" ),
+		options::gone( "--clamp-indirect", "X", "0" ),
+		options::gone( "--spectral-lanes", "1|4", "4" ),
+		options::gone( "--stratify", "on|off", "on" ),
+		options::gone( "--relief", "bump|displace", "displace" ),
+		options::gone( "--bloom-image", "", "" ),
+		options::gone( "--glare-image", "", "" ),
+		options::gone( "--bloom-radius", "R", "" ),
+		options::gone( "--bloom-threshold", "T", "" ),
+		options::gone( "--glare-streaks", "4|6|8", "" ),
+		options::gone( "--merge-tags", "F.pfm", "" ),
+		options::gone( "--guiding", "on|off", "off" ),
+		options::gone( "--guiding-train", "T", "" ),
+		options::gone( "--guiding-spatial", "C", "" ),
+		options::gone( "--even-light-samples", "on|off", "off" ),
+		options::gone( "--aim-at-glow", "on|off", "off" ),
+		options::gone( "--lamp-wavelengths", "on|off", "off" ),
+		options::gone( "--relief-points", "on|off", "off" ),
+		options::gone( "--hair-lamps", "on|off", "off" ),
+		options::gone( "--image-lanes", "on|off", "off" ),
+		options::gone( "--matt-worked", "on|off", "on" ),
+		options::gone( "--gloss-facets", "on|off", "on" ),
+		options::gone( "--blur-facets", "on|off", "on" ),
+		options::gone( "--relief-mirror", "on|off", "on" ),
+		options::gone( "--relief-glass", "on|off", "on" ),
+		options::gone( "--relief-wax", "on|off", "on" ),
+		options::gone( "--relief-panes", "on|off", "on" ),
+		options::gone( "--facets-both-ends", "on|off", "on" ),
+		options::gone( "--flat-found", "on|off", "on" ),
+		options::gone( "--hair-tips", "on|off", "on" ),
+		options::gone( "--stand-in-lamps", "on|off", "on" ),
+		options::gone( "--moving-lamps", "on|off", "on" ),
+		options::gone( "--fog-rays", "on|off", "on" ),
+		options::gone( "--near-all", "on|off", "on" ),
+		options::gone( "--matt-lives", "on|off", "on" ),
+		options::gone( "--long-lives", "on|off", "on" ),
+		options::gone( "--top-lane", "on|off", "on" ),
+		options::gone( "--even-sets", "on|off", "on" ),
+		options::gone( "--lamp-lanes", "on|off", "on" ),
+		options::gone( "--far-hair", "on|off", "on" ),
+		options::gone( "--lamps-pass", "on|off", "on" ),
+		options::gone( "--near-mirror", "on|off", "on" ),
+		options::gone( "--eye-fog", "on|off", "on" ),
+		options::gone( "--thin-moves", "on|off", "on" ),
+		options::gone( "--film-lanes", "on|off", "on" ),
+		options::gone( "--cloth-dye", "on|off", "on" ),
+		options::gone( "--rainbow-lanes", "on|off", "on" ),
+		options::gone( "--glare-lanes", "on|off", "on" ),
+		options::gone( "--glare-sky", "on|off", "on" ),
+		options::gone( "--glare-wavelengths", "on|off", "on" ),
+		options::gone( "--lens-lanes", "on|off", "on" ),
+		options::gone( "--diffract-lanes", "on|off", "on" ),
+		options::gone( "--fire-once", "on|off", "on" ),
+		options::gone( "--merge-limit", "X", "6" ),		// gpu/shared/surface.h WIDE
+		// the samples
+		word( "--sampling", adaptive, { { "fixed", 0 }, { "adaptive", 1 } } ),
+		value( "--threshold", "T", []( Values v ){ thrSample = thrNeighbour = atof( v[0] ); } ),
+		value( "--noise-target", "T", [&]( Values v ){ cliNoiseTarget = std::max( 0.0, atof( v[0] ) ); } ),
+		value( "--max-samples", "M", [&]( Values v ){ cliNoiseMax = std::max( 1, atoi( v[0] ) ); } ),
+		{ "--noise-samples", "on|off|M[,GRAIN]", [&]( Values v ){
+			const bool right = readNoiseSamples( v[0], cliNoiseSamples );
+			if( !right ) cerr << "--noise-samples: on, off or M[,GRAIN] (M: most samples a pixel and pass, 1 to " << mrt::noise::MOST << "; GRAIN: 0 to 1)" << endl;
+			return right;
+		} },
+		onOff( "--texture-filter", cliTexFilter ),
+		// camera and picture
+		word( "--lens-model", cliLensModel, { { "traced", 0 }, { "thin", 1 } } ),
+		onOff( "--film-diffraction", cliFilmDiffraction ),
+		value( "--bloom", "S|eye", [&]( Values v ){ cliBloomEye = !strcmp( v[0], "eye" );  cliBloom = cliBloomEye ? 1.0 : std::max( 0.0, atof( v[0] ) ); } ),
+		value( "--glare", "S", [&]( Values v ){ cliGlare = std::max( 0.0, atof( v[0] ) ); } ),
+		word( "--tonemap", cliTonemap, { { "none", TONEMAP_NONE }, { "aces", TONEMAP_ACES }, { "agx", TONEMAP_AGX } } ),
+		value( "--exposure", "EV", [&]( Values v ){ cliExposure = atof( v[0] ); } ),
+		value( "--grain-frame", "N", [&]( Values v ){ grainFrame = strtoull( v[0], NULL, 10 ); } ),
+		flag( "--denoise", denoiseOpt ),
+		flag( "--no-denoise", denoiseOpt, 0 ),
+		value( "--develop", "F.pfm", []( Values v ){ developIn = v[0]; } ),
+		value( "--linear-out", "F.pfm", []( Values v ){ linearOut = v[0]; } ),
+		// many pictures, or one in parts
+		value( "--sequence", "LIST", [&]( Values v ){ sequencePath = v[0]; } ),
+		{ "--pieces", "N", [&]( Values v ){
+			cliPieces = atoi( v[0] );
+			if( cliPieces < 1 ) cerr << "--pieces: the passes a piece, at least 1" << endl;
+			return cliPieces >= 1;
+		} },
+		// measuring
+		flag( "--print-mean", printMean ),
+		value( "--mean-rect", "X0 Y0 X1 Y1", []( Values v ){ for( int k = 0; k < 4; k++ ) meanRects.push_back( atoi( v[k] ) ); } ),
+		flag( "--relief-check", reliefCheck ),
+		flag( "--heavy-check", heavyCheck ),		// (processor) the heaviest finds by path kind (finds.h)
+		flag( "--lamp-check", lampCheck.on ),		// (processor) the shared light by each of its makers alone
+		// sound instead of a picture (acoustics.h)
+		value( "--impulse-response", "OUT.wav", [&]( Values v ){ ir.path = v[0]; } ),
+		value( "--ir-rays", "N", [&]( Values v ){ ir.rays = std::max( 1L, atol( v[0] ) ); } ),
+		value( "--ir-seconds", "S", [&]( Values v ){ ir.seconds = std::max( 0.0, atof( v[0] ) ); } ),
+		value( "--ir-order", "K", [&]( Values v ){ ir.order = std::max( 0, std::min( atoi( v[0] ), 8 ) ); } ),
+		value( "--ir-radius", "M", [&]( Values v ){ ir.receiverRadius = std::max( 0.0, atof( v[0] ) ); } ),
+	};
+	const bool understood = options::read( known, argc, argv, [&]( int i ){
+		if( !strncmp( argv[i], "--accel=", 8 ) ){ accelName = argv[i] + 8;  return true; }
+		if( i == 1 && atoi( argv[i] ) > 0 ){ numThreads = atoi( argv[i] );  return true; }
+		return false;
+	}, "< scene.ray > image.ppm" );
+	if( !understood ) return 1;
 
 	// asked for on the command line and not there: stop before rendering anything
 	if( denoiseOpt == 1 && !denoiseAvailable() ){
@@ -2946,6 +2555,11 @@ int main( int argc, char* argv[] )
 	KeptSurfaces kept;						// --sequence: the last picture's surfaces
 	const int cliThreads = numThreads;		// capped per frame by its tile count
 	const uint64_t cliGrainFrame = grainFrame;
+	int pictureNo = 0;						// (frameNo counts the scenes that only teach too)
+	std::string again;						// a line whose block's places had to be learned first
+	int tries = 0;							// how often they were, for this line
+	LampTable half;							// ... by the block's first frame alone so far
+	bool halfway = false;
 	for( int frameNo = 0; ; frameNo++ ){
 		numThreads = cliThreads;
 		grainFrame = cliGrainFrame;
@@ -2957,7 +2571,12 @@ int main( int argc, char* argv[] )
 		FILE* frameOut = stdout;
 		if( seqList.is_open() ){
 			std::string line, inPath, outPath;
-			while( std::getline( seqList, line ) && line.find_first_not_of( " \t\r" ) == std::string::npos ) {}
+			LearnBlock& B = learnBlockOf;
+			const bool taught = !again.empty();
+			if( !taught ) tries = 0;
+			line.swap( again );
+			while( !taught && std::getline( seqList, line ) && line.find_first_not_of( " \t\r" ) == std::string::npos ) {}
+			B = LearnBlock();
 			std::istringstream ls( line );
 			if( !( ls >> inPath >> outPath ) )
 				break;
@@ -2965,23 +2584,59 @@ int main( int argc, char* argv[] )
 				char* end = nullptr;
 				const bool named = word.compare( 0, 5, "seed=" ) == 0;
 				if( word.compare( 0, 7, "linear=" ) == 0 ){ linearOut = word.substr( 7 );  continue; }
+				if( word.compare( 0, 6, "learn=" ) == 0 ){ B.from = word.substr( 6 );  continue; }
+				if( word.compare( 0, 5, "last=" ) == 0 ){ B.to = word.substr( 5 );  continue; }
+				if( word.compare( 0, 6, "table=" ) == 0 ){ B.path = word.substr( 6 );  continue; }
+				if( word.compare( 0, 6, "block=" ) == 0 ){ B.block = atoll( word.c_str() + 6 );  continue; }
 				const char* digits = word.c_str() + ( named ? 5 : 0 );
 				const uint64_t v = strtoull( digits, &end, 10 );
 				if( !isdigit( (unsigned char)*digits ) || *end ){
-					cerr << "--sequence: '" << word << "' is not a grain frame, seed=N or linear=F.pfm" << endl;
+					cerr << "--sequence: '" << word << "' is not a grain frame, seed=N, linear=F.pfm, or learn=SCENE.ray, last=SCENE.ray, table=FILE and block=N" << endl;
 					return 1;
 				}
 				( named ? seed : grainFrame ) = v;
 			}
+			if( B.on() || !B.path.empty() || !B.to.empty() ){		// mrt-212
+				if( !B.on() || B.path.empty() ){ cerr << "--sequence: learn= and table= go together: " << line << endl;  return 1; }
+				if( B.to.empty() ) B.to = B.from;
+				pieces::Key key;
+				for( const std::string& name : { B.from, B.to } ){
+					std::ifstream one( name );
+					if( !one ){ cerr << "--sequence: cannot read '" << name << "', the first or last frame of block " << B.block << endl;  return 1; }
+					key.add( std::string( ( std::istreambuf_iterator<char>( one ) ), std::istreambuf_iterator<char>() ) );
+				}
+				key.add( B.block );
+				const filestamp::Stamp me = filestamp::look( "/proc/self/exe" );
+				key.add( me.size );  key.add( me.mtime );  key.add( me.ctime );
+				addOptions( key, argc, argv );
+				B.made = key.h;
+				if( halfway ){		// its first frame is learned: now its last
+					B.table = half;
+					B.last = true;
+				}
+				const char* why = halfway ? nullptr : B.table.load( B.path, B.made );
+				halfway = false;
+				if( why || B.last ){
+					if( !B.last && ++tries > 2 ){ cerr << "error: " << B.path << " was written twice and does not fit: " << why << endl;  return 1; }		// (a file that the frame reads is being written to)
+					if( why ) cerr << "lamp learn: block " << B.block << ": " << B.path << ": " << why << ": learned now, from " << B.from << endl;
+					again = line;
+					B.only = true;
+					inPath = B.last ? B.to : B.from;
+					outPath = "-";
+					linearOut.clear();
+					seed = learnBlockSeed( B.block );
+				}
+				else if( outPath == "-" ){ cerr << "lamp learn: block " << B.block << ": " << B.path << " is there and fits" << endl;  frameNo--;  continue; }
+			}
 			std::ifstream file( inPath );
-			frameOut = fopen( outPath.c_str(), "wb" );
-			if( !file || !frameOut ){
+			frameOut = B.only ? NULL : fopen( outPath.c_str(), "wb" );
+			if( !file || ( !frameOut && !B.only ) ){
 				cerr << "--sequence: cannot read '" << inPath << "' or write '" << outPath << "'" << endl;
 				return 1;
 			}
 			const std::string text( ( std::istreambuf_iterator<char>( file ) ), std::istreambuf_iterator<char>() );
 			if( cliPieces ) pictureText = text;
-			cerr << "sequence: frame " << frameNo << ": " << inPath << " -> " << outPath << endl;
+			if( !B.only ) cerr << "sequence: frame " << pictureNo++ << ": " << inPath << " -> " << outPath << endl;
 			// a fresh scene, as a new process would start with (globals are zeroed, then built)
 			auto fresh = [&]( void ){
 				scene.freeContents();
@@ -3001,13 +2656,10 @@ int main( int argc, char* argv[] )
 			const bool split = splitSceneText( text, surfaces, rest, &blocks );
 			if( split && kept.valid && surfaces == kept.text && filestamp::unchanged( kept.files ) ){
 				scene.swapSurfaces( kept.surfaces, kept.replaced );
+				filestamp::seen = kept.pool.files();		// (this picture's files, none of an earlier one's)
 				readPicture( frameIn, rest );
-				reused = kept.reliefBump == ( cliRelief >= 0 ? cliRelief == 1 : scene.settings.reliefBump );
-				if( !reused ){		// the relief is part of the surfaces
-					scene.swapSurfaces( kept.surfaces, kept.replaced );
-					fresh();
-				}
-				else cerr << "sequence: the surfaces are the last picture's: kept" << endl;
+				reused = true;
+				cerr << "sequence: the surfaces are the last picture's: kept" << endl;
 			}
 			if( !reused ){
 				filestamp::seen.clear();
@@ -3030,7 +2682,6 @@ int main( int argc, char* argv[] )
 				kept.valid = split;
 				kept.text.swap( surfaces );
 				kept.files = filestamp::seen;
-				kept.reliefBump = cliRelief >= 0 ? cliRelief == 1 : scene.settings.reliefBump;
 			}
 		}
 		else if( cliPieces ){
@@ -3045,42 +2696,26 @@ int main( int argc, char* argv[] )
 		lookForLens( view.getTraced().lens );
 		if( filesUnread() ) return 1;
 		// relief: bumped surfaces become displaced triangles (displace.h)
-		if( cliRelief >= 0 ) scene.settings.reliefBump = cliRelief == 1;
 		if( !reused ){ scene.applyRelief();  clocklog::mark( "relief" ); }
 		RenderSettings& rs = scene.settings;
 		if( cliIntegrator >= 0 )	rs.integrator = (Integrator)cliIntegrator;
 		// sized lights become traced geometry (mrt-86); path tracing: every light needs a
 		//  strength of its own (mrt-164), but not for sound, which uses only their shapes
 		if( !scene.prepareLights( view.getCoi(), view.getEye(), ir.path.empty() ) ) return 1;
-		if( cliMaxBounces >= -1 )	rs.maxBounces = cliMaxBounces;		// -1: no limit
 		if( cliTonemap >= 0 )		rs.tonemap = (ToneMap)cliTonemap;
 		if( cliCaustics >= 0 )		rs.causticsMode = cliCaustics;
 		if( cliLampPaths >= 0 )		rs.lampPaths = cliLampPaths == 1;
 		if( cliLampLens >= 0 )		rs.lampLens = cliLampLens == 1;
 		if( cliLensLamps >= 0 )		rs.lensLamps = cliLensLamps == 1;
 		if( cliGlowAlongRay >= 0 )	rs.glowAlongRay = cliGlowAlongRay == 1;
-		if( cliAimAtGlow >= 0 )		rs.aimAtGlow = cliAimAtGlow == 1;
 		if( cliLampEach > 0 )	rs.lampPathsEach = cliLampEach;
 		if( cliGlossLightSamples >= 0 )	rs.glossLightSamples = cliGlossLightSamples == 1;
-		if( cliEvenLightSamples >= 0 )	rs.evenLightSamples = cliEvenLightSamples == 1;
 		if( cliGlareLampPaths >= 0 )	rs.glareLampPaths = cliGlareLampPaths == 1;
 		if( cliGlareAimed >= 0 )	rs.glareAimed = cliGlareAimed == 1;
-		if( cliGlareWavelengths >= 0 )	rs.glareWavelengths = cliGlareWavelengths == 1;
 		if( cliLampImages >= 0 )	rs.lampImages = cliLampImages > 0;
-		if( cliGuiding >= 0 )		rs.guiding = cliGuiding == 1;
-		if( cliGuidingTrain >= 0 )	rs.guidingTrain = cliGuidingTrain;
-		if( cliGuidingSpatial >= 0 )	rs.guidingSpatial = cliGuidingSpatial;
 		if( !std::isnan( cliExposure ) )	rs.exposure = cliExposure;
-		if( !std::isnan( cliClamp ) )		rs.clampIndirect = cliClamp;
-		if( cliLanes > 0 )					rs.spectralLanes = cliLanes;
-		if( cliLampWavelengths >= 0 )		rs.lampWavelengths = cliLampWavelengths == 1;
 		if( !std::isnan( cliBloom ) ){			rs.post.bloom = cliBloom;  rs.post.bloomEye = cliBloomEye; }
-		if( cliBloomImage >= 0 )				rs.post.image = cliBloomImage == 1;
-		if( cliGlareImage >= 0 )				rs.post.glareImage = cliGlareImage == 1;
-		if( !std::isnan( cliBloomRadius ) )		rs.post.bloomRadius = cliBloomRadius;
-		if( !std::isnan( cliBloomThreshold ) )	rs.post.bloomThreshold = cliBloomThreshold;
 		if( !std::isnan( cliGlare ) )			rs.post.glare = cliGlare;
-		if( cliGlareStreaks )					rs.post.glareStreaks = cliGlareStreaks;
 		// mrt-92: after the overrides, which decide the traced glare and bloom
 		cameraInit();
 		cameraKeys();		// mrt-209
@@ -3090,14 +2725,13 @@ int main( int argc, char* argv[] )
 		if( !rs.textureFilter )
 			cerr << "texture_filter: off (point samples, as before)" << endl;
 		if( rs.integrator == INTEGRATOR_PATH ){
-			cerr << "integrator: path, max_bounces " << ( rs.maxBounces < 0 ? string( "none (roulette)" ) : to_string( rs.maxBounces ) ) << ", clamp_indirect " << rs.clampIndirect << endl;
-			if( rs.clampIndirect > 0.0 )
-				cerr << "warning: clamp_indirect " << rs.clampIndirect
-					<< " removes light: whatever is found brighter than that after the first hit is cut (0 = off, the default)" << endl;
+			cerr << "integrator: path" << endl;
+			if( rs.shadingPhong ){ cerr << "warning: `shading phong` is only for `integrator whitted` now; ignored" << endl;  rs.shadingPhong = false; }
 			scene.buildEmitters();
 			scene.buildFog();
 			scene.markFireLamps();
 			scene.buildGlowGrids();
+			if( rs.integrator == INTEGRATOR_PATH ) scene.sayFlatMaterials();
 			scene.buildEnvironment();
 			if( filesUnread() ) return 1;
 			scene.buildLampDraw();
@@ -3152,33 +2786,20 @@ int main( int argc, char* argv[] )
 
 		// --gpu renders the image on the GPU, which builds its own accelerator
 		const bool gpuImage = useGpu && ir.path.empty();
-		if( gpuImage && rs.guiding ){		// (off, so that all that guiding switches off, lamp paths among it, runs as without it)
-			rs.guiding = false;
-			cerr << "guiding: off (the GPU does not have it)" << endl;
-		}
 		bool merged = false;		// mrt-193: this picture is made a pass at a time (renderMerged)
 
-		// build the ray-query accelerator over the scene's surfaces
-		Accel* accel = NULL;
-		if( !gpuImage || learn::asked ){		// (the passes that teach the lamp paths their places run here, before the card's: learnAims)
-			auto buildStart = std::chrono::steady_clock::now();
-			accel = kept.accel ? kept.accel : makeAccel( accelName, *scene.getSurfaceList() );
-			if( !accel ){
-				cerr << "unknown or unavailable --accel '" << accelName << "'; use "
-					<< availableAccelNames() << endl;
-				return 2;
-			}
-			scene.setAccel( accel );
-			if( kept.accel ) cerr << "accel: " << accel->name() << ", kept" << endl;
-			else cerr << "accel: " << accel->name() << ", built in "
-				<< std::chrono::duration<double, std::milli>(
-						std::chrono::steady_clock::now() - buildStart ).count()
-				<< " ms" << endl;
+		// the ray-query accelerator over the scene's surfaces: now, or with --gpu when somebody asks for it
+		scene.accelKind = accelName;
+		if( kept.accel ){
+			scene.setAccel( kept.accel );
+			cerr << "accel: " << kept.accel->name() << ", kept" << endl;
+			kept.accel = NULL;
 		}
+		if( !gpuImage ){ scene.needAccel();  clocklog::mark( "the processor's tree" ); }
 
 		// --relief-check: the displaced planes' heights against the height field
 		if( reliefCheck ){
-			if( !accel ){ cerr << "--relief-check: runs on the CPU (drop --gpu)" << endl;  return 1; }
+			if( gpuImage ){ cerr << "--relief-check: runs on the CPU (drop --gpu)" << endl;  return 1; }
 			int checked = 0;
 			std::mt19937_64 rng( seed );
 			std::uniform_real_distribution<double> U( 0.0, 1.0 );
@@ -3226,7 +2847,7 @@ int main( int argc, char* argv[] )
 					 << "); an undisplaced plane would give RMS " << rmsH << endl;
 			}
 			if( !checked ) cerr << "relief-check: no displaced flat surface in the scene" << endl;
-			delete accel;
+			scene.dropAccel();
 			return checked ? 0 : 1;
 		}
 
@@ -3235,7 +2856,7 @@ int main( int argc, char* argv[] )
 			ir.threads = std::max( 1, numThreads );
 			ir.seed = seed;
 			int rc = acoustics::writeImpulseResponse( scene, ir );
-			delete accel;
+			scene.dropAccel();
 			return rc;
 		}
 		// the caustic photon map traces photons through the accelerator
@@ -3262,6 +2883,12 @@ int main( int argc, char* argv[] )
 			n = 1;
 		// noise-target sampling (mrt-76) does not use the scene's n
 		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
+		// both are Whitted's: a path traced picture puts its samples where the noise is by itself (--noise-samples)
+		if( rs.integrator == INTEGRATOR_PATH && ( adaptive || noiseTarget > 0.0 ) ){
+			cerr << "warning: " << ( adaptive ? "adaptive sampling" : "a noise target" ) << " is only for `integrator whitted` now; ignored" << endl;
+			adaptive = false;
+			noiseTarget = 0.0;
+		}
 		noiseMode = noiseTarget > 0.0;
 		if( noiseMode )
 			n = std::min( n, MAX_N );
@@ -3293,10 +2920,6 @@ int main( int argc, char* argv[] )
 		const bool folds = cam.lens.distortion <= -1.0 / 3.0;
 		if( !folds ) lampCam.distort = cam.lens.distortion;
 		if( lampCam.catEye > 0.0 || lampCam.distort != 0.0 ) lampCam.halfDiag = cam.halfDiag;
-		if( const char* e = getenv( "MRT_LENS_FAULT" ) ){		// (a check's switch: a lens word's factor left out of the joins' light, which must then be wrong)
-			lampCam.fault = !strcmp( e, "cateye" ) ? mrt::lamp::FAULT_CATEYE : !strcmp( e, "distort" ) ? mrt::lamp::FAULT_DISTORT : 0;
-			cerr << "MRT_LENS_FAULT=" << e << ": " << ( lampCam.fault ? "the lamp paths and lens lamps leave that word's factor out" : "not cateye or distort: nothing is left out" ) << endl;
-		}
 		// mrt-189: and spread by the camera's glare. A pinhole then is a thin lens of no size (mrt-211: with a lens distortion too)
 		LampGlare lampGlare = { glareTable.view(), cam.glareF, { psfTable.rowCdf.data(), psfTable.colCdf.data(), psfTable.n, psfTable.perUnit }, cam.kPsf };
 		LampCam turnCam = lampCam;
@@ -3309,28 +2932,21 @@ int main( int argc, char* argv[] )
 			: !( turnCam.turn & mrt::lamp::TURN_DIFFRACT ) && ( cam.diffract || ( cam.pickLambda && !cam.traced ) ) ? "diffraction" : folds ? "a lens distortion that folds the picture, -1/3 or less"
 			: cam.glareF > 0.0 && !turnCam.turn ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() && !view.getFilmGrains().fromImage ? "film grains" : nullptr );
 		if( scene.causticFallbackOn() && !gpuImage ) scene.buildCausticMap( std::max( 1, numThreads ), seed );
-		// mrt-194: a noise target stops each pixel by itself; lamp paths land in any pixel, in passes of the whole
-		//  picture. One of the two has to go, and which one is not ours to choose
-		if( noiseMode && scene.lampPathsOn() ){
-			cerr << "error: a noise target (" << ( cliNoiseTarget >= 0.0 ? "--noise-target" : "the scene's `noise_target`" ) << ' ' << noiseTarget
-				<< ") does not work with lamp paths, which this scene has. Leave the noise target out and set the samples by the scene's `n` (n x n a pixel), "
-				"or switch the lamp paths off yourself: `lamp_paths off` or --lamp-paths off" << endl;
-			return 1;
-		}
+		clocklog::mark( "caustics and lamp paths made ready" );
 		// the lamps seen through the lens (mrt-181)
-		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, ( cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget ) > 0.0 ? "a noise target"
-			: cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : folds ? "a lens distortion that folds the picture, -1/3 or less"
+		scene.buildLensLamps( lampCam, cam.traced ? &tracedLens.L : nullptr, cam.traced ? tracedFocus : cam.focusDist, cam.diffract || ( cam.pickLambda && !cam.traced ) ? "diffraction" : folds ? "a lens distortion that folds the picture, -1/3 or less"
 			: cam.glareF > 0.0 ? "traced glare or bloom" : inkAny ? "ink lines" : view.getFilmGrains().on() && !view.getFilmGrains().fromImage ? "film grains" : nullptr );
 		{	// (beside a photon map, which the card makes later, not by bodies' narrow lobes: Scene::buildLampImages)
 			bool skips;
 			const bool bodies = !( gpuImage && scene.causticFallbackOn() && !scene.causticMapNot( skips ) );
 			if( !bodies ) cerr << "lamp images: no points by metals, coats and highlights (beside a photon map)" << endl;
-			scene.buildLampImages( nSqrd, numThreads, cam.traced ? tracedFocus : cam.focusDist, imageCamRay, true, bodies );
+			scene.buildLampImages( nSqrd, numThreads, cam.traced ? tracedFocus : cam.focusDist, imageCamRay, bodies );
 		}
 		// mrt-193: the marking points, now: the camera's weight reads their marks from its first sample on (the card makes its own)
 		if( !gpuImage ) scene.markLampImages( seed, numThreads );
 		// mrt-202: small bright lights by way of sheets and films: marks and points, the card's too (lamp_thin.h)
 		scene.buildLampThin( nSqrd, seed, numThreads, cam.traced ? tracedFocus : cam.focusDist );
+		scene.facesDone();
 
 		const int numTiles = (int)( ( cam.numX + TILE - 1 ) / TILE ) * (int)( ( cam.numY + TILE - 1 ) / TILE );
 		if( numThreads > numTiles )		// more threads than tiles would idle
@@ -3340,22 +2956,12 @@ int main( int argc, char* argv[] )
 		{
 			const bool asked = cliNoiseSamples.most > 1;
 			noiseRule = cliNoiseSamples.most > 0 ? cliNoiseSamples : sceneNoiseSamples;
-			if( noiseRule.most > 1 && noiseMode && asked ){ cerr << "error: --noise-samples and a noise target are two ways to do one thing: leave one out" << endl;  return 1; }
-			const char* why = noiseRule.most < 2 ? "asked for" : rs.integrator != INTEGRATOR_PATH ? "only with `integrator path`" : noiseMode ? "a noise target"
-				: cliAdaptive && !asked ? "--sampling adaptive" : view.getFilmGrains().on() ? "film grains take every pixel's samples alike"
-				: rs.guiding ? "guiding" : lampCheck.on ? "--lamp-check" : !mergeTagsOut.empty() ? "--merge-tags" : nullptr;
+			const char* why = noiseRule.most < 2 ? "asked for" : rs.integrator != INTEGRATOR_PATH ? "only with `integrator path`" : view.getFilmGrains().on() ? "film grains take every pixel's samples alike"
+				: lampCheck.on ? "--lamp-check" : nullptr;
 			if( why ){
 				noiseRule.most = 1;
 				if( asked || rs.integrator == INTEGRATOR_PATH ) cerr << "noise samples: off (" << why << ")" << endl;
 			}
-			else if( adaptive ){ cerr << "sampling: fixed (noise samples put the samples where the noise is)" << endl;  adaptive = false; }
-		}
-		// mrt-193: merging (on by default) makes the picture a pass at a time, which adaptive sampling's pilot
-		//  pass does not fit: where it would run, sampling is fixed. A scene's `sampling adaptive` is a speed
-		//  setting; the light method is not
-		if( adaptive && !mergeAsked && mergeStart > 0.0 && !noiseMode && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH ){
-			cerr << "sampling: fixed (merging needs it; --merge off for adaptive sampling)" << endl;
-			adaptive = false;
 		}
 		initBaseCount();
 		// noise-target sampling: rounds of doubling sample counts, so a power of 2
@@ -3370,7 +2976,7 @@ int main( int argc, char* argv[] )
 		if( denoise && !denoiseAvailable() ){
 			cerr << "warning: the scene says `denoise on`, but this mray was built without Open Image Denoise:"
 				" the image will not be denoised. " << DENOISE_BUILD_HELP << endl;
-			undenoised++;
+			if( !learnBlockOf.only ) undenoised++;
 		}
 		wantAov = denoise && denoiseAvailable();
 		if( wantAov ){
@@ -3398,12 +3004,12 @@ int main( int argc, char* argv[] )
 			filmSamples = FilmSamples();
 
 		// mrt-193: merged (merge.h): the picture a pass at a time, the lamp paths with it
-		merged = mergeStart > 0.0 && scene.lampPathsOn() && !adaptive && !noiseMode && rs.integrator == INTEGRATOR_PATH;
+		merged = mergeStart > 0.0 && scene.lampPathsOn() && rs.integrator == INTEGRATOR_PATH;
 		if( mergeStart > 0.0 && !merged ){
-			if( mergeAsked ){ cerr << "--merge: it needs lamp paths, `integrator path` and fixed sampling" << endl;  return 1; }
+			if( mergeAsked ){ cerr << "--merge: it needs lamp paths and `integrator path`" << endl;  return 1; }
 			// (the default: said, not refused. Light seen through glass is then the camera paths' and the lamp images' alone)
 			if( rs.integrator == INTEGRATOR_PATH )
-				cerr << "merge: off (" << ( !scene.lampPathsOn() ? "it needs lamp paths" : adaptive ? "adaptive sampling" : "a noise target" ) << ")" << endl;
+				cerr << "merge: off (it needs lamp paths)" << endl;
 		}
 		if( merged ){
 			// a pixel's width at distance 1 (the film's middle); the grid's levels: from the eye, by the distance looked at
@@ -3414,11 +3020,11 @@ int main( int argc, char* argv[] )
 			for( int k = 0; k < 3; k++ ) scene.merges.eye[k] = cam.eye[k];
 			scene.merges.forget();		// mrt-212
 			scene.merges.on = true;
-			// mrt-201: the wavelengths of each pass, drawn from the lamps' spectra unless told not to: a set
+			// mrt-201: the wavelengths of each pass, drawn from the lamps' spectra: a set
 			//  the whole picture shares must meet a sodium lamp's lines in every pass
 			scene.passUs.clear();
 			if( scene.isSpectralOn() ){
-				if( !rs.lampWavelengths && cliLampWavelengths != 0 ){
+				if( !rs.lampWavelengths ){
 					rs.lampWavelengths = true;
 					scene.buildLampDraw();
 					scene.buildLampDyes();		// (mrt-202: by the lamps' spectra too, which it now knows)
@@ -3446,17 +3052,43 @@ int main( int argc, char* argv[] )
 		lensWide = false;
 		if( cam.traced && cam.hero ){
 			const char* why = rs.integrator != INTEGRATOR_PATH ? "only with `integrator path`"
-				: noiseMode ? "a noise target" : adaptive ? "adaptive sampling" : cam.diffract ? "diffraction" : cam.glareF > 0.0 ? "traced glare or bloom"
-				: inkAny ? "ink lines" : filmSamples.on() ? "film grains" : rs.guiding ? "guiding" : nullptr;
+				: cam.diffract ? "diffraction" : cam.glareF > 0.0 ? "traced glare or bloom"
+				: inkAny ? "ink lines" : filmSamples.on() ? "film grains" : nullptr;
 			lensWide = !why;
 			cerr << "lens: a ray's wavelengths " << ( why ? "count only inside its own pixel (" : "each in the pixel it lands in" ) << ( why ? why : "" ) << ( why ? ")" : "" ) << endl;
 		}
 		lensFar.assign( lensWide ? numTiles : 0, LensLight() );
 
+		if( learnBlockOf.only ){		// mrt-212: the block's places alone, by the way of its frames
+			clocklog::mark( "caustics, lamp paths and lamp images made ready" );
+			if( !merged ) cerr << "lamp learn: block " << learnBlockOf.block << ": no lamp paths that merge in its first frame: nothing to learn there" << endl;
+			aimMap = AimMap();		// (the last picture's glare, which a picture drawn alone would not have)
+			scene.lampLists();
+			const auto t0 = std::chrono::steady_clock::now();
+			learnOrRead( std::max( 1, numThreads ) );
+			LampTable& T = learnBlockOf.table;
+			T.files.insert( filestamp::seen.begin(), filestamp::seen.end() );
+			if( !rs.envPath.empty() ) T.files[rs.envPath] = filestamp::look( rs.envPath );
+			if( !view.getTraced().lens.empty() ) T.files[view.getTraced().lens] = filestamp::look( view.getTraced().lens );
+			// (a block of one frame, or that had nothing to learn, or whose number the scene sets: no second look)
+			halfway = !learnBlockOf.last && learnBlockOf.to != learnBlockOf.from && T.each > 0 && !( rs.lampPathsEach > 0 );
+			cerr << "lamp learn: block " << learnBlockOf.block << ": " << ( learnBlockOf.last ? "the last frame's number of lamp paths, " : "learned, " )
+				<< std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s, by " << ( learnBlockOf.last ? learnBlockOf.to : learnBlockOf.from );
+			if( halfway ){ half = T;  cerr << "; next its last frame" << endl; }
+			else{
+				cerr << "; " << T.each << " lamp paths a camera sample; written to " << learnBlockOf.path << endl;
+				if( !T.save( learnBlockOf.path ) ) return 1;
+			}
+			scene.pathReport();		// (what it counted is not the next picture's)
+			clocklog::mark( "a block's places learned" );
+			scene.merges.on = false;
+			kept.accel = scene.getAccel();
+			continue;
+		}
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
 			clocklog::mark( "caustics, lamp paths and lamp images made ready" );
-			if( learn::asked && merged ){ learnAims( std::max( 1, numThreads ) );  clocklog::mark( "the lamp paths' places learned (--lamp-learn)" ); }
+			if( merged ){ learnOrRead( std::max( 1, numThreads ) );  clocklog::mark( "the lamp paths' places learned" ); }
 			cerr << "Rendering " << cam.numX << "x" << cam.numY << " with " << nSqrd << " samples per pixel on the GPU." << endl;
 			GpuCameraIn gc;
 			gc.numX = cam.numX;  gc.numY = cam.numY;
@@ -3470,11 +3102,11 @@ int main( int argc, char* argv[] )
 			gc.hero = cam.hero;  gc.stars = cam.stars;  gc.kPsf = cam.kPsf;
 			gc.lens = &tracedLens.L;  gc.psf = &psfTable;
 			gc.glareF = cam.glareF;  gc.glareNee = cam.glareNee;  gc.glare = &glareTable;
-			gc.glareAimed = scene.settings.glareAimed && cam.glareF > 0.0 && scene.settings.integrator == INTEGRATOR_PATH;
 			gc.psfSums = psfSums.empty() ? nullptr : &psfSums;
+			gc.glareAimed = scene.settings.glareAimed && cam.glareF > 0.0 && scene.settings.integrator == INTEGRATOR_PATH;
 			gc.lensWide = lensWide;
 			GpuRenderOptions go;
-			go.samples = nSqrd;  go.seed = seed;  go.stratify = stratify;  go.wantAov = wantAov;
+			go.samples = nSqrd;  go.seed = seed;  go.wantAov = wantAov;
 			go.adaptive = adaptive;  go.pilotSeed = pilotSeed();  go.threshold = thrSample;  go.warm = seqList.is_open();
 			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			go.noise = noiseRule;
@@ -3488,6 +3120,7 @@ int main( int argc, char* argv[] )
 				pieceSet = pieces::setOf( linearOut, seed, pictureKey( argc, argv, pictureText ), nSqrd, cliPieces, cam.numX, cam.numY );
 				go.pieces = &pieceSet;
 			}
+			if( !seqList.is_open() && !scene.lampThinTable().views ) scene.dropAccel();		// (the next picture may have the same surfaces)
 			const bool drawn = gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk );
 			scene.merges.on = false;
 			if( !drawn ){
@@ -3502,25 +3135,7 @@ int main( int argc, char* argv[] )
 			<< " samples per pixel (" << ( noiseMode ? "noise target" : adaptive ? "adaptive" : "fixed" ) << ") on "
 			<< numThreads << " threads (" << numTiles << " tiles)." << endl;
 
-		// path guiding (mrt-118; CPU, path only): train the guide first. Off: no guide
-		static guiding::SDTree guideTree;
-		scene.guide = nullptr;
-		scene.guideRecord = false;
-		scene.guidePixel = nullptr;
-		scene.guidePixels = 0;
-		guideN = 0;
-		glareFirstPass( numThreads, numTiles );		// mrt-186 (before the guide's passes, which scatter too)
-		if( !mergeTagsOut.empty() ){
-			scene.merges.tagPixels = finalImage.size();
-			scene.merges.tags = std::vector<std::atomic<double> >( finalImage.size() * merge::TAGS );
-			for( std::atomic<double>& v : scene.merges.tags ) v = 0.0;
-		}
-		if( rs.guiding ){
-			if( rs.integrator == INTEGRATOR_PATH ) trainGuide( guideTree, numThreads, numTiles );
-			else cerr << "guiding: ignored (it needs `integrator path`)" << endl;
-		}
-
-		if( learn::asked && !merged ) cerr << "lamp learn: off (it needs lamp paths and merging)" << endl;
+		glareFirstPass( numThreads, numTiles );		// mrt-186
 		if( heavyCheck ){
 			finds::start( (double)finalImage.size() * nSqrd, nSqrd, 1.0 / ( (double)finalImage.size() * nSqrd * std::max( 1, scene.lampPathsEach() ) ) );
 			finds::on = true;
@@ -3571,15 +3186,6 @@ int main( int argc, char* argv[] )
 		if( !gpuImage ) scene.lampImageReport();
 		if( !gpuImage ) scene.lampThinReport();
 		scene.pathReport();
-		// --merge-tags (mrt-193): each pixel's light of merge::TAGS kinds
-		if( !mergeTagsOut.empty() && !gpuImage ){
-			std::vector<float> t( finalImage.size() * merge::TAGS );
-			for( size_t i = 0; i < t.size(); i++ )
-				t[i] = (float)( scene.merges.tags[i] / ( i % merge::TAGS == merge::TAG_MESH ? (double)std::max<uint64_t>( 1, lampCount ) : (double)nSqrd ) );
-			FILE* f = fopen( mergeTagsOut.c_str(), "wb" );
-			if( !f || fwrite( t.data(), sizeof( float ), t.size(), f ) != t.size() ) cerr << "--merge-tags: cannot write " << mergeTagsOut << endl;
-			if( f ) fclose( f );
-		}
 		// --print-mean (mrt-92): the rendered image's linear mean, before the denoiser and
 		//  post-processing (energy checks: glare must only move light)
 		if( printMean ){
@@ -3630,8 +3236,8 @@ int main( int argc, char* argv[] )
 		developPicture( rs, frameOut, numThreads, grainFrame );
 
 		clocklog::mark( "picture written" );
-		if( seqList.is_open() ) kept.accel = accel;		// freed with the surfaces it is over
-		else delete accel;
+		if( seqList.is_open() ) kept.accel = scene.getAccel();		// freed with the surfaces it is over
+		else scene.dropAccel();
 		if( frameOut != stdout ) fclose( frameOut );
 		if( linearLost ) return 2;
 		if( !seqList.is_open() ) break;

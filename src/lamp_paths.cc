@@ -33,6 +33,7 @@ static inline gmVector3 mul( const gmVector3& a, const gmVector3& b ){
 }
 static inline double mean3( const gmVector3& c ){ return ( c[0] + c[1] + c[2] ) / 3.0; }
 static inline double max3( const gmVector3& c ){ return std::max( c[0], std::max( c[1], c[2] ) ); }
+static inline bool livesOn( double brings, double& live ){ return mrt::lamp::livesOn( brings, live, [](){ return randDouble(); } ); }
 static inline mrt::mnee::D3 toD( const gmVector3& v ){ return mrt::mnee::d3( v[0], v[1], v[2] ); }
 static inline gmVector3 toG( const mrt::mnee::D3& v ){ return gmVector3( v.x, v.y, v.z ); }
 
@@ -42,7 +43,7 @@ static bool whittedShades( material* m ){
 		|| !( m->isMetal() || m->hasShadingOn() || m->isLayered() );
 }
 
-bool lampDisperses = false, rainbowLanes = false, filmLanes = false, clothDye = false, glareLanes = false, lensLanes = false, diffractLanes = false, fogRays = false, nearAll = false, nearMirror = false, secondLook = false, eyeFog = false, frostMerged = false;
+bool lampDisperses = false;
 
 void Scene::setPassU( double u ){
 	passU = u;
@@ -60,46 +61,38 @@ bool lampThrough( surface_t* s ){
 		&& m->getBlur() <= 0.0 && ( lampDisperses || !m->isDispersive() ) && !whittedShades( m );
 }
 bool lampGlass( surface_t* s ){ return lampThrough( s ) && !s->getMaterial()->hasThinFilm() && reliefFree( s->getMaterial() ); }
-bool lampFrosted( surface_t* s, bool glossCone ){
+bool lampFrosted( surface_t* s ){
 	material* m = s->getMaterial();
 	return m->isDielectric() && m->getRefractIndex() > 0.0 && !m->isThinWalled()
-		&& m->getBlur() > 0.0 && !glossCone && ( lampDisperses || !m->isDispersive() ) && ( material::reliefGlass || reliefFree( m ) ) && !whittedShades( m );
+		&& m->getBlur() > 0.0 && ( lampDisperses || !m->isDispersive() ) && !whittedShades( m );
 }
-bool lampFrostWide( surface_t* s, bool glossCone ){
+bool lampFrostWide( surface_t* s ){
 	material* m = s->getMaterial();
-	return lampFrosted( s, glossCone ) && !mrt::surf::looksPast( ggx::blurAlpha( m->getBlur(), m->getRefractIndex() ) );
+	return lampFrosted( s ) && !mrt::surf::looksPast( ggx::blurAlpha( m->getBlur(), m->getRefractIndex() ) );
 }
-bool lampFrostKept( surface_t* s, bool glossCone ){ return frostMerged && material::blurFacets && lampFrostWide( s, glossCone ); }
-bool mapsOnly( surface_t* s, bool glossCone ){
-	return photonFallbackCaster( s->getMaterial(), glossCone ) && !lampThrough( s ) && !lampFrosted( s, glossCone ) && !lampReliefMirror( s ); }
+bool mapsOnly( surface_t* s ){
+	return photonFallbackCaster( s->getMaterial() ) && !lampThrough( s ) && !lampFrosted( s ) && !lampReliefMirror( s ); }
 
 bool lampPane( surface_t* s ){
 	material* m = s->getMaterial();
-	return m->isThinWalled() && m->getRefractIndex() > 0.0 && ( material::reliefPanes || reliefFree( m ) ) && !whittedShades( m )
+	return m->isThinWalled() && m->getRefractIndex() > 0.0 && !whittedShades( m )
 		&& !( m->isHair() && !strcmp( s->name(), "hair" ) );
 }
 
 // mrt-202: in a spectral scene they go on from a metal and skin with all their wavelengths, from layers and wax with one, as the camera's
-//  paths do, and from a dye with the light it gives out (Scene::lampPathAs `srcs`). `--lamp-lanes off`: they end at all of these, and
-//  nothing they could bring is shared there (mrt-201)
-bool lampLanes = false;
-bool imageLanes = false;		// (`--image-lanes`: lamp_image.cc)
+//  paths do, and from a dye with the light it gives out (Scene::lampPathAs `srcs`).
 LampLaneCounts lampLaneCounts;
-bool lampSpectralEnd( material* m ){
-	if( lampLanes ) return false;
-	return m->getFluorescence() || m->hasSubsurface() || m->isMetal() || m->isLayered() || m->hasLobes();
-}
 // the dye on a surface, as the camera's paths ask it (path.cc `fl`)
 static const spectral::Fluorescence* lampDye( material* m ){ return m->isMetal() || m->isLayered() || m->isHair() ? nullptr : m->getFluorescence(); }
 // A glossy surface with a black body has its light from the camera's paths alone. Whether it is black must not hang on the wavelengths that
 //  a path has left, or the two sides would answer differently: with spectra none is taken for black. (A mirror share takes all the camera's
 //  picks where the body is black: there the old question stays)
-bool lampAnyBody( material* m ){ return lampLanes && ( !m->isReflective() || lampDye( m ) ); }
+bool lampAnyBody( material* m ){ return !m->isReflective() || lampDye( m ); }
 // mrt-202: the wavelengths at which lamp paths carry light for the dyes (lamp_draw.h's table): each dye's own draw of what it takes in
 //  (spectral.h LampDraw), added up as equals. Empty: there is none
 void Scene::buildLampDyes( void ){
 	lampDyes.clear();
-	if( !spectralOn || !lampLanes ) return;
+	if( !spectralOn ) return;
 	std::vector<const spectral::Fluorescence*> dyes;
 	spectral::LampDraw::Builder sum;
 	std::fill( sum.h.begin(), sum.h.end() - 1, 1.0 );
@@ -122,14 +115,13 @@ LampCheck lampCheck;
 thread_local std::vector<merge::Hit>* merge::sink = nullptr;
 thread_local std::vector<merge::Place>* merge::places = nullptr;
 
-bool LampTracer::passes( surface_t* s ) const { return lampThrough( s ) || ( frosted && lampFrosted( s, false ) ); }
-bool LampTracer::startsAt( surface_t* s ) const { return everywhere ? passes( s ) : aimsAt( s ); }
+bool LampTracer::passes( surface_t* s ) const { return lampThrough( s ) || ( frosted && lampFrosted( s ) ); }
 
-bool lampMirror( surface_t* s, bool glossCone ){
+bool lampMirror( surface_t* s ){
 	material* m = s->getMaterial();
 	return m->isReflective() && !m->isMetal() && !m->isLayered() && !m->isHair() && !m->isThinWalled()
 		&& !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && m->getGloss() <= 0.0
-		&& !photonFallbackCaster( m, glossCone ) && reliefFree( m ) && !whittedShades( m );
+		&& !photonFallbackCaster( m ) && reliefFree( m ) && !whittedShades( m );
 }
 
 bool lampChainAt( surface_t* s ){
@@ -144,26 +136,21 @@ bool lampMirrorShare( surface_t* s ){
 	return m->isReflective() && max3( m->getReflect() ) > 0.0 && m->getGloss() <= 0.0 && !m->isMetal() && !m->isLayered()
 		&& !( m->isHair() && !strcmp( s->name(), "hair" ) ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 ) && !whittedShades( m );
 }
-bool lampHair( surface_t* s ){
+bool lampRough( surface_t* s ){
 	material* m = s->getMaterial();
-	return material::hairLamps && m->isHair() && !strcmp( s->name(), "hair" ) && reliefFree( m ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 );		// (hair is path traced whatever else its material says: path.cc)
-}
-bool lampRough( surface_t* s, bool glossCone ){
-	material* m = s->getMaterial();
-	return m->isReflective() && max3( m->getReflect() ) > 0.0 && m->getGloss() > 0.0 && !glossCone && !m->isMetal() && !m->isLayered() && !m->isCloth()
+	return m->isReflective() && max3( m->getReflect() ) > 0.0 && m->getGloss() > 0.0 && !m->isMetal() && !m->isLayered() && !m->isCloth()
 		&& !( m->isHair() && !strcmp( s->name(), "hair" ) ) && !( m->isDielectric() && m->getRefractIndex() > 0.0 )
-		&& ( material::reliefMirror || reliefFree( m ) ) && !whittedShades( m );
+		&& !whittedShades( m );
 }
 bool lampReliefMirror( surface_t* s ){
-	return material::reliefMirror && lampMirrorShare( s ) && !s->getMaterial()->isThinWalled() && !reliefFree( s->getMaterial() );
+	return lampMirrorShare( s ) && !s->getMaterial()->isThinWalled() && !reliefFree( s->getMaterial() );
 }
-bool lampWalkLook( surface_t* s ){ return material::reliefWax || reliefFree( s->getMaterial() ); }
-double lampOwnPart( surface_t* s, bool shadingPhong ){
+double lampOwnPart( surface_t* s ){
 	material* m = s->getMaterial();
 	if( m->isHair() || m->isCloth() || whittedShades( m ) || ( m->isDielectric() && m->getRefractIndex() > 0.0 ) ) return 1.0;
 	if( m->isMetal() ){
 		if( m->getRoughMap() ) return 1.0;
-		const SurfLook k = surfLook( m, shadingPhong );		// (METAL, or LAYERS with a metal under them)
+		const SurfLook k = surfLook( m );		// (METAL, or LAYERS with a metal under them)
 		return !( k.sheen > 0.0 ) && mrt::surf::looksPast( std::sqrt( k.ax * k.ay ) ) && ( !( k.coat > 0.0 ) || mrt::surf::looksPast( k.coatA ) ) ? 0.0 : 1.0;
 	}
 	if( !m->isReflective() || m->isLayered() || ( m->getGloss() > 0.0 && !mrt::surf::looksPast( ggx::glossAlpha( m->getGloss() ) ) ) ) return 1.0;
@@ -171,7 +158,7 @@ double lampOwnPart( surface_t* s, bool shadingPhong ){
 	for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
 	return 1.0 - mean3( R );
 }
-bool lampBrightShare( surface_t* s, bool shadingPhong ){
+bool lampBrightShare( surface_t* s ){
 	material* m = s->getMaterial();
 	if( ( m->isHair() && !strcmp( s->name(), "hair" ) ) || ( m->isDielectric() && m->getRefractIndex() > 0.0 ) || m->isCloth() || whittedShades( m ) ) return false;
 	auto mean = []( image_texture* map, double none ) -> double {		// a map's, by the last level of its pyramid, one texel
@@ -180,7 +167,7 @@ bool lampBrightShare( surface_t* s, bool shadingPhong ){
 		map->copyLevel( map->levels() - 1, 0, 3, x );
 		return x[0];
 	};
-	const SurfLook k = surfLook( m, shadingPhong, mean( m->getRoughMap(), -1.0 ), mean( m->getSpecMap(), 1.0 ) );
+	const SurfLook k = surfLook( m, mean( m->getRoughMap(), -1.0 ), mean( m->getSpecMap(), 1.0 ) );
 	auto peak = []( double f0, double aa ){ return f0 > 0.0 ? f0 / std::max( 4.0 * aa, 1e-12 ) : 0.0; };		// aa: alpha^2
 	switch( k.kind ){
 	case mrt::surf::GLOSS: return peak( 0.04 * k.ks, k.alpha * k.alpha ) >= 1.0;
@@ -193,20 +180,20 @@ bool lampBrightShare( surface_t* s, bool shadingPhong ){
 bool lampMapped( material* m ){ return m->isTextureMapped() || m->usesUVs() || m->hasProcTexture(); }
 bool lampImageMirror( surface_t* s ){
 	material* m = s->getMaterial();
-	return lampMirrorShare( s ) && ( material::reliefPoints || !lampMapped( m ) );
+	return lampMirrorShare( s ) && !lampMapped( m );
 }
-bool lampImageLobe( surface_t* s, bool glossCone ){
+bool lampImageLobe( surface_t* s ){
 	material* m = s->getMaterial();
-	return lampRough( s, glossCone ) && mrt::surf::looksPast( ggx::glossAlpha( m->getGloss() ) ) && ( material::reliefPoints || !lampMapped( m ) );
+	return lampRough( s ) && mrt::surf::looksPast( ggx::glossAlpha( m->getGloss() ) ) && !lampMapped( m );
 }
 
-bool lampImageBody( surface_t* s, bool shadingPhong ){
+bool lampImageBody( surface_t* s ){
 	material* m = s->getMaterial();
 	if( ( m->isHair() && !strcmp( s->name(), "hair" ) ) || ( m->isDielectric() && m->getRefractIndex() > 0.0 ) || m->isCloth() || whittedShades( m )
 		|| m->getFluorescence() || ( m->hasSubsurface() && !m->subsurfaceWalk() )
-		|| ( !material::reliefPoints && ( !reliefFree( m ) || m->getRoughMap() || m->getSpecMap() ) ) ) return false;
+		|| !reliefFree( m ) || m->getRoughMap() || m->getSpecMap() ) return false;
 	if( m->isReflective() && !m->isMetal() && !m->isLayered() && std::min( { m->getReflect()[0], m->getReflect()[1], m->getReflect()[2] } ) >= 1.0 ) return false;		// (its mirror share leaves the body nothing)
-	const SurfLook k = surfLook( m, shadingPhong, m->getRoughMap() ? m->getRoughMap()->least() : -1.0 );		// (narrow anywhere: passes() says where)
+	const SurfLook k = surfLook( m );
 	auto narrow = []( double a, double b ){ return mrt::surf::looksPast( std::sqrt( a * b ) ); };
 	switch( k.kind ){
 	case mrt::surf::GLOSS: return narrow( k.alpha, k.alpha );
@@ -222,8 +209,7 @@ double lampPlainPick( material* m, bool linear, bool body ){
 	gmVector3 R = m->getReflect();
 	for( int ch = 0; ch < 3; ch++ ) R[ch] = std::min( 1.0, std::max( 0.0, R[ch] ) );
 	const gmVector3 base = linear ? tonemap::srgbDecode( m->getColor() ) : m->getColor();
-	const double pick = mirrorPick( mean3( R ), mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ) );
-	return body ? std::min( MIRROR_MOST, pick ) : pick;
+	return mrt::split::mirrorPick( mean3( R ), mean3( mul( base, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) ) ), body );
 }
 double lampPointPick( material* m, bool mirror, bool body ){
 	if( !mirror || !body ) return mirror ? 1.0 : 0.0;
@@ -310,28 +296,23 @@ double Scene::lampDensity( Light* l ){
 			if( lamp.bare[i] == l ) return lamp.bareShare * ( lamp.bareUpTo[i] - ( i ? lamp.bareUpTo[i - 1] : 0.0 ) );
 		return 0.0;
 	}
-	for( Light* k : lamp.lights ) if( k == l ) return mean3( lampRadiance( l ) ) * spotShare( l ) * ( reach.asked == 2 ? 1.0 : reach.of( l ) ) / lamp.total;
+	for( Light* k : lamp.lights ) if( k == l ) return mean3( lampRadiance( l ) ) * spotShare( l ) * reach.of( l ) / lamp.total;
 	return 0.0;
 }
 double Scene::lampDensity( surface_t* s, double time ){
 	if( s->movesWithTime() )		// mrt-206: its point's density as the light samples have it (areaRatio), by the share of them all
-		return lamp.on && lamp.emitPower > 0.0 && material::lampMovers && starSampled( s, time ) ? emitterPdfArea( s, time ) * emitterPower / lamp.total : 0.0;
+		return lamp.on && lamp.emitPower > 0.0 && starSampled( s, time ) ? emitterPdfArea( s, time ) * emitterPower / lamp.total : 0.0;
 	return lamp.on && lamp.emitPower > 0.0 && emitterPdfArea( s ) > 0.0 && starSampled( s )
-		? mean3( s->getMaterial()->getEmission() ) * ( reach.asked == 2 ? 1.0 : s->reach ) / lamp.total : 0.0;
+		? mean3( s->getMaterial()->getEmission() ) * s->reach / lamp.total : 0.0;
 }
 
 // mrt-206: which light has no lamp paths, whatever the picture: a switch-off is never silent
 void Scene::sayLampsLeftOut( void ){
-	int unseen = 0, proxied = 0, glows = 0, moving = 0;
-	for( Light* l : lightsInScene ){
-		if( l->isTraced() || l->standsIn() ) continue;
-		if( l->isArea() ) unseen++;
-	}
+	int proxied = 0, glows = 0, moving = 0;
 	for( const Volume& v : volumes ) if( v.emits && v.lightProxy ) proxied++;
 	for( surface_t* s : surfacesInScene ) if( s->getMaterial()->hasEmission() && !lampStarts( s ) ) ( s->movesWithTime() ? moving : glows )++;
 	auto say = [&]( int n, const char* what, const char* why ){
 		if( n ) cerr << "lamp paths: none from " << n << " " << what << " (" << why << ")" << endl; };
-	say( unseen, "lamp(s) with `geometry off`", "they have no surface to start from and no light that falls off with distance" );
 	say( proxied, "glowing volume(s)", "a `light_proxy` stands in for them" );
 	say( moving, "moving glowing surface(s)", "not built: their light is the camera paths' alone" );
 	say( glows, "glowing surface(s)", "hair, or not plainly shaded" );
@@ -418,17 +399,14 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	lamp = LampTracer();
 	merges.rays = false;
 	const bool lensColours = cam.lens == mrt::lamp::LENS_TRACED || cam.turn & mrt::lamp::TURN_DIFFRACT;		// (the camera's own rays have wavelengths)
-	// mrt-202: ... and with spectra they are the lamp paths' own (LampSeen::eye), where the switches let that be
-	const char* lanesNot = !spectralOn ? nullptr : cam.lens == mrt::lamp::LENS_TRACED && !lensLanes ? "a traced lens and spectra"
-		: cam.turn & mrt::lamp::TURN_DIFFRACT && !diffractLanes ? "diffraction and spectra" : cam.turn & mrt::lamp::TURN_GLARE && !glareLanes ? "glare and spectra" : nullptr;
-	lampDisperses = spectralOn ? rainbowLanes && !lanesNot : !lensColours;
+	lampDisperses = spectralOn || !lensColours;		// mrt-202: with spectra they are the lamp paths' own, each at the film point it lands at (LampSeen::eye)
 	if( settings.integrator != INTEGRATOR_PATH ) return;
 	if( !settings.lampPaths ){
 		cerr << "lamp paths: off (`lamp_paths off`)" << endl;
 		return;
 	}
-	lamp.frosted = !settings.glossCone;
-	for( surface_t* s : surfacesInScene ) if( lampFrostWide( s, settings.glossCone ) ) lamp.spare = 1;
+	lamp.frosted = true;
+	for( surface_t* s : surfacesInScene ) if( lampFrostWide( s ) ) lamp.spare = 1;
 	std::list<surface_t*> glass;
 	for( surface_t* s : surfacesInScene ) if( lamp.passes( s ) ){
 		glass.push_back( s );
@@ -471,43 +449,31 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	}
 	// what they do not handle yet, for the whole picture
 	const char* why = cameraWhyNot ? cameraWhyNot
-		: spectralOn && mediaOn && !lampLanes ? "fog or volumes and spectra"
-		: lanesNot ? lanesNot
 		: settings.causticsMode != CAUSTICS_TRACED ? "`caustics photons`"
-		: !settings.lightSampling ? "`light_sampling off`"
-		: settings.guiding ? "`guiding on`" : nullptr;
+		: !settings.lightSampling ? "`light_sampling off`" : nullptr;
 	if( why ){
 		cerr << "lamp paths: off (not with " << why << ")" << endl;
 		return;
 	}
 	// the bounding spheres of a list of surfaces, the largest first (stable: scene-file order among equals)
 	auto spheresOf = [&]( std::list<surface_t*>& list ){
-		std::vector<AccelPrim> prims, shells;
-		gatherAccelPrims( list, prims, shells );
-		std::map<surface_t*, std::pair<gmVector3, gmVector3> > box;
-		std::map<surface_t*, std::vector<double> > keys;		// (mrt-206: a moving sphere's boxes at its shutter keys)
-		for( const AccelPrim& p : prims ){
-			if( p.face < 0 && !p.keyBox.empty() ) keys[p.surf] = p.keyBox;
-			const gmVector3 lo( p.lo[0], p.lo[1], p.lo[2] ), hi( p.hi[0], p.hi[1], p.hi[2] );
-			auto it = box.find( p.surf );
-			if( it == box.end() ){ box[p.surf] = std::make_pair( lo, hi );  continue; }
-			for( int a = 0; a < 3; a++ ){
-				it->second.first[a] = std::min( it->second.first[a], lo[a] );
-				it->second.second[a] = std::max( it->second.second[a], hi[a] );
-			}
-		}
+		const FaceList& F = faces();
 		std::vector<std::pair<LampTarget, surface_t*> > all;
 		for( surface_t* s : list ){
-			auto it = box.find( s );
-			if( it == box.end() ) continue;
+			const auto its = F.of.find( s );
+			if( its == F.of.end() ) continue;
+			const AccelPrim& one = F.prims[its->second.first];
+			gmVector3 lo( one.lo[0], one.lo[1], one.lo[2] ), hi( one.hi[0], one.hi[1], one.hi[2] );
+			for( size_t i = its->second.first + 1; i < its->second.second; i++ )
+				for( int a = 0; a < 3; a++ ){ lo[a] = std::min( lo[a], F.prims[i].lo[a] );  hi[a] = std::max( hi[a], F.prims[i].hi[a] ); }
 			LampTarget t;
-			t.c = toD( ( it->second.first + it->second.second ) * 0.5 );
-			t.r = ( it->second.second - it->second.first ).length() * 0.5;
+			t.c = toD( ( lo + hi ) * 0.5 );
+			t.r = ( hi - lo ).length() * 0.5;
 			t.p = 0.0;
 			// a sphere is its own bounding sphere (its box's is 1.7 times as large). mrt-206: one that moves has
 			//  one about all of the shutter; between two keys centre and radius go in straight lines, so the keys do
 			if( !strcmp( s->name(), "sphere" ) ){
-				const std::vector<double>& K = keys[s];
+				const std::vector<double>& K = one.keyBox;		// (at its shutter keys)
 				if( K.empty() ) t.r = ( (sphere*)s )->getRadius() * ( 1.0 + 1e-6 );
 				else{
 					const gmVector3 c = toG( t.c );
@@ -527,8 +493,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	};
 	std::vector<std::pair<LampTarget, surface_t*> > all = spheresOf( glass );
 	if( all.size() > mrt::lamp::MAX_TARGETS ) all.resize( mrt::lamp::MAX_TARGETS );
-	lamp.everywhere = true;		// mrt-193: always (`lamp_paths_everywhere`, mrt-180, is gone; the code of `off` is still here)
-	// mrt-193: going everywhere, they aim at the surfaces with a sharp mirror share too. The lamp's
+	// mrt-193: they aim at the surfaces with a sharp mirror share too. The lamp's
 	//  light off such a share onto a matt surface the camera sees (lamp, mirror share, matt, eye) is
 	//  the lamp paths' to find: the camera's bounce reaches it only by hitting the lamp's small image
 	//  in the share, and its light samples cannot pass a mirror. By the cosine a lamp path meets a
@@ -540,7 +505,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	//  (pdfW), so a choice of noise, not of light
 	auto shinyOf = [&]( bool bright ){
 		std::list<surface_t*> mirrors;
-		for( surface_t* s : surfacesInScene ) if( ( lampMirrorShare( s ) || ( bright && lampBrightShare( s, settings.shadingPhong ) ) ) && !lamp.passes( s ) ) mirrors.push_back( s );
+		for( surface_t* s : surfacesInScene ) if( ( lampMirrorShare( s ) || ( bright && lampBrightShare( s ) ) ) && !lamp.passes( s ) ) mirrors.push_back( s );
 		std::vector<std::pair<LampTarget, surface_t*> > shiny = spheresOf( mirrors );
 		// not one that holds a point of a lamp (a large mirror-like floor, say): from inside it the aim
 		//  is every direction, and half of those leave the lamp backwards (adversarial review)
@@ -574,20 +539,16 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		for( auto* k : kinds ) for( auto a : *k ){ a.first.p = 1.0 / ( n * (double)k->size() );  targets.push_back( a.first ); }
 		return (double)n / (double)( n + 1 );
 	};
-	const double aimShare = aimAt( { &all, &shiny }, lamp.targets );
-	lamp.aimShare = lamp.everywhere ? aimShare : 1.0;
-	for( const auto& a : all ) lamp.objects.push_back( a.second );
-	for( const auto& a : shiny ) lamp.objects.push_back( a.second );
+	lamp.aimShare = aimAt( { &all, &shiny }, lamp.targets );
 	// lamp paths a camera sample: EACH, and with all three kinds as many more as keep each kind its EACH / 2 (12:
 	//  MEASURED on the wine at 1080 on the card, with 8 the glass and bottle had 7% and 11% more grain than before
 	//  the mirror shares were aimed at, with 12 none; time +7%)
-	lamp.each = lamp.everywhere ? settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH * std::max( 2, kinds ) / 2 : 1;
+	lamp.each = settings.lampPathsEach > 0 ? settings.lampPathsEach : mrt::lamp::EACH * std::max( 2, kinds ) / 2;
 	// mrt-202: and as many from the environment map, beside the lamps' own (a choice of noise, not of light)
 	//  mrt-203: and again from the lights without a size; a sun's come along lines, as the map's
 	const int starts = ( lamp.total > 0.0 ? 1 : 0 ) + ( env ? 1 : 0 ) + ( lamp.bare.empty() ? 0 : 1 ) + ( lamp.gas.empty() ? 0 : 1 );
-	if( env || !lamp.bare.empty() || learn::asked ){		// (lamp_learn.h: its balls are measured against the scene)
-		std::vector<AccelPrim> prims, shells;
-		gatherAccelPrims( surfacesInScene, prims, shells );
+	{		// (lamp_learn.h: its balls are measured against the scene)
+		const std::vector<AccelPrim>& prims = faces().prims;
 		if( prims.empty() && ( env || suns ) ){ cerr << "lamp paths: off (nothing they could land on)" << endl;  return; }
 		double lo[3], hi[3];
 		sceneBox( lo, hi );
@@ -608,7 +569,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( suns ){
 		const std::vector<std::pair<LampTarget, surface_t*> > bright = shinyOf( true );
 		std::list<surface_t*> others;
-		for( surface_t* s : surfacesInScene ) if( !lamp.passes( s ) && !lampMirrorShare( s ) && !lampBrightShare( s, settings.shadingPhong ) ) others.push_back( s );
+		for( surface_t* s : surfacesInScene ) if( !lamp.passes( s ) && !lampMirrorShare( s ) && !lampBrightShare( s ) ) others.push_back( s );
 		std::vector<std::pair<LampTarget, surface_t*> > rest = spheresOf( others );
 		rest.erase( std::remove_if( rest.begin(), rest.end(), [&]( const std::pair<LampTarget, surface_t*>& t ){
 			return 2.0 * t.first.r * t.first.r > lamp.envR * lamp.envR; } ), rest.end() );
@@ -617,7 +578,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		lamp.sunAim = aimAt( { &all, &bright, &rest }, lamp.sunTargets );
 	}
 	// mrt-203 (lamp_learn.h): in the place of all those kinds, one list: whatever is not large, glass, panes and all, with the same chance each
-	if( learn::asked ) for( const std::pair<LampTarget, surface_t*>& t : spheresOf( surfacesInScene ) )
+	for( const std::pair<LampTarget, surface_t*>& t : spheresOf( surfacesInScene ) )
 		if( 2.0 * t.first.r * t.first.r <= lamp.envR * lamp.envR ) lamp.things.push_back( { t.first.c, t.first.r, 1.0, 0 } );
 	if( env ) top = std::max( top, env->top() );
 	// mrt-206: most of the paths that would go nowhere in particular, to what the camera sees (lamp_reach.cc)
@@ -629,7 +590,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 		for( LampTarget t : reach.balls ){ t.p *= ( 1.0 - was ) * reach.share / g;  targets.push_back( t ); }
 		return (int)reach.balls.size();
 	};
-	if( lamp.everywhere ) lamp.balls = alsoBalls( lamp.targets, lamp.aimShare );
+	lamp.balls = alsoBalls( lamp.targets, lamp.aimShare );
 	if( suns ) alsoBalls( lamp.sunTargets, lamp.sunAim );
 	// the lights without a size, each by the flux it sends (a choice of noise, not of light): a point's all round or into its
 	//  cone, a sun's over the scene's disc. The picture's grain (LampTracer::start): their light has no limit, near a point
@@ -679,7 +640,7 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	if( !lamp.sunTargets.empty() ) cerr << "lamp paths: a sun's aimed at " << lamp.glassTargets << " glass object(s), " << sunShiny
 		<< " with a mirror share or a bright highlight and " << sunRest << " other(s), " << 100.0 * lamp.sunAim << "% of them" << endl;
 	lamp.allGlass = std::all_of( mneeGlassObjs.begin(), mneeGlassObjs.end(),
-		[&]( surface_t* s ){ return lamp.passes( s ) && lamp.startsAt( s ); } );
+		[&]( surface_t* s ){ return lamp.passes( s ); } );
 	lamp.cam = cam;
 	lamp.lens = lens;
 	lamp.glare = glare;
@@ -703,12 +664,12 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	lamp.eyeFog = eyeFogReach();
 	if( lamp.eyeFog > 0.0 ) cerr << "lamp paths: one more point of the fog on every stretch that passes the eye within " << lamp.eyeFog << endl;
 	if( mediaOn ){		// mrt-203
-		for( surface_t* s : surfacesInScene ) if( lamp.passes( s ) || lampPane( s ) || lampMirrorShare( s ) || lampRough( s, settings.glossCone ) ) lamp.behind = true;
+		for( surface_t* s : surfacesInScene ) if( lamp.passes( s ) || lampPane( s ) || lampMirrorShare( s ) || lampRough( s ) ) lamp.behind = true;
 		for( const Volume& v : volumes ) if( v.emits && v.lightProxy ) lamp.gasProxied = !lamp.gas.empty();
-		// mrt-212: (without fogRays surfaces alone collect lamp paths behind a highlight)
-		lamp.fogRays = lamp.everywhere && fogRays && std::any_of( surfacesInScene.begin(), surfacesInScene.end(), [&]( surface_t* s ){
+		// mrt-212: (where there is no highlight, no camera ray looks along the fog)
+		lamp.fogRays = std::any_of( surfacesInScene.begin(), surfacesInScene.end(), [&]( surface_t* s ){
 			material* m = s->getMaterial();
-			return m->isMetal() || m->isLayered() || m->hasLobes() || m->getSpecularStrength() > 0.0 || lampRough( s, settings.glossCone ) || lampFrosted( s, settings.glossCone ); } );
+			return m->isMetal() || m->isLayered() || m->hasLobes() || m->getSpecularStrength() > 0.0 || lampRough( s ) || lampFrosted( s ); } );
 		merges.rays = lamp.fogRays;
 		cerr << "lamp paths: and scattered by the fog and the volumes" << endl;
 		if( !lamp.gas.empty() ) cerr << "lamp paths: and from " << lamp.gas.size() << " glowing volume(s), " << 100.0 * lamp.gasShare << "% of them" << endl;
@@ -721,13 +682,13 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	const size_t wax = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampWax );		// (mrt-193: `wax_lamp_paths` is gone: always)
 	lamp.wax = wax > 0;
 	lamp.gloss = true;		// (mrt-193: `gloss_lamp_paths` is gone: always)
-	if( lamp.gloss ) cerr << "lamp paths: and on from glossy" << ( spectralOn && !lampLanes ? "" : " and waxy" ) << " surfaces" << endl;
-	if( lamp.wax && ( !spectralOn || lampLanes ) ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
+	if( lamp.gloss ) cerr << "lamp paths: and on from glossy and waxy surfaces" << endl;
+	if( lamp.wax ) cerr << "lamp paths: and on through " << wax << " waxy object(s)" << endl;
 	const size_t painted = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), []( surface_t* s ){		// mrt-206 (path.cc waxOwn)
 		material* m = s->getMaterial();
 		return m->hasSubsurface() && m->subsurfaceWalk() && !m->isMetal() && !m->isLayered() && !lampWax( s ) && reliefFree( m ); } );
-	if( painted && ( !spectralOn || lampLanes ) ) cerr << "lamp paths: not through " << painted << " waxy object(s) with a texture; merged where the camera's walk comes out" << endl;
-	if( spectralOn ) cerr << "lamp paths: at " << spectralLanes() << " wavelength(s) each" << ( !lampLanes ? "; they end at dyes, wax, skin, metals and layers" : lampDyes.empty() ? "" : ", and as many more for the dyes" ) << endl;
+	if( painted ) cerr << "lamp paths: not through " << painted << " waxy object(s) with a texture; merged where the camera's walk comes out" << endl;
+	if( spectralOn ) cerr << "lamp paths: at " << spectralLanes() << " wavelength(s) each" << ( lampDyes.empty() ? "" : ", and as many more for the dyes" ) << endl;
 	if( thinShells ){		// mrt-211
 		const size_t panes = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), lampPane ),
 			others = std::count_if( surfacesInScene.begin(), surfacesInScene.end(), []( surface_t* s ){ return s->getMaterial()->isThinWalled(); } ) - panes;
@@ -742,21 +703,20 @@ void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, 
 	auto isGlass = []( material* m ){ return m->isDielectric() && m->getRefractIndex() > 0.0; };
 	auto body = [&]( surface_t* s, material* m ){ return !hair( s ) && !isGlass( m ) && !m->isMetal() && !m->isLayered() && !m->isCloth(); };
 	ends( "surface(s) with `subsurface_method profile` (a fitted blur of the direct light; the default walk has them)",
-		[&]( surface_t* s, material* m ){ return ( !spectralOn || lampLanes ) && body( s, m ) && m->hasSubsurface() && !m->subsurfaceWalk(); } );
+		[&]( surface_t* s, material* m ){ return body( s, m ) && m->hasSubsurface() && !m->subsurfaceWalk(); } );
 	ends( "waxy surface(s) with a texture or relief (at the walk through them)",
-		[&]( surface_t* s, material* m ){ return ( !spectralOn || lampLanes ) && body( s, m ) && m->hasSubsurface() && m->subsurfaceWalk() && !lampWax( s ); } );
-	ends( "hair surface(s)", [&]( surface_t* s, material* ){ return hair( s ) && !( lamp.everywhere && lampHair( s ) ); } );
+		[&]( surface_t* s, material* m ){ return body( s, m ) && m->hasSubsurface() && m->subsurfaceWalk() && !lampWax( s ); } );
+	ends( "hair surface(s)", [&]( surface_t* s, material* ){ return hair( s ); } );
 	if( lamp.disperses ) cerr << "lamp paths: through dispersive glass at one wavelength each" << endl;
 	if( !lampDisperses ) ends( "glass object(s) with dispersion (not in a spectral scene, nor with a traced lens or diffraction)",
 		[&]( surface_t* s, material* m ){ return !hair( s ) && !m->isThinWalled() && m->isDispersive(); } );
-	ends( "rough glass object(s) with `gloss_cone on`, or with relief (`--relief-glass off`)",
-		[&]( surface_t* s, material* m ){ return !hair( s ) && isGlass( m ) && !m->isThinWalled() && ( lampDisperses || !m->isDispersive() ) && !lampThrough( s ) && !lampFrosted( s, settings.glossCone ); } );
-	ends( "layered surface(s) (`layers weighted`)", [&]( surface_t* s, material* m ){ return ( !spectralOn || lampLanes ) && !hair( s ) && !isGlass( m ) && !m->isCloth() && m->isLayered() && settings.layersWeighted; } );
-	ends( "mirror share(s) with relief, with `gloss_cone on`, or left to the photon map", [&]( surface_t* s, material* m ){
+	ends( "glass object(s) that Whitted shades",
+		[&]( surface_t* s, material* m ){ return !hair( s ) && isGlass( m ) && !m->isThinWalled() && ( lampDisperses || !m->isDispersive() ) && !lampThrough( s ) && !lampFrosted( s ); } );
+	ends( "mirror share(s) with relief, or left to the photon map", [&]( surface_t* s, material* m ){
 		return body( s, m ) && m->isReflective() && max3( m->getReflect() ) > 0.0 && !lampReliefMirror( s )
-			&& ( photonFallbackCaster( m, settings.glossCone ) || ( !lampMirror( s, settings.glossCone ) && !lampRough( s, settings.glossCone ) ) ); } );
+			&& ( photonFallbackCaster( m ) || ( !lampMirror( s ) && !lampRough( s ) ) ); } );
 	cerr << "lamp paths: from " << lamp.lights.size() << " light(s)" << ( lamp.emitPower > 0.0 ? " and the emissive surfaces" : "" ) << ( env ? " and the environment" : "" )
-		<< ( lamp.everywhere ? " towards everything, and" : "" ) << " through " << lamp.glassTargets << " glass object(s)"
+		<< " towards everything, and through " << lamp.glassTargets << " glass object(s)"
 		<< ( cam.lens == mrt::lamp::LENS_THIN ? cam.radius > 0.0 ? ", joined to the thin lens" : ", joined to the eye" : cam.lens ? ", joined through the traced lens" : "" )
 		<< ( cam.turn & mrt::lamp::TURN_GLARE ? ", spread by the glare" : "" ) << ( cam.turn & mrt::lamp::TURN_DIFFRACT ? ", spread by the diffraction" : "" )
 		<< ( cam.catEye > 0.0 ? ", through the cat's eye" : "" ) << ( cam.distort != 0.0 ? ", through the lens distortion" : "" ) << endl;
@@ -905,7 +865,6 @@ struct Scene::LampWalk {
 	int med;					// ... and what scatters there (FogAt::med)
 	// LampCheck's kind of its light; under 0: not counted
 	int kind( void ) const { return one > 0.0 ? fromGas ? open ? 4 : 1 : inFog ? 2 : sX > 0.0 ? 0 : 1 : sX > 0.0 ? 3 : -1; }
-	bool   free;				// from a light without a size, and not scattered yet (lampPathAs)
 	const double& lambda;		// mrt-203: lampPathAs's
 	const gmVector3& colour;
 	NearPlace &near;			// mrt-212
@@ -947,7 +906,6 @@ bool Scene::standInLit( Light* l, const gmVector3& p, const gmVector3& d, double
 			double t;
 			bool front;
 			if( !tracedLights.empty() && nearestLight( y, wi, gmEPSILON, more, t, front ) ) return false;
-			for( Light* k : lightsInScene ) if( k != l && k->stops() && k->hitBy( p, wi, t ) && t < to && k->emitsToward( p ) ) return false;
 			ray_t sr;
 			sr.set_origin( y );
 			sr.set_dir( wi );
@@ -970,7 +928,7 @@ bool Scene::standInLit( Light* l, const gmVector3& p, const gmVector3& d, double
 
 // mrt-212 (gpu/shared/eye_fog.h)
 double Scene::eyeFogReach( void ) const {
-	if( !eyeFog || !fogOn || !( settings.fogDensity > 0.0 ) ) return 0.0;
+	if( !fogOn || !( settings.fogDensity > 0.0 ) ) return 0.0;
 	const mrt::mnee::D3 on = lamp.cam.W * ( lamp.cam.wr < 0.0 ? -1.0 : 1.0 );
 	double fx, fy;
 	return mrt::eyefog::reachOf( mrt::lamp::pixelDensity( lamp.cam, lamp.cam.eye + on, on, fx, fy ), nearAsk() );
@@ -982,13 +940,10 @@ double Scene::eyeFogGain( const LampCam& cam, const gmVector3& x, const gmVector
 void Scene::lampEyePoint( LampWalk& w, double tEnd, LampPicture& out ){
 	const gmVector3 o = w.ray.get_origin(), d = w.ray.get_dir_norm();
 	LampCam moved;
-	double t, t0, t1, tl;
+	double t, t0, t1;
 	if( !mrt::eyefog::draw( toD( o ), toD( d ), camMotion.camAt( lamp.cam, w.time, moved ).eye, lamp.eyeFog, randDouble(), t ) ) return;
 	if( !( t > gmEPSILON ) || !fogSpan( o, d, tEnd, t0, t1 ) || !( t > t0 && t < t1 ) ) return;
 	const gmVector3 p = o + d * t;
-	// (what stops the camera's path on its way from here: as in lampMedium)
-	for( Light* l : lightsInScene )
-		if( !w.free && l->stops() && l->hitBy( p, -d, tl ) && tl < t && l->emitsToward( p ) ) return;
 	const gmVector3 beta = w.beta;
 	const double sX = w.sX;
 	Light* const owed = w.owed;
@@ -1043,8 +998,6 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 	double way = w.since + tc;
 	Light* const own = first && w.light && w.light->standsIn() ? w.light : nullptr;		// mrt-206
 	if( back > tc && !tracedLights.empty() && nearestLight( p, -d, gmEPSILON, inf, tl, front ) ) return LampWalk::ENDS;
-	for( Light* l : lightsInScene )
-		if( !w.free && l != own && l->stops() && l->hitBy( p, -d, tl ) && tl < back && l->emitsToward( p ) ) return LampWalk::ENDS;
 	const LampLight& at = w.lanes;		// mrt-202: with spectra: each lane its own, as tracePath has it
 	if( own && !( at.n ? standInLit( own, p, d, way, w.v, w.time, w.inside.top(), w.beta, at.lam, at.lane, at.n ) : standInLit( own, p, d, way, w.v, w.time, w.inside.top(), w.beta ) ) ) return LampWalk::ENDS;
 	if( w.inside.n ){		// (as tracePath)
@@ -1069,7 +1022,7 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 	w.onlyGlass = false;
 	// (the lamp straight onto the first point that the camera sees: its light samples and the equi-angular draw are good at that)
 	if( !first && w.matt < w.most ) lampFogJoin( w, p, med, g, albedo, reflects, true, 1.0, out );
-	const double pl = !first ? 0.0 : w.fromGas ? glowGrids.empty() ? 0.0 : glowPdf( glowGrids, p, -d ) : w.fromEnv ? w.pe : w.light ? w.light->samplePdf( p, -d, way ) : emitterPdfArea( w.surf, w.time ) * way * way / w.cosL;
+	const double pl = !first ? 0.0 : w.fromGas ? 0.0 : w.fromEnv ? w.pe : w.light ? w.light->samplePdf( p, -d, way ) : emitterPdfArea( w.surf, w.time ) * way * way / w.cosL;
 	const double toLamp = !first || w.fromGas ? 1.0 : lampTr( p, -d, w.fromFar ? inf : way );
 	w.near.on = false;
 	if( merges.ask > 0.0 && merges.on && !inTinted( w.inside ) && w.F > 0.0 && w.most - w.matt > 1 ){		// mrt-212: a place for the camera's first point
@@ -1110,15 +1063,13 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 		h.fogged = false;
 		h.pts = -1;
 		h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
-		h.chained = h.deep = false;
-		h.back = 0.0f;
-		h.outer = true;
+		h.chained = false;
 		h.kind = w.kind() < 0 ? (uint8_t)merge::Hit::NONE : (uint8_t)w.kind();
 		merge::sink->push_back( h );
 	}
 	if( ++w.matt >= w.most + lamp.spare ) return LampWalk::ENDS;
-	const double live = std::min( 1.0, max3( albedo ) );
-	if( !( live > 0.0 ) || randDouble() >= live ) return LampWalk::ENDS;
+	double live;
+	if( !livesOn( max3( albedo ), live ) ) return LampWalk::ENDS;
 	w.beta = mul( w.beta, albedo ) / live;
 	for( int k = 0; k < at.n; k++ ) at.lane[k] *= reflects[k] / albedo[0];		// (their mean is in beta)
 	const double u = randDouble(), v = randDouble();
@@ -1147,7 +1098,7 @@ bool Scene::placeSeen( const merge::Place& h, const gmVector3& c, double time, P
 	if( !sheet && !( dot( c, G ) > 0.0 && dot( c, n ) > 0.0 && ( !relief || ( dot( b, d ) < -1e-9 && dot( b, c ) > 0.0 ) ) ) ) return false;
 	gmVector3 left( 1, 1, 1 );
 	if( !layer && !sheet && m->isReflective() ) for( int k = 0; k < 3; k++ ) left[k] = 1.0 - std::min( 1.0, std::max( 0.0, m->getReflect()[k] ) );
-	const SurfLook look = surfLook( m, settings.shadingPhong, h.rough, h.spec, h.bump );
+	const SurfLook look = surfLook( m, h.rough, h.spec, h.bump );
 	const gmVector3 f0 = !layer ? gmVector3() : linear ? tonemap::srgbDecode( m->getMetal()->f0 ) : m->getMetal()->f0;
 	const std::optional<thinfilm::Film> film = layer ? surfFilm( s, m, p, time, f0 ) : std::nullopt;
 	const LwFilm lwFilm{ film ? &*film : nullptr };
@@ -1226,6 +1177,7 @@ bool Scene::placeSeen( const merge::Place& h, const gmVector3& c, double time, P
 		if( !from( col, surfTop( col.fuzz ) ) ) return false;
 		o.f = fromCols( x.f( wi, col, dShare ) );
 	}
+	o.way = x.way( wi, toLw( G ) );
 	o.cls = x.narrow( wi );
 	o.foggy = x.fogTakes( wi );
 	Surf::Pass to;
@@ -1246,7 +1198,7 @@ double Scene::nearLeaves( const NearPlace& w, const gmVector3& x1, double seen, 
 
 bool Scene::lampReaches( ray_t& sr, double dist, int v, double time, gmVector3& tr, const double* at, int n, double* trAt ){
 	int panes;
-	return shadowThrough( sr, gmEPSILON, dist - gmEPSILON, time, tr, at, n, trAt, &panes ) && ( !panes || ( panes > 0 && v + panes < settings.vertexLimit() ) );
+	return shadowThrough( sr, gmEPSILON, dist - gmEPSILON, time, tr, at, n, trAt, &panes ) && ( !panes || ( panes > 0 && v + panes < RenderSettings::PATH_SAFETY ) );
 }
 
 // the light scattered at p toward the camera, as at a surface (lampPath): its weight is r / ( 1 + sX + r ), r with lamp::fogSeen
@@ -1297,10 +1249,10 @@ void Scene::lampFogJoin( const LampWalk& w, const gmVector3& p, int med, double 
 	else if( w.inside.n ) at.dim( beer( w.inside.top(), dist, 0.0 ) );		// mrt-203: an eye in the same glass (no solid glass is between)
 	if( w.lambda > 0.0 ) at.dim( w.colour );
 	const double made = med < 0 ? 1.0 + eyeFogGain( cam, p, w.ray.get_dir_norm() ) : 1.0, rAll = r * made;		// mrt-212
-	const gmVector3 lit = mul( w.beta, col ) * ( f * Pc * through * by ), all = thinShells && !L.n ? mul( lit, tr ) : lit, e = all * ( ( w.one > 0.0 ? gain * rAll / ( 1.0 + w.sX + rAll ) : gain * mrt::lamp::share( rAll, w.sX ) ) / made );
+	const gmVector3 lit = mul( w.beta, col ) * ( f * Pc * through * by ), all = thinShells && !L.n ? mul( lit, tr ) : lit, e = all * ( gain * mrt::lamp::share( rAll, w.one + w.sX ) / made );
 	if( !( r > 0.0 ) ) return;
 	if( lampCheck.on && own && w.kind() >= 0 ) LampCheck::add( lampCheck.lamp[w.kind()], mul( all, at.sum() ) * gain );
-	if( learn::here ) learn::weight = rAll / ( w.one + w.sX + rAll );
+	if( learn::here ) learn::weight = mrt::lamp::share( rAll, w.one + w.sX );
 	const double left = inTinted( w.inside ) ? 1.0 : nearLeaves( w.near, p, Pc * toEye, f, w.one + w.sX + rAll );		// mrt-212
 	for( int k = 0; k < at.n; k++ ){
 		const double rgb[3] = { e[0] * left * at.c[k][0], e[1] * left * at.c[k][1], e[2] * left * at.c[k][2] };
@@ -1324,7 +1276,7 @@ void Scene::lampPath( uint64_t seed, uint64_t index, LampPicture& out ){
 template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampPicture& out ){
 	rngSeed( seed ^ 0x1A3B5C7D9E0F2143ULL, index );
 	const double inf = std::numeric_limits<double>::infinity();
-	const int maxVertices = settings.vertexLimit();	// tracePath's
+	const int maxVertices = RenderSettings::PATH_SAFETY;	// tracePath's
 	const bool linear = settings.tonemap != TONEMAP_NONE;
 
 	// a point on a lamp, by power; its radiance; the direction into a glass object's sphere
@@ -1386,7 +1338,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 	else if( pick < lamp.emitPower ){
 		double unused;
 		surface_t* s = nullptr;
-		if( material::lampMovers && emitters.back().moves ) when = passTime >= 0.0 ? passTime : randDouble();		// mrt-206: where it is hangs on its time
+		if( emitters.back().moves ) when = passTime >= 0.0 ? passTime : randDouble();		// mrt-206: where it is hangs on its time
 		Le = sampleEmitter( gmVector3(), pick / lamp.emitPower, a, b, y, ny, unused, &s, when );
 		if( !starSampled( s, when ) ) return;
 		fromSurf = s;
@@ -1408,7 +1360,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 	const double aimShare = fromSun ? lamp.sunAim : lamp.aimShare;
 	const LampAims& byKind = lamp.aims[fromEnv ? learn::SKY : fromSun ? learn::SUN : learn::NEAR];
 	const LampAims* const learned = byKind.on ? &byKind : nullptr;		// mrt-203: by the learned places (lamp_learn.h), not by the lists
-	bool aimed = learned ? randDouble() < learned->share : !lamp.everywhere || ( aimShare > 0.0 && randDouble() < aimShare );
+	bool aimed = learned ? randDouble() < learned->share : aimShare > 0.0 && randDouble() < aimShare;
 	const int K = (int)targets.size(), j = aimed && !learned ? mrt::lamp::pickTarget( targets.data(), K, randDouble() ) : 0;
 	LampTarget to = { lamp.envC, lamp.envR, 1.0 };
 	if( aimed && learned ){ const LampAim& a = learned->tree[mrt::lamp::pickAim( learned->tree.data(), randDouble() )];  to = { a.c, a.r, 1.0 }; }
@@ -1481,8 +1433,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		for( int k = 0; k < every; k++ ){ a += lane[k] * x[k];  b += lane[k]; }
 		return b > 0.0 ? a / b : 0.0;
 	};
-	// how much more than their mean the strongest lane takes (`--top-lane`): by it the path goes on
-	auto laneTop = [&]( const double* x, double mean ) -> double { return SPEC && spectral::topLane ? mrt::lamp::lanesTop( lane, x, every, mean ) : 1.0; };
+	// how much more than their mean the strongest lane takes: by it the path goes on
+	auto laneTop = [&]( const double* x, double mean ) -> double { return SPEC ? mrt::lamp::lanesTop( lane, x, every, mean ) : 1.0; };
 	// has the camera's own wavelengths any light left? (Past layers the one may be a source's)
 	auto eyeLit = [&]() -> bool {
 		for( int k = 0; k < lanes; k++ ) if( lane[k] > 0.0 ) return true;
@@ -1556,12 +1508,12 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 	bool open = false;
 	// the weight of a path that r (lamp::ratio) says is shared; r = 0: none
 	auto part = [&]( double r ){
-		const double w = fromBare ? r > 0.0 ? mrt::lamp::share( r, sX ) : 0.0 : lamp.everywhere ? r / ( 1.0 + sX + r ) : r / ( 1.0 + r );
+		const double w = r > 0.0 ? mrt::lamp::share( r, one + sX ) : 0.0;
 		if( learn::here ) learn::weight = w;
 		return w; };
 	// the density of the camera's light sample at p of the lamp this path has come from straight, way back
 	auto straightPl = [&]( const gmVector3& p, double way ) -> double {
-		const double pl = fromGas ? glowGrids.empty() ? 0.0 : glowPdf( glowGrids, p, -d ) : fromEnv ? pe : fromLight ? fromLight->samplePdf( p, -d, way ) : emitterPdfArea( fromSurf, time ) * way * way / cosL;
+		const double pl = fromGas ? 0.0 : fromEnv ? pe : fromLight ? fromLight->samplePdf( p, -d, way ) : emitterPdfArea( fromSurf, time ) * way * way / cosL;
 		return fogOn && !fromGas ? pl / lampTr( p, -d, fromFar ? inf : way ) : pl;		// mrt-203 (tracePath's lampSampledAt)
 	};
 	// (LampCheck's kind of this path's light)
@@ -1573,7 +1525,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			LampCheck::add( lampCheck.lamp[checkKind()], mul( e, lit ) * ( ( one + sX + r ) / r ) ); };
 	double F = 1.0;			// mrt-180: the product of lamp::tilt so far; Fx: with this surface's own
 	// mrt-212 (surface.h narrowness): the lowest class of the surfaces the path has left. One of a higher class does not collect it
-	const bool classes = lamp.everywhere && merges.classes();
+	const bool classes = merges.classes();
 	int past = mrt::surf::NOWHERE;
 	// ... and it scattered in the fog or a volume, and every surface since lets that collect it (fogTakes): so does the one it comes to, or not
 	const bool fogRays = classes && lamp.fogRays;
@@ -1584,30 +1536,21 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 	//  marked, its light is the points', the camera's bounce's and its light samples', and no lamp path brings it
 	int pts = !lampImages.bodies ? -1 : fromLight ? ( fromLight->isTraced() ? 0 : -1 ) : fromSurf ? ( lampImages.glow && lampImageGlow( fromSurf ) ? 0 : -1 ) : fromEnv && lampImages.sky ? 0 : -1;
 	bool onlyGlass = true;	// (mrt-193, the tags) nothing but glass between the lamp and here
-	int most = settings.bounceLimit();		// and may have: tracePath stops at a mirror once they are used up
+	int most = RenderSettings::PATH_SAFETY;		// and may have: tracePath stops at a mirror once they are used up
 	// mrt-211: thin-walled sheets passed straight on (path.cc tShell, shellRun, the other way)
 	bool first = true;		// nothing but such between the lamp and here
 	double since = 0.0;		// through them since the last vertex; panes: how many
 	int panes = 0;
 	NearPlace near;			// mrt-212
 	// mrt-203: the path as lampMedium takes it on in fog and volumes
-	LampWalk walk = { fromLight, fromSurf, fromEnv, fromFar, pA, pw, cosL, pe, time, fromGas, open, one, ray, beta, F, sX, inFog, onlyGlass, matt, most, first, since, inside, 0, nullptr, gmVector3(), -1, false, lambda, colour, near, SPEC ? LampLight{ every, lanes, lam, lane, eye } : LampLight(), past, 0.0,
+	LampWalk walk = { fromLight, fromSurf, fromEnv, fromFar, pA, pw, cosL, pe, time, fromGas, open, one, ray, beta, F, sX, inFog, onlyGlass, matt, most, first, since, inside, 0, nullptr, gmVector3(), -1, lambda, colour, near, SPEC ? LampLight{ every, lanes, lam, lane, eye } : LampLight(), past, 0.0,
 		fromFar ? 0.0 : fromGas ? mrt::lamp::pointPdf( 0.0, -1.0 ) : lamp.freePdf( toD( d ), cosL, fromLight ), y };
-	// a light without a size is met by no bounce, only by light samples and the caustics solver, and a `geometry off` light
-	//  stops neither: so it stops no path from one either, until the path has scattered (smooth glass, panes and sharp mirrors do not count)
-	bool free = fromBare;
 	bool flat = false;		// from a lamp by one flat mirror to here (lampChainAt)
-	// the second look (merge.h). bare: the lamp shone straight onto its first surface, and that was no glass or sharp mirror
-	//  behind: its last matt surface may be an x2, and how far back that is
-	bool bare = fromBare || fromFar || fromGas, onX2 = false;
-	double behind = 0.0;
 	struct SkipReset{ ~SkipReset(){ hairSkip::clear(); } } skipReset;
 	if( finds::on ) finds::lampWay = finds::Way();
 	int leaves = finds::Way::END;		// (finds.h) the kind of the surface that the path has just left
 	// vertex v: the camera's path to it and on to the lamp has v + 1, tracePath's limit maxVertices
 	for( int v = 1; v < maxVertices; v++ ){
-		const bool was = free;
-		free = false;
 		bool chained = flat;
 		flat = false;
 		if( finds::on && leaves ) finds::lampWay.add( leaves );
@@ -1620,7 +1563,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		if( beerOn && v == 1 && !fromFar ) glassAround( y + ray.get_dir_norm() * std::min( 1.0, 0.5 * ( s ? hit.getT() : inf ) ), time, inside );
 		if( mediaOn ){
 			walk.v = v;
-			walk.free = was;
 			const int went = lampMedium( walk, s ? hit.getT() : inf, out );
 			if( went == LampWalk::ENDS ) return;
 			if( went == LampWalk::SCATTERS ){ pts = -1;  first = false;  since = 0.0;  panes = 0;  fogged = fogRays;  continue; }
@@ -1635,12 +1577,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		if( !tracedLights.empty() && ( back > tHit ? nearestLight( ray.get_p(), -d, gmEPSILON, inf, tl, front )
 				: nearestLight( ray.get_origin(), d, gmEPSILON, tHit, tl, front ) ) ) return;
 		material* m = s->getMaterial();
-		const bool hair = m->isHair() && !strcmp( s->name(), "hair" );
-		if( hair ? !( lamp.everywhere && lampHair( s ) ) : whittedShades( m ) ) return;
+		if( ( m->isHair() && !strcmp( s->name(), "hair" ) ) || whittedShades( m ) ) return;
 		const gmVector3 p = ray.get_p();
-		// a `geometry off` light stops a bounce (not a shadow ray): tracePath, going the other way
-		for( Light* l : lightsInScene )
-			if( !was && !( first && l == fromLight ) && l->stops() && l->hitBy( p, -d, tl ) && tl < back && l->emitsToward( p ) ) return;
 		gmVector3 n = hit.getNormal();
 		n.normalize();
 		// mrt-211: a pane: straight on or mirrored, picked as tracePath's glass picks, by the mean of its reflectance. Neither
@@ -1658,7 +1596,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if( !byPane( Rp, false, 1.0 - mirrored ) ) return;
 			beerAll( tHit );
 			since += tHit;
-			free = was;
 			ray.set_origin( p );
 			continue;
 		}
@@ -1672,99 +1609,9 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		first = false;  since = 0.0;  panes = 0;
 		const NearPlace nearWas = near;		// mrt-212
 		near.on = false;
-		if( onX2 ) behind += way;
-		if( hair ){ onX2 = false;  bare = bare || firstHere; }
 		if( walk.owed ) walk.arrive( *this, p );
 		if( fromGas && firstHere ) gasLeft( walk, p, d );
 		if( firstHere ) walk.teach( p, d );
-		if( hair ){		// mrt-206 (gpu/shared/strand.h): the light goes through the fibre: the path stands at both crossings of its line
-			struct Crossing { hit_t hit;  gmVector3 p, n;  double cosIn, on; } x[2] = { { hit, p, hairSurface::face( hit ), 0.0, 0.0 }, {} };
-			hairSurface* const strand = static_cast<hairSurface*>( s );
-			const gmVector3 wi = -d;
-			x[0].cosIn = -dot( d, x[0].n );
-			const bool straight = firstHere;
-			const double least = mrt::strand::least<double>();
-			onlyGlass = false;
-			pts = -1;
-			beerAll( tHit );
-			if( straight ) open = true;
-			int count = 1;
-			if( strand->leaves( hit, p, d, time, x[1].hit ) ){
-				Crossing& b = x[1];
-				b.on = b.hit.getT();  b.p = p + d * b.on;  b.n = hairSurface::face( b.hit );  b.cosIn = -dot( d, b.n );
-				ray_t back;
-				back.set_origin( b.p );
-				back.set_dir( wi );
-				gmVector3 tr( 1, 1, 1 );
-				hairSkip::set( s, b.hit.getHitFaceIndex() );
-				if( lampReaches( back, b.on, v, time, tr ) ) count = 2;
-			}
-			// joined to the camera
-			if( !straight && matt < most ) for( Crossing* at = x; at < x + count; at++ ) [&](){
-				LampCam moved;
-				const LampCam& cam = camMotion.camAt( lamp.cam, time, moved );
-				gmVector3 q = toG( cam.eye );
-				if( cam.lens ){
-					const double u = randDouble(), w = randDouble();
-					q = toG( mrt::lamp::lensPoint( cam, u, w ) );
-				}
-				gmVector3 c = q - at->p;
-				double dist = c.length(), fx, fy, gain = 1.0;
-				if( !( dist > gmEPSILON ) ) return;
-				c = c / dist;
-				if( !( dot( c, at->n ) > least && fabs( at->cosIn ) > least ) ) return;
-				double Pc = cam.lens ? mrt::lamp::lensDensity( cam, toD( q ), toD( at->p ), toD( at->n ) ) : mrt::lamp::pixelDensity( cam, toD( at->p ), toD( at->n ), fx, fy );
-				mrt::lamp::joinGain( cam, toD( q ), toD( at->p - q ), Pc, gain );
-				if( !( Pc > 0.0 ) ) return;
-				LampSeen eyes;
-				lampSees( cam, camMotion.glassAt( lamp.lens, time ), at->p, q, c, eyes, dist, time, nullptr, &lamp.glare, SPEC ? lam : nullptr, lane, lanes );
-				if( !eyes.n ) return;
-				ray_t sr;
-				sr.set_origin( at->p );
-				sr.set_dir( c );
-				gmVector3 tr( 1, 1, 1 );
-				hairSkip::set( s, at->hit.getHitFaceIndex() );
-				if( !lampReaches( sr, dist, v, time, tr, lam, lanes, seenPane ) ) return;
-				if( mediaOn ) gain *= mediaTr( at->p, c, dist );
-				beerJoin( inside.top(), dist, eyes );
-				const hairbsdf::At seen = strand->at( at->hit, c );
-				gmVector3 f = seen.evalCos( wi );
-				if constexpr( SPEC ) f = mul( f, seenAs( nullptr ) );		// (the hair's own colour is RGB there too, path.cc)
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, mrt::strand::seen( Pc, at->cosIn, seen.pdf( wi ) ) * F * lampTr( at->p, c, dist ) );
-				gmVector3 e = mul( beta, f ) * ( Pc * part( r ) / fabs( at->cosIn ) );
-				if( lampCheck.on ) lit = SPEC ? eyes.sum() * gain : mul( eyes.sum(), tr ) * gain;
-				check( e, r );
-				if( thinShells && !SPEC ) e = mul( e, tr );
-				for( int k = 0; k < eyes.n; k++ ){
-					const double rgb[3] = { e[0] * eyes.c[k][0] * gain, e[1] * eyes.c[k][1] * gain, e[2] * eyes.c[k][2] * gain };
-					landed( out, (size_t)eyes.fx[k] + (size_t)eyes.fy[k] * cam.w, rgb, lamp.unit, finds::Way::H );
-				}
-			}();
-			// and on. (`past` stays: a hair collects no lamp path, nor keeps a wider surface behind it from that, path.cc lt.cls)
-			if( ++matt >= most + lamp.spare ) return;
-			gmVector3 o, unused;
-			const double c1 = randDouble(), u1 = randDouble(), v1 = randDouble(), q = strand->at( hit, wi ).sample( c1, u1, v1, o, unused );
-			if( !( q > 0.0 ) ) return;
-			Crossing* at = nullptr;
-			int faces = 0;
-			for( int k = 0; k < count; k++ ) if( dot( x[k].n, o ) > least && fabs( x[k].cosIn ) > least ){ at = x + k;  faces++; }
-			if( !faces ) return;
-			if( faces == 2 ) at = x + ( randDouble() < 0.5 ? 0 : 1 );
-			const hairbsdf::At seen = strand->at( at->hit, o );		// (as the camera's path comes to it)
-			const double cosOut = dot( at->n, o ), pdf = seen.pdf( wi );
-			if( straight ) sX = mrt::lamp::sampledRatio( straightPl( at->p, way + at->on ), 1.0, mrt::strand::dens( pdf ) );
-			F *= mrt::strand::onFactor( pdf, cosOut, at->cosIn, mrt::strand::pick( toLw( seen.along() ), toLw( at->n ), toLw( wi ), toLw( o ) ) * seen.seenFrom( wi ).pdf( o ) );
-			const gmVector3 kept = seen.evalCos( wi ), w = kept * ( cosOut * faces / ( fabs( at->cosIn ) * q ) );
-			const double live = mrt::strand::lives( max3( kept ), pdf );
-			if( !( live > 0.0 ) || randDouble() >= live ) return;
-			beta = mul( beta, w ) / live;
-			ray.set_origin( at->p );
-			ray.set_dir( o );
-			hairSkip::set( s, at->hit.getHitFaceIndex() );
-			fogged = false;		// (path.cc lt.foggy: no fog collects behind a hair)
-			leaves = finds::Way::H;
-			continue;
-		}
 		gmVector3 face;
 		if( !lampFace( s, hit, n, face ) ) return;
 		const double gi = fabs( dot( d, face ) ), si = fabs( dot( d, n ) );
@@ -1784,7 +1631,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if( !byPane( Rp, true, mirrored ) ) return;
 			pts = -1;
 			beerAll( tHit );
-			free = was;
 			leaves = finds::Way::M;
 			beta = beta * ( fabs( dot( d, face ) ) * sp / ( so * gi ) );
 			F = Fx * lamp.tilt( dot( d, face ), so );
@@ -1808,10 +1654,9 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			return cr;
 		};
 		if( m->isDielectric() && m->getRefractIndex() > 0.0 ){
-			if( !lamp.passes( s ) || ( firstHere && !lamp.startsAt( s ) ) ) return;
+			if( !lamp.passes( s ) ) return;
 			leaves = finds::Way::S;
 			if( !lampGlass( s ) ) pts = -1;
-			free = was && !( m->getBlur() > 0.0 );		// (frosted glass scatters)
 			// mrt-207: the way goes by the relief's normal, read at the point itself, as a camera path reads it after a matt
 			//  bounce (it has no footprint then). At one point Snell about ng keeps |cos to ng| n^2 dw, however the relief
 			//  changes beside it, so the cosines below are all that is owed, as for a blended normal
@@ -1832,30 +1677,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			const bool entering = dot( d, gface ) < 0.0;
 			if( !entering ) beerIn( s, tHit );
 			else beerAll( tHit );		// (a glass in another)
-			// kept for the camera's paths that see this rough glass through clear glass (path.cc frostSeen), as at a surface below
-			const double keptF = reliefFree( m ) ? Fx : F;		// (relief: without this surface's own lamp::tilt, whose normal is the look's)
-			if( merge::sink && lamp.everywhere && ( !firstHere || fromBare ) && matt <= most && keptF > 0.0 && ( !srcs || eyeLit() ) && lampFrostKept( s, settings.glossCone ) ){
-				merge::Hit h;
-				for( int c = 0; c < 3; c++ ){ h.p[c] = p[c];  h.wi[c] = (float)-d[c];  h.power[c] = (float)( beta[c] / gi ); }
-				if constexpr( SPEC ) for( int k = 0; k < PathLanes::N; k++ ) h.lane[k] = (float)lane[k];
-				h.kF = (float)( ( fromBare ? -pA : pA ) * pw * M_PI / ( cosL * keptF ) );
-				h.sX = (float)sX;
-				h.s = s;
-				h.v = (uint16_t)std::min( v, 65535 );
-				h.glass = onlyGlass;
-				h.more = (uint8_t)std::min( 255, most - matt + 1 );		// (glass costs no bounce)
-				h.past = (uint8_t)past;
-				h.fogged = fogged;
-				h.pts = -1;
-				h.chained = false;		// (no light sample here goes by a mirror)
-				h.deep = false;  h.back = 0.0f;		// (the second look is for matt surfaces)
-				h.outer = dot( d, face ) < 0.0;
-				h.coloured = lambda > 0.0;
-				h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
-				h.kind = (uint8_t)( fromBare && !( sX > 0.0 ) ? (int)merge::Hit::NONE : checkKind() );
-				h.dye = false;
-				merge::sink->push_back( h );
-			}
 			double at = lambda;		// (nm)
 			if constexpr( SPEC ){		// mrt-202: at one of its wavelengths from here on (behind a dye it has more again)
 				if( m->isDispersive() ){
@@ -1872,9 +1693,9 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			// mrt-207: joined to the camera, where that sees it first and from outside (path.cc frostJoin). A path straight from the lamp too:
 			//  mrt-212: the camera's light samples there have their part (frostLit), so sX, as at a matt surface: sampledRatio, by the
 			//  one density of all three. It costs no bounce, so none need be left (lamp.spare)
-			const bool sampled = firstHere && !fromBare && !fromGas && m->getBlur() > 0.0 && !settings.glossCone;
+			const bool sampled = firstHere && !fromBare && !fromGas && m->getBlur() > 0.0;
 			if( sampled ) xPl = straightPl( p, way );
-			if( lamp.everywhere && lampFrostWide( s, settings.glossCone ) ) [&](){
+			if( lampFrostWide( s ) ) [&](){
 				LampCam moved;
 				const LampCam& cam = camMotion.camAt( lamp.cam, time, moved );
 				gmVector3 q = toG( cam.eye );
@@ -1914,32 +1735,14 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				const gmVector3 nc = dot( c, ns ) > 0.0 ? ns : -ns;
 				SurfGlass x;
 				x.init( toLw( nc ), toLw( c ), ggx::blurAlpha( m->getBlur(), ior ), 1.0 / ior, film.get() );
-				const bool facetsOn = material::blurFacets;		// (off: one facet, the lines of before; they go with the switch)
 				bool mirrors = dot( nc, d ) < 0.0;
-				double pb, chance = 1.0, f1, cosM = 0.0;		// pb: the camera's density that way (off: over its chance)
-				gmVector3 carried;		// (a film's has a colour)
-				if( facetsOn ){
-					carried = fromLw( x.f( toLw( -d ), pb ) );
-					f1 = max3( carried );
-				}
-				else f1 = x.one( toLw( -d ), pb, mirrors, cosM );
+				double pb;		// the camera's density that way
+				gmVector3 carried = fromLw( x.f( toLw( -d ), pb ) );
+				const double f1 = max3( carried );
 				if( !( f1 > 0.0 ) || ( ( blended || carved ) && !mrt::lamp::glassWay( mirrors, -dot( c, gface ), -inG ) ) ) return;
 				if( classes && x.narrow( toLw( -d ) ) > past ) return;		// (mrt-212: a wider surface behind this one collects it)
 				if( fogged && x.fogTakes( toLw( -d ) ) ) return;		// (... or the fog)
-				gmVector3 Rm;
-				bool filmed = false;
-				if( !facetsOn ){
-					chance = x.fresnel( cosM );
-					Rm = gmVector3( chance, chance, chance );
-					filmed = m->hasThinFilm() && chance < 1.0;
-					if( filmed ){
-						Rm = filmAt( s, m, p, time, 1.0, gmVector3( ior, ior, ior ), gmVector3( 0, 0, 0 ) ).R( cosM );
-						chance = mrt::split::pickChance( mean3( Rm ) );
-					}
-					if( !mirrors ) chance = 1.0 - chance;
-					carried = mirrors ? Rm : gmVector3( 1, 1, 1 ) - Rm;
-				}
-				if( sampled ) sX = mrt::lamp::sampledRatio( xPl, 1.0, M_PI * pb * chance );
+				if( sampled ) sX = mrt::lamp::sampledRatio( xPl, 1.0, M_PI * pb );
 				if( !carved && !meets() ) return;
 				ray_t sr;
 				sr.set_origin( p );
@@ -1952,17 +1755,11 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				beerJoin( eyeIn.top(), dist, at );
 				if constexpr( SPEC ){
 					double share[PathLanes::N];
-					for( int k = 0; k < lanes; k++ ){
-						if( facetsOn ) share[k] = film.get() ? spectral::byBands( carried, lam[k] ) : f1;
-						else{
-							share[k] = filmed ? spectral::reflectance( Rm, lam[k] )[0] : Rm[0];
-							if( !mirrors ) share[k] = 1.0 - share[k];
-						}
-					}
+					for( int k = 0; k < lanes; k++ ) share[k] = film.get() ? spectral::byBands( carried, lam[k] ) : f1;
 					carried = seenAs( share );
 				}
-				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * x.dens( toLw( -d ), pb, chance ) * Fs * lampTr( p, c, dist ) );
-				gmVector3 e = mul( beta, carried ) * ( ( facetsOn ? 1.0 : f1 ) * Pc * part( r ) / gi );
+				const double r = mrt::lamp::ratio( lamp.paths(), pA, pw, cosL, Pc * x.dens( toLw( -d ), pb ) * Fs * lampTr( p, c, dist ) );
+				gmVector3 e = mul( beta, carried ) * ( Pc * part( r ) / gi );
 				if( lampCheck.on ) lit = SPEC ? at.sum() * gain : mul( at.sum(), tr ) * gain;
 				check( e, r );
 				if( thinShells && !SPEC ) e = mul( e, tr );
@@ -1973,24 +1770,18 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			}();
 			// rough: a visible microfacet normal, seen from where the light comes, in the place of nn, as tracePath draws its own
 			const double roughA = m->getBlur() > 0.0 ? ggx::blurAlpha( m->getBlur(), ior ) : 0.0;
-			if( roughA > 0.0 ){ onX2 = false;  bare = bare || firstHere; }
 			gmVector3 nm = nn;
 			if( roughA > 0.0 ){
 				const double u = randDouble(), w = randDouble();
 				nm = ggx::sampleRoughNormal( d, nn, roughA, u, w );
 				if( !( dot( d, nm ) < 0.0 ) ) return;
 			}
-			const double cosI = std::min( 1.0, roughA > 0.0 ? -dot( d, nm ) : sg ), sin2T = eta * eta * std::max( 0.0, 1.0 - cosI * cosI );
-			double fresnel = 1.0, cosT = 0.0;
-			if( sin2T < 1.0 ){
-				cosT = sqrt( 1.0 - sin2T );
-				const double rs = ( eta * cosI - cosT ) / ( eta * cosI + cosT ), rp = ( cosI - eta * cosT ) / ( cosI + eta * cosT );
-				fresnel = 0.5 * ( rs * rs + rp * rp );
-			}
+			const double cosI = std::min( 1.0, roughA > 0.0 ? -dot( d, nm ) : sg );
+			const mrt::Bend<double> bend( cosI, eta );
+			double fresnel = bend.F;
 			// a film on it: its reflectance has a colour, the pick goes by the mean, as tracePath's. Nothing is lost in a film, so
 			//  it reflects the same share of a path's light run either way (at the angle the path has on that side)
-			const bool facetsOn = material::blurFacets;		// (off: one facet, the lines of before; they go with the switch)
-			const bool filmed = m->hasThinFilm() && sin2T < 1.0, bands = SPEC && roughA > 0.0 && facetsOn;
+			const bool filmed = m->hasThinFilm() && bend.sin2T < 1.0, bands = SPEC && roughA > 0.0;
 			gmVector3 Fc;
 			if( filmed ){
 				const double n1 = entering ? 1.0 : ior, n3 = entering ? ior : 1.0;
@@ -2002,8 +1793,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			bool reflected = randDouble() < fresnel;
 			if( filmed && !byPane( Fc, reflected, reflected ? fresnel : 1.0 - fresnel, bands ) ) return;
 			const gmVector3 in = d;
-			d = reflected ? d + nm * ( 2.0 * cosI ) : d * eta + nm * ( eta * cosI - cosT );
-			if( roughA > 0.0 && facetsOn ){		// (what does not leave there goes on to other facets, as tracePath's)
+			d = bend.way( d, nm, reflected );
+			if( roughA > 0.0 ){		// (what does not leave there goes on to other facets, as tracePath's)
 				const GlassFilm film( s, m, p, time, ior, entering, bands );
 				SurfGlass x;
 				x.init( toLw( nn ), toLw( -in ), roughA, eta, film.get() );
@@ -2024,21 +1815,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				beta = beta * ( eta * eta );
 			}
 			d.normalize();
-			if( roughA > 0.0 && !facetsOn ){		// (Fresnel's pick cancels, as in the smooth; the masking does not)
-				const double w = ggx::roughWeight( in, d, nn, roughA, !reflected );
-				if( !( w > 0.0 ) ) return;
-				beta = beta * w;
-				through *= ggx::roughWay( d, -in, nn, roughA );
-			}
-			if( sampled && !facetsOn ){
-				SurfGlass x;
-				x.init( toLw( dot( d, nn ) > 0.0 ? nn : -nn ), toLw( d ), roughA, reflected ? eta : 1.0 / eta, nullptr );
-				double p1, cosM;
-				bool mirrors;
-				x.one( toLw( -in ), p1, mirrors, cosM );
-				sX = mirrors == reflected ? mrt::lamp::sampledRatio( xPl, 1.0, M_PI * p1 * ( reflected ? fresnel : 1.0 - fresnel ) ) : 0.0;
-			}
-			if( roughA > 0.0 && facetsOn ){		// the camera comes from where the path goes now, and samples the lamp the path came from
+			if( roughA > 0.0 ){		// the camera comes from where the path goes now, and samples the lamp the path came from
 				const GlassFilm film( s, m, p, time, ior, entering == reflected, bands );
 				SurfGlass x;
 				x.init( toLw( reflected ? nn : -nn ), toLw( d ), roughA, reflected ? eta : 1.0 / eta, film.get() );
@@ -2051,14 +1828,12 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if( !( so > 1e-9 ) ) return;
 			beta = beta * ( fabs( dot( d, face ) ) * sg / ( so * gi ) );
 			if( beerOn && !reflected ){ if( entering ) inside.enter( s );  else inside.leave( s ); }		// mrt-203
-			if( lamp.everywhere ) F = Fx * lamp.tilt( dot( d, face ), so ) * through;
+			F = Fx * lamp.tilt( dot( d, face ), so ) * through;
 			ray.set_origin( p );
 			ray.set_dir( d );
 			continue;
 		}
-		if( firstHere && !lamp.everywhere ) return;
 		beerAll( tHit );
-		if( SPEC && lampSpectralEnd( m ) ) return;
 		// mrt-180: lit by the lamp itself: joined straight to the camera it would be the path the
 		//  light samples at the first surface are good at: not shared
 		const bool straight = firstHere;
@@ -2070,7 +1845,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		// mrt-169: a metal or layered surface is joined to the camera with its own f; mrt-202: and the path goes on from it
 		// mrt-207: thin cloth (surface.h SHEET), lit and seen from either side: the face says which, no cosine is refused
 		const bool sheet = m->isCloth(), layer = !sheet && ( m->isMetal() || m->isLayered() );
-		if( layer && m->isLayered() && settings.layersWeighted ) return;		// (`layers weighted`: the path tracer's alone)
 
 		// matt and mirror, as tracePath picks between them
 		hit_t seen = hit;
@@ -2125,8 +1899,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		}
 		const gmVector3 kd = SPEC ? albedo : mul( albedo, gmVector3( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] ) );
 		const double aD = mean3( kd ) + glows, aR = mean3( R );
-		const double pMirror = aR <= 0.0 ? 0.0 : aD <= 0.0 && !fl ? 1.0 : std::min( 0.95, std::max( 0.05, aR / ( aR + aD ) ) );
-		const bool lobed = !layer && m->hasLobes() && !settings.shadingPhong;		// mrt-194 (skin_lamp.h): never matt, its fuzz is no cosine
+		const double pMirror = mrt::split::mirrorPick( aR, aD, fl != NULL );
+		const bool lobed = !layer && m->hasLobes();		// mrt-194 (skin_lamp.h): never matt, its fuzz is no cosine
 		const bool matte = !layer && !sheet && !lobed && m->getSpecularStrength() <= 0.0 && !m->hasSubsurface();
 		// mrt-169: glossy or waxy, joined to the camera with its whole f (the path tracer's
 		//  evalF: the GGX highlight over the coupled diffuse, a random walk's share left out of
@@ -2143,7 +1917,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		//  (mrt-207: with what roughness_map, specular_map and bump_roughness say, hit.h: here, as a camera path far along reads them;
 		//  where the camera sees a point, filtered over its pixel: lookSeen)
 		const bool maps = m->getRoughMap() || m->getSpecMap() || m->getSlopeMap();
-		auto lookAt = [&]( const hit_t& at ){ return surfLook( m, settings.shadingPhong, at.mapRough, at.mapSpec, at.bumpVar ); };
+		auto lookAt = [&]( const hit_t& at ){ return surfLook( m, at.mapRough, at.mapSpec, at.bumpVar ); };
 		const SurfLook about = lookAt( hit );
 		const gmVector3 leftRGB( 1.0 - R[0], 1.0 - R[1], 1.0 - R[2] );		// (for the picks; left: the lanes')
 		const gmVector3 f0 = !layer ? gmVector3() : linear ? tonemap::srgbDecode( m->getMetal()->f0 ) : m->getMetal()->f0;
@@ -2231,6 +2005,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if( sheet ){ Nc.bare = b;  Nc.relief = false;  return true; }		// (no terminator)
 			return dot( c, G ) > 0.0 && dot( c, N ) > 0.0 && ( !Nc.relief || dot( Nc.n, d ) < -1e-9 );
 		};
+		// mrt-219: of F, where the path goes on by a lobe from x, seen from along the way on (surface.h way)
+		auto goesOn = [&]( const Surf& x ) -> double { return x.way( toLw( -d ), toLw( G ) ); };
 		// what the terminator leaves there of this path's light: a factor of what it carries, never of a chance or a density
 		auto softened = [&]( const Normals& Nc ) -> double {
 			return Nc.relief ? mrt::surf::terminator( toLw( Nc.bare ), toLw( Nc.n ), mrt::surf::cosBend( toLw( Nc.bare ), toLw( Nc.n ) ), toLw( -d ) ) : 1.0; };
@@ -2267,12 +2043,12 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			e = mul( beta, fc ) * ( Pc * part( r ) / gi );
 			check( e, r );
 			// mrt-212: the camera's join to the last vertex has its part (mrt-202: none at a dye, path.cc)
-			if( !fl && ( matte || merges.nearAll ) && nearWas.on && !inTinted( inside ) && r > 0.0 )
+			if( !fl && nearWas.on && !inTinted( inside ) && r > 0.0 )
 				e = e * nearLeaves( nearWas, p, Pc / fabs( dot( c, face ) ) * through, dens * ( sheet ? fabs( dot( Nc.n, d ) ) : std::max( 0.0, -dot( Nc.n, d ) ) ) / M_PI, one + sX + r );
 		};
 		// mrt-207: a rough mirror share (surface.h RoughMirror), weighed apart from the body; roughJoins: a wide one, joined to the
 		//  camera as the body is (a narrow one the camera passes, path.cc)
-		const double roughA = lamp.everywhere && pMirror > 0.0 && lampRough( s, settings.glossCone ) ? ggx::glossAlpha( m->getGloss() ) : 0.0;
+		const double roughA = pMirror > 0.0 && lampRough( s ) ? ggx::glossAlpha( m->getGloss() ) : 0.0;
 		const bool roughJoins = roughA > 0.0 && !mrt::surf::looksPast( roughA );
 		//  (under relief: about the normal seen from there, Nc, with what its terminator leaves; Fc: F with its tilt, as in `shared`)
 		auto sharedRough = [&]( const gmVector3& c, const Normals& Nc, double Fc, double Pc, double through ) -> gmVector3 {
@@ -2286,7 +2062,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			if constexpr( SPEC ) Rs = seenAs( rhoR );
 			gmVector3 e = mul( beta, Rs ) * ( fc * softened( Nc ) * Pc * part( r ) / gi );
 			check( e, r );
-			if( !fl && merges.nearAll && nearWas.on && !inTinted( inside ) && r > 0.0 )		// (as the body)
+			if( !fl && nearWas.on && !inTinted( inside ) && r > 0.0 )		// (as the body)
 				e = e * nearLeaves( nearWas, p, Pc / fabs( dot( c, face ) ) * through, dens * std::max( 0.0, -dot( carved ? Nc.n : N, d ) ) / M_PI, one + sX + r );
 			return e;
 		};
@@ -2380,7 +2156,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		// mrt-212: a place for the camera's first point (near_join.h), one that the lamp itself lights too: any surface from whose body
 		//  the path may go on. What a matt one sends is the same every way, and known here; of the others the place keeps what
 		//  placeSeen() needs, and near.kF gets the density toward the lamp once the way on is drawn (nearOn)
-		if( ( matte ? aD > 0.0 && !chained : merges.nearAll && ( layer || ( aD > 0.0 && ( sheet || ( gloss && lamp.gloss ) ) ) ) )
+		if( ( matte ? aD > 0.0 && !chained : layer || ( aD > 0.0 && ( sheet || ( gloss && lamp.gloss ) ) ) )
 				&& merges.on && merges.ask > 0.0 && !inTinted( inside ) && Fx > 0.0 && most - matt > 1 ){
 			near = NearPlace{ true, p, G, pA * pw * M_PI / ( cosL * Fx ), 0.0, merge::Place::NONE, matte ? mrt::nearjoin::EVEN : mrt::nearjoin::OTHER };
 			Normals No;
@@ -2424,7 +2200,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		}
 		// ... and one of a rough mirror share here, whose light goes apart from the body's: mirrorKF is near.kF for the way on by it
 		double mirrorKF = 0.0;
-		if( merges.nearMirror && roughA > 0.0 && merges.on && merges.ask > 0.0 && !inTinted( inside ) && Fx > 0.0 && most - matt > 1 ){
+		if( roughA > 0.0 && merges.on && merges.ask > 0.0 && !inTinted( inside ) && Fx > 0.0 && most - matt > 1 ){
 			mirrorKF = pA * pw * M_PI / ( cosL * Fx );
 			if( merge::places ){
 				gmVector3 lit = ( lambda > 0.0 ? mul( beta, colour ) : beta ) / gi;
@@ -2470,8 +2246,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			h.kF = (float)( ( fromBare ? -pA : pA ) * pw * M_PI / ( cosL * ( carved ? F : Fx ) ) );		// (carved: without this surface's own lamp::tilt, whose normal is the look's: path.cc)
 			h.sX = (float)sX;
 			h.s = s;
-			h.deep = !bare && !( sX > 0.0 );
-			h.back = onX2 ? (float)behind : 0.0f;
 			h.v = (uint16_t)std::min( v, 65535 );
 			h.glass = onlyGlass;
 			h.more = (uint8_t)std::min( 255, most - matt );
@@ -2479,7 +2253,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			h.fogged = fogged;
 			h.pts = (int16_t)std::min( pts, 32767 );
 			h.chained = chained;
-			h.outer = true;
 			h.coloured = lambda > 0.0;
 			h.tell = learn::here ? learn::path : (uint32_t)finds::lampWay.bits;
 			h.kind = (uint8_t)( fromBare && !( sX > 0.0 ) ? (int)merge::Hit::NONE : checkKind() );
@@ -2525,9 +2298,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		// on
 		onlyGlass = false;
 		const int ptsWas = pts;
-		const bool x2Was = onX2, bareWas = bare;
-		onX2 = false;
-		bare = bare || straight;
 		pts = -1;
 		leaves = layer ? finds::Way::G : finds::Way::D;
 		if( layer ){
@@ -2571,18 +2341,20 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				const double g = mrt::lamp::lanesTake( lane, wk, every );
 				w = gmVector3( g, g, g );
 			}
-			if( straight || ptsWas >= 0 || near.on ){		// the density of the camera's bounce at x toward the lamp
+			double onWay = 1.0;
+			if( straight || ptsWas >= 0 || near.on || differ( No.n, G ) ){		// the density of the camera's bounce at x toward the lamp
 				Surf x;
 				seenFrom( x, about, p, o, No, G, col );
+				onWay = goesOn( x );
 				nearOn( x, o );
 				if( ptsWas >= 0 && ptsBy( x, o ) ) pts = ptsWas + 1;
 				if( straight ) sX = mrt::lamp::sampledRatio( xPl, even ? xI : -dot( B, d ), x.dens( toLw( -d ) ) );
 			}
-			const double live = std::min( 1.0, max3( w ) * top );
-			if( !( live > 0.0 ) || randDouble() >= live ) return;
+			double live;
+			if( !livesOn( max3( w ) * top, live ) ) return;
 			beta = mul( beta, w ) / live;
 			if( !even ) beta = beta * softened( No );
-			F = Fx;
+			F = Fx * onWay;
 			if( classes ) past = std::min( past, from.narrow( on.o ) );
 			if( fogged ) fogged = from.fogTakes( on.o );
 			d = o;
@@ -2592,7 +2364,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		}
 		if( randDouble() < pMirror ){
 			// (under relief it mirrors about B, read at the point itself; at one point that keeps |cos to B| dw, however the relief changes beside it)
-			if( m->getGloss() > 0.0 ? !( roughA > 0.0 ) : !lampReliefMirror( s ) && ( carved || photonFallbackCaster( m, settings.glossCone ) ) ) return;
+			if( m->getGloss() > 0.0 ? !( roughA > 0.0 ) : !lampReliefMirror( s ) && ( carved || photonFallbackCaster( m ) ) ) return;
 			leaves = roughA > 0.0 ? finds::Way::G : finds::Way::M;
 			const gmVector3& M = carved ? B : N;
 			const double sM = carved ? -dot( d, B ) : si;
@@ -2618,10 +2390,9 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 					sX = mrt::lamp::sampledRatio( xPl * ( fromLight && fromLight->isArea() ? roughLightSamples( 1 ) : 1 ), sM, x.dens( toLw( wi ) ) );
 			}
 			else{
-				if( matt == 0 ) most = settings.bounceLimit() - 1;
+				if( matt == 0 ) most = RenderSettings::PATH_SAFETY - 1;
 				d = d - M * ( 2.0 * dot( d, M ) );
 				flat = firstHere && fromLight && !fromLight->far() && flatMirror( s );		// (the chains take no sun)
-				onX2 = x2Was;  bare = bareWas;
 			}
 			d.normalize();
 			const double so = roughA > 0.0 ? dot( d, M ) : sM;		// |d.n| is the same after a sharp one
@@ -2639,7 +2410,6 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			}
 			beta = mul( beta, Rs ) * ( fabs( dot( d, face ) ) * sM / ( gi * so * pMirror ) * carries );
 			if( straight ) open = false;
-			free = was && !( roughA > 0.0 );		// (a rough one scatters)
 			F = Fx * lamp.tilt( dot( d, face ), so ) * way;
 			near.on = false;		// mrt-212: a join to the body's place brings no light of its mirror's
 			if( back > 0.0 ) near = NearPlace{ true, p, G, mirrorKF / back, 0.0, merge::Place::NONE, mrt::nearjoin::OTHER };
@@ -2758,8 +2528,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				seenFrom( in, maps ? lookIn : about, x, d, Normals{ nx, nx, false }, e.face, surfColours( m, lookIn, albedo, kd, leftRGB, f0 ) );
 				const gmVector3 w = mul( T, over )
 					* ( si / ( gi * ( 1.0 - pMirror ) * pWalk ) * wax * in.under() * cosS / cosG );
-				const double live = std::min( 1.0, max3( w ) );
-				if( !( live > 0.0 ) || randDouble() >= live ) return;
+				double live;
+				if( !livesOn( max3( w ), live ) ) return;
 				beta = mul( beta, w ) / live;
 				F = Fx * lamp.tilt( cosS, cosG );
 				fogged = false;
@@ -2808,11 +2578,11 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 				else w = fromCols( x.plainF( toLw( -d ), col, dShare ) ) * ( dot( o, G ) / ( gi * pdf ) );
 				if( straight ) sX = mrt::lamp::sampledRatio( xPl, even ? xI : -dot( B, d ), dens );
 				nearOn( x, o );
-				const double live = std::min( 1.0, max3( w ) * top );
-				if( !( live > 0.0 ) || randDouble() >= live ) return;
+				double live;
+				if( !livesOn( max3( w ) * top, live ) ) return;
 				beta = mul( beta, w ) / live;
 				if( !even ) beta = beta * softened( No );
-				F = Fx;
+				F = Fx * goesOn( x );
 				if( classes ) past = std::min( past, from.narrow( on.o ) );
 				if( fogged ) fogged = from.fogTakes( on.o );
 				d = o;
@@ -2837,8 +2607,8 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 					nearOn( x, fromLw( on.o ) );
 				}
 				const gmVector3 w = fromCols( on.w );
-				const double live = std::min( 1.0, max3( w ) * ( fl ? 1.0 : laneTop( rho, albedo[0] ) ) );
-				if( !( live > 0.0 ) || randDouble() >= live ) return;
+				double live;
+				if( !livesOn( max3( w ) * ( fl ? 1.0 : laneTop( rho, albedo[0] ) ), live ) ) return;
 				if constexpr( SPEC ) if( !fl ) for( int k = 0; k < every; k++ ) lane[k] *= rho[k] / albedo[0];		// (as below)
 				beta = mul( beta, w ) / live;
 				d = fromLw( on.o );
@@ -2859,15 +2629,14 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 			const double brings = max3( kdOn ) * ( fl ? 1.0 : laneTop( rho, albedo[0] ) );
 			// mrt-206: the pick between mirror and body is over the chance ( 1 - pMirror ), which the balance weight does not see: the camera's
 			//  path has it too. So it belongs into the chance to go on, or each such vertex makes the paths that live brighter by 1 / ( 1 - pMirror )
-			const double live = std::min( 1.0, material::mattLives ? brings / ( 1.0 - pMirror ) : brings );
-			if( randDouble() >= live ) return;
+			double live;
+			if( !livesOn( brings / ( 1.0 - pMirror ), live ) ) return;
 			const gmVector3 o = cosineAbout( G );
 			Normals No;
 			if( !normalFrom( o, B, No ) ) return;
 			if constexpr( SPEC ) if( !fl ) for( int k = 0; k < every; k++ ) lane[k] *= rho[k] / albedo[0];		// (> 0: aD is; their mean stays in beta)
 			beta = mul( beta, kdOn ) * ( ( even ? si : -dot( B, d ) ) / ( gi * live * ( 1.0 - pMirror ) ) );
 			if( !even ) beta = beta * softened( No );
-			onX2 = merges.second && !bare && !( sX > 0.0 );  behind = 0.0;
 			d = o;
 			F = Fx;
 			past = 0;
@@ -2945,8 +2714,7 @@ void Scene::buildLensLamps( const LampCam& cam, const optics::LensSystem* lens, 
 		all.push_back( l );
 	}
 	if( all.empty() ) return;
-	const char* why = cameraWhyNot ? cameraWhyNot : mediaOn ? "fog or volumes" : spectralOn ? "lamps or materials with spectra"
-		: settings.guiding ? "`guiding on`" : nullptr;
+	const char* why = cameraWhyNot ? cameraWhyNot : mediaOn ? "fog or volumes" : spectralOn ? "lamps or materials with spectra" : nullptr;
 	if( why ){
 		cerr << "lens lamps: off (not with " << why << ")" << endl;
 		return;
@@ -3030,7 +2798,7 @@ double Scene::lensLampShare( int i, const gmVector3& o, const gmVector3& w, cons
 		pw = 1.0 / ( 2.0 * M_PI * m );
 	}
 	const double g = ll::dirDensity( cam, -dot( w, toG( cam.W ) ) ) * mrt::lamp::bentShare( cam, q, toD( w ) );
-	return 1.0 / ( 1.0 + ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) );
+	return mrt::lamp::bounceShare( 0.0, ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g ) );
 }
 
 void Scene::lensLampShift( uint64_t seed, unsigned long long* shift ) const {
@@ -3110,7 +2878,7 @@ void Scene::lensLampJoin( uint64_t seed, uint64_t index, LampPicture& out ){
 	}
 	const double r = ll::ratio( lensLamps.perPixel, lensLamps.pixels(), l.p, pw, g );
 	const double gain = cam.lens == mrt::lamp::LENS_TRACED ? cam.gain / cam.dens : 1.0 / bent;		// (lamp.h joinGain)
-	gmVector3 e = l.Le * ( g * gain / ( l.p * pw ) * r / ( 1.0 + r ) );
+	gmVector3 e = l.Le * ( g * gain / ( l.p * pw ) * mrt::lamp::share( r, 1.0 ) );
 	if( beerOn ) e = mul( e, beerFromEye( o, met ? tl : tHit, 0.0, time ) );		// mrt-203, as the camera's path (no spectral scene has these joins)
 	for( int k = 0; k < at.n; k++ ){
 		const double rgb[3] = { e[0] * at.c[k][0], e[1] * at.c[k][1], e[2] * at.c[k][2] };

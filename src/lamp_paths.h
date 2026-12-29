@@ -36,19 +36,19 @@
 //   - between, too (mrt-202): bare metals and traced layers (gpu/shared/surface.h onward), a thin film on them or not;
 //   - anywhere (mrt-203): points of the fog and of volumes (Scene::lampMedium). The point next to the lamp has a fourth
 //     maker, the equi-angular draw (gpu/shared/fog_lamp.h over). Seen through glass they are merged (merge.h).
-// With `lamp_paths_everywhere` (mrt-180) they leave the lamp towards everything, not only glass,
+// They leave (mrt-180) the lamp towards everything, not only glass,
 // and off sharp mirrors: scenes without glass have them too. Then the last surface x before the
 // lamp may be matt, glossy or wax, and the light sample there is a third maker of the same path:
 // its weight and the other two's are lamp.h's (sampledRatio). One path is left out on both sides:
 // the lamp straight onto the first matt surface the camera sees (its light samples are good at
 // that). What only one side can make keeps its old weight: a light sample at a path's last vertex
-// (no bounce follows), past a `geometry off` light, or through a thin-walled sheet that is no lampPane.
+// (no bounce follows), or through a thin-walled sheet that is no lampPane.
 // A plain thin-walled sheet, passed straight on, is no vertex (mrt-211, lampPane): the lamp straight through a closed
 // window onto the first matt surface is the light samples' too. What the camera sees straight through one is joined to it
 // as if the sheet were not there, times 1 - R; what it sees mirrored in one is merged (merge.h), as in glass.
 // All other light is the path tracer's and the caustics solver's (mneeDirect), as without
 // lamp paths; for shared light the solver stays out. The solver keeps the last bounce
-// (max_bounces reached), which neither the path tracer nor a lamp path has.
+// (the safety limit reached), which neither the path tracer nor a lamp path has.
 //
 // Rough glass (mrt-212): the camera takes light samples at every one it meets, on the lamps with a size, the glowing
 // surfaces and the environment (path.cc frostLit). So next to the lamp it is as a matt surface is, a path with three
@@ -75,6 +75,7 @@
 #include <vector>
 #include "gpu/shared/mnee.h"
 #include "gpu/shared/lamp.h"
+#include "gpu/shared/glass_split.h"
 #include "lamp_learn.h"
 #include "gpu/shared/lamp_lens.h"
 #include "gpu/shared/lamp_glare.h"
@@ -114,7 +115,6 @@ struct CamMotion {
 // mrt-206 (lamp_reach.cc): where the camera looks, by which the lamp paths and the light samples of glowing surfaces are shared
 //  out: the points that it sees, about; and balls about them, targets with their share of the points in p
 struct LampReach {
-	int asked = 1;						// MRT_LAMP_REACH
 	std::vector<gmVector3> points;
 	std::vector<LampTarget> balls;
 	double share = 0.0;					// REACH_SHARE, times the part of the points that is lit by what comes there (lampOwnPart)
@@ -131,12 +131,11 @@ struct LampTracer {
 	const optics::LensSystem* lens = nullptr;	// cam.lens LENS_TRACED: its glass
 	LampGlare glare = {};				// cam.turn: mrt-189
 	std::vector<LampTarget> targets;
-	std::vector<surface_t*> objects;	// targets' surfaces
 	int glassTargets = 0;				// the first ones, glass; then (mrt-193) surfaces with a sharp mirror share
 	std::vector<LampTarget> sunTargets;	// mrt-203: a sun's: the same, the bright highlights, and all the other small things; sunAim: of its paths at one (as aimShare)
 	double sunAim = 0.0;
-	std::vector<LampAim> things;		// (mrt-203, --lamp-learn) everything in the scene that is not large, whatever its surface: what the learner is told before it has seen anything
-	LampAims aims[learn::KINDS];		// (mrt-203, --lamp-learn) where each kind's paths are sent, learned: then in the place of the lists
+	std::vector<LampAim> things;		// (mrt-203) everything in the scene that is not large, whatever its surface: what the learner is told before it has seen anything
+	LampAims aims[learn::KINDS];		// (mrt-203) where each kind's paths are sent, learned: then in the place of the lists
 	int balls = 0;						// mrt-206: the last ones of targets: what the camera sees (LampReach::balls)
 	std::vector<Light*> lights;
 	std::vector<double> lightPower;		// area x mean radiance, running sum (after the emitters')
@@ -154,8 +153,7 @@ struct LampTracer {
 	bool allGlass = false;				// the solver's glass is all aimed at: it can skip shared light
 	bool wax = false;					// mrt-173: lampWax() surfaces let them through
 	bool gloss = false;					// mrt-176: they go on from glossy and waxy surfaces
-	bool everywhere = false;			// mrt-180: towards everything; aimShare: of them at a target
-	double aimShare = 1.0;
+	double aimShare = 1.0;				// of them at a target; the others towards everything
 	bool behind = false;				// mrt-203: there is glass or a mirror share to see the fog and the volumes by: their hits are kept (merge.h)
 	bool fogRays = false;				// mrt-212: they are collected in the fog and the volumes along the camera's rays, behind surfaces that let them be (surface.h fogTakes): kept too
 	int each = 1;						// mrt-180: lamp paths a camera sample (lamp::EACH)
@@ -166,13 +164,8 @@ struct LampTracer {
 	void start( double paths ){ unit = top * paths * std::ldexp( 1.0, -53 ); }
 	double pixels( void ) const { return (double)cam.w * cam.h; }
 	double paths( void ) const { return pixels() * each; }		// a camera sample of every pixel
-	bool aimsAt( const surface_t* s ) const {
-		for( const surface_t* o : objects ) if( o == s ) return true;
-		return false;
-	}
 	// a lamp path's density of the unit direction w from y (cosL: at the lamp)
 	double pdfW( const mrt::mnee::D3& y, const mrt::mnee::D3& w, double cosL ) const {
-		if( !everywhere ) return mrt::lamp::aimPdf( targets.data(), (int)targets.size(), y, w );
 		return aimedPdf( y, w, cosL * 0.3183098861837907 );
 	}
 	// mrt-202: the same for a path from the environment map that comes to p from the direction w, of density pe on the map
@@ -202,20 +195,18 @@ struct LampTracer {
 	}
 	// the density by which a path leaves y that is not aimed (from: as pdfW's; null: a surface)
 	double freePdf( const mrt::mnee::D3& w, double cosL, Light* from ) const;
-	// lamp::tilt, as Scene::lampPath cuts it; 1 but `lamp_paths_everywhere`
-	double tilt( double over, double under ) const { return everywhere ? mrt::lamp::tilt( fabs( over ), fabs( under ), 1e-9 ) : 1.0; }
+	// lamp::tilt, as Scene::lampPath cuts it
+	double tilt( double over, double under ) const { return mrt::lamp::tilt( fabs( over ), fabs( under ), 1e-9 ); }
 	// mrt-203: from: the light y is on (null: a surface): a spot's paths leave over its cone, a point's too; a sun's come
 	//  along lines (y: any point of the line)
 	double pdfW( const mrt::mnee::D3& y, const mrt::mnee::D3& w, double cosL, Light* from ) const;
 	double weight( const mrt::mnee::D3& y, const mrt::mnee::D3& toGlass, double cosL, double pA, double seen, Light* from ) const {
 		return mrt::lamp::ratio( paths(), pA, pdfW( y, toGlass, cosL, from ), cosL, seen );
 	}
-	// may a chain's last glass before the lamp (or, everywhere, any it is) start a lamp path?
-	bool startsAt( surface_t* s ) const;
 	double eyeFog = 0.0;				// mrt-212 (gpu/shared/eye_fog.h): how close to the eye a stretch in the fog takes one more point; 0: none does
 	int spare = 0;						// mrt-207: 1 where a path may be joined at rough glass, which costs no bounce: it may have used all of them up before
 	bool disperses = false;				// mrt-203: some of the glass they go through is dispersive
-	bool frosted = false;				// mrt-207: lampFrosted() glass lets them through too (not with the 2007 cone)
+	bool frosted = false;				// mrt-207: lampFrosted() glass lets them through too
 	bool passes( surface_t* s ) const;	// glass that they go through
 };
 
@@ -224,7 +215,7 @@ struct LampTracer {
 //  what one side takes for shared. [0]: the lamp lights a surface past the first (three makers),
 //  [1]: by way of glass or a mirror (two), [2] (mrt-203): it lights a point of the fog or a volume, [3]: a light without
 //  a size lights any of them (two: no bounce meets it; by way of glass the lamp paths alone, not counted), [4]: the
-//  glowing gas does (three; without `aim_at_glow` two)
+//  glowing gas does (two)
 struct LampCheck {
 	enum { KINDS = 5 };
 	bool on = false;
@@ -296,98 +287,70 @@ struct LampSeen { int n = 0;  double ux = 0, uy = 0;		// where it is without gla
 //  time in the shutter, and meets every surface where it is then, with the normal it has then)
 bool lampGlass( surface_t* s );
 // mrt-203: do they go through dispersive glass? Each at one wavelength, from its first such glass on (Scene::disperse).
-//  buildLampPaths sets it for the picture: in a spectral scene with `--rainbow-lanes` (one of the path's own wavelengths), and not where the camera's own rays have wavelengths (a traced lens, diffraction)
+//  buildLampPaths sets it for the picture: in a spectral scene (one of the path's own wavelengths), and in an RGB one where the camera's own rays have no wavelengths (no traced lens, no diffraction)
 extern bool lampDisperses;
-extern bool glareSky;			// `--glare-sky`: the glare's lamps (mray.cc glareDirect) with the environment the camera sees, so with a sun in it.
-// `--frost-merged`: lamp paths' hits are kept on wide rough glass too, for the camera's paths that see it through clear glass (merge.h). Without it
-//  the camera's bounce alone finds what lamp paths bring there, in rare bright dots. lampFrostKept: is this such glass?
-extern bool frostMerged;
-bool lampFrostKept( surface_t* s, bool glossCone );
 // mrt-207: that, or with a thin film on it or relief (bump, normal_map): glass that lamp paths go through and that the look goes on behind. lampGlass() alone
 //  is what the lamp images' points go through and what the caustics solver shares (it takes neither)
 bool lampThrough( surface_t* s );
-// ... and glass made rough by `blur` (not with the 2007 cone), with relief as well (`--relief-glass`)
-bool lampFrosted( surface_t* s, bool glossCone );
+// ... and glass made rough by `blur`, with relief as well
+bool lampFrosted( surface_t* s );
 // ... and is it wide (surface.h looksPast)? Seen first and from outside, lamp paths are joined to the camera at it, one straight from
 //  the lamp too: no light samples are taken there. Any other the camera passes, and the next surface looks: a narrow one, or one behind
 //  clear glass (there the light straight from a lamp stays the camera's: noise, no light)
-bool lampFrostWide( surface_t* s, bool glossCone );
+bool lampFrostWide( surface_t* s );
 // ... so of a chain that met a caster without manifold chains (photon.h photonFallbackCaster) the photon map keeps the light
 //  only where lamp paths refuse one of those casters, or do not start from the lamp (Scene::lampDensity 0: a sun, a point).
 //  Asked alike by the photons, which are kept then, and by the camera's bounces, whose light is dropped then
-bool mapsOnly( surface_t* s, bool glossCone );
+bool mapsOnly( surface_t* s );
 // mrt-211: a thin-walled sheet of glass (a closed window; with a film too) that a lamp path passes as the path tracer does.
 //  Passed straight on it is no vertex on any side: every density stays, the way's length adds up, the light takes 1 - R.
 //  Mirroring, it is one, as glass that mirrors (the caustics solver, which finds lamps mirrored in sheets, stays out)
-//  With relief every maker reads R by the relief's normal (Scene::sheetNormal; material.h reliefPanes, off: they do not, and it is
-//  none). Nor is one that Whitted shades
+//  With relief every maker reads R by the relief's normal (Scene::sheetNormal). None is one that Whitted shades
 bool lampPane( surface_t* s );
 const int LAMP_PANES = mrt::lamp::PANES;
 // mrt-180: a sharp mirror a lamp path is reflected by as the path tracer's is
-bool lampMirror( surface_t* s, bool glossCone );
+bool lampMirror( surface_t* s );
 // a lamp's light by ONE flat mirror (Scene::flatMirror) onto s is the exact chain's alone (Scene::mneeDirect) where s is plain and
 //  wide for it (surface.h narrow() is 0): a chain finds it every time, a lamp path or a bounce by luck. Asked by the chain, the camera's
 //  bounce, lamp paths and the looks at their hits: with other answers the light is counted twice or lost. No maps: the two sides filter them differently
 bool lampChainAt( surface_t* s );
 // mrt-193: a surface with a sharp mirror share: a body, matt, glossy or wax, under a mirror without gloss, which
-//  path.cc's bounce takes with the chance mirrorPick() and counts as no bounce (its eyeMirror)
+//  path.cc's bounce takes with the chance split::mirrorPick() and counts as no bounce (its eyeMirror)
 bool lampMirrorShare( surface_t* s );
 // of what the camera sees in it, the part that lamp paths are joined or collected at: none of a bare narrow metal, of a mirror what
 //  its narrow share leaves, all of any other (lamp_reach.cc)
-double lampOwnPart( surface_t* s, bool shadingPhong );
+double lampOwnPart( surface_t* s );
 // mrt-207: a mirror share made rough by `gloss` that lamp paths go on from and, where it is wide, are joined at (surface.h
-//  RoughMirror, looksPast). Under relief with `--relief-mirror`, not with the 2007 cone
-bool lampRough( surface_t* s, bool glossCone );
-bool lampHair( surface_t* s );		// mrt-206: a hair where they join the camera and go on (gpu/shared/strand.h)
-// a sharp mirror share under relief (bump, normal_map; `--relief-mirror`): lamp paths go by it too, about the relief's normal at the
+//  RoughMirror, looksPast). Under relief too
+bool lampRough( surface_t* s );
+// a sharp mirror share under relief (bump, normal_map): lamp paths go by it too, about the relief's normal at the
 //  point itself, as a camera path reads it after a matt bounce. lampMirror() is the exact chain's question, and that solves none of these
 bool lampReliefMirror( surface_t* s );
-// where the camera's walk through wax or skin comes out, are the lamp paths' hits collected (path.cc walkLook)? Under relief too: the walk's
-//  exit does not read the texture, so it has the smooth normal there, and by that the look gives a hit the lamp::tilt it was kept without
-bool lampWalkLook( surface_t* s );
 // path.cc: how many light samples a rough mirror share takes of an area light, where the body would take n
 int roughLightSamples( int n );
 // mrt-203: its highlight, seen head-on, is brighter than white matt: GGX's F0 D / 4 = F0 / (4 pi alpha^2) of 1 / pi or more. It
 //  throws a sun's light about as a mirror share does, so a sun's lamp paths are aimed at it too, as a kind of its own
 //  (Scene::buildLampPaths). By surface.h's look, its maps read at their mean
-bool lampBrightShare( surface_t* s, bool shadingPhong );
-// mrt-201: a surface that lamp paths end at, sharing nothing, in a spectral scene with `--lamp-lanes off`
-bool lampSpectralEnd( material* m );
-// ... and one whose body counts as not black, whatever wavelengths a path has left (mrt-202)
+bool lampBrightShare( surface_t* s );
+// a surface whose body counts as not black, whatever wavelengths a path has left (mrt-202)
 bool lampAnyBody( material* m );
 // how often a lamp path in a spectral scene went on from a metal or layers, from wax or skin, was at a dye that gave out light for it, or scattered in fog or a volume
 //  (printed at the end: a proof shows by it that the code was used)
 struct LampLaneCounts { std::atomic<uint64_t> layer{ 0 }, body{ 0 }, dye{ 0 }, fog{ 0 }, rainbow{ 0 }; };		// (rainbow: went through dispersive glass, at one of its wavelengths)
 extern LampLaneCounts lampLaneCounts;
-extern bool lampLanes;		// mrt-202, `--lamp-lanes`: in a spectral scene they go on from metals, layers, wax, skin and dyes, and in fog and volumes; and the near join is made. It goes when that is proven
 // ... by which the lamp images' points go too (lamp_image.h): the chance of the share is the material's own, the
-//  same for the camera and a point. Where it has relief or maps, only by material.h reliefPoints: a point reads them
-//  over its pixel then, by the camera ray's own differentials (texfilter.h), or the two would not share one light
+//  same for the camera and a point. They end where it has relief or maps
 bool lampImageMirror( surface_t* s );
 // has it any texture or map, whose colour, relief or roughness is another at every point?
 bool lampMapped( material* m );
 // ... and by a rough one, where it is too narrow for lamp paths to be joined at (surface.h looksPast): nobody but the camera's bounce
 //  and the points can find a lamp behind glass by it. (One that a metal's or a coat's lobe mirrors has lamp paths joined there)
-bool lampImageLobe( surface_t* s, bool glossCone );
+bool lampImageLobe( surface_t* s );
 // ... and by a metal, a coat, a plastic's top or a highlight, if a lobe of it is narrow seen straight on (looksPast; which directions: gpu/shared/surface.h
 //  passes()). A colour texture is allowed always, which the weights do not read; relief and maps of roughness and strength as above
-bool lampImageBody( surface_t* s, bool shadingPhong );
+bool lampImageBody( surface_t* s );
 // mrt-202: the points of lamp_thin.h go through it: a sheet, or clear glass, with a film or without (lamp_thin.cc)
 bool lampThinGoes( surface_t* s );
-extern bool imageLanes;			// mrt-202, `--image-lanes`: the points of lamp images in spectral scenes too. It goes when that is proven
-gmVector3 lampRadianceAt( Light* l, double lambda );		// lampRadianceOf, of a lamp with a surface, in a spectral scene
-extern bool filmLanes;			// mrt-202, `--film-lanes`: the card has a film over a metal at each wavelength's own index, as path.cc filmK. It goes when that is proven
-extern bool clothDye;			// ... `--cloth-dye`: thin cloth keeps its dye (material.cc), on the processor and the card
-// mrt-212, off until each is proven: `--fog-rays`: behind a highlight the fog and the volumes collect lamp paths along whole rays too; `--near-all`: the camera's
-//  first point is joined to lit places of every surface, not of matt ones alone; `--near-mirror`: and by a rough mirror share
-//  there; `--eye-fog`: gpu/shared/eye_fog.h
-extern bool fogRays, nearAll, nearMirror, eyeFog;
-extern bool secondLook;			// `--second-look`: merge.h
-extern bool diffractLanes;		// ... `--diffract-lanes`: with spectra and diffraction, as behind a traced lens
-extern bool lensLanes;			// ... `--lens-lanes`: with spectra behind a traced lens, each wavelength at the film point it lands at (LampSeen::eye)
-extern bool glareLanes;			// ... `--glare-lanes`: lamp paths with spectra where the camera has glare or bloom, whose pattern is the same at every wavelength
-extern bool rainbowLanes;		// mrt-202, `--rainbow-lanes`: in a spectral scene lamp paths and lamp images go through dispersive glass. It goes when that is proven
-extern bool lampThinMoves;		// mrt-202, `--thin-moves`: ... behind a lens of some width and with motion too. It goes when that is proven
 // lamp_image.cc: where on the film a surface that `shows` may be seen, by pixel (bit j: at time ( j + 0.5 ) / times); and the film point that sees along
 //  v from the point o of a pinhole's or a thin lens, false: v leads back
 std::vector<uint16_t> filmCover( std::list<surface_t*>& surfaces, const std::function<bool( surface_t* )>& shows, const LampCam& cam, double focus,
@@ -398,11 +361,6 @@ bool lampFilmOf( const LampCam& c, const gmVector3& o, const gmVector3& dir, dou
 //  (body: it can go on by the lobe too: then a share of the picks is always the lobe's, also where black leaves the mirror share alone)
 double lampPlainPick( material* m, bool linear, bool body );
 double lampPointPick( material* m, bool mirror, bool body );
-// path.cc's chance of the mirror share (pMirror); aR, aD: the mean of the mirror's reflectance and of the body's albedo
-const double MIRROR_MOST = 0.95;
-inline double mirrorPick( double aR, double aD ){
-	return aR <= 0.0 ? 0.0 : aD <= 0.0 ? 1.0 : std::min( MIRROR_MOST, std::max( 0.05, aR / ( aR + aD ) ) );
-}
 // mrt-173: wax of one colour (`subsurface_method random_walk`) that a lamp path walks through
 bool lampWax( surface_t* s );
 // the true face normal at a hit, turned to the side of n, the (perhaps interpolated)
