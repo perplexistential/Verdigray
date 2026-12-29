@@ -254,12 +254,23 @@ def jade():
             + [(outer(a, .62) - .006, .632)] + inn + [(.24, .10), (.10, .095), (0, .095)]
         return pts, lip
 
+    # a ring of corners on the lip's outer edge, its top and its inner edge, all the way round: spaced evenly from the foot,
+    # the rings missed the edge by another bit in every column, and the rim was ragged
+    COLS, RINGS, CUTS = 420, 260, (0, 31, 32, 33, 58)      # CUTS: places in section()'s line, from foot over lip to the bottom inside
+    long = [sum(sum(math.dist(p[k], p[k + 1]) for k in range(c, d)) for p in (section(i / COLS * 2 * math.pi)[0] for i in range(COLS)))
+            for c, d in zip(CUTS, CUTS[1:])]
+    lip_rings = [max(1, round(RINGS * x / sum(long))) for x in long[1:3]]
+    first = round(RINGS * long[0] / sum(long))
+    ring = (0, first, first + lip_rings[0], first + sum(lip_rings), RINGS)
+
     def profile(a, t):
         pts, lip = section(a)
-        r, y = path_profile(pts, t)
+        at = round(t * RINGS)
+        k = next(k for k in range(4) if at <= ring[k + 1])
+        r, y = path_profile(pts[CUTS[k]:CUTS[k + 1] + 1], (at - ring[k]) / (ring[k + 1] - ring[k]))
         return r, y + lip * smooth(.45, .62, y)
 
-    turned("jade.obj", profile, 420, 260)
+    turned("jade.obj", profile, COLS, RINGS)
     stone = material((.30, .62, .36), phong=140, specular=.09, extra=texture(
         "marble", (.12, .40, .20), (.22, .48, .26), 1.9, "turbulence 4", "seed 11", "axis y",
         stops=((0, (.015, .15, .07)), (.4, (.04, .25, .12)), (.75, (.08, .34, .16)), (1, (.17, .43, .23))))
