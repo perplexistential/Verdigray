@@ -314,8 +314,8 @@ def plaster_at(u, v):
     c = mix((.87, .85, .80), (.80, .775, .72), smooth(.30, .75, fbm(x * .07, y * .08, 5, 14)))
     c = mul(c, .975 + .05 * value_noise(x * 1.3 + 2 * value_noise(x * .4, y * .4, 3), y * 5.5, 22) * value_noise(x * .2, y * .2, 23))
     for (ax, ay), (bx, by) in zip(CRACK, CRACK[1:]):
-        if by - .2 <= y <= ay + .2:
-            t = max(0.0, min(1.0, (ay - y) / (ay - by)))
+        if by <= y <= ay:                       # each piece only between its own ends: overlapping, they made small stairs
+            t = (ay - y) / (ay - by)
             off = abs(x - ax - (bx - ax) * t - .10 * (value_noise(y * 3.1, 0, 4) - .5))
             c = mul(c, 1 - .42 * math.exp(-(off / .035) ** 2) * smooth(4.9, 7.5, y))
             break
