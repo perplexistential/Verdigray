@@ -74,7 +74,11 @@ Put that folder on `LD_LIBRARY_PATH`. This worked with a 610.57.01 driver and th
 - **What the card cannot draw is named, never left out in silence.** Look for `gpu: NOT ON THE GPU YET` in the log.
 - **The work is cut into short launches**, about 250 ms each, so that a screen on the same card stays usable and Windows does
   not stop the driver. `MRT_GPU_LAUNCH_MS` (50 to 1200) changes that; it does not change the picture.
-- Many pictures: `--sequence LIST` and `movie.py --gpu` keep the card's programs loaded between them. Long pictures:
+- With `MRT_GPU_LAUNCH_MS` over 250, what a launch's pixels need on the card (the rays that wait at glass: 480 MiB for 262,144
+  pixels) can grow with the launch, up to 8 times as much. The room beyond the first is taken when a launch asks for it, only while
+  a sixteenth of the card stays free, and given back where the lamp hits need it.
+- Many pictures: `--sequence LIST` and `movie.py --gpu` keep the card's programs loaded between them (not with
+  `--ahead`). Long pictures:
   `--pieces N`. Both are in the main README.
 - If it stops without a word, `MRT_GPU_TRACE=1` prints each step.
 

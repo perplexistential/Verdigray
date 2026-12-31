@@ -72,6 +72,8 @@ struct LaunchSize {
 		all = items;  done = 0;  place = 0;  passMs = 0.0;
 		if( !starting ){ now = equal( now );  at( now ); }
 	}
+	// no launch over `hi` from now on: there is no room on the card for more (gpu_host.cc launchRows)
+	void limit( size_t hi ){ greatest = std::max( least, hi );  now = std::min( now, greatest ); }
 	size_t next( void ) const { return std::min( now, all - done ); }
 	bool more( void ) const { return done < all; }
 	void took( double ms ){

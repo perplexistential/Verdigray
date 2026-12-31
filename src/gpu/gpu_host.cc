@@ -137,11 +137,15 @@ static float3 F3( const gmVector3& v ){ return make_float3( (float)v[0], (float)
 struct DevBuf {
 	void* p = nullptr;
 	size_t bytes = 0;
-	~DevBuf(){ if( p ) cudaFree( p ); }
+	inline static size_t all = 0;		// bytes in all of them, for the trace: the rest of what the card has in use is OptiX's, CUDA's and other programs'
+	~DevBuf(){ if( p ){ cudaFree( p );  all -= bytes; } }
 	bool alloc( size_t n ){
-		if( p ){ cudaFree( p );  p = nullptr; }
+		if( p ){ cudaFree( p );  p = nullptr;  all -= bytes; }
 		bytes = n;
-		return n == 0 || cudaMalloc( &p, n ) == cudaSuccess;
+		if( n == 0 ) return true;
+		if( cudaMalloc( &p, n ) != cudaSuccess ){ p = nullptr;  return false; }
+		all += n;
+		return true;
 	}
 	template<class T> bool upload( const std::vector<T>& v ){
 		if( !alloc( v.size() * sizeof( T ) ) ) return false;
@@ -296,6 +300,11 @@ class GpuSceneBuilder {
 		double lightTop = 0.0;			// mrt-202: the brightest radiance of lamps, environment map and glowing gas (its room: lensWide)
 
 		void build( Scene& scene );
+		// the card has it: the large arrays go (the numbers and the small ones are still read)
+		void sent( void ){
+			auto drop = []( auto&... v ){ ( std::decay_t<decltype( v )>().swap( v ), ... ); };
+			drop( triangles, triTex, curveSegs, curvePoints, curveColors, deformVerts, deformNormals, ties, imageData, envRgb, envFunc, envCond, envMarg, glowData );
+		}
 		tieFaces::Kept* tieKept = nullptr;		// --sequence: what the last picture's search for faces in one plane found
 
 		// a feature the GPU does not do yet, and its group (gpu/README.md); warned once
@@ -2111,6 +2120,15 @@ static bool noiseRoundGpu( const DevBuf& dAccum, const DevBuf& dAccumA, DevBuf& 
 	return true;
 }
 
+std::shared_ptr<GpuSceneBuilder> gpuLayout( Scene& scene, bool sequence ){
+	auto B = std::make_shared<GpuSceneBuilder>();
+	static tieFaces::Kept tieKept;
+	if( sequence ) B->tieKept = &tieKept;
+	B->build( scene );
+	clocklog::mark( "the scene laid out for the card" );
+	return B;
+}
+
 bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& opt,
 		std::vector<gmVector3>& image, std::vector<gmVector3>& aovAlbedo,
 		std::vector<gmVector3>& aovNormal, std::vector<float>& aovInk ){
@@ -2120,14 +2138,18 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// MRT_GPU_TRACE=1: a line at each stage of the set-up (to find where it stops)
 	const bool trace = getenv( "MRT_GPU_TRACE" ) != nullptr;
-	auto stage = [&]( const char* what ){ if( trace ) cerr << "gpu: [trace] " << what << endl; };
+	// (with what the card's memory holds, once there is a card: the rest of what is in use is OptiX's, CUDA's and other programs')
+	bool cardUp = false;
+	auto cardHolds = [&]() -> std::string {
+		size_t room = 0, all = 0;
+		if( !cardUp || cudaMemGetInfo( &room, &all ) != cudaSuccess ) return "";
+		return "; the card: " + std::to_string( ( all - room ) >> 20 ) + " MiB in use, " + std::to_string( room >> 20 ) + " free, " + std::to_string( DevBuf::all >> 20 ) + " in this program's buffers";
+	};
+	auto stage = [&]( const std::string& what ){ if( trace ) cerr << "gpu: [trace] " << what << cardHolds() << endl; };
 	// the Whitted integrator (group D): castRay per camera sample (programs.cu, whitted.cuh)
 	const bool whitted = scene.settings.integrator != INTEGRATOR_PATH;
-	GpuSceneBuilder B;
-	static tieFaces::Kept tieKept;
-	if( opt.warm ) B.tieKept = &tieKept;
-	B.build( scene );
-	clocklog::mark( "the scene laid out for the card" );
+	const std::shared_ptr<GpuSceneBuilder> layout = opt.layout ? opt.layout : gpuLayout( scene, opt.warm );
+	GpuSceneBuilder& B = *layout;
 	// Whitted's shadow rays are occluded(): a thin-walled sheet blocks them as anything does
 	if( whitted ) B.thinShells = 0;
 	// calcPointColor runs (Whitted, or path.cc's Whitted branch): ray type 1 recurses
@@ -2231,6 +2253,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		runs.push_back( Run{ i, j - i, mo, false, true, 0, -1 } );
 		i = j;
 	}
+	cardUp = true;
 	stage( "OptiX up" );
 	const bool hasMotion = !B.motions.empty() || !B.deforms.empty() || B.curveKeys > 1 || scene.camMotion.on();		// (mrt-209: the camera's own movement too)
 	std::deque<DevBuf> runBufs;		// motion transforms
@@ -2738,6 +2761,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		cerr << "gpu: out of device memory (textures)" << endl;
 		return false;
 	}
+	stage( "scene data sent" );
 	const size_t numPix = (size_t)camIn.numX * camIn.numY;
 	const size_t aovPix = opt.wantAov ? numPix : 0;		// albedo, normals and ink: only for who asks (programs.cu writes them with wantAov alone)
 	if( !dAccum.alloc( numPix * sizeof( float4 ) ) || !dAlb.alloc( aovPix * sizeof( float4 ) )
@@ -2756,32 +2780,87 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	LaunchParams boundTo;		// mrt-209
 	const std::vector<Bound> boundValues = boundOf( *ps, boundTo );
 	P.accum = dAccum.as<float4>();  P.aovAlbedo = dAlb.as<float4>();  P.aovNormal = dNor.as<float4>();
-	// mrt-168: the waiting branches' buffer, for launches of at most POOL_PIXELS pixels (8 rows
-	//  at least). An IR without it has a shorter LaunchParams, and OptiX wants that one's size
+	// what each pixel of a camera launch has on the card while it is traced: the rays that wait at glass and in glowing gas,
+	//  its finds by way of sheets, the glare's first pass's hits. There is room for launches of POOL_PIXELS pixels at first
+	//  (8 rows at least). With a longer limit on a launch the camera may ask for up to 8 times as many. That room is taken when a launch
+	//  asks for it (launchRows), and only as far as a sixteenth of the card stays free. Taken here, before the stacks, the places and the lamp hits
+	//  had theirs, it filled the card
 	const double mostMs = launchMost(), fewMs = mostMs > 1000.0 * BAND_SECONDS ? 0.45 * mostMs : 0.25 * mostMs;		// longer than most: smaller launches; under few: larger ones
-	const size_t glowBytes = B.media.numGrids ? GLOW_WAIT * sizeof( GpuGlowRay ) : 0;		// mrt-167: a pixel's waiting rays
-	unsigned poolPixels = (unsigned)split::POOL_PIXELS;
-	if( mostMs > 1000.0 * BAND_SECONDS ){		// (only if two thirds of the free memory hold it)
-		size_t room = 0, all = 0;
-		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
-		while( poolPixels < (unsigned)split::POOL_PIXELS * 8 && (size_t)poolPixels * 2 * ( split::MAX_WAITING * (size_t)JOIN_BRANCH_BYTES + glowBytes ) < room / 3 * 2 ) poolPixels *= 2;
-	}
-	const unsigned maxBand = !bothWays && !glowBytes ? camIn.numY
-		: std::min( camIn.numY, std::max( 8u, poolPixels / std::max( 1u, camIn.numX ) ) );
+	const size_t waitBytes = bothWays ? split::MAX_WAITING * ( joinCode ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) : 0;
+	const size_t glowBytes = B.media.numGrids ? GLOW_WAIT * sizeof( GpuGlowRay ) : 0;
+	auto bandOf = [&]( unsigned pixels ) -> unsigned { return !waitBytes && !glowBytes ? camIn.numY : std::min( camIn.numY, std::max( 8u, pixels / std::max( 1u, camIn.numX ) ) ); };
+	const unsigned startBand = bandOf( split::POOL_PIXELS ), maxBand = bandOf( mostMs > 1000.0 * BAND_SECONDS ? split::POOL_PIXELS * 8 : split::POOL_PIXELS );
+	unsigned roomBand = 0, roomMost = 0;		// the rows there is room for, now and at most so far
+	unsigned findBand = 0;		// the finds by way of sheets have room for those of so many rows, even while the launches are smaller: a full list loses them
+	DevBuf dSplit, dGlowRays, dThinFinds, dThinRays, dAimHits;
+	bool thinViews = false, aiming = false;		// (whether the last three are wanted: below)
+	const size_t thinEach = bothWays ? 4 : 1;		// (a sample that follows both ways at the sheets finds the lamp more than once)
+	auto thinCapOf = [&]( unsigned rows ) -> size_t { return std::max<size_t>( 65536, thinEach * camIn.numX * rows ); };
+	auto roomBytes = [&]( unsigned rows ) -> size_t {
+		return (size_t)camIn.numX * rows * ( waitBytes + glowBytes + ( thinViews ? sizeof( GpuThinRay ) : 0 ) + ( aiming ? sizeof( optics::AimHit ) : 0 ) )
+			+ ( thinViews ? thinCapOf( std::max( rows, findBand ) ) * sizeof( thin::Find ) : 0 );
+	};
+	auto launchRoom = [&]( unsigned rows ) -> bool {
+		const size_t pixels = (size_t)camIn.numX * rows;
+		roomBand = rows;
+		if( !dSplit.alloc( pixels * waitBytes ) || !dGlowRays.alloc( pixels * glowBytes )
+				|| ( thinViews && ( !dThinFinds.alloc( thinCapOf( std::max( rows, findBand ) ) * sizeof( thin::Find ) ) || !dThinRays.alloc( pixels * sizeof( GpuThinRay ) ) ) )
+				|| ( aiming && !dAimHits.alloc( pixels * sizeof( optics::AimHit ) ) ) ) return false;
+		roomMost = std::max( roomMost, rows );
+		return true;
+	};
+	// where they are now, for a launch that has them
+	auto launchRoomIn = [&]( LaunchParams& L ){
+		L.splitPool = dSplit.p;
+		L.media.glowRays = dGlowRays.as<GpuGlowRay>();
+		if( L.lampSeen.thinFinds ){
+			L.lampSeen.thinFinds = dThinFinds.as<thin::Find>();  L.lampSeen.thinRays = dThinRays.as<GpuThinRay>();
+			L.lampSeen.thinCap = (unsigned)thinCapOf( std::max( roomBand, findBand ) );
+		}
+		if( L.camAim.hits ) L.camAim.hits = dAimHits.as<optics::AimHit>();
+	};
 	static_assert( alignof( LaunchParams ) == 8, "the shorter ones end where the next member starts" );
 	const size_t paramsSize = hasMotion ? sizeof( LaunchParams ) : lampSpec ? offsetof( LaunchParams, camMotion ) : everywhere || lampLens ? offsetof( LaunchParams, lampSpec ) : aim ? offsetof( LaunchParams, lampCam )
 		: joining ? offsetof( LaunchParams, lampAll ) : bothWays ? offsetof( LaunchParams, join ) : offsetof( LaunchParams, splitPool );
-	DevBuf dSplit;
-	if( bothWays && !dSplit.alloc( (size_t)camIn.numX * maxBand * split::MAX_WAITING * ( joinCode ? (size_t)JOIN_BRANCH_BYTES : (size_t)split::BRANCH_BYTES ) ) ){
-		cerr << "gpu: out of device memory (both ways at glass)" << endl;
+	if( !launchRoom( startBand ) ){
+		cerr << "gpu: out of device memory (the rays that wait at glass and in gas)" << endl;
 		return false;
 	}
 	P.splitPool = dSplit.p;
-	DevBuf dGlowRays;
-	if( glowBytes && !dGlowRays.alloc( (size_t)camIn.numX * maxBand * glowBytes ) ){
-		cerr << "gpu: out of device memory (the glowing gas)" << endl;
-		return false;
-	}
+	stage( "room for the waiting rays of " + std::to_string( startBand ) + " rows, " + std::to_string( dSplit.bytes >> 20 ) + " MiB" );
+	// up to `rows` rows, as far as a sixteenth of the card stays free, and a little more, for the store of lamp hits is held against that
+	//  sixteenth anew in each pass (mergeFits). False: an error; roomBand says how many there are
+	auto moreRoom = [&]( unsigned rows ) -> bool {
+		size_t room = 0, all = 0;
+		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
+		const size_t have = dSplit.bytes + dGlowRays.bytes + dThinFinds.bytes + dThinRays.bytes + dAimHits.bytes, keep = all / 16 + all / 256;
+		const unsigned had = roomBand;
+		unsigned fit = rows;
+		while( fit > had && roomBytes( fit ) + keep > room + have ) fit--;
+		if( fit <= had ) return true;
+		if( !launchRoom( fit ) && !launchRoom( had ) ){
+			cerr << "gpu: out of device memory (a launch of " << fit << " rows)" << endl;
+			return false;
+		}
+		launchRoomIn( P );
+		stage( "a launch asks for " + std::to_string( rows ) + " rows: room for " + std::to_string( roomBand ) + ", waiting rays " + std::to_string( dSplit.bytes >> 20 ) + " MiB" );
+		return true;
+	};
+	// before `bytes` more are taken for something else: the room beyond the first goes back where they would leave less than a sixteenth free
+	auto roomBack = [&]( size_t bytes ) -> bool {
+		size_t room = 0, all = 0;
+		if( roomBand <= startBand && findBand <= startBand ) return true;
+		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
+		if( bytes + all / 16 <= room ) return true;
+		findBand = 0;
+		if( !launchRoom( startBand ) ){
+			cerr << "gpu: out of device memory (the rays that wait at glass and in gas)" << endl;
+			return false;
+		}
+		launchRoomIn( P );
+		stage( "the waiting rays' room back to " + std::to_string( startBand ) + " rows" );
+		return true;
+	};
 	P.lampAll = B.lampAll;
 	P.lampAll.split = bothWays ? 1 : 0;
 	P.lampAll.rough = roughLights ? 1 : 0;
@@ -3112,7 +3191,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// mrt-202: the marks of lamp_thin.h, read by the camera's paths; their points are the CPU's, and in the picture below
 	SceneBuf dThinLeaves, dThinAt, dThinLights;
-	DevBuf dThinFinds, dThinRays, dThinCount;
+	DevBuf dThinCount;
 	std::vector<thin::Find> thinFinds;
 	std::vector<gmVector3> thinPic;		// their light, worked off THIN_AT_ONCE and a launch's at a time: a wide lamp in a pane fills the memory otherwise
 	size_t thinLost = 0, thinDone = 0;
@@ -3126,14 +3205,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			std::map<const Light*, int> number;
 			for( Light* l : *scene.getLightList() ) number.emplace( l, (int)number.size() );
 			for( const lampthin::Light& l : T.lights ) lights.push_back( { l.far ? -1 : number.at( (const Light*)l.lamp ), l.far ? F3( l.at ) : f3( 0 ), (float)sin( l.r ) } );
-			const size_t most = (size_t)camIn.numX * maxBand;
-			P.lampSeen.thinCap = (unsigned)std::max<size_t>( 65536, ( bothWays ? 4 : 1 ) * most );		// (a sample that follows both ways at the sheets finds the lamp more than once)
-			if( !put( dThinLights, "ThinLights", lights ) || !dThinFinds.alloc( P.lampSeen.thinCap * sizeof( thin::Find ) ) || !dThinRays.alloc( most * sizeof( GpuThinRay ) ) || !dThinCount.alloc( sizeof( unsigned ) ) ){
+			thinViews = true;
+			size_t room = 0, all = 0;
+			CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
+			for( findBand = maxBand; findBand > startBand && roomBytes( roomBand ) + all / 16 > room + dSplit.bytes + dGlowRays.bytes; ) findBand = std::max( startBand, findBand / 2 );
+			if( !put( dThinLights, "ThinLights", lights ) || !launchRoom( roomBand ) || !dThinCount.alloc( sizeof( unsigned ) ) ){
 				cerr << "gpu: out of device memory (lamp images, sheets and films)" << endl;
 				return false;
 			}
 			CUDA_CHECK( cudaMemset( dThinCount.p, 0, dThinCount.bytes ) );
-			P.lampSeen.thinFinds = dThinFinds.as<thin::Find>();  P.lampSeen.thinRays = dThinRays.as<GpuThinRay>();
+			P.lampSeen.thinFinds = dThinFinds.as<thin::Find>();
+			launchRoomIn( P );
 			P.lampSeen.thinCount = dThinCount.as<unsigned>();
 			P.lampSeen.thinLights = dThinLights.as<GpuThinLight>();  P.lampSeen.thinNumLights = (int)lights.size();
 		}
@@ -3252,6 +3334,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 
 	// one launch per camera sample, in bands of rows short enough for the watchdog
 	clocklog::mark( "data sent to the card" );
+	if( opt.sent ){
+		B.sent();
+		opt.sent();
+		clocklog::mark( "memory given back" );
+	}
 	const auto tRender = clock::now();
 	// the first launch is small (a long first launch could already trip the watchdog)
 	const unsigned rowBand = std::min( maxBand, std::max( 8u, 32768u / std::max( 1u, camIn.numX ) ) );
@@ -3298,7 +3385,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			lastTrace = clock::now();
 			cerr << "gpu: [trace] " << (int)( ms( tRender ) / 1000.0 ) << " s: " << work << ", " << 100.0 * done << "% done; " << launches << " launches";
 			if( launches ) cerr << ", the longest " << (int)launchLongest << " ms (" << launchLongestWork << ")";
-			cerr << "; now one of " << lanes << " x " << rows << endl;
+			cerr << "; now one of " << lanes << " x " << rows << cardHolds() << endl;
 		}
 		if( !boundHolds( boundValues, boundTo, L ) ) return false;
 #ifdef MRT_STEP_CLOCK
@@ -3375,11 +3462,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	// mrt-229: would so many hits leave a sixteenth of the card free, for what the picture still needs? (Past the end of its memory Windows
 	//  moves it out and back, and a picture takes several times as long)
+	auto mergeWants = [&]( unsigned long long cap ) -> size_t {		// (the store as it is: its own buckets)
+		return mergeBytes( cap, cap == P.merge.cap ? (unsigned)( dMergeHead.bytes / sizeof( int ) ) : (unsigned)std::min<unsigned long long>( 2 * cap, 1ull << 30 ) );
+	};
+	auto mergeHas = [&]() -> size_t { return dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes; };
 	auto mergeFits = [&]( unsigned long long cap ) -> bool {
 		size_t room = 0, all = 0;
 		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
 		if( const char* e = getenv( "MRT_GPU_ROOM" ) ) return mergeBytes( cap, 0 ) <= (size_t)atoll( e ) << 20;		// (to try it out: so many MiB for the hits)
-		return mergeBytes( cap, (unsigned)std::min<unsigned long long>( 2 * cap, 1ull << 30 ) ) + all / 16 <= room + dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes;
+		return mergeWants( cap ) + all / 16 <= room + mergeHas();
 	};
 	// ... if not: the camera walks first and says which cells it looks in (GpuMerge::asked): a byte a pixel and more, so that few cells share
 	//  a bit. The store starts again at a quarter of a hit a pixel
@@ -3397,6 +3488,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	};
 	auto placeRoom = [&]( unsigned long long cap ) -> bool {
 		cap = std::min<unsigned long long>( std::max<unsigned long long>( cap, 1024 ), 1ull << 28 );
+		if( !roomBack( (size_t)cap * ( sizeof( GpuPlace ) + 2 * sizeof( unsigned ) + ( lampSpec ? sizeof( float4 ) : 0 ) ) ) ) return false;
 		if( !dPlaces.alloc( (size_t)cap * sizeof( GpuPlace ) ) || !dPlacePath.alloc( (size_t)cap * sizeof( unsigned ) ) || !dPlaceOrder.alloc( (size_t)cap * sizeof( unsigned ) ) ){
 			cerr << "gpu: out of device memory (" << cap << " places that lamp paths lit)" << endl;
 			return false;
@@ -3420,6 +3512,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	const size_t FOG_RAYS_MOST = 2000000000;
 	auto fogRoom = [&]( unsigned long long cap ) -> bool {
 		cap = std::min<unsigned long long>( std::max<unsigned long long>( cap, 1024 ), 1ull << 29 );		// (OptiX: boxes in one tree)
+		if( !roomBack( (size_t)cap * ( sizeof( OptixAabb ) + sizeof( unsigned ) ) ) ) return false;
 		if( !dFogBox.alloc( (size_t)cap * sizeof( OptixAabb ) ) || !dFogHit.alloc( (size_t)cap * sizeof( unsigned ) ) ){
 			cerr << "gpu: out of device memory (" << cap << " lamp hits in the fog)" << endl;
 			return false;
@@ -3468,6 +3561,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		OptixAccelBuildOptions how;
 		OptixAccelBufferSizes sizes;
 		if( !fogFits( n, P.fogRays.cap, in, how, sizes ) ) return false;
+		if( ( dFogTree.bytes < sizes.outputSizeInBytes || dFogRoom.bytes < sizes.tempSizeInBytes ) && !roomBack( ( sizes.outputSizeInBytes + sizes.tempSizeInBytes ) / 16 * 17 ) ) return false;
 		if( ( dFogTree.bytes < sizes.outputSizeInBytes && !dFogTree.alloc( sizes.outputSizeInBytes + sizes.outputSizeInBytes / 16 ) )
 				|| ( dFogRoom.bytes < sizes.tempSizeInBytes && !dFogRoom.alloc( sizes.tempSizeInBytes + sizes.tempSizeInBytes / 16 ) ) ){
 			cerr << "gpu: out of device memory (the tree over " << n << " lamp hits in the fog)" << endl;
@@ -3635,8 +3729,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			// does the store fit? Only now is it known what is free: the places have their room, and OptiX took its stacks with the first launch.
 			//  Its first size: a quarter of a hit a lamp path
 			const unsigned long long cap = start ? mergeEach / 4 : kept > P.merge.cap ? (unsigned long long)kept + kept / 4 : P.merge.cap;
-			const bool fits = P.merge.asked || mergeFits( cap );
+			bool fits = mergeFits( cap );
+			if( !fits ){		// (the camera's larger launches give way first)
+				const size_t wants = mergeWants( cap ), has = mergeHas();
+				if( !roomBack( wants > has ? wants - has : 0 ) ) return false;
+				fits = mergeFits( cap );
+			}
+			fits |= P.merge.asked != nullptr;
 			if( !( !fits ? mergeAsks( cap ) : cap > P.merge.cap ? mergeRoom( cap ) : true ) ) return false;
+			if( start || more || !fits ) stage( "the store of lamp hits: " + std::to_string( P.merge.cap ) + " hits, " + std::to_string( ( dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes ) >> 20 ) + " MiB; the near join's places: " + std::to_string( ( dPlaces.bytes + dPlacePath.bytes + dPlaceOrder.bytes + dPlaceLanes.bytes ) >> 20 ) );
 			mergeSized = true;
 			if( more ) mergeGrown++;
 			if( start || more || !fits ){ storeMs += ms( t );  continue; }
@@ -3839,6 +3940,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		size.begin( rows );
 		for( unsigned row = 0; size.more(); row += L.rowCount ){
+			if( size.next() > roomBand ){		// (moreRoom: as many as there is room for)
+				if( !moreRoom( (unsigned)size.next() ) ) return false;
+				if( size.next() > roomBand ){ size.limit( roomBand );  if( row == 0 ) size.begin( rows ); }
+			}
+			launchRoomIn( L );
 			L.rowStart = row;
 			L.rowCount = (unsigned)size.next();
 			float launchMs = 0.0f;
@@ -3875,11 +3981,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return true;
 	};
 	// mrt-186, `glare_aimed`: the first pass (mray.cc glareFirstPass)
-	DevBuf dAimHits, dAimSum, dAimOwn, dAimShare;
+	DevBuf dAimSum, dAimOwn, dAimShare;
 	if( aim && glare && camIn.glareAimed ){
 		const auto tAim = clock::now();
-		std::vector<optics::AimHit> hits( (size_t)maxBand * camIn.numX );
-		if( !dAimHits.alloc( hits.size() * sizeof( hits[0] ) ) ){ cerr << "gpu: out of device memory (glare_aimed)" << endl;  return false; }
+		std::vector<optics::AimHit> hits;
+		aiming = true;
+		if( !launchRoom( startBand ) ){ cerr << "gpu: out of device memory (glare_aimed)" << endl;  return false; }
+		launchRoomIn( P );
 		LaunchParams L = P;
 		L.lampSeen.thinFinds = nullptr;		// (it only looks: the light by way of sheets stays in what it sees)
 		L.seed = P.seed ^ AIM_SEED;
@@ -3892,11 +4000,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			L.sampleIndex = k;
 			if( !launchRows( L, [&]( const LaunchParams& B ) -> bool {
 				const size_t n = (size_t)B.rowCount * camIn.numX;
+				hits.resize( std::max( hits.size(), n ) );
 				CUDA_CHECK( cudaMemcpy( hits.data(), dAimHits.p, n * sizeof( hits[0] ), cudaMemcpyDeviceToHost ) );
 				map.add( hits.data(), n );
 				return true;
 			} ) ) return false;
 		}
+		aiming = false;  dAimHits.alloc( 0 );
 		map.build();
 		if( !dAimSum.upload( map.sum ) || !dAimOwn.upload( map.own ) || !dAimShare.alloc( numPix * sizeof( float ) ) ){
 			cerr << "gpu: out of device memory (glare_aimed)" << endl;
@@ -4223,7 +4333,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	if( listLaunches ) cerr << "gpu: launch size, the noisy pixels' extra samples: " << listSize.say( camIn.numX, "rows" ) << endl;
 	if( dJoinCounts.p ){
 		cerr << "gpu: camera paths " << (int)( tCamera - imageMarkMs ) << " ms, lamp paths " << (int)( tLamps - tCamera ) << " ms; the camera's in " << camLaunches << " launches of up to "
-			<< maxBand << " rows, " << (long long)camMs << " ms, the longest " << (int)camLongest << " ms" << endl;
+			<< roomMost << " rows, " << (long long)camMs << " ms, the longest " << (int)camLongest << " ms" << endl;
 		unsigned long long c[JOIN_COUNTS];
 		CUDA_CHECK( cudaMemcpy( c, dJoinCounts.p, dJoinCounts.bytes, cudaMemcpyDeviceToHost ) );
 		cerr << "gpu: light that is no finite number: " << c[JOIN_BAD_LAMP] << " times from a lamp path, " << c[JOIN_BAD_CAMERA] << " from a camera sample" << endl;

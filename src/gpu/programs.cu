@@ -3232,8 +3232,10 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	float3 direct = f3( 0 );
 	float3 directX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };		// the secondaries'
 	// mrt-223 (one_shadow.h, path.cc `shadowed`): the lamps with a size and the glowing surfaces share `rays` shadow rays. Where they have more samples than
-	//  that, all are gone over twice: pass 0 adds up what they would bring, pass 1 draws the same ones again and traces those that are met. (The same: only
+	//  that, pass 0 works out what each would bring and adds it up, pass 1 draws those that are met again, the same, and traces them. (The same: only
 	//  with stratified numbers, which hang on their place alone. Without: a ray for each)
+	// pass 0 leaves in met[] what each sample brings, in the row's order; pass 1 starts by turning that into what it counts, and works out only what
+	//  is met. All of them worked out twice took a fifth of the camera's time beside three lamps. Those past the first MET are worked out twice
 	const int rays = !ps.stratify ? 0 : in->x1 ? params.shadowRays : 1;		// 0: all
 	int offered = 0;
 	if( rays > 0 ){
@@ -3252,6 +3254,9 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	float pickU = 0.0f, offeredAll = 0.0f, before = 0.0f;
 	if( choose ){ float unused;  ps.sample2D( depth, PSLOT_MNEE_D, unused, pickU ); }		// (the chains take the slot's first number alone)
 	offered = 0;		// (from here: those that would bring anything)
+	enum { MET = 32 };
+	float met[MET], metGlow = 0.0f;
+	int row = 0;		// (the lamps' samples gone past)
 	auto worth = [&]( float3 a, const float3* aX ) -> float {
 		float c = fabsf( in->beta.x * a.x ) + fabsf( in->beta.y * a.y ) + fabsf( in->beta.z * a.z );
 		for( int j = 0; j < nS; j++ ) c += fabsf( in->betX[j].x * aX[j].x ) + fabsf( in->betX[j].y * aX[j].y ) + fabsf( in->betX[j].z * aX[j].z );
@@ -3262,15 +3267,33 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		if( !( c > 0.0f ) ) return 0.0f;
 		if( pass == 0 ){ offered++;  offeredAll += c;  return 0.0f; }
 		if( offered <= rays ) return 1.0f;
-		const int met = mrt::oneshadow::times( before, c, offeredAll, rays, pickU );
+		const int n = mrt::oneshadow::times( before, c, offeredAll, rays, pickU );
 		before += c;
-		return met ? met * offeredAll / ( rays * c ) : 0.0f;
+		return n ? n * offeredAll / ( rays * c ) : 0.0f;
 	};
 	for( int pass = choose ? 0 : 1; pass < 2; pass++ ){
+	if( pass && choose ) for( int i = 0; i < min( row, (int)MET ); i++ ) met[i] = counts( 1, met[i] );
+	row = 0;
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
 		if( pass == 0 && !lightIsArea( Lt ) ) continue;
+		// area light: nL points (its shadow_samples at x1, mrt-193: seen directly or not), MIS with the bounce
+#ifdef MRT_GLOSS_LIGHTS
+		const int nL = !lightIsArea( Lt ) ? 0 : lampSamples( Lt, in->x1, bs.mirrorA > 0.0f );
+#else
+		const int nL = !lightIsArea( Lt ) ? 0 : in->x1 ? Lt.grid * Lt.grid : 1;
+#endif
+		const int mine = row;
+		row += nL;
+		if( choose && nL > 0 ){
+			bool some = row > MET;
+			for( int i = mine; i < min( row, (int)MET ); i++ ){
+				if( pass == 0 ) met[i] = 0.0f;
+				else if( met[i] > 0.0f ) some = true;
+			}
+			if( pass && !some ) continue;		// (none of its points is met)
+		}
 		const float3 C = lightAt( S, Lt, li, lambda, lambda );
 		float3 CX[3], CsX[3];		// mrt-102: the secondaries' C and Cs
 		for( int j = 0; j < nS; j++ ) CX[j] = lightAt( S, Lt, li, lamX[j], lamX[j] );
@@ -3327,15 +3350,11 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 #endif
 			continue;
 		}
-		// area light: nL points (its shadow_samples at x1, mrt-193: seen directly or not), MIS with the bounce
-#ifdef MRT_GLOSS_LIGHTS
-		const int nL = lampSamples( Lt, in->x1, bs.mirrorA > 0.0f );
-#else
-		const int nL = in->x1 ? Lt.grid * Lt.grid : 1;
-#endif
 		if( !lightEmitsToward( Lt, p ) ) continue;		// (none of its points: sampleLamp)
 		float3 sum = f3( 0 ), sumX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };
 		for( int k = 0; k < nL; k++ ){
+			const bool known = choose && pass && mine + k < MET;
+			if( known && !( met[mine + k] > 0.0f ) ) continue;
 			float u, v;
 			if( rdepth == 0 && ps.stratify ) ps.stratified2D( DIM_LIGHT + li, k, nL, u, v );
 #ifdef MRT_GLOSS_LIGHTS
@@ -3366,8 +3385,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			if( !( ts > 0.0f ) ) continue;
 			// the Phong highlight falls off with a traced light (Light::colorScale)
 			const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
-			float over = 1.0f;
-			for( int seen = choose ? 0 : 1; seen < 2; seen++ ){		// 0: as if nothing stood in the way, for the choice
+			float over = known ? met[mine + k] : 1.0f;
+			for( int seen = choose && !known ? 0 : 1; seen < 2; seen++ ){		// 0: as if nothing stood in the way, for the choice
 				float3 tr = f3( 1 ), trX[3] = { f3( 1 ), f3( 1 ), f3( 1 ) }, dye = ffl, dyeX[3] = { fflX[0], fflX[1], fflX[2] };
 				if( !sheetsThrough( o, ws, ts, tr, trX, &dye, dyeX, dist, seen ) ) break;
 				float w = lamp::share( nL * pl, in->last ? 0.0f : bs.pdf( wi ) );
@@ -3396,7 +3415,9 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 				}
 #endif
 				if( !seen ){
-					over = counts( pass, worth( got, gotX ) / nL );
+					const float c = worth( got, gotX ) / nL;
+					if( pass == 0 && mine + k < MET ) met[mine + k] = c;
+					over = counts( pass, c );
 					if( !( over > 0.0f ) ) break;
 					continue;
 				}
@@ -3409,7 +3430,9 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 	}
 	// one point on the glowing surfaces and one direction on the environment, MIS with the bounce. The Phong highlight
 	//  takes the environment as a light of colour Le dw / pi (a light of colour C gives C h)
+	if( pass && choose ) metGlow = counts( 1, metGlow );		// (the last of the row)
 	for( int from = 0; from < ( pass ? 2 : 1 ); from++ ){
+		if( pass && choose && !from && !( metGlow > 0.0f ) ) continue;
 		LightSample s;
 		if( !( from ? sampleSky( p, depth, ps, s ) : sampleGlow( p, depth, ps, s ) ) ) continue;
 		const float3 wi = s.wi;
@@ -3437,8 +3460,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		float3 ws;
 		const float ts = shadowTo( s, o, ws );
 		if( !( ts > 0.0f ) ) continue;
-		float over = 1.0f;
-		for( int seen = choose && !from ? 0 : 1; seen < 2; seen++ ){		// (as the lamps' above; the sky has a ray of its own)
+		const float over = pass && choose && !from ? metGlow : 1.0f;
+		for( int seen = pass; seen < pass + 1; seen++ ){		// (as the lamps' above; the sky has a ray of its own)
 			float3 tr = f3( 1 ), trX[3] = { f3( 1 ), f3( 1 ), f3( 1 ) };
 			if( !sheetsThrough( o, ws, ts, tr, trX, nullptr, nullptr, s.dist, seen ) ) break;
 			float w = lamp::share( pe, in->last ? 0.0f : bs.pdf( wi ) );
@@ -3466,8 +3489,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 			}
 #endif
 			if( !seen ){
-				over = counts( pass, worth( got, gotX ) );
-				if( !( over > 0.0f ) ) break;
+				metGlow = worth( got, gotX );
+				counts( 0, metGlow );
 				continue;
 			}
 			direct += got * over;

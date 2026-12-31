@@ -633,10 +633,24 @@ template< class R, class Film > struct Coated {
 	R sheen, sheenA, Es;			// the sheen: strength, alpha, its albedo from wo (x sheen x max Csheen)
 	V3<R> csheen;
 	R pSheen, pCoat, pBase;
+	R ownSheen;						// pSheen by the material's plain colour, for the weights (surface.h weighIn)
 
-	// probabilities of the three parts: the sheen by its albedo, then by area
-	MRT_LW void finish( void ){
-		pSheen = sheen > R( 0 ) ? Es : R( 0 );
+	// the sheen's pick, by the light it brings against what is under it (`body`: about what that reflects of the light, 0..1).
+	//  By its albedo alone a dark cloth's rare sheen ray weighed ( 1 / body ) times as much as the others: bright dots
+	MRT_LW static R sheenPick( R Es, R body ){
+		if( !( Es > R( 0 ) ) ) return R( 0 );
+		const R p = Es / ( Es + ( R( 1 ) - Es ) * ( body < R( 1 ) ? body : R( 1 ) ) );
+		return p < R( 0.9 ) ? p : R( 0.9 ); }
+	// about what the parts under the sheen reflect toward wo: the body's colour and a clear skin's Fresnel (Schlick 1994, F0 .04); a metal: all
+	MRT_LW R underSheen( R kdMean ) const {
+		if( base == BASE_METAL ) return R( 1 );
+		const R skin = base == BASE_PLASTIC ? R( 1 ) : W;
+		return kdMean + ( skin > R( 0 ) ? skin * ( R( 0.04 ) + R( 0.96 ) * pow( maxr( R( 0 ), R( 1 ) - wo.z ), R( 5 ) ) ) : R( 0 ) );
+	}
+
+	// probabilities of the three parts: the sheen by its light, then by area. kdMean: of the body's colour
+	MRT_LW void finish( R kdMean ){
+		pSheen = ownSheen = sheen > R( 0 ) ? sheenPick( Es, underSheen( kdMean ) ) : R( 0 );
 		pCoat = ( R( 1 ) - pSheen ) * W;
 		pBase = ( R( 1 ) - pSheen ) * ( R( 1 ) - W );
 	}
@@ -665,11 +679,15 @@ template< class R, class Film > struct Coated {
 			f = f * ( R( 1 ) - Es ) + csheen * ( sheen * sheenCos( wo, wi, sheenA ) );
 		return f;
 	}
-	MRT_LW R pdf( V3<R> wi ) const {
+	MRT_LW R pdf( V3<R> wi ) const { return pdfBy( wi, pSheen, pCoat, pBase ); }
+	// ... with the picks by the plain colour
+	MRT_LW R ownPdf( V3<R> wi ) const {
+		return pdfBy( wi, ownSheen, ( R( 1 ) - ownSheen ) * W, ( R( 1 ) - ownSheen ) * ( R( 1 ) - W ) ); }
+	MRT_LW R pdfBy( V3<R> wi, R sheens, R coats, R bases ) const {
 		if( wi.z <= R( 0 ) ) return R( 0 );
-		R p = pSheen * wi.z / pi<R>();
-		if( pCoat > R( 0 ) ) p += pCoat * coat.pdf( wo, wi );
-		if( pBase > R( 0 ) ) p += pBase * basePdf( wi );
+		R p = sheens * wi.z / pi<R>();
+		if( coats > R( 0 ) ) p += coats * coat.pdf( wo, wi );
+		if( bases > R( 0 ) ) p += bases * basePdf( wi );
 		return p;
 	}
 	// one part picked by c, then its direction; weight = that part's f cos / (its pdf x its pick)

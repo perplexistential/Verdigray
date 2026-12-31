@@ -10,6 +10,8 @@
 #define MRT_GPU_RENDER_H
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <vector>
 #include <gm.h>
 #include "../traced_camera.h"
@@ -18,6 +20,7 @@
 #include "shared/noise_samples.h"
 
 class Scene;
+class GpuSceneBuilder;
 
 // the camera as mray.cc works it out (its Camera), pinhole part
 struct GpuCameraIn {
@@ -47,7 +50,12 @@ struct GpuCameraIn {
 	bool      lensWide = false;		// mrt-202 (mray.cc): a ray's wavelengths each in the pixel they land in
 };
 
+// the scene laid out for the card, by the processor alone (without a word to CUDA). gpuRender takes it, or makes its own
+std::shared_ptr<GpuSceneBuilder> gpuLayout( Scene& scene, bool sequence );
+
 struct GpuRenderOptions {
+	std::shared_ptr<GpuSceneBuilder> layout;	// of this very scene; null: made now
+	std::function<void()> sent;		// called once the card has the scene: its surfaces are not read any more, but by Scene::lampThinFinds
 	int      samples = 16;		// per pixel (the scene's n x n)
 	uint64_t seed = 1;
 	bool     wantAov = false;	// fill albedo / normal for the denoiser

@@ -331,6 +331,8 @@ template< class R, int N, class Film > struct Surface {
 	MRT_LW void weighIn( const Means<R>& plain, bool textured ){
 		R a, b, fuzz;
 		plainBody = textured ? R( 1 ) : plain.kd;
+		if( m->kind == LAYERS && m->sheen > R( 0 ) )
+			stack.ownSheen = stack.sheenPick( m->sheen * minr( R( 1 ), plain.fuzz ) * sheenAlbedo( woL.z ), stack.underSheen( plain.kd ) );
 		if( !lobed() ) return;
 		picks( plain, fuzzAlbedo( plain.fuzz ), a, b, pOwnAll, fuzz );
 		pOwn = pOwnAll * ( R( 1 ) - fuzz );
@@ -386,7 +388,7 @@ template< class R, int N, class Film > struct Surface {
 		// the sheen as principled::Layered has it (Burley 2012 tint, KHR albedo scaling)
 		stack.sheen = m->sheen;  stack.sheenA = m->sheenA;  stack.csheen = rgb( c.fuzz );
 		stack.Es = stackFuzz( woL.z );
-		stack.finish();
+		stack.finish( bodyMean );
 	}
 
 	//////////// the answers ////////////
@@ -490,7 +492,7 @@ template< class R, int N, class Film > struct Surface {
 		if( m->kind == SHEET ) return sideShare( wi );
 		const R ci = dotv( s.n, wi );
 		if( m->kind == MATT ) return ci > R( 0 ) ? R( 1 ) : R( 0 );
-		return lobed() ? lamp::glossySeen( R( 1 ), pOwn, ci, lobesPdf( toLocal( wi ) ) ) : lamp::glossySeen( R( 1 ), R( 1 ), ci, pdf( wi ) );
+		return lobed() ? lamp::glossySeen( R( 1 ), pOwn, ci, lobesPdf( toLocal( wi ) ) ) : lamp::glossySeen( R( 1 ), R( 1 ), ci, m->kind == LAYERS ? stack.ownPdf( toLocal( wi ) ) : pdf( wi ) );
 	}
 
 	// where a path goes on from it, beside lamp::tilt of the way toward the light (mrt-219): ( the camera's density toward wi over its cosine ) over
@@ -509,7 +511,7 @@ template< class R, int N, class Film > struct Surface {
 	// the part of dens() that onward() draws about the true face: the body beside a highlight, the fuzz over a stack, a stack's bare matt body
 	MRT_LW R drawnEvenly( void ) const {
 		if( m->kind == METAL ) return R( 0 );
-		if( m->kind == LAYERS ) return stack.pSheen + ( stack.base == lw::BASE_LAMBERT ? stack.pBase : R( 0 ) );
+		if( m->kind == LAYERS ) return stack.ownSheen + ( stack.base == lw::BASE_LAMBERT ? ( R( 1 ) - stack.ownSheen ) * ( R( 1 ) - stack.W ) : R( 0 ) );
 		return R( 1 ) - pOwn;
 	}
 

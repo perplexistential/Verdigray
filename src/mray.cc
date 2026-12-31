@@ -34,6 +34,7 @@
 using namespace std;
 
 //#include "functions.h"
+#include "ahead.h"
 #include "clock_log.h"
 #include "file_stamp.h"
 #include "pieces.h"
@@ -762,7 +763,7 @@ static void addOptions( pieces::Key& key, int argc, char* argv[] ){
 	for( int i = 1; i < argc; i++ ){
 		const std::string a = argv[i];
 		if( a == "--sequence" || a == "--linear-out" || a == "--threads" || a == "--seed" || a == "--pieces" || a == "--grain-frame" ){ i++;  continue; }
-		if( a == "--print-mean" || ( i == 1 && atoi( argv[i] ) > 0 ) ) continue;		// (a bare number: the threads)
+		if( a == "--print-mean" || a == "--ahead" || ( i == 1 && atoi( argv[i] ) > 0 ) ) continue;		// (a bare number: the threads)
 		key.add( a );
 	}
 	std::vector<std::string> env;
@@ -2432,6 +2433,7 @@ int main( int argc, char* argv[] )
 	mrt::noise::Rule cliNoiseSamples = { 0 };	// --noise-samples (most 0: as the frame says)
 	int cliPieces = 0;				// --pieces (0: off)
 	std::string sequencePath;		// --sequence: frames listed in a file, one process
+	bool aheadAsked = false;		// --ahead: the next one made ready while the card draws
 	std::string accelName = defaultAccelName();
 	using namespace options;
 	const std::vector<Option> known = {
@@ -2550,6 +2552,7 @@ int main( int argc, char* argv[] )
 		value( "--linear-out", "F.pfm", []( Values v ){ linearOut = v[0]; } ),
 		// many pictures, or one in parts
 		value( "--sequence", "LIST", [&]( Values v ){ sequencePath = v[0]; } ),
+		flag( "--ahead", aheadAsked ),		// (--sequence --gpu) ahead.h
 		{ "--pieces", "N", [&]( Values v ){
 			cliPieces = atoi( v[0] );
 			if( cliPieces < 1 ) cerr << "--pieces: the passes a piece, at least 1" << endl;
@@ -2603,6 +2606,13 @@ int main( int argc, char* argv[] )
 	const int cliThreads = numThreads;		// capped per frame by its tile count
 	const uint64_t cliGrainFrame = grainFrame;
 	int pictureNo = 0;						// (frameNo counts the scenes that only teach too)
+	if( aheadAsked && ( !useGpu || !seqList.is_open() ) ){ cerr << "--ahead: it needs --sequence and --gpu" << endl;  return 1; }
+	Ahead ahead;							// (ahead.h)
+	if( aheadAsked && !developIn.empty() ){ cerr << "--ahead: not with --develop" << endl;  return 1; }
+	if( aheadAsked && getenv( "MRT_GPU_COMPILE_ONLY" ) ){ cerr << "--ahead: not with MRT_GPU_COMPILE_ONLY" << endl;  return 1; }
+	if( aheadAsked ) ahead.begin();
+	Ahead::Shot shot;						// this picture's line
+	bool listEnded = false;
 	std::string again;						// a line whose block's places had to be learned first
 	int tries = 0;							// how often they were, for this line
 	LampTable half;							// ... by the block's first frame alone so far
@@ -2616,17 +2626,24 @@ int main( int argc, char* argv[] )
 		std::string pictureText;		// the scene file (--pieces)
 		bool reused = false;			// this picture has the last one's surfaces
 		FILE* frameOut = stdout;
+		std::string saysFrame, pictureOut;
 		if( seqList.is_open() ){
 			std::string line, inPath, outPath;
 			LearnBlock& B = learnBlockOf;
 			const bool taught = !again.empty();
-			if( !taught ) tries = 0;
+			if( !taught ){ tries = 0;  shot = Ahead::Shot(); }
 			line.swap( again );
-			while( !taught && std::getline( seqList, line ) && line.find_first_not_of( " \t\r" ) == std::string::npos ) {}
+			while( !taught && !listEnded && std::getline( seqList, line ) && line.find_first_not_of( " \t\r" ) == std::string::npos ) {}
 			B = LearnBlock();
 			std::istringstream ls( line );
-			if( !( ls >> inPath >> outPath ) )
-				break;
+			if( !( ls >> inPath >> outPath ) ){		// the list's end, or a line that is none
+				listEnded = true;
+				if( !ahead.next( shot ) ) break;
+				line = shot.line;
+				ls = std::istringstream( line );
+				ls >> inPath >> outPath;
+			}
+			shot.line = line;
 			for( std::string word; ls >> word; ){
 				char* end = nullptr;
 				const bool named = word.compare( 0, 5, "seed=" ) == 0;
@@ -2676,14 +2693,20 @@ int main( int argc, char* argv[] )
 				else if( outPath == "-" ){ cerr << "lamp learn: block " << B.block << ": " << B.path << " is there and fits" << endl;  frameNo--;  continue; }
 			}
 			std::ifstream file( inPath );
-			frameOut = B.only ? NULL : fopen( outPath.c_str(), "wb" );
-			if( !file || ( !frameOut && !B.only ) ){
+			const bool opens = !B.only && !ahead.on;		// (--ahead: the copy opens it, for the picture before may still be writing to the same name)
+			frameOut = opens ? fopen( outPath.c_str(), "wb" ) : NULL;
+			pictureOut = outPath;
+			if( !file || ( opens && !frameOut ) ){
 				cerr << "--sequence: cannot read '" << inPath << "' or write '" << outPath << "'" << endl;
 				return 1;
 			}
 			const std::string text( ( std::istreambuf_iterator<char>( file ) ), std::istreambuf_iterator<char>() );
 			if( cliPieces ) pictureText = text;
-			if( !B.only ) cerr << "sequence: frame " << pictureNo++ << ": " << inPath << " -> " << outPath << endl;
+			if( !B.only ){
+				if( shot.number < 0 ) shot.number = pictureNo++;
+				saysFrame = "sequence: frame " + std::to_string( shot.number ) + ": " + inPath + " -> " + outPath;
+				cerr << ( ahead.on ? "sequence: made ready: " + inPath : saysFrame ) << endl;		// (--ahead: named as `frame` when it is drawn, so the last one named is the one the card has)
+			}
 			// a fresh scene, as a new process would start with (globals are zeroed, then built)
 			auto fresh = [&]( void ){
 				scene.freeContents();
@@ -2833,6 +2856,7 @@ int main( int argc, char* argv[] )
 
 		// --gpu renders the image on the GPU, which builds its own accelerator
 		const bool gpuImage = useGpu && ir.path.empty();
+		if( ahead.on && !gpuImage ){ cerr << "--ahead: this picture is not the card's to draw" << endl;  return 1; }
 		bool merged = false;		// mrt-193: this picture is made a pass at a time (renderMerged)
 
 		// the ray-query accelerator over the scene's surfaces: now, or with --gpu when somebody asks for it
@@ -3172,12 +3196,37 @@ int main( int argc, char* argv[] )
 			go.noise = noiseRule;
 			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
 			if( cliPieces ) go.pieces = &pieceSet;
+			if( ahead.on ){
+				if( wantAov ){ cerr << "--ahead: not with the denoiser" << endl;  return 1; }
+				const bool rays = scene.lampThinTable().views;		// (the processor still traces for the card's finds)
+				if( rays ) scene.needAccel();		// (made here, not in the copy: Embree has threads of its own)
+				else scene.dropAccel();
+				go.layout = gpuLayout( scene, true );
+				ahead.wait();
+				clocklog::mark( "ready, and the card is free" );
+				bool failed;
+				if( !ahead.part( shot, failed ) ){
+					if( failed ) return 2;
+					scene.merges.on = false;
+					scene.pathReport();
+					kept.accel = scene.getAccel();
+					continue;
+				}
+				cerr << saysFrame << endl;
+				if( !( frameOut = fopen( pictureOut.c_str(), "wb" ) ) ){ cerr << "--sequence: cannot write '" << pictureOut << "'" << endl;  return ahead.end( 2 ); }
+				clocklog::who = " (frame " + std::to_string( shot.number ) + ")";
+				go.warm = false;
+				if( !rays ) go.sent = [&]( void ){
+					if( kept.pool.size() ) kept.pool.free();
+					malloc_trim( 0 );
+				};
+			}
 			if( !seqList.is_open() && !scene.lampThinTable().views ) scene.dropAccel();		// (the next picture may have the same surfaces)
 			const bool drawn = gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk );
 			scene.merges.on = false;
 			if( !drawn ){
 				cerr << "gpu: no image (see above)" << endl;
-				return 2;
+				return ahead.end( 2 );
 			}
 		}
 		else
@@ -3290,6 +3339,11 @@ int main( int argc, char* argv[] )
 		developPicture( rs, frameOut, numThreads, grainFrame );
 
 		clocklog::mark( "picture written" );
+		if( ahead.copy ){
+			const bool cut = ferror( frameOut ), open = fclose( frameOut );
+			if( cut || open ) cerr << "error: '" << pictureOut << "' is not whole: " << strerror( errno ) << endl;
+			return ahead.end( cut || open || linearLost ? 2 : 0 );
+		}
 		if( seqList.is_open() ) kept.accel = scene.getAccel();		// freed with the surfaces it is over
 		else scene.dropAccel();
 		if( frameOut != stdout ) fclose( frameOut );
@@ -3300,5 +3354,5 @@ int main( int argc, char* argv[] )
 	if( undenoised )
 		cerr << "warning: " << undenoised << " image(s) NOT denoised, though the scene says `denoise on`:"
 			" this mray was built without Open Image Denoise" << endl;
-	return( 0 );
+	return( ahead.lost ? 2 : 0 );
 }

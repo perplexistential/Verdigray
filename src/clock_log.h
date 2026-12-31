@@ -41,6 +41,7 @@ struct In {
 };
 
 inline Clock::time_point last = Clock::now();		// (the program's start)
+inline std::string who;								// said after each mark (ahead.h: two processes write one log)
 
 inline void mark( const std::string& what ){
 	const Clock::time_point now = Clock::now();
@@ -60,7 +61,7 @@ inline void mark( const std::string& what ){
 		line += part;
 		sep = ", ";
 	}
-	std::cerr << line << std::endl;
+	std::cerr << line << who << std::endl;
 	last = now;
 }
 
