@@ -13,12 +13,12 @@ N = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 
 
 def save(name, body, eye, coi, focal, aspect, what, exposure=0.0, bounces=-1, background=(0, 0, 0), background2=None,
-         aperture=0.0, extra=(), n=32, notes=()):
+         aperture=0.0, extra=(), n=32, notes=(), focus=None):
     settings = ["integrator path", "max_bounces %d" % bounces, "clamp_indirect 0", "tonemap agx",
                 "exposure %g" % exposure, "texture_filter off"] + list(extra)
     top = [what, "Written by make_sss.py %s (which also writes its meshes); edit that, not this." % name,
            "Render (from scenes/showcase/):  ../../mray --no-denoise --sampling fixed < %s.ray | magick - -flip out.png" % name] + list(notes)
-    lens = ["aperture %g" % aperture, "focus_distance %.4g" % math.dist(eye, coi), "lens_model thin"] if aperture else []
+    lens = ["aperture %g" % aperture, "focus_distance %.4g" % (focus or math.dist(eye, coi)), "lens_model thin"] if aperture else []
     scene(name + ".ray", top, settings, body, view(eye, coi, focal, XRES or 1600, N or n, aspect=aspect, extra=lens),
           background=background, background2=background2)
 
@@ -68,28 +68,62 @@ def pierced(at, u0, u1, v0, v1, hole, deep, facing, mat):
     return out + poly(faces, mat)
 
 
-def daylit_room(cm, z, top, paint, sun, sill):
+def curtain(name, at, hole, cm):
+    """A thin white curtain drawn across a window opening: one sheet in soft upright folds, 5 cm deep in the opening, closed from
+    side to side and down to the sill, so that no sun comes past it. The cloth is the renderer's (src/cloth.h), measured on a
+    white closed plain weave: it sends back 56 % of the light and lets 43 % through, scattered (Kotey, Wright, Collins 2009,
+    Table 2). The folds are chosen: some 9 cm apart, 1.5 deep to either side at the hem, less at the rod."""
+    a, b, c, d = hole
+    nu, nv, over = 720, 24, .1 * cm                      # its edges end just inside the wall
+
+    def point(i, j):
+        u, t = a - over + (b - a + 2 * over) * i / nu, j / nv
+        x = (u - a) / cm + .8 * (fbm((u - a) / cm / 14, t * 1.2, 3, 71) - .5) * (1 - t)
+        turn = 2 * math.pi * (x / 9 + 1.1 * fbm(x / 24, .5, 3, 73))
+        fold = (math.sin(turn) + .22 * math.sin(2 * turn + 1.3)) * (.7 + .6 * fbm(x / 13, .5, 2, 79))
+        return at(u, c - over + (d - c + 2 * over) * t, (5 + 1.5 * (1 - .45 * t) * fold) * cm)
+
+    k = lambda i, j: j * (nu + 1) + i
+    write_obj(name, [point(i, j) for j in range(nv + 1) for i in range(nu + 1)], [t for j in range(nv) for i in range(nu) for t in (
+        (k(i, j), k(i + 1, j), k(i + 1, j + 1)), (k(i, j), k(i + 1, j + 1), k(i, j + 1)))])
+    return mesh(name, material((.99, .99, .99), extra=["cloth .43"]))
+
+
+def daylit_room(cm, z, top, paint, sun, sill, drawn=None, sky=None):
     """The room round a table that stands at a window: closed on all sides but for two open windows (no panes), all outside the
     picture. The sun comes in by the one in the back wall and lights the subject from behind; the one beside the table, on
     the side away from the sun, sees only sky and is the picture's soft light. The rest is what the room sends back.
       cm     units in a centimetre        z      the back wall          top   the table's top
       paint  of the back wall             sun    degrees the sun stands to the right of straight behind (left: negative)
       sill   how high over the table's top the back window begins, cm
+      drawn  name for the mesh of a thin white curtain. With it the room is another: the back wall is closed, the sun comes in
+             by a window 80 wide in the wall beside the table, 40 from the subject and next to the back wall; it has the curtain drawn
+      sky    with drawn: how far from the subject the opposite wall stands, cm; it has an open window that sees only sky, 150 wide,
+             from 40 behind the subject to 110 before it, from 90 to 214 over the floor. Else that wall is closed, 330 away
     Sizes, common ones, chosen: 385 x 380 cm and 250 high, table 74 high, walls 20 thick; the back window 120 wide, its head
     204 over the floor, the side window 150 wide and 55 from the subject, from 90 to 214. Outside: open ground."""
-    side = -1 if sun > 0 else 1                          # where the other window is
+    side = -1 if (sun > 0) == (not drawn) else 1         # where the window beside the table is
     floor, ceiling, front = top - 74 * cm, top + 176 * cm, z + 380 * cm
-    near, far = side * 55 * cm, -side * 330 * cm
+    near, far = side * (40 if drawn else 55) * cm, -side * (sky or 330) * cm
     x0, x1 = min(near, far), max(near, far)
     plaster = material(paint, extra=texture("noise", paint, tuple(c * .93 for c in paint), 1.6, "octaves 5"))
     pale = material((.86, .84, .79))                     # sends back 68 % (a `color` is read as sRGB)
     reach = -z * math.tan(math.radians(sun))             # where the sun's way to the subject crosses the back wall
-    out = pierced(lambda u, v_, w: (u, v_, z - w), x0, x1, floor, ceiling,
-                  (reach - 60 * cm, reach + 60 * cm, top + sill * cm, top + 130 * cm), 20 * cm, (0, 0, 1), plaster)
-    out += pierced(lambda u, v_, w: (near + side * w, v_, u), z, front, floor, ceiling,
-                   (max(z + 8 * cm, -75 * cm), max(z + 8 * cm, -75 * cm) + 150 * cm, top + 16 * cm, top + 140 * cm),
-                   20 * cm, (-side, 0, 0), pale)
-    out += quad([(far, floor, z), (far, floor, front), (far, ceiling, front), (far, ceiling, z)], (side, 0, 0), pale)
+    windows = ((lambda u, v_, w: (u, v_, z - w), (reach - 60 * cm, reach + 60 * cm, top + sill * cm, top + 130 * cm)),
+               (lambda u, v_, w: (near + side * w, v_, u),
+                (z + 8 * cm, z + 88 * cm, top + sill * cm, top + 130 * cm) if drawn else
+                (max(z + 8 * cm, -75 * cm), max(z + 8 * cm, -75 * cm) + 150 * cm, top + 16 * cm, top + 140 * cm)))
+    if drawn:
+        out = quad([(x0, floor, z), (x1, floor, z), (x1, ceiling, z), (x0, ceiling, z)], (0, 0, 1), plaster)
+        out += curtain(drawn, *windows[1], cm)
+    else:
+        out = pierced(windows[0][0], x0, x1, floor, ceiling, windows[0][1], 20 * cm, (0, 0, 1), plaster)
+    out += pierced(windows[1][0], z, front, floor, ceiling, windows[1][1], 20 * cm, (-side, 0, 0), pale)
+    if sky:
+        out += pierced(lambda u, v_, w: (far - side * w, v_, u), z, front, floor, ceiling,
+                       (-40 * cm, 110 * cm, top + 16 * cm, top + 140 * cm), 20 * cm, (side, 0, 0), pale)
+    else:
+        out += quad([(far, floor, z), (far, floor, front), (far, ceiling, front), (far, ceiling, z)], (side, 0, 0), pale)
     out += quad([(x0, floor, front), (x1, floor, front), (x1, ceiling, front), (x0, ceiling, front)], (0, 0, -1), pale)
     out += quad([(x0, ceiling, z), (x1, ceiling, z), (x1, ceiling, front), (x0, ceiling, front)], (0, -1, 0), pale)
     out += quad([(x0, floor, z), (x1, floor, z), (x1, floor, front), (x0, floor, front)], (0, 1, 0), material((.46, .32, .19)))
@@ -803,14 +837,161 @@ def bunch(skin, stalk, limb=tube):
     return body
 
 
-def grapes():
-    """A bunch of grapes on a table by a window.
+def oak_table(cm, z, top, sun, turned=False):
+    """The table of table_top, its top of dark stained oak under a satin varnish, with the grain's real relief.
 
-    The light: the map's sun through the window behind, 39 degrees to the left, where the old lamp stood, and sky through a
-    window on the right (daylit_room). No lamps. The old main lamp gave a white card 4.7, the sun gives 1.44: that is the
-    exposure. It came in 29 degrees up, the map's sun stands at 48: shorter shadows. The old lamp on the right gave 21 % of
-    the main one, more than a window without sun can: this one gives about 8 (see citrus), so the near side is darker."""
-    CM, WALL, SUN = 1 / 6, -4.5, -39                     # 1 unit is 6 cm: a berry is 2 across
+    Colour and relief come from one drawing of the wood, so that the pores lie where the paint is darkest:
+      boards   13 cm wide, glued edge to edge, each from another place in a log: chosen
+      rings    2.6 mm apart on average: chosen, common for oak. Seen flat they are wide apart over the log's heart
+      pores    a vessel of white oak is 130 to 420 micrometres wide, 290 on average (Hamburg wood database, Quercus, white oak).
+               Cut open along the top it is a groove. They crowd at each ring's beginning and run with the fibres
+      depth    a groove is .30 of its width deep, 87 micrometres on average: JUDGED BY EYE. A vessel cut at its middle would be .5;
+               the varnish fills some of it. No measured depth of a varnished pore was found
+      waves    each ring's dense late wood stands 25 micrometres proud: judged by eye. Fibres between the pores: 24 micrometres from
+               top to bottom, as measured on oak sanded with grit 120 (Gurau 2022, Forests 13, 331)
+      colour   the mean of a photographed table, wood_table_001 (Poly Haven, CC0): sRGB .26 .11 .043, as seen through the varnish
+      varnish  index 1.5, roughness .42: a satin one, judged by eye
+    The relief is the renderer's own: `displace` moves the top's real triangles by a height picture, and a normal map adds only
+    what is finer than those (sides of .3 mm across the grain); it holds nothing the heights hold. The pictures cover
+    what the camera sees and repeat outside it. Needs numpy.
+    turned: the table stands the other way, its 160 cm and its boards running away from the eye; else they run across the view."""
+    import numpy as np
+    rng = np.random.default_rng(228)
+    X0, X1, Z0, Z1 = (-90.0, 270.0, -200.0, 125.0) if turned else (-200.0, 125.0, -270.0, 90.0)
+    # mm: the piece that is drawn, here with x along the grain and z across it (turned: x is the scene's -z, z its x)
+    PX, PZ = .14, .07                                    # mm in a pixel
+    nx, nz = round((X1 - X0) / PX), round((Z1 - Z0) / PZ)
+    x, zz = X0 + (np.arange(nx) + .5) * PX, Z0 + (np.arange(nz) + .5) * PZ
+
+    def noise(lx, lz, octaves=1):
+        """soft noise, 0 on average and about 1 strong, its patches lx by lz mm"""
+        out, strong = np.zeros((nz, nx), np.float32), 0.0
+        for o in range(octaves):
+            sx, sz = lx / 2 ** o, lz / 2 ** o
+            g = rng.standard_normal((int((Z1 - Z0) / sz) + 3, int((X1 - X0) / sx) + 3)).astype(np.float32)
+            def cells(p, size):
+                f = p / size
+                i = f.astype(int)
+                f = f - i
+                return i, (f * f * (3 - 2 * f)).astype(np.float32)
+            (i, fx), (j, fz) = cells(x - X0, sx), cells(zz - Z0, sz)
+            row = g[:, i] * (1 - fx) + g[:, i + 1] * fx
+            out += .5 ** o * (row[j] * (1 - fz)[:, None] + row[j + 1] * fz[:, None])
+            strong += .25 ** o
+        return out / (.65 * math.sqrt(strong))
+
+    WIDE = 130.0
+    board = np.floor((zz + 65) / WIDE).astype(int)       # one joint 65 mm before, one 65 behind the middle
+    sway = 1.6 * noise(170, 45, 2)                       # the fibres' own way across the board, mm
+    ring = np.empty((nz, nx), np.float32)
+    tint = np.empty(nz, np.float32)
+    for b in np.unique(board):
+        rows = board == b
+        heart = (b + .5) * WIDE - 65 + rng.uniform(-45, 45)
+        deep, lean = rng.uniform(22, 55), rng.uniform(.03, .07) * rng.choice((-1, 1))
+        across = zz[rows][:, None] - heart + sway[rows]
+        ring[rows] = np.hypot(across, deep + lean * x[None, :] + 0 * across)
+        tint[rows] = rng.uniform(.86, 1.14)
+    ring = ring / 2.6 + .5 * noise(120, 14, 2)
+    age = ring - np.floor(ring)                          # 0 where a year begins, 1 where it ends
+
+    # the grooves: each a boat-shaped dent along the fibres
+    dent = np.zeros((nz, nx), np.float32)
+    tries = int((X1 - X0) * (Z1 - Z0) * .5)
+    at_x, at_z = rng.uniform(X0, X1, tries), rng.uniform(Z0, Z1, tries)
+    keep = rng.random(tries) < np.where(age[((at_z - Z0) / PZ).astype(int) % nz, ((at_x - X0) / PX).astype(int) % nx] < .30, 1.0, .07)
+    for cx, cz in zip(at_x[keep], at_z[keep]):
+        wide = min(.42, max(.13, rng.normal(.29, .07)))
+        long = min(14.0, max(1.2, rng.lognormal(math.log(3.6), .55)))
+        i = np.arange(max(0, int((cx - long / 2 - X0) / PX)), min(nx, int((cx + long / 2 - X0) / PX) + 1))
+        row0 = min(nz - 1, max(0, int((cz - Z0) / PZ)))
+        if len(i) < 3:
+            continue
+        along = 1 - np.abs((x[i] - cx) / (long / 2)) ** 4
+        middle = cz - (sway[row0, i] - sway[row0, i[len(i) // 2]])
+        half = int(wide / PZ / 2) + 2
+        j = np.clip(((middle - Z0) / PZ).astype(int)[None, :] + np.arange(-half, half + 1)[:, None], 0, nz - 1)
+        off = (zz[j] - middle) / (wide / 2)
+        deep = .30 * wide * np.clip(along, 0, 1) * np.sqrt(np.clip(1 - off ** 2, 0, 1))
+        dent[j, i[None, :]] = np.maximum(dent[j, i[None, :]], deep)
+    for axis in (0, 0, 1):                               # the varnish rounds the grooves' edges
+        dent = (np.roll(dent, 1, axis) + 2 * dent + np.roll(dent, -1, axis)) / 4
+
+    late = np.clip((age - .25) / .45, 0, 1) * np.clip((1 - age) / .12, 0, 1)
+    late = late * late * (3 - 2 * late)
+    fibres = noise(5, .22, 2)
+    height = -dent + .025 * late + .004 * fibres         # mm
+
+    # the paint: stain gathers in the pores, the dense late wood takes less; streaks along the grain, no hard lines
+    light = tint[:, None] * np.exp(.20 * (late - .5) + .20 * noise(90, 2.4, 3) + .16 * noise(160, 16, 2) + .07 * fibres
+                                   - 9.0 * np.minimum(dent, .12))
+    light /= light.mean()
+    linear = lambda c: ((c + .055) / 1.055) ** 2.4 if c > .04045 else c / 12.92
+    warm = np.clip(light, .2, 2.5) ** .22                # paler streaks are yellower
+    rows = [np.clip(linear(c) * light * warm ** k, 0, 1) for c, k in zip((.26, .11, .043), (0, 1, 1.6))]
+    rgb = np.stack([np.where(c > .0031308, 1.055 * c ** (1 / 2.4) - .055, 12.92 * c) for c in rows], -1)
+    write_png("oak_color.png", nx, nz, (rgb * 255 + .5).astype(np.uint8).tobytes())
+
+    # what the triangles carry: the heights averaged over their sides; the rest goes to the normal map
+    NX, NZ, FINE, SPAN = 45, round((Z1 - Z0) / 2.4), 3, .2   # base cells, how often they are halved, the picture's range in mm
+    ux, uz = NX * 2 ** FINE, NZ * 2 ** FINE
+    wide_x, wide_z = np.linspace(0, nx, ux + 1).astype(int), np.linspace(0, nz, uz + 1).astype(int)
+    coarse = np.add.reduceat(np.add.reduceat(height, wide_x[:-1], 1), wide_z[:-1], 0) / np.diff(wide_x) / np.diff(wide_z)[:, None]
+    steps = np.round((np.clip(coarse / SPAN + .5, 0, 1)) * 65535)
+    write_png16("oak_height.png", ux, uz, steps.astype(">u2").tobytes())
+    coarse = (steps / 65535 - .5) * SPAN
+    def spread(a, n, axis):                              # as the renderer reads it: straight lines between pixel middles
+        m = a.shape[axis]
+        f = (np.arange(n) + .5) / n * m - .5
+        i = np.floor(f).astype(int)
+        f = (f - i).astype(np.float32).reshape((-1, 1) if axis == 0 else (1, -1))
+        return np.take(a, i % m, axis) * (1 - f) + np.take(a, (i + 1) % m, axis) * f
+    rest = height - spread(spread(coarse.astype(np.float32), nz, 0), nx, 1)
+    sx = (np.roll(rest, -1, 1) - np.roll(rest, 1, 1)) / (2 * PX)
+    sz = (np.roll(rest, -1, 0) - np.roll(rest, 1, 0)) / (2 * PZ)
+    n = np.stack([-sx, sz, np.ones_like(sx)], -1)        # v runs up the picture, away from the eye
+    n /= np.linalg.norm(n, axis=-1, keepdims=True)
+    write_png("oak_normal.png", nx, nz, ((n * .5 + .5) * 255 + .5).astype(np.uint8).tobytes())
+
+    side = -1 if sun > 0 else 1
+    long, deep = (90, 160) if turned else (160, 90)
+    a, b = sorted((side * 36 * cm, side * (36 - long) * cm))
+    front, mm = z + deep * cm, cm / 10
+    def uv(p):
+        along, across = (-p[2] / mm, p[0] / mm) if turned else (p[0] / mm, p[2] / mm)
+        return (along - X0) / (X1 - X0), (Z1 - across) / (Z1 - Z0)
+    def sheet(name, x0, x1, z0, z1, mx, mz):
+        verts = [(x0 + (x1 - x0) * i / mx, top, z0 + (z1 - z0) * j / mz) for j in range(mz + 1) for i in range(mx + 1)]
+        k = lambda i, j: j * (mx + 1) + i
+        tris = [t for j in range(mz) for i in range(mx) for t in ((k(i, j), k(i, j + 1), k(i + 1, j + 1)), (k(i, j), k(i + 1, j + 1), k(i + 1, j)))]
+        write_obj(name, verts, tris, [uv(p) for p in verts], tris)
+    finish = ["plastic", "plastic_ior 1.5", "roughness .42", "seen_color", 'texture_map "oak_color.png"', 'normal_map "oak_normal.png"']
+    oak = material((1, 1, 1), extra=finish)
+    x0, x1, z0, z1 = (c * mm for c in ((Z0, Z1, -X1, -X0) if turned else (X0, X1, Z0, Z1)))
+    sheet("oak_top.obj", x0, x1, max(z, z0), z1, *((NZ, NX) if turned else (NX, NZ)))
+    out = mesh("oak_top.obj", oak).replace("      smooth 1\n", '      smooth 1\n      displace "oak_height.png" %g\n      subdivide %d\n'
+                                           % (SPAN * mm, FINE))
+    for i, part in enumerate(((a, x0, z, front), (x1, b, z, front), (x0, x1, z1, front))):    # the top outside the picture
+        sheet("oak_rest%d.obj" % i, *part, 1, 1)
+        out += mesh("oak_rest%d.obj" % i, oak)
+    plain = material((.26, .11, .043), phong=60, specular=.05)
+    return out + box((a, top - 3 * cm, z), (b, top - .03 * cm, front), plain)
+
+
+def grapes():
+    """A bunch of grapes on an oak table between a curtained window and an open one.
+
+    The light: the map's sun on a thin white curtain (curtain) in the window on the right, 80 x 124 cm, 40 from the grapes and
+    mostly behind them (daylit_room, `drawn`), and the sky alone through an open window on the left, 150 x 124 cm, 160 away
+    (`sky`): it lights the berries' other side, and the renderer can aim at it, so they are cleaner too. No lamps. The cloth
+    scatters the sun, so that whole window is the light and the shadows are soft. Where it stands was worked out from the
+    table's reflection: the varnish
+    mirrors to the camera what stands behind the grapes, from 26 degrees left to 10 right of straight on, up to some 35 high.
+    A curtain there lays a grey veil on the wood, 7 times as bright as its paint; at 28 to 96 degrees to the right it is
+    1.2 times at most and mostly under .6 (by hand, direct light only). The back wall, which is mirrored now, is painted dark:
+    chosen. The boards run away from the eye, so that this light crosses the grain and the pores show lit edges.
+    The exposure is 2.45 stops longer than in the picture with the sun itself, chosen by eye for the berries."""
+    CM, WALL, SUN = 1 / 6, -14, 65                     # 1 unit is 6 cm: a berry is 2 across
     for ripe, base in enumerate(RIPENESS):
         for variant in (0, 1):
             berry_skin("grape_skin%d%d.png" % (ripe, variant), base, 3 + ripe * 4 + variant)
@@ -830,11 +1011,12 @@ def grapes():
     body = bunch(skin, wood, limb)
     round_limbs("grape_stems.obj", limbs)
     body += mesh("grape_stems.obj", wood)
-    dark = material((.16, .075, .032), phong=60, specular=.18, extra=texture(
-        "wood", (.16, .075, .032), (.075, .034, .015), 1.2, "rings 5", "axis x", "turbulence 1.1"))
-    body += table_top(CM, WALL, 0, SUN, dark) + daylit_room(CM, WALL, 0, (.60, .60, .57), SUN, 6)
-    save("grapes", body, what="Grapes on a table by the window.", exposure=stops(4.7), bounces=-1,
-         extra=sky(-90 + SUN), aperture=.05, notes=DAYLIGHT, **GRAPE_VIEW)
+    body += oak_table(CM, -4.5, 0, -SUN, turned=True) + daylit_room(CM, WALL, 0, (.30, .29, .27), SUN, 6, "curtain.obj", sky=160)
+    save("grapes", body, what="Grapes on an oak table between a curtained window and an open one.", exposure=stops(4.7, 2.45), bounces=-1,
+         extra=sky(-90 + SUN), aperture=.03, focus=4.9, notes=[
+             "Light: the sky map, its sun through a thin white curtain in a window on the right, its sky alone through an open window",
+             "on the left, both outside the picture, and nothing else (make_sss.py: sources). 1 unit of radiance is about 18000 cd/m^2.",
+             "No lamps, no limit on bounces. Needs numpy to write the table's pictures."], **GRAPE_VIEW)
 
 
 def plate_drawing():
