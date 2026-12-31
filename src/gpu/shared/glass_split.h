@@ -76,10 +76,14 @@ template<class R> MRT_GS R least( int depth ){ return depth < ROUND ? R( 0 ) : R
 //  A lobe followed at least so often, whatever it gives (surface.h LEAST, a mirror share under 5%), still makes the other way's paths stronger.
 //  sharp: glass or a mirror
 template<class R> MRT_GS R ends( int depth, bool sharp ){ return sharp ? least<R>( depth ) : R( 0 ); }
+// mrt-225: the throughput that the roulette below brings a weak path back to, the same lower bound as the branches' FLOOR (chance): over it a path goes on
+//  surely. Until then it was 1: a path worth .05 went on once in 20 times and was 20 times as strong, and a lamp that it then met was a white dot, on fur
+//  and skin the most (MEASURED: 14 of 44 lone dots in one picture). It sets noise and time, never the light
+template<class R> MRT_GS R lift( void ){ return R( 0.1 ); }
 // Russian roulette, from vertex 3 on: the chance that a path of throughput w (its brightest channel) ends at vertex number depth. Those that go
 //  on are divided by the rest of it
 template<class R> MRT_GS R roulette( R w, int depth, bool sharp ){
-	const R q = R( 1 ) - w, fewest = ends<R>( depth, sharp );
+	const R q = R( 1 ) - w / lift<R>(), fewest = ends<R>( depth, sharp );
 	return depth < 3 ? R( 0 ) : q > fewest ? q : fewest;
 }
 
@@ -103,8 +107,8 @@ template<class R> MRT_GS R along( R k, R share, R w, int depth ){
 }
 // ... where one is picked at each (past a matt surface), and the path tracer's roulette ends some from vertex 3 on
 template<class R> MRT_GS R alongOne( R k, R share, R w, int depth ){
-	const R most = R( 1 ) - least<R>( depth );
-	return k * share * ( depth < 3 ? R( 1 ) : w < most ? w : most );
+	const R most = R( 1 ) - least<R>( depth ), p = w / lift<R>();
+	return k * share * ( depth < 3 ? R( 1 ) : p < most ? p : most );
 }
 // mrt-193 (lamp_image.h): k past a sharp mirror share at vertex number depth: the camera takes the share with
 //  the chance p and then, with throughput w, goes on as the path tracer's end rule says. split: it has come to

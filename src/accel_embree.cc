@@ -56,6 +56,7 @@ struct QueryCtx{
 	RTCRayQueryContext base;	// must be first
 	ray_t* ray;					// the double precision ray
 	double t0, t1, time;
+	double gone = 0.0;			// how far along that ray Embree's starts (mrt-223, near_set.h)
 	const PrimFilter* filter;
 	PrimHit* best;				// closest-hit queries: the exact best so far
 	bool occludedOnly;
@@ -116,7 +117,7 @@ void userIntersect( const RTCIntersectFunctionNArguments* args ){
 	// report it to Embree so it culls farther boxes; round tfar up so an
 	// equal-t candidate (tie rule) still reaches the filter
 	RTCRayHit* rh = (RTCRayHit*)args->rayhit;
-	rh->ray.tfar = min( nextafterf( (float)q->best->t(), INFINITY ), rh->ray.tfar );
+	rh->ray.tfar = min( nextafterf( (float)( q->best->t() - q->gone ), INFINITY ), rh->ray.tfar );
 	gmVector3 n = q->best->hit.getNormal();
 	rh->hit.Ng_x = n[0];
 	rh->hit.Ng_y = n[1];
@@ -257,6 +258,9 @@ class EmbreeAccel : public PrimAccel{
 			mainScene = buildScene( faces.prims, mainGeoms );
 			shellScene = buildScene( faces.shells, shellGeoms );
 			hasShells = !faces.shells.empty();
+			nearSet = nearSetOf( faces );
+			if( nearSet.off ) cerr << "embree: warning: near set: " << nearSet.off << ": every ray goes whole" << endl;
+			else if( !nearSet.boxes.empty() ) cerr << "embree: near set: " << nearSet.fine << " fine object(s), all in " << nearSet.boxes.size() << " box(es), " << nearSet.held << " object(s) in them; a ray from over " << nearSet.far << " off starts anew at a box's edge" << endl;
 		}
 
 		~EmbreeAccel(){
@@ -401,8 +405,9 @@ class EmbreeAccel : public PrimAccel{
 			geoms[id] = std::move( geom );
 		}
 
-		static void setupRay( RTCRay& r, ray_t& ray, double t0, double t1, double time ){
+		static void setupRay( RTCRay& r, ray_t& ray, double t0, double t1, double time, double gone = 0.0 ){
 			gmVector3 o = ray.get_origin(), d = ray.get_dir_norm();
+			if( gone > 0.0 ){ o += d * gone;  t0 = max( 0.0, t0 - gone );  t1 -= gone; }
 			r.org_x = o[0]; r.org_y = o[1]; r.org_z = o[2];
 			r.dir_x = d[0]; r.dir_y = d[1]; r.dir_z = d[2];
 			r.tnear = (float)t0;
@@ -413,9 +418,38 @@ class EmbreeAccel : public PrimAccel{
 			r.flags = 0;
 		}
 
+		// a ray's pieces (gpu/shared/near_set.h); from, to: along the whole ray, end to end. Embree looks a little past both, for
+		//  its own t is rounded, and more so on a surface seen edge on: the exact test (q.t0, q.t1) keeps each hit to its piece
+		struct Pieces {
+			double lookFrom( void ) const { return p.gone > 0.0 ? max( t0, from - s.back ) : from; }
+			double lookTo( void ) const { return s.boxes.empty() ? to : to + s.back; }
+			const mrt::nearset::Set& s;
+			mrt::nearset::Piece<double> p;
+			double o[3], d[3], t0, t1, from, to;
+			Pieces( const mrt::nearset::Set& set, ray_t& ray, double a, double b ) : s( set ), t0( a ), t1( b ), from( a ), to( b ){
+				p.gone = 0.0;  p.last = true;
+				if( s.boxes.empty() ) return;
+				t1 = min( t1, 1e30 );  to = t1;		// (near_set.h's "none": a ray without an end would never come to its last piece)
+				const gmVector3 at = ray.get_origin(), along = ray.get_dir_norm();
+				for( int k = 0; k < 3; k++ ){ o[k] = at[k];  d[k] = along[k]; }
+				mrt::nearset::first( p, s.boxes.data(), (int)s.boxes.size(), s.far, o, d, t0, t1 );
+				if( !p.last ) to = p.next;
+			}
+			bool more( void ){
+				if( p.last ) return false;
+				from = max( t0, p.gone + p.next );
+				mrt::nearset::step( p, s.back );
+				double at[3];
+				for( int k = 0; k < 3; k++ ) at[k] = o[k] + d[k] * p.gone;
+				mrt::nearset::aim( p, s.boxes.data(), (int)s.boxes.size(), s.far, at, d, t0, t1 );
+				to = p.last ? t1 : p.gone + p.next;
+				return true;
+			}
+		};
+
 	protected:
 		bool query( Set set, ray_t& ray, double t0, double t1, double time,
-				const PrimFilter& f, PrimHit& out )
+				const PrimFilter& which, PrimHit& out )
 		{
 			QueryCtx q;
 			rtcInitRayQueryContext( &q.base );
@@ -423,34 +457,41 @@ class EmbreeAccel : public PrimAccel{
 			q.t0 = t0;
 			q.t1 = t1;
 			q.time = time;
-			q.filter = &f;
+			q.filter = &which;
 			q.best = &out;
 			q.occludedOnly = false;
 			q.visitAll = false;
-
-			RTCRayHit rh;
-			setupRay( rh.ray, ray, t0, t1, time );
-			rh.hit.geomID = INVALID;
-			rh.hit.instID[0] = INVALID;
 
 			RTCIntersectArguments args;
 			rtcInitIntersectArguments( &args );
 			args.context = &q.base;
 			RTCScene scene = set == MAIN ? mainScene : shellScene;
-			rtcIntersect1( scene, &rh, &args );
+			// mrt-223: the ray, or its pieces one after the other. (All is asked in each: what the near set has is not on
+			//  the way to a box, and the exact test takes a hit in the piece it lies in alone)
+			Pieces f( nearSet, ray, t0, t1 );
+			for( ;; ){
+				RTCRayHit rh;
+				q.t0 = f.from;  q.t1 = f.to;  q.gone = f.p.gone;
+				setupRay( rh.ray, ray, f.lookFrom(), f.lookTo(), time, q.gone );
+				rh.hit.geomID = INVALID;
+				rh.hit.instID[0] = INVALID;
+				rtcIntersect1( scene, &rh, &args );
+				if( out.prim || !f.more() ) break;
+			}
 			if( !out.prim )
 				return false;
+			q.t0 = t0;  q.t1 = t1;
 
 			// Tie pass. Embree culls by its float t, so a face at exactly the
 			// same double t (a duplicated face, wound from another vertex) or
 			// a hair nearer may never reach the filter. Visit every candidate
 			// in a thin band around the hit; considerPrim() keeps the exact
 			// nearest, ties broken as the brute loop does.
-			gmVector3 o = ray.get_origin();
+			gmVector3 o = ray.get_origin() + ray.get_dir_norm() * q.gone;
 			double bt = out.t(),
-				   band = 1e-5 * ( 1.0 + bt + max( fabs(o[0]), max( fabs(o[1]), fabs(o[2]) ) ) );
+				   band = 1e-5 * ( 1.0 + bt - q.gone + max( fabs(o[0]), max( fabs(o[1]), fabs(o[2]) ) ) );
 			RTCRay r;
-			setupRay( r, ray, max( t0, bt - band ), bt + band, time );
+			setupRay( r, ray, max( t0, bt - band ), bt + band, time, q.gone );
 			q.visitAll = true;
 			RTCOccludedArguments oargs;
 			rtcInitOccludedArguments( &oargs );
@@ -475,13 +516,18 @@ class EmbreeAccel : public PrimAccel{
 			q.occludedOnly = true;
 			q.visitAll = false;
 
-			RTCRay r;
-			setupRay( r, ray, t0, t1, time );
 			RTCOccludedArguments args;
 			rtcInitOccludedArguments( &args );
 			args.context = &q.base;
-			rtcOccluded1( set == MAIN ? mainScene : shellScene, &r, &args );
-			return r.tfar == -INFINITY;
+			Pieces f( nearSet, ray, t0, t1 );
+			do{
+				RTCRay r;
+				q.t0 = f.from;  q.t1 = f.to;  q.gone = f.p.gone;
+				setupRay( r, ray, f.lookFrom(), f.lookTo(), time, q.gone );
+				rtcOccluded1( set == MAIN ? mainScene : shellScene, &r, &args );
+				if( r.tfar == -INFINITY ) return true;
+			}while( f.more() );
+			return false;
 		}
 };
 

@@ -97,6 +97,31 @@ Accel* makeAccel( const std::string& kind, std::list<surface_t*>& surfaces, cons
 }
 
 
+mrt::nearset::Set nearSetOf( const FaceList& faces ){
+	using mrt::nearset::Thing;
+	std::vector<Thing> things;
+	for( const AccelPrim& p : faces.prims ){
+		if( (int)things.size() <= p.object ) things.resize( p.object + 1 );
+		things[p.object].grow( p.lo[0], p.lo[1], p.lo[2] );
+		things[p.object].grow( p.hi[0], p.hi[1], p.hi[2] );
+	}
+	const double reach = mrt::nearset::reachOf( things ), under = mrt::nearset::smallUnder( reach );
+	for( const AccelPrim& p : faces.prims ){
+		if( p.face >= 0 ){		// its longest side, where the shutter opens
+			const double* lo = p.keyBox.empty() ? p.lo : p.keyBox.data(), * hi = p.keyBox.empty() ? p.hi : lo + 3;
+			things[p.object].smallOne( max( hi[0] - lo[0], max( hi[1] - lo[1], hi[2] - lo[2] ) ), under );
+		}
+		else if( const hairSurface* h = dynamic_cast<const hairSurface*>( p.surf ) ){
+			float wide = 0.0f;
+			if( const std::vector<float>* c = h->curvePoints() ) for( size_t i = 3; i < c->size(); i += 4 ) wide = max( wide, (*c)[i] );
+			things[p.object].strands( wide );
+		}
+	}
+	for( Thing& t : things ) t.meshDone();
+	return mrt::nearset::make( things, reach );
+}
+
+
 ////////////////////////////////////////////////////////////////////////
 // prims and bounds
 

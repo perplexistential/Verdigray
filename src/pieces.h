@@ -16,6 +16,11 @@
 //  and times, the options, this program): a piece of any other picture has another name
 //  and is never mixed in. A file is written under a name of its own, flushed to the disk,
 //  then renamed, so one that has its name is whole.
+//
+//  With noise_samples (mrt-223) how many samples a pixel takes hangs on all passes before, so the pieces are made in their order, and what the next one
+//  needs lies beside them, about 33 bytes a pixel:     F.s13.k0123456789abcdef.p0032.of0256.plan
+//  the plan (gpu/shared/noise_samples.h), each pixel's extra samples so far, and how many places the pass before left to the near join. It is written after
+//  its piece; then the one before it goes. A run goes on at the last plan that has all pieces before it, and makes again what comes after: the same bytes.
 // *************************************************************************
 
 #ifndef PIECES_H
@@ -32,6 +37,7 @@
 #include <vector>
 #include <sys/stat.h>
 #include <gm.h>
+#include "gpu/shared/noise_samples.h"
 
 namespace pieces {
 
@@ -112,11 +118,59 @@ struct Set {
 		std::cerr << "warning: " << path( i ) << " is not whole: it is made again" << std::endl;
 		return false;
 	}
+	std::string planPath( int i ) const {
+		char tail[64];
+		snprintf( tail, sizeof tail, ".p%04d.of%04d.plan", from( i ), passes );
+		return stem + tail;
+	}
+	// the plan as piece i begins. had: each pixel's extra samples so far; places: the near join's, of the pass before
+	typedef std::vector<unsigned> Counts;
+	bool savePlan( int i, const mrt::noise::Plan& plan, const Counts& had, const Counts& places ) const {
+		const std::string path = planPath( i ), part = path + ".part" + std::to_string( (long)getpid() );
+		errno = 0;
+		FILE* f = fopen( part.c_str(), "wb" );
+		Key sum;
+		auto put = [&]( const void* p, size_t n ){ sum.bytes( p, n );  return fwrite( p, 1, n, f ) == n; };
+		bool good = f && plan.write( put ) && put( had.data(), had.size() * sizeof( unsigned ) ) && put( places.data(), places.size() * sizeof( unsigned ) );
+		const uint64_t h = sum.h;
+		good = good && fwrite( &h, sizeof h, 1, f ) == 1 && fflush( f ) == 0 && fsync( fileno( f ) ) == 0;
+		if( f && fclose( f ) != 0 ) good = false;
+		if( !good || rename( part.c_str(), path.c_str() ) != 0 ){
+			std::cerr << "error: " << path << ": cannot write it: " << strerror( errno ) << std::endl;
+			unlink( part.c_str() );
+			return false;
+		}
+		for( int j = 1; j < i; j++ ) unlink( planPath( j ).c_str() );
+		return true;
+	}
+	bool loadPlan( int i, mrt::noise::Plan& plan, Counts& had, Counts& places ) const {
+		FILE* f = fopen( planPath( i ).c_str(), "rb" );
+		if( !f ) return false;
+		Key sum;
+		auto get = [&]( void* p, size_t n ){ const bool all = fread( p, 1, n, f ) == n;  if( all ) sum.bytes( p, n );  return all; };
+		uint64_t h = 0;
+		const bool good = plan.read( get ) && plan.done == from( i ) && get( had.data(), had.size() * sizeof( unsigned ) ) && get( places.data(), places.size() * sizeof( unsigned ) )
+			&& fread( &h, sizeof h, 1, f ) == 1 && h == sum.h && fgetc( f ) == EOF;
+		fclose( f );
+		if( !good ) std::cerr << "warning: " << planPath( i ) << " is not whole" << std::endl;
+		return good;
+	}
+	// the piece to go on with, with the plan as it was there (it has begun, and had and places are as long as they are to be); count(): all are made
+	int goOn( mrt::noise::Plan& plan, Counts& had, Counts& places ) const {
+		int n = 0;
+		while( n < count() && have( n ) ) n++;
+		if( n == count() ) return n;
+		for( int i = n; i > 0; i-- ) if( loadPlan( i, plan, had, places ) ) return i;
+		plan.begin( plan.w, plan.h, plan.passes, plan.rule );
+		had.assign( had.size(), 0 );  places.assign( places.size(), 0 );
+		return 0;
+	}
+	void dropPlans( void ) const { for( int i = 1; i < count(); i++ ) unlink( planPath( i ).c_str() ); }		// (the picture is made)
 	bool save( int i, const std::vector<gmVector3>& image ) const { return writeLinear( path( i ), image, w, h ); }
-	// the picture out of all its files; false (and said) if one is not there or not whole
-	bool picture( std::vector<gmVector3>& image ) const {
+	// the picture out of all its files; false (and said) if one is not there or not whole. once: with what is made once a picture
+	bool picture( std::vector<gmVector3>& image, bool once = true ) const {
 		image.assign( (size_t)w * h, gmVector3( 0, 0, 0 ) );
-		for( int i = -1; i < count(); i++ )
+		for( int i = once ? -1 : 0; i < count(); i++ )
 			if( !addLinear( path( i ), w, h, i < 0 ? 1.0 : ( to( i ) - from( i ) ) / (double)passes, image ) ){
 				std::cerr << "error: " << path( i ) << " cannot be read back: no picture" << std::endl;
 				return false;

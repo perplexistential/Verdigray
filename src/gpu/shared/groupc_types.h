@@ -88,7 +88,7 @@ struct GpuVolume {
 	int    spd;					// mrt-201: Volume::curve in GpuSpectral::pool (a fire's at tBase), -1: RGB light
 };
 
-// mrt-167, `aim_at_glow` (path.cc GlowRay): a ray at the glowing gas from p (o: the start off
+// mrt-167 (path.cc GlowRay): a ray at the glowing gas from p (o: the start off
 //  the surface) along wi, waiting for its path's end. f: throughput x f cos; pdfB: the
 //  bounce's density that way (0: none follows); est: about what it can bring
 //  mrt-203: s, r, and mrt-211: room: path.cc's (the programs with all of the lamp paths alone)
@@ -118,7 +118,7 @@ struct GpuMedia {
 	const float*     blackbody;		// BLACKBODY_N x 4 (spectrum.h BlackbodyTable): rgb, lnPeak
 	int              glowAlongRay;	// RenderSettings::glowAlongRay, and some volume glows (mrt-187)
 	int              hued;			// mrt-201: Scene::glowHued
-	int              numGrids;		// mrt-167: Scene::glowGrids; 0: nothing is aimed at
+	int              numGrids;		// mrt-167: Scene::gasGrids, with gasAimed; 0: nothing is aimed at
 	const GlowGrid*  grids;
 	GpuGlowRay*      glowRays;		// GLOW_WAIT for each pixel of the launch
 };

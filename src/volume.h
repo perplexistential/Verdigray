@@ -74,6 +74,7 @@
 // With `glow_along_ray on` (the default, mrt-206; mrt-187, Scene::volumeGlow in path.cc) collisions add no
 // glow: every ray through the gas brings all of it, added up along the ray. A thin
 // flame is then no longer found by luck.
+// Surfaces and smoke send rays at it too (mrt-167, gpu/shared/glow_grid.h).
 //
 // The glow by wavelength (mrt-201). In a scene with spectra (spectral.h) a fire with `temperature_law planck` gives Planck's law
 // B(l, T) at each path's own wavelengths, T the gas's temperature there. It is scaled as `emission` says it: gas at BASE has the

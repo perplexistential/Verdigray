@@ -1,7 +1,7 @@
 // *****************************************************************************
 //    file: gpu/shared/hair_far.h
 // purpose: From where a ray that comes to hair from far off is asked for strands (mrt-206); plain numbers,
-//          for the card (hair_box.h farHair) and the CPU (hair.cc hairSurface::intersect).
+//          for the CPU (hair.cc hairSurface::intersect), and near_set.h, which does it for the whole scene.
 //
 // A float's step 50 km along a ray is 4 mm, a strand is 0.1 mm wide. MEASURED (OptiX 9.1, RTX 4070): a scene 50 km in radius
 // with 419 blocks of hair did not end one pass of lamp paths in 60 s; next to no hair, or the far land drawn in to 3 km: 4

@@ -9,12 +9,14 @@
 // material's `color` (path mode decodes it, as it does `color`); a normal or
 // height map is used as stored. UV (0,0) is the image's bottom-left corner,
 // as in OBJ files (stb's row 0 is the top, so v is flipped on lookup).
-// The same file is loaded once and shared by every material that names it.
+// The same file is loaded once and shared by every material that names it, and
+// so is the same picture under several names.
 //
 // Memory: the image itself (level 0) is kept as the file's own 8 or 16 bits a
 // channel and converted on lookup (the same floats as converting it at load);
 // the mip levels, a third as many texels, are floats. So a texel of the image
 // costs 3 bytes (8-bit file) or 6 (16-bit), plus 4 for the pyramid when used.
+// On the card the levels are 16 bits a channel too (packLevel).
 // *************************************************************************
 
 #ifndef IMAGE_TEXTURE_H
@@ -26,6 +28,7 @@
 #include <string>
 #include <vector>
 #include <gmVec3.h>
+#include "gpu/shared/texel.h"
 
 class image_texture{
 	public:
@@ -57,8 +60,13 @@ class image_texture{
 		int levelWidth( int l ) const { return l == 0 ? w : mips[l - 1].w; }
 		int levelHeight( int l ) const { return l == 0 ? h : mips[l - 1].h; }
 		// n channel values of level l from value `first` on (3 a texel, row 0 at v = 1),
-		//  as 0..1 floats (mray --gpu uploads the levels with it, a piece at a time)
+		//  as 0..1 floats
 		void copyLevel( int l, size_t first, size_t n, float* out ) const;
+		// the same values as the card keeps them (mray --gpu uploads the levels with it, a piece
+		//  at a time): the image as in its file, the smaller levels in 16 bits, so at most half a
+		//  step of 1/65535 off; a picture made of floats (slopeMoments) in floats throughout
+		TexelForm texelForm( int l ) const;
+		void packLevel( int l, size_t first, size_t n, unsigned char* out ) const;
 		// the least value of the first channel, which no lookup goes below (a roughness map's: lamp_paths.cc lampImageBody). Found once
 		double least( void ) const;
 		// the first channel only (height maps)
@@ -87,6 +95,7 @@ class image_texture{
 		std::vector<float> pxf;		// or floats as they are (slopeMoments)
 		std::string file;
 		gmVector3 texel( int x, int y ) const;
+		bool sameAs( const image_texture& o ) const;	// the same values of a file (load)
 
 		struct Level{ int w, h; std::vector<float> rgb; };
 		mutable std::vector<Level> mips;	// levels 1.. (see buildPyramid)

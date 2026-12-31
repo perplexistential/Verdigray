@@ -9,6 +9,7 @@
 #include "file_stamp.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -70,8 +71,15 @@ std::shared_ptr<image_texture> image_texture::load( const std::string& path ){
 	t->w = w;
 	t->h = h;
 	t->file = path;
+	// the same picture under another name: that one is shared, here and on the card
+	const auto twin = std::find_if( cache.begin(), cache.end(), [&]( const auto& c ){ return t->sameAs( *c.second.image ); } );
 	std::cerr << "image texture '" << path << "': " << w << " x " << h << ", "
-			  << comp << " channel(s) in the file, " << ( t->px16 ? 16 : 8 ) << " bits" << std::endl;
+			  << comp << " channel(s) in the file, " << ( t->px16 ? 16 : 8 ) << " bits";
+	if( twin != cache.end() ){
+		t = twin->second.image;
+		std::cerr << ", the same picture as '" << t->file << "'";
+	}
+	std::cerr << std::endl;
 	cache[path] = CachedImage{ t, stamp, cacheFrame };
 	return t;
 }
@@ -124,6 +132,29 @@ void image_texture::copyLevel( int l, size_t first, size_t n, float* out ) const
 		for( size_t i = 0; i < n; i++ ) out[i] = unit( px8[first + i] );
 	else
 		for( size_t i = 0; i < n; i++ ) out[i] = unit( px16[first + i] );
+}
+
+TexelForm image_texture::texelForm( int l ) const {
+	if( !pxf.empty() ) return TEXEL_FLOAT;
+	return l == 0 && px8 ? TEXEL_BYTE : TEXEL_WORD;
+}
+
+void image_texture::packLevel( int l, size_t first, size_t n, unsigned char* out ) const {
+	const size_t wide = texelForm( l );
+	if( l > 0 && wide == TEXEL_WORD ){
+		const float* p = mips[l - 1].rgb.data() + first;
+		uint16_t* o = (uint16_t*)out;
+		for( size_t i = 0; i < n; i++ ) o[i] = (uint16_t)std::lrint( std::min( 1.0f, std::max( 0.0f, p[i] ) ) * 65535.0 );
+		return;
+	}
+	const void* p = l > 0 ? (const void*)mips[l - 1].rgb.data() : !pxf.empty() ? (const void*)pxf.data() : px8 ? (const void*)px8.get() : px16.get();
+	memcpy( out, (const unsigned char*)p + first * wide, n * wide );
+}
+
+bool image_texture::sameAs( const image_texture& o ) const {
+	if( w != o.w || h != o.h || !px8 != !o.px8 || !px16 != !o.px16 ) return false;
+	const size_t n = (size_t)w * h * 3;
+	return px8 ? !memcmp( px8.get(), o.px8.get(), n ) : !memcmp( px16.get(), o.px16.get(), n * 2 );
 }
 
 gmVector3 image_texture::sample( double u, double v ) const {

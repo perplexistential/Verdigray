@@ -9,14 +9,13 @@
 // points move in straight lines. They are grown once more for the floats' rounding, so a start in
 // no box is in no strand, and the answer is the one the ray would have brought.
 //
-// And from where a ray that comes from far off is asked for strands: hair_far.h.
+// And from where a ray that comes from far off is asked for strands: near_set.h.
 // *****************************************************************************
 
 #ifndef MRT_GPU_HAIR_BOX_H
 #define MRT_GPU_HAIR_BOX_H
 
 #include "hd.h"
-#include "hair_far.h"
 
 #ifndef __CUDACC__
 #include <algorithm>
@@ -36,18 +35,6 @@ MRT_HD bool nearHair( const HairBox* box, int n, float3 p ){
 		if( p.x >= box[i].lo.x && p.x <= box[i].hi.x && p.y >= box[i].lo.y && p.y <= box[i].hi.y
 			&& p.z >= box[i].lo.z && p.z <= box[i].hi.z ) return true;
 	return false;
-}
-
-// How far along d (a unit vector) the ray from o comes to the first box that is farther off than `from` (hair_far.h); INF: to none
-MRT_HD float farHair( const HairBox* box, int n, float from, float3 o, float3 d ){
-	float first = INF;
-	const float at[3] = { o.x, o.y, o.z }, along[3] = { d.x, d.y, d.z };		// (own copies: the boxes are launch parameters, another kind of memory)
-	for( int i = 0; i < n; i++ ){
-		const float lo[3] = { box[i].lo.x, box[i].lo.y, box[i].lo.z }, hi[3] = { box[i].hi.x, box[i].hi.y, box[i].hi.z };
-		const float in = boxEntry( lo, hi, hairRim( lo, hi, at ), at, along );
-		if( in > from && in < first ) first = in;
-	}
-	return first;
 }
 
 #ifndef __CUDACC__

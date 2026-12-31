@@ -397,6 +397,7 @@ static void sayLampLeast( const char* who ){
 
 void Scene::buildLampPaths( const LampCam& cam, const optics::LensSystem* lens, const LampGlare& glare, const char* cameraWhyNot ){
 	lamp = LampTracer();
+	shadowRays = 0;
 	merges.rays = false;
 	const bool lensColours = cam.lens == mrt::lamp::LENS_TRACED || cam.turn & mrt::lamp::TURN_DIFFRACT;		// (the camera's own rays have wavelengths)
 	lampDisperses = spectralOn || !lensColours;		// mrt-202: with spectra they are the lamp paths' own, each at the film point it lands at (LampSeen::eye)
@@ -1022,7 +1023,7 @@ int Scene::lampMedium( LampWalk& w, double tEnd, LampPicture& out ){
 	w.onlyGlass = false;
 	// (the lamp straight onto the first point that the camera sees: its light samples and the equi-angular draw are good at that)
 	if( !first && w.matt < w.most ) lampFogJoin( w, p, med, g, albedo, reflects, true, 1.0, out );
-	const double pl = !first ? 0.0 : w.fromGas ? 0.0 : w.fromEnv ? w.pe : w.light ? w.light->samplePdf( p, -d, way ) : emitterPdfArea( w.surf, w.time ) * way * way / w.cosL;
+	const double pl = !first ? 0.0 : w.fromGas ? gasAimed ? glowPdf( gasGrids, p, -d ) : 0.0 : w.fromEnv ? w.pe : w.light ? w.light->samplePdf( p, -d, way ) : emitterPdfArea( w.surf, w.time ) * way * way / w.cosL;
 	const double toLamp = !first || w.fromGas ? 1.0 : lampTr( p, -d, w.fromFar ? inf : way );
 	w.near.on = false;
 	if( merges.ask > 0.0 && merges.on && !inTinted( w.inside ) && w.F > 0.0 && w.most - w.matt > 1 ){		// mrt-212: a place for the camera's first point
@@ -1513,7 +1514,7 @@ template<bool SPEC> void Scene::lampPathAs( uint64_t seed, uint64_t index, LampP
 		return w; };
 	// the density of the camera's light sample at p of the lamp this path has come from straight, way back
 	auto straightPl = [&]( const gmVector3& p, double way ) -> double {
-		const double pl = fromGas ? 0.0 : fromEnv ? pe : fromLight ? fromLight->samplePdf( p, -d, way ) : emitterPdfArea( fromSurf, time ) * way * way / cosL;
+		const double pl = fromGas ? gasAimed ? glowPdf( gasGrids, p, -d ) : 0.0 : fromEnv ? pe : fromLight ? fromLight->samplePdf( p, -d, way ) : emitterPdfArea( fromSurf, time ) * way * way / cosL;
 		return fogOn && !fromGas ? pl / lampTr( p, -d, fromFar ? inf : way ) : pl;		// mrt-203 (tracePath's lampSampledAt)
 	};
 	// (LampCheck's kind of this path's light)

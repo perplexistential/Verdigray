@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 #include "surfaces.h"
+#include "gpu/shared/near_set.h"
 
 class Accel{
 	public:
@@ -107,6 +108,10 @@ inline bool isClear( surface_t* s ){
 // (edge-shell faces). Bounds are computed and padded.
 void gatherAccelPrims( std::list<surface_t*>& surfaces,
 		std::vector<AccelPrim>& mainPrims, std::vector<AccelPrim>& shellPrims );
+
+struct FaceList;
+// The near set of a scene (gpu/shared/near_set.h), a Thing for each object by AccelPrim::object: the card's rule, from the same numbers
+mrt::nearset::Set nearSetOf( const FaceList& faces );
 
 // All of that for a whole scene, made once a picture (Scene::faces) for everyone who asks: the
 // tree over it, and all who want a box, a count or a look at each face (mrt-212).
@@ -190,6 +195,10 @@ class PrimAccel : public Accel{
 		bool occluded( ray_t& ray, double t0, double t1, double time );
 		surface_t* closestOn( surface_t* only, ray_t& ray, double t0, double t1,
 				hit_t& hit, double time );
+
+		// mrt-223 (gpu/shared/near_set.h): a tree in floats starts a ray that comes to fine things from far off again at their
+		//  box's edge, as the card does; the exact test keeps the whole ray. No boxes: every ray goes whole
+		mrt::nearset::Set nearSet;
 
 	protected:
 		// nearest prim of 'set' passing f in [t0,t1] (tie rule applied)

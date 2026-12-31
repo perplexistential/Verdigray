@@ -31,6 +31,7 @@
 #include "shared/glass_in.h"
 #include "shared/glass_split.h"
 #include "shared/fog_lamp.h"
+#include "shared/one_shadow.h"
 #include "shared/texture.h"
 #include "shared/photon.h"
 #include "shared/spectral_gpu.h"
@@ -96,63 +97,92 @@ static __forceinline__ __device__ bool maybeInsideStrand( float3 o ){
 	return params.curveInside && nearHair( params.hairBoxes, params.numHairBoxes, o );		// (mrt-206: else no strand is there)
 }
 
-// mrt-206 (hair_far.h): a ray that comes to hair from far off asks for the nearest strand from the edge of each box on (none of the box's
-//  strands is there), piece by piece on mask 32, and then for the rest of the scene, mask 16, by the whole ray. A piece: from `at`,
-//  between `from` and `to`; `gone`: how far along the whole ray `at` is. The pieces go through the SAME optixTrace as the whole
+// mrt-223 (near_set.h): a ray that comes to hair and fine meshes from far off goes in pieces: up to the edge of their box it asks for the rest of
+//  the scene (mask 16), from there on, a new start with fine steps, for everything. The pieces go through the SAME optixTrace as a whole
 //  ray, in a loop round it (tracePayloads, visible): OptiX inlines whatever traces, so a trace of their own stood beside every
 //  ray of a program (41 more in __raygen__lamps, 23 in __raygen__render), and OptiX's compiler passed 14 GB of memory at either
-struct StrandPieces {
-	float3 at;
-	float from, to, gone, next;
-	int k;
-	bool last;
+// (four plain numbers, none of them in memory: all of it is kept through every trace, and OptiX's compiler needs memory for that)
+struct RayPiece {
+	float gone, from, to;		// the piece starts at o + d gone and is asked between from and to
+	unsigned way;				// 1: for everything, else for all but the near set; 2: the last one; from 4 on: its number
 };
-static __forceinline__ __device__ void strandPiece( StrandPieces& f, float tmin, float tmax ){
-	f.last = !( f.next < tmax - f.gone );
-	f.from = fmaxf_( 0.0f, tmin - f.gone );
-	f.to = f.last ? tmax - f.gone : f.next;
+constexpr unsigned SECOND_PIECE = 64u;		// (no instance has it) a piece that starts `nearBack` before the last one's end: shadowAnyHit
+static __device__ __noinline__ float4 pieceAt( float3 o, float3 d, float tmin, float tmax, float gone, unsigned number ){
+	const float at[3] = { o.x + d.x * gone, o.y + d.y * gone, o.z + d.z * gone }, along[3] = { d.x, d.y, d.z };
+	nearset::Piece<float> p;
+	p.gone = gone;  p.k = (int)number;
+	nearset::aim( p, params.nearBoxes, params.numNearBoxes, params.nearFar, at, along, tmin, tmax );
+	return make_float4( gone, p.from, p.to, __uint_as_float( ( p.all ? 1u : 0u ) | ( p.last ? 2u : 0u ) | (unsigned)p.k << 2 ) );
 }
-static __device__ __noinline__ bool strandPieces( StrandPieces& f, float3 o, float3 d, float tmin, float tmax ){
-	f.next = farHair( params.hairBoxes, params.numHairBoxes, params.hairFar, o, d );
-	if( !( f.next < tmax ) ) return false;
-	f.at = o;  f.gone = 0.0f;  f.k = 1;
-	strandPiece( f, tmin, tmax );
+static __forceinline__ __device__ RayPiece pieceOf( const float4& q ){ RayPiece f;  f.gone = q.x;  f.from = q.y;  f.to = q.z;  f.way = __float_as_uint( q.w );  return f; }
+// the ray's first piece; the whole ray where there are no boxes
+static __forceinline__ __device__ RayPiece firstPiece( float3 o, float3 d, float tmin, float tmax, bool cut ){
+	if( cut ) return pieceOf( pieceAt( o, d, tmin, tmax, 0.0f, 0u ) );
+	RayPiece f;
+	f.gone = 0.0f;  f.from = tmin;  f.to = tmax;  f.way = 3u;
+	return f;
+}
+// after a piece that met nothing: the next one; false: there is none
+static __forceinline__ __device__ bool nextPiece( RayPiece& f, float3 o, float3 d, float tmin, float tmax ){
+	if( f.way & 2u ) return false;
+	f = pieceOf( pieceAt( o, d, tmin, tmax, f.gone + ( f.to - params.nearBack ), f.way >> 2 ) );
 	return true;
 }
-// after a piece that met no strand: the next one; false: there is none
-static __device__ __noinline__ bool strandNextPiece( StrandPieces& f, float3 o, float3 d, float tmin, float tmax ){
-	if( f.last ) return false;
-	f.gone += f.next;
-	f.at = o + d * f.gone;
-	f.next = f.k++ < HAIR_BOXES ? farHair( params.hairBoxes, params.numHairBoxes, params.hairFar, f.at, d ) : INF;
-	strandPiece( f, tmin, tmax );
-	return true;
+
+// mrt-223, to measure only (make STEP_CLOCK=1; no code and no memory of it in any other program): the clock's ticks each kind of ray takes
+enum StepKind { STEP_ALL, STEP_REST, STEP_SEE, STEP_SEE_REST, STEP_INSIDE, STEP_SHELL, STEP_WALK, STEP_KINDS };
+#ifdef MRT_STEP_CLOCK
+static __forceinline__ __device__ unsigned stepThread( void ){ return optixGetLaunchIndex().y * optixGetLaunchDimensions().x + optixGetLaunchIndex().x; }
+// (kind and ticks alone: whatever else it were told would be kept through every trace, and OptiX's compiler needs memory for that)
+static __device__ __noinline__ void stepTook( int kind, long long ticks ){
+	const GpuStepClock& C = params.stepClock;
+	if( ticks < 0 || ticks > ( 1ll << 40 ) ) return;		// (the thread went on in another part of the card: its clock is another)
+	const int row = ( C.lamps ? STEP_KINDS + 1 : 0 ) + kind;
+	atomicAdd( C.sums + 2 * row, (unsigned long long)ticks );
+	atomicAdd( C.sums + 2 * row + 1, 1ull );
+	atomicMax( C.most + row, (unsigned long long)ticks );
+	const unsigned me = stepThread();
+	if( me < C.threads && kind != STEP_KINDS ) C.traced[me] += (unsigned long long)ticks;
+	if( ticks < C.slow ) return;
+	const unsigned at = atomicAdd( C.numSlow, 1u );
+	if( at >= C.maxSlow ) return;
+	float* r = C.rays + STEP_NUMBERS * (size_t)at;
+	r[0] = (float)row;  r[1] = (float)ticks;
+	r[2] = __uint_as_float( optixGetLaunchIndex().x );  r[3] = __uint_as_float( optixGetLaunchIndex().y );  r[4] = __uint_as_float( C.launch );
 }
-// is it such a ray? f: its first piece
-static __forceinline__ __device__ bool fromFarToHair( StrandPieces& f, float3 o, float3 d, float tmin, float tmax ){
-	return params.numHairBoxes > 0 && strandPieces( f, o, d, tmin, tmax );
-}
+// a whole path of a raygen: all its ticks but those of its rays, as the kind STEP_KINDS
+struct StepPath {
+	long long from;
+	__forceinline__ __device__ StepPath(){ const unsigned me = stepThread();  if( me < params.stepClock.threads ) params.stepClock.traced[me] = 0ull;  from = clock64(); }
+	__forceinline__ __device__ ~StepPath(){
+		const long long all = clock64() - from;
+		const unsigned me = stepThread();
+		if( me < params.stepClock.threads ) stepTook( STEP_KINDS, all - (long long)params.stepClock.traced[me] );
+	}
+};
+#  define STEP_PATH StepPath stepPath
+#  define STEP_FROM const long long stepFrom = clock64()
+#  define STEP_TOOK( kind ) stepTook( kind, clock64() - stepFrom )
+#else
+#  define STEP_PATH
+#  define STEP_FROM
+#  define STEP_TOOK( kind )
+#endif
 
 // The nearest hit in [tmin, tmax] on `mask` (1: the scene), as the payloads leave it. flags: the ray's; first: payload 0 as it starts
 static __forceinline__ __device__ void tracePayloads( float3 o, float3 d, float tmin, float tmax, int skip, unsigned mask, float time, unsigned flags, unsigned first,
 		unsigned& p0, unsigned& p1, unsigned& p2, unsigned& p3, unsigned& p4 ){
-	StrandPieces f;
-	const bool apart = mask == 1 && fromFarToHair( f, o, d, tmin, tmax );
-	bool piece = apart;
-	unsigned s0 = 0, s1 = 0, s2 = HIT_MISS, s3 = 0, s4 = 0;		// (the strand found by a piece)
+	RayPiece f = firstPiece( o, d, tmin, tmax, mask == 1 && params.numNearBoxes > 0 );
 	for( ;; ){
 		p0 = first;  p1 = (unsigned)skip;  p2 = HIT_MISS;  p3 = 0;  p4 = 0;
-		if( !piece || f.from < f.to )
-			optixTrace( params.handle, piece ? f.at : o, d, piece ? f.from : tmin, piece ? f.to : tmax, time,
-				OptixVisibilityMask( piece ? 32 : apart ? 16 : mask ), flags, 0, 1, 0, p0, p1, p2, p3, p4 );
-		if( !piece ) break;
-		if( p2 != HIT_MISS ){
-			tmax = f.gone + __uint_as_float( p0 );
-			s0 = __float_as_uint( tmax );  s1 = p1;  s2 = p2;  s3 = p3;  s4 = p4;
-			piece = false;
-		} else piece = strandNextPiece( f, o, d, tmin, tmax );
+		if( f.from < f.to || ( f.way & 2u ) ){
+			STEP_FROM;
+			optixTrace( params.handle, o + d * f.gone, d, f.from, f.to, time, OptixVisibilityMask( f.way & 1u ? mask : 16u ), flags, 0, 1, 0, p0, p1, p2, p3, p4 );
+			STEP_TOOK( mask == 2 ? STEP_INSIDE : mask == 4 ? STEP_SHELL : mask == 8 ? STEP_WALK : f.way & 1u ? STEP_ALL : STEP_REST );
+		}
+		if( p2 != HIT_MISS || !nextPiece( f, o, d, tmin, tmax ) ) break;
 	}
-	if( apart && p2 == HIT_MISS && s2 != HIT_MISS ){ p0 = s0;  p1 = s1;  p2 = s2;  p3 = s3;  p4 = s4; }
+	if( p2 != HIT_MISS && f.gone > 0.0f ) p0 = __float_as_uint( f.gone + __uint_as_float( p0 ) );
 }
 
 static __forceinline__ __device__ Hit hitOf( unsigned p0, unsigned p1, unsigned p2, unsigned p3, unsigned p4, float time ){
@@ -483,34 +513,30 @@ static __device__ __noinline__ bool tracedLightBlocks( float3 o, float3 d, float
 //  blocked: SHEETS_AT for a tr that is sheetsPack's: 1 - R at four wavelengths
 constexpr unsigned SHEETS_AT = 3u;
 static __forceinline__ __device__ bool visible( float3 o, float3 d, float tmax, int skip, float3& tr, float time = 0.0f, unsigned blocked = 1u ){
-	StrandPieces f;
-	const bool apart = fromFarToHair( f, o, d, 0.0f, tmax );
-	enum { WHOLE, PIECE, INSIDE };		// (one optixTrace for all, as in traceClosestAs)
-	int step = apart ? PIECE : WHOLE;
-	unsigned occluded, sk, t0, t1, t2;		// (a piece's and INSIDE's: the nearest hit's payloads, as in tracePayloads)
+	RayPiece f = firstPiece( o, d, 0.0f, tmax, params.numNearBoxes > 0 );		// mrt-223
+	bool whole = true;		// the ray itself, piece by piece; then INSIDE (one optixTrace for all, as in traceClosestAs)
+	unsigned occluded, sk, t0, t1, t2;		// (INSIDE's: the nearest hit's payloads, as in tracePayloads)
 	for( ;; ){
-		const bool whole = step == WHOLE, piece = step == PIECE;
-		occluded = whole ? blocked : piece ? 0u : __float_as_uint( INF );  sk = (unsigned)skip;
+		occluded = whole ? blocked : __float_as_uint( INF );  sk = (unsigned)skip;
 		t0 = whole ? __float_as_uint( tr.x ) : (unsigned)HIT_MISS;  t1 = whole ? __float_as_uint( tr.y ) : 0u;  t2 = whole ? __float_as_uint( tr.z ) : 0u;
 		// mask 1 | 4: the scene and the edge shells (accel.h: occluded() sees shells)
-		if( !piece || f.from < f.to )
-			optixTrace( params.handle, piece ? f.at : o, d, piece ? f.from : 0.0f, whole ? tmax : piece ? f.to : INSIDE_REACH, time,
-				OptixVisibilityMask( piece ? 32 : !whole ? 2 : apart ? 16 | 4 : 5 ),
-				whole ? (unsigned)( OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT )
-					: piece ? (unsigned)OPTIX_RAY_FLAG_NONE : (unsigned)OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+		{
+			STEP_FROM;
+			optixTrace( params.handle, whole ? o + d * f.gone : o, d, whole ? f.from : 0.0f, whole ? f.to : INSIDE_REACH, time,
+				OptixVisibilityMask( !whole ? 2u : ( f.way & 1u ? 5u : 16u | 4u ) | ( f.gone > 0.0f ? SECOND_PIECE : 0u ) ),
+				whole ? (unsigned)( OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT ) : (unsigned)OPTIX_RAY_FLAG_DISABLE_ANYHIT,
 				0, 1, whole ? 1u : 0u, occluded, sk, t0, t1, t2 );
-		if( piece ){
-			if( t0 != HIT_MISS ) return false;		// (a strand)
-			if( !strandNextPiece( f, o, d, 0.0f, tmax ) ) step = WHOLE;
-			continue;
+			STEP_TOOK( !whole ? STEP_INSIDE : f.way & 1u ? STEP_SEE : STEP_SEE_REST );
 		}
 		if( !whole ){
 			occluded = __uint_as_float( occluded ) < tmax ? 1u : 0u;
 			break;
 		}
 		tr = f3( __uint_as_float( t0 ), __uint_as_float( t1 ), __uint_as_float( t2 ) );
-		if( occluded != 0 || !maybeInsideStrand( o ) ) break;
-		step = INSIDE;
+		if( occluded != 0 ) break;
+		if( nextPiece( f, o, d, 0.0f, tmax ) ) continue;
+		if( !maybeInsideStrand( o ) ) break;
+		whole = false;
 	}
 	// traced lights cast shadows (Scene::lightBlocks)
 	if( occluded == 0 && params.numTraced > 0 && tracedLightBlocks( o, d, tmax ) ) occluded = 1;
@@ -627,6 +653,7 @@ extern "C" __global__ void __intersection__curveInside(){
 	float u;
 	float g = strandDepth( at, o, u, time );
 	if( !( g < 0.0f ) ) return;
+	if( at != prim ) return;		// mrt-223: only the segment that holds o answers (its box holds o: strandBox), so the answer does not hang on the boxes
 	float4 Q[4];
 	const float4* P = strandPoints( prim, time, Q );
 	const float minStep = 0.02f * fmaxf_( 1e-7f, fmaxf_( fmaxf_( P[0].w, P[1].w ), fmaxf_( P[2].w, P[3].w ) ) );		// (the widest: a tip may have none)
@@ -946,6 +973,10 @@ static __forceinline__ __device__ void shadowAnyHit( int surf, float3 n, unsigne
 	if( !( optixGetRayFlags() & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT ) ) return;
 	const GpuMaterial& m = params.materials[surf];
 	if( m.kind != MAT_SHEET ) return;		// blocks: the trace ends, occluded
+	if( ( optixGetRayVisibilityMask() & SECOND_PIECE ) && optixGetRayTmax() < params.nearBack ){		// mrt-223: the piece before had it
+		optixIgnoreIntersection();
+		return;
+	}
 	const float3 d = optixGetWorldRayDirection();
 	const float3 p = optixGetWorldRayOrigin() + d * optixGetRayTmax();
 	// (the smooth normal and the relief, as the processor's shadow ray)
@@ -1555,8 +1586,8 @@ static __device__ Shade decodeKeyedHit( const Hit& h, float3 o, float3 d, int dk
 }
 #endif
 
-// mrt-206 (hair_far.h): the point on a strand that a far ray's piece found (strandPieces). The whole ray's t is rounded to more than a strand's
-//  width there, so it is worked out again from the edge that the ray was asked from: where the ray meets the ball of the
+// mrt-206: the point on a strand that a far ray's piece found (near_set.h). The whole ray's t is rounded to more than a strand's
+//  width there, so it is worked out again from the start of that piece: where the ray meets the ball of the
 //  strand's width about its middle line at u, on which the hit lies
 static __device__ __noinline__ float3 strandPoint( const Hit& h, float3 o, float3 d ){
 	const GpuCurveSeg& S = params.curveSegs[h.prim];
@@ -1566,14 +1597,9 @@ static __device__ __noinline__ float3 strandPoint( const Hit& h, float3 o, float
 #else
 	const float4* P = params.curvePoints + S.first;
 #endif
-	float3 at = o;
-	float gone = 0.0f;
-	for( int k = 0; k < HAIR_BOXES; k++ ){		// (strandNextPiece's steps)
-		const float next = farHair( params.hairBoxes, params.numHairBoxes, params.hairFar, at, d );
-		if( !( gone + next <= h.t ) ) break;
-		gone += next;
-		at = o + d * gone;
-	}
+	RayPiece f = firstPiece( o, d, 0.0f, INF, true );
+	while( !( h.t <= f.gone + f.to ) && nextPiece( f, o, d, 0.0f, INF ) );
+	const float3 at = o + d * f.gone;
 	const float3 c = hair::bsplineCentre( P[0], P[1], P[2], P[3], h.b1 );
 	const float r = hair::bsplineRadius( P[0], P[1], P[2], P[3], h.b1 );
 	const float3 w = at - c, side = w - d * dot( w, d );
@@ -1596,7 +1622,7 @@ static __forceinline__ __device__ Shade decodeHit( const Hit& h, float3 o, float
 	s.th.T = nullptr;  s.th.moved = s.th.atRest = false;  s.th.fpValid = 0;
 	s.hairT = f3( 0 );
 	if( h.kind == HIT_CURVE ){
-		if( h.t > params.hairFar ) s.p = strandPoint( h, o, d );
+		if( params.numNearBoxes > 0 && h.t > params.nearFar ) s.p = strandPoint( h, o, d );
 		s.surf = hitGeometry( h, s.p, d, s.gn, s.n, s.hairT );
 	}
 	else if( h.kind == HIT_TRIANGLE ){
@@ -2030,6 +2056,19 @@ static __device__ float3 fogInScatter( float3 p, float3 d, float g, int depth, b
 	return direct;
 }
 
+#ifdef MRT_LAMP_ALL
+// mrt-229 (GpuMerge::looked): this launch's sample here looks into the store of lamp hits; did it, in the walk before the lamp paths?
+static __forceinline__ __device__ unsigned& lookedAt( void ){
+	const uint3 at = optixGetLaunchIndex();
+	return params.merge.looked[(unsigned long long)( params.rowStart + at.y ) * params.cam.numX + at.x];
+}
+static __forceinline__ __device__ void looks( void ){ lookedAt() |= 1u << params.merge.sample; }
+static __forceinline__ __device__ bool lookedHere( void ){ return ( lookedAt() >> params.merge.sample & 1u ) != 0; }
+#define FIRST_WALK ( params.merge.walk != WALK_TAKES )		// (what the reports count: a sample that walks twice counts once)
+#else
+#define FIRST_WALK true
+#endif
+
 // mrt-207: both in a continuation callable (SBT callable 3), as a surface's direct light is (mrt-116): the shadow rays of
 //  either, inlined into tracePath, made its compile long and big
 // mrt-212 (path.cc fogRay, merge.h RayTree): the lamp paths' hits in the fog and the volumes within their radius of the whole ray. In the fog's
@@ -2419,7 +2458,7 @@ static __forceinline__ __device__ float glowExt( int in, float lc ){ return in >
 #else
 #define LAMP_NEAR_TO( q, k, dens ) ( q )
 #endif
-// mrt-167, `aim_at_glow` (path.cc; shared/glow_grid.h). Out of line and in a callable of its own
+// mrt-167, rays aimed at glowing gas (path.cc; shared/glow_grid.h). Out of line and in a callable of its own
 //  (SBT callable 2), so that tracePath stays small where nothing is aimed at.
 // The density per solid angle of the direction d from x among the rays aimed at the gas
 static __device__ __noinline__ float glowPdf( float3 x, float3 d ){
@@ -2450,7 +2489,6 @@ static __device__ float3 glowToward( const GpuGlowRay& r, PixelSampler& ps LAMP_
 	left.n = 0;
 	if( by ) left = *by;
 	float3 G = f3( 0 ), tr = f3( 1 ), o = r.o;
-	float gone = 0.0f;		// mrt-211 (path.cc): up to the last sheet, as tracePath's tShell
 	int skip = r.skip;
 	for( int k = 0; k < 32; k++ ){
 		const Hit h = traceClosest( o, r.wi, 0.0f, INF, skip, ps.time );
@@ -2478,7 +2516,6 @@ static __device__ float3 glowToward( const GpuGlowRay& r, PixelSampler& ps LAMP_
 		for( int j = 0; j < left.n; j++ ) left.w[j] = left.w[j] * ( ( 1.0f - specReflectance( params.spectral, Rs, left.lam[j] ) ) * past * expf( -left.ext[j] * tHit ) );
 		if( max3( tr ) <= 0.0f ) break;
 		o = leave( s.p, s.gn, r.wi, s.off );
-		gone += tHit;
 		skip = -1;
 	}
 	return G;
@@ -2578,6 +2615,7 @@ struct DirectIn {
 	bool x1;		// mrt-193: the path's first surface that is no sharp glass or mirror share: the light's shadow_samples (path.cc prevX1)
 	bool laneSurf;
 	bool glowWhole;		// mrt-167 (path.cc): the bounce carries the whole albedo
+	float3 beta, betX[3];		// mrt-223: what the path has come to in each lane, for the choice of its shadow rays (one_shadow.h)
 	float lamX[3], lamSX[3], flRatioX[3];		// the secondaries' (nS of them)
 	float3 kflX[3];
 	const SurfColours* colX;	// tracePath's
@@ -2909,9 +2947,9 @@ static __device__ __noinline__ float strandWay( const Bsdf& bs, float3 n, float3
 }
 // mrt-180 (path.cc lampSampled): the weight of the light sample ls, the shadow ray from o along ws, ts long; w: its weight where no
 //  lamp path brings it; tr: what the thin-walled sheets on the way let through
-//  mirror (mrt-207): the rough mirror share's, not the body's; n: the samples taken for it
+//  mirror (mrt-207): the rough mirror share's, not the body's; n: the samples taken for it; seen (mrt-223): false: as if nothing stood in the way
 static __device__ __noinline__ float lampSampled( const DirectIn* in, const LightSample& ls, float w, float3 o, float3 ws, float ts, float3 tr,
-		bool mirror = false, int n = 1 ){
+		bool mirror = false, int n = 1, bool seen = true ){
 	const int li = ls.li;
 	const float3 wi = ls.wi;
 	const float dist = ls.dist, pA = lampDensity( ls );
@@ -2920,7 +2958,7 @@ static __device__ __noinline__ float lampSampled( const DirectIn* in, const Ligh
 	const float ci = cosTo( *in->bs, wi, in->ns ), cosL = pA < 0.0f ? 1.0f : -dot( ny, wi );		// (pA under 0: the environment map, mrt-202)
 	if( !( pA != 0.0f && ci > 0.0f && cosL > 0.0f && cosTo( *in->bs, wi, in->lampG ) > 0.0f ) ) return w;
 	if( !mirror && in->lampBelow > 0 && surfNarrow( in->bs->sf, wi ) < in->lampBelow ) return w;		// mrt-212
-	const int panes = panesOn( o, ws, ts, in->ps->time, tr, in->skip );
+	const int panes = seen ? panesOn( o, ws, ts, in->ps->time, tr, in->skip ) : 0;
 	// lamp paths end at a sheet with ink, and past the vertex limit, as a bounce does (mrt-211: a plain one they pass)
 	if( panes < 0 || ( panes && in->depth + 1 + panes >= params.maxVertices ) ) return w;
 	const bool hair = in->bs->kind == MAT_HAIR;
@@ -2941,9 +2979,9 @@ static __device__ __noinline__ float lampSampled( const DirectIn* in, const Ligh
 #endif
 #ifdef MRT_IMAGE_BODIES
 // path.cc ptsSample: the weight of a light sample toward wi, pl its density times the samples taken; or w: no way of the points
-static __device__ __noinline__ float ptsSampled( const DirectIn* in, float3 wi, float pl, float w, float3 o, float3 ws, float ts, float3 tr ){
+static __device__ __noinline__ float ptsSampled( const DirectIn* in, float3 wi, float pl, float w, float3 o, float3 ws, float ts, float3 tr, bool seen = true ){
 	PtsWay to;
-	if( !ptsWay( in->bs->sf, *in->pts, wi, to ) || panesOn( o, ws, ts, in->ps->time, tr ) ) return w;
+	if( !ptsWay( in->bs->sf, *in->pts, wi, to ) || ( seen && panesOn( o, ws, ts, in->ps->time, tr ) ) ) return w;
 	return ptsShare( to.k, to.e * pl, to.kept, in->pts->P, to.e * pl );
 }
 #endif
@@ -3178,8 +3216,8 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		return true;
 	};
 	// ... and Beer's law over the way to the lamp, `dist`, where it is in the same glass (no solid glass's face is between)
-	auto sheetsThrough = [&]( float3 o, float3 ws, float ts, float3& tr, float3* trX, float3* ffl, float3* fflX, float dist ) -> bool {
-		if( !sheetsPassed( o, ws, ts, tr, trX, ffl, fflX ) ) return false;
+	auto sheetsThrough = [&]( float3 o, float3 ws, float ts, float3& tr, float3* trX, float3* ffl, float3* fflX, float dist, bool seen = true ) -> bool {
+		if( seen && !sheetsPassed( o, ws, ts, tr, trX, ffl, fflX ) ) return false;
 		if( in->in >= 0 ){
 			tr = mul( tr, beerOver( in->in, dist, lambda ) );
 			for( int j = 0; j < nS; j++ ) trX[j] = mul( trX[j], beerOver( in->in, dist, lamX[j] ) );
@@ -3193,9 +3231,46 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 
 	float3 direct = f3( 0 );
 	float3 directX[3] = { f3( 0 ), f3( 0 ), f3( 0 ) };		// the secondaries'
+	// mrt-223 (one_shadow.h, path.cc `shadowed`): the lamps with a size and the glowing surfaces share `rays` shadow rays. Where they have more samples than
+	//  that, all are gone over twice: pass 0 adds up what they would bring, pass 1 draws the same ones again and traces those that are met. (The same: only
+	//  with stratified numbers, which hang on their place alone. Without: a ray for each)
+	const int rays = !ps.stratify ? 0 : in->x1 ? params.shadowRays : 1;		// 0: all
+	int offered = 0;
+	if( rays > 0 ){
+		if( params.numEmitters > 0 ) offered++;
+		for( int li = 0; li < params.numLights; li++ ){
+			const GpuLight& Lt = params.lights[li];
+			if( !lightIsArea( Lt ) || ( Lt.traced && !params.lightSampling ) ) continue;
+#ifdef MRT_GLOSS_LIGHTS
+			offered += lampSamples( Lt, in->x1, bs.mirrorA > 0.0f );
+#else
+			offered += in->x1 ? Lt.grid * Lt.grid : 1;
+#endif
+		}
+	}
+	const bool choose = rays > 0 && offered > rays;
+	float pickU = 0.0f, offeredAll = 0.0f, before = 0.0f;
+	if( choose ){ float unused;  ps.sample2D( depth, PSLOT_MNEE_D, unused, pickU ); }		// (the chains take the slot's first number alone)
+	offered = 0;		// (from here: those that would bring anything)
+	auto worth = [&]( float3 a, const float3* aX ) -> float {
+		float c = fabsf( in->beta.x * a.x ) + fabsf( in->beta.y * a.y ) + fabsf( in->beta.z * a.z );
+		for( int j = 0; j < nS; j++ ) c += fabsf( in->betX[j].x * aX[j].x ) + fabsf( in->betX[j].y * aX[j].y ) + fabsf( in->betX[j].z * aX[j].z );
+		return c;
+	};
+	// what a sample of worth c counts, 0: it has no ray. In pass 0: it is added up
+	auto counts = [&]( int pass, float c ) -> float {
+		if( !( c > 0.0f ) ) return 0.0f;
+		if( pass == 0 ){ offered++;  offeredAll += c;  return 0.0f; }
+		if( offered <= rays ) return 1.0f;
+		const int met = mrt::oneshadow::times( before, c, offeredAll, rays, pickU );
+		before += c;
+		return met ? met * offeredAll / ( rays * c ) : 0.0f;
+	};
+	for( int pass = choose ? 0 : 1; pass < 2; pass++ ){
 	for( int li = 0; li < params.numLights; li++ ){
 		const GpuLight& Lt = params.lights[li];
 		if( Lt.traced && !params.lightSampling ) continue;	// brute force: bounces only
+		if( pass == 0 && !lightIsArea( Lt ) ) continue;
 		const float3 C = lightAt( S, Lt, li, lambda, lambda );
 		float3 CX[3], CsX[3];		// mrt-102: the secondaries' C and Cs
 		for( int j = 0; j < nS; j++ ) CX[j] = lightAt( S, Lt, li, lamX[j], lamX[j] );
@@ -3284,54 +3359,57 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 #else
 			if( sum3( f ) + hl <= 0.0f && sum3( ffl ) <= 0.0f && offX ) continue;
 #endif
-			float3 tr = f3( 1 );
 			// aimed at y from the offset origin (shadowToward)
 			const float3 o = leave( p, gn, wi, off );
 			float3 ws;
 			const float ts = shadowTo( s, o, ws );
-			float3 trX[3];
-			if( !( ts > 0.0f ) || !sheetsThrough( o, ws, ts, tr, trX, &ffl, fflX, dist ) ) continue;
-#ifdef MRT_LAMP_ALL
-			float w = lamp::share( nL * pl, in->last ? 0.0f : bs.pdf( wi ) );
-			if( in->lampHere > 0.0f )		// (nL is 1 past x1)
-				w = lampSampled( in, s, w, o, ws, ts, tr );
-#ifdef MRT_IMAGE_BODIES
-			if( in->pts && Lt.traced ) w = ptsSampled( in, wi, ( in->x1 ? Lt.grid * Lt.grid : 1 ) * pl, w, o, ws, ts, tr );
-#endif
-#else
-			const float w = lamp::share( nL * pl, in->last ? 0.0f : bs.pdf( wi ) );
-#endif
+			if( !( ts > 0.0f ) ) continue;
 			// the Phong highlight falls off with a traced light (Light::colorScale)
 			const float hs = hl * ( Lt.traced && hl > 0.0f ? lightColorScale( Lt, p, wi, dist ) : 1.0f );
-			const float by = s.sa * w / pl;
-			const float3 cl = mul( f, C ) * by + C * hs + mul( ffl, Cs ) * by;
-			const float mt = shadowMedia( p, wi, dist, ps );
-			sum += mul( cl * s.spot, tr ) * mt;
-			for( int j = 0; j < nS; j++ ){
-				const float3 clj = mul( fX[j], CX[j] ) * by + CX[j] * hs + mul( fflX[j], CsX[j] ) * by;
-				sumX[j] += mul( clj * s.spot, trX[j] ) * mt;
-			}
-#ifdef MRT_GLOSS_LIGHTS
-			if( fm > 0.0f ){
-				float fw = fm * nL / ( nL * pl + pm );		// the mirror share's sample, weighed, over its density
+			float over = 1.0f;
+			for( int seen = choose ? 0 : 1; seen < 2; seen++ ){		// 0: as if nothing stood in the way, for the choice
+				float3 tr = f3( 1 ), trX[3] = { f3( 1 ), f3( 1 ), f3( 1 ) }, dye = ffl, dyeX[3] = { fflX[0], fflX[1], fflX[2] };
+				if( !sheetsThrough( o, ws, ts, tr, trX, &dye, dyeX, dist, seen ) ) break;
+				float w = lamp::share( nL * pl, in->last ? 0.0f : bs.pdf( wi ) );
 #ifdef MRT_LAMP_ALL
-				if( in->mirrorHere > 0.0f ){		// (under 0: no lamp path brings it)
-					const float wm = lampSampled( in, s, -1.0f, o, ws, ts, tr, true, nL );
-					if( wm >= 0.0f ) fw = fm * wm / pl;
+				if( in->lampHere > 0.0f )		// (nL is 1 past x1)
+					w = lampSampled( in, s, w, o, ws, ts, tr, false, 1, seen );
+#ifdef MRT_IMAGE_BODIES
+				if( in->pts && Lt.traced ) w = ptsSampled( in, wi, ( in->x1 ? Lt.grid * Lt.grid : 1 ) * pl, w, o, ws, ts, tr, seen );
+#endif
+#endif
+				const float by = s.sa * w / pl, mt = seen ? shadowMedia( p, wi, dist, ps ) : 1.0f;
+				float3 got = mul( ( mul( f, C ) * by + C * hs + mul( dye, Cs ) * by ) * s.spot, tr ) * mt, gotX[3];
+				for( int j = 0; j < nS; j++ ) gotX[j] = mul( ( mul( fX[j], CX[j] ) * by + CX[j] * hs + mul( dyeX[j], CsX[j] ) * by ) * s.spot, trX[j] ) * mt;
+#ifdef MRT_GLOSS_LIGHTS
+				if( fm > 0.0f ){
+					float fw = fm * nL / ( nL * pl + pm );		// the mirror share's sample, weighed, over its density
+#ifdef MRT_LAMP_ALL
+					if( in->mirrorHere > 0.0f ){		// (under 0: no lamp path brings it)
+						const float wm = lampSampled( in, s, -1.0f, o, ws, ts, tr, true, nL, seen );
+						if( wm >= 0.0f ) fw = fm * wm / pl;
+					}
+#endif
+					const float g = fw * s.sa * s.spot * mt;
+					got += mul( mul( fromCols( bs.col.mirror ), tr ) * g, C );
+					for( int j = 0; j < nS; j++ ) gotX[j] += mul( mul( fromCols( colX[j].mirror ), trX[j] ) * g, CX[j] );
 				}
 #endif
-				const float g = fw * s.sa * s.spot * mt;
-				sum += mul( mul( fromCols( bs.col.mirror ), tr ) * g, C );
-				for( int j = 0; j < nS; j++ ) sumX[j] += mul( mul( fromCols( colX[j].mirror ), trX[j] ) * g, CX[j] );
+				if( !seen ){
+					over = counts( pass, worth( got, gotX ) / nL );
+					if( !( over > 0.0f ) ) break;
+					continue;
+				}
+				sum += got * over;
+				for( int j = 0; j < nS; j++ ) sumX[j] += gotX[j] * over;
 			}
-#endif
 		}
 		direct += sum / (float)nL;
 		for( int j = 0; j < nS; j++ ) directX[j] += sumX[j] / (float)nL;
 	}
 	// one point on the glowing surfaces and one direction on the environment, MIS with the bounce. The Phong highlight
 	//  takes the environment as a light of colour Le dw / pi (a light of colour C gives C h)
-	for( int from = 0; from < 2; from++ ){
+	for( int from = 0; from < ( pass ? 2 : 1 ); from++ ){
 		LightSample s;
 		if( !( from ? sampleSky( p, depth, ps, s ) : sampleGlow( p, depth, ps, s ) ) ) continue;
 		const float3 wi = s.wi;
@@ -3356,37 +3434,50 @@ extern "C" __device__ void __continuation_callable__direct( const DirectIn* in, 
 		//  ~2.4e-4 at |x| = 8) with tmax from p, it ended past y whenever the offset toward the emitter exceeded the 1e-4
 		//  margin, and hit the emitter's own surface: a lamp within a few units of a wall lit it up to a third too dark
 		const float3 o = leave( p, gn, wi, off );
-		float3 ws, tr = f3( 1 ), trX[3];
+		float3 ws;
 		const float ts = shadowTo( s, o, ws );
-		if( !( ts > 0.0f ) || !sheetsThrough( o, ws, ts, tr, trX, nullptr, nullptr, s.dist ) ) continue;
-		float w = lamp::share( pe, in->last ? 0.0f : bs.pdf( wi ) );
+		if( !( ts > 0.0f ) ) continue;
+		float over = 1.0f;
+		for( int seen = choose && !from ? 0 : 1; seen < 2; seen++ ){		// (as the lamps' above; the sky has a ray of its own)
+			float3 tr = f3( 1 ), trX[3] = { f3( 1 ), f3( 1 ), f3( 1 ) };
+			if( !sheetsThrough( o, ws, ts, tr, trX, nullptr, nullptr, s.dist, seen ) ) break;
+			float w = lamp::share( pe, in->last ? 0.0f : bs.pdf( wi ) );
 #ifdef MRT_LAMP_ALL
-		if( in->lampHere > 0.0f ) w = lampSampled( in, s, w, o, ws, ts, tr );
+			if( in->lampHere > 0.0f ) w = lampSampled( in, s, w, o, ws, ts, tr, false, 1, seen );
 #ifdef MRT_IMAGE_BODIES
-		if( in->pts && ( from ? params.lampSeen.skyLeast > 0.0f : params.emitters[s.on].glows != 0 ) ) w = ptsSampled( in, wi, seenPdf( s ), w, o, ws, ts, tr );
+			if( in->pts && ( from ? params.lampSeen.skyLeast > 0.0f : params.emitters[s.on].glows != 0 ) ) w = ptsSampled( in, wi, seenPdf( s ), w, o, ws, ts, tr, seen );
 #endif
 #endif
-		const float mt = shadowMedia( p, wi, s.dist, ps );
-		direct += mul( mul( f, s.E ) * ( w / pe ) + s.E * ( hl / ( PI * pe ) ), tr ) * mt;
-		for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fX[j], s.E ) * ( w / pe ) + s.E * ( hl / ( PI * pe ) ), trX[j] ) * mt;
+			const float mt = seen ? shadowMedia( p, wi, s.dist, ps ) : 1.0f;
+			float3 got = mul( mul( f, s.E ) * ( w / pe ) + s.E * ( hl / ( PI * pe ) ), tr ) * mt, gotX[3];
+			for( int j = 0; j < nS; j++ ) gotX[j] = mul( mul( fX[j], s.E ) * ( w / pe ) + s.E * ( hl / ( PI * pe ) ), trX[j] ) * mt;
 #ifdef MRT_GLOSS_LIGHTS
-		if( fm > 0.0f ){
-			float fw = fm / ( pe + pm );
+			if( fm > 0.0f ){
+				float fw = fm / ( pe + pm );
 #ifdef MRT_LAMP_ALL
-			if( in->mirrorHere > 0.0f ){
-				const float wm = lampSampled( in, s, -1.0f, o, ws, ts, tr, true );
-				if( wm >= 0.0f ) fw = fm * wm / pe;
+				if( in->mirrorHere > 0.0f ){
+					const float wm = lampSampled( in, s, -1.0f, o, ws, ts, tr, true, 1, seen );
+					if( wm >= 0.0f ) fw = fm * wm / pe;
+				}
+#endif
+				const float g = fw * mt;
+				got += mul( mul( fromCols( bs.col.mirror ), s.E ) * g, tr );
+				for( int j = 0; j < nS; j++ ) gotX[j] += mul( mul( fromCols( colX[j].mirror ), s.E ) * g, trX[j] );
 			}
 #endif
-			const float g = fw * mt;
-			direct += mul( mul( fromCols( bs.col.mirror ), s.E ) * g, tr );
-			for( int j = 0; j < nS; j++ ) directX[j] += mul( mul( fromCols( colX[j].mirror ), s.E ) * g, trX[j] );
+			if( !seen ){
+				over = counts( pass, worth( got, gotX ) );
+				if( !( over > 0.0f ) ) break;
+				continue;
+			}
+			direct += got * over;
+			for( int j = 0; j < nS; j++ ) directX[j] += gotX[j] * over;
 		}
-#endif
+	}
 	}
 	out->direct = direct;
 	for( int j = 0; j < 3; j++ ) out->directX[j] = directX[j];
-	// mrt-167, `aim_at_glow`: one direction at the glowing gas (path.cc); tracePath sends the ray
+	// mrt-167: one direction at the glowing gas (path.cc); tracePath sends the ray
 	if( params.media.numGrids > 0 ){
 		out->glowPdfB = -1.0f;
 		float3 wi;
@@ -3869,7 +3960,7 @@ static __device__ __noinline__ bool nearJoin( const NearIn& in, NearLight& to ){
 	const unsigned num = N.num[in.list], from = in.list ? N.num[0] : 0u;
 	PixelSampler& ps = *in.ps;
 	const float3 x1 = in.p;
-	atomicAdd( params.merge.counts + MERGE_NEAR_ASKED, 1ull );
+	if( FIRST_WALK ) atomicAdd( params.merge.counts + MERGE_NEAR_ASKED, 1ull );
 	const unsigned which = N.order[from + (unsigned)( ( ps.rng.next() >> 32 ) * num >> 32 )];
 	const GpuPlace& h = N.at[which];
 	const int vh = (int)( h.bits & MERGE_V );
@@ -3978,7 +4069,7 @@ extern "C" __device__ void __continuation_callable__near( const NearIn* in, floa
 	NearLight to;
 	*out = f3( 0 );
 	if( !nearJoin( *in, to ) ) return;
-	atomicAdd( params.merge.counts + MERGE_NEAR_LIT, 1ull );
+	if( FIRST_WALK ) atomicAdd( params.merge.counts + MERGE_NEAR_LIT, 1ull );
 	if( !in->bs ){
 		const float f = phaseHG( dot( in->d, to.wi ), in->g );
 		const float made = in->med < 0 ? 1.0f + eyeFogGain( LAMP_CAM( in->ps->time ).eye, in->p, to.wi ) : 1.0f;		// (eye_fog.h)
@@ -4047,12 +4138,15 @@ struct MergeAt {
 #endif
 };
 // every kept hit within a.rad of a.p, on its surface (or in its medium) and with room for the camera's path: term( h, in a spectral scene its number ), which adds to S
+//  Before the lamp paths (WALK_ASKS) it marks the cells instead, and nothing is found
 template<int N, class F> static __forceinline__ __device__ void mergeCells( const MergeAt& a, WholeSum<N>& S, F&& term ){
 	const GpuMerge& MG = params.merge;
+	const bool asks = MG.walk == WALK_ASKS;
 	int lo, hi;
 	merge::levelsNear( a.eyeD, a.rad, MG.ref, lo, hi );
 	unsigned cells = 0, tried = 0;
 	S.begin();
+	if( asks ) looks();
 	do{
 		for( int l = lo; l <= hi; l++ ){
 			const float inv = merge::levelInv( MG.inv0, l );
@@ -4060,6 +4154,11 @@ template<int N, class F> static __forceinline__ __device__ void mergeCells( cons
 				ay = merge::cellAt( a.p.y - a.rad, inv ), by = merge::cellAt( a.p.y + a.rad, inv ),
 				az = merge::cellAt( a.p.z - a.rad, inv ), bz = merge::cellAt( a.p.z + a.rad, inv );
 			for( long long z = az; z <= bz; z++ ) for( long long y = ay; y <= by; y++ ) for( long long x = ax; x <= bx; x++ ){
+				if( asks ){
+					const unsigned b = merge::bucketOf( x, y, z, l, MG.askedMask ), bit = 1u << ( b & 31u );
+					if( !( MG.asked[b >> 5] & bit ) ) atomicOr( MG.asked + ( b >> 5 ), bit );
+					continue;
+				}
 				if( S.round == 0 ) cells++;
 				for( int i = MG.head[merge::bucketOf( x, y, z, l, MG.mask )]; i >= 0; ){
 					const GpuMergeHit& h = MG.hits[i];
@@ -4083,7 +4182,7 @@ template<int N, class F> static __forceinline__ __device__ void mergeCells( cons
 			}
 		}
 	}while( S.again() );
-	if( MG.counts ){
+	if( MG.counts && !asks ){
 		atomicAdd( MG.counts + MERGE_ASKED, 1ull );
 		atomicAdd( MG.counts + MERGE_TAKEN, (unsigned long long)S.taken );
 		atomicAdd( MG.counts + MERGE_CELLS, (unsigned long long)cells );
@@ -4139,11 +4238,11 @@ static __device__ __noinline__ unsigned mergeLook( const Bsdf& bs, const MergeAt
 	S.end( a.nS + 1 );
 	for( int j = 0; j < 4; j++ ) sum[j] = S.sum[j];
 	const GpuMerge& MG = params.merge;
-	if( MG.counts && a.walked ){
+	if( MG.counts && a.walked && MG.walk != WALK_ASKS ){
 		atomicAdd( MG.counts + MERGE_WAX_ASKED, 1ull );
 		atomicAdd( MG.counts + MERGE_WAX_TAKEN, (unsigned long long)S.taken );
 	}
-	if( MG.counts && a.later ){
+	if( MG.counts && a.later && MG.walk != WALK_ASKS ){
 		atomicAdd( MG.counts + MERGE_LATER_ASKED, 1ull );
 		atomicAdd( MG.counts + MERGE_LATER_TAKEN, (unsigned long long)S.taken );
 	}
@@ -4195,6 +4294,8 @@ extern "C" __global__ void __anyhit__fogRay(){
 static __device__ __noinline__ float3 fogRayLook( const FogRays& in, const FogAt& at, PixelSampler& ps ){
 	FogLook k;
 	k.in = &in;  k.o = at.o;  k.d = at.d;  k.glass = at.in;  k.draw = ps.rng.next();
+	if( params.merge.walk == WALK_ASKS ){ looks();  return f3( 0 ); }		// (every hit in the fog is kept: mergeKeep)
+	if( !params.fogRays.tree ) return f3( 0 );
 	k.S.begin();
 	const unsigned long long to = (unsigned long long)&k;
 	do{
@@ -4839,7 +4940,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 				if( boxSpan( M.fogLo, M.fogHi, o, d, tl, f0, f1 ) && f0 + tf < f1 ){ tc = f0 + tf;  med = -1; }
 			}
 #ifdef MRT_FOG_RAYS
-			const bool rayLook = fogRay && bounces < maxBounces && params.fogRays.tree != 0;
+			const bool rayLook = fogRay && bounces < maxBounces;
 #define FOG_RAY_LOOK rayLook
 #else
 #define FOG_RAY_LOOK false
@@ -5998,6 +6099,8 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 		din.last = bounces >= maxBounces || depth + 1 >= maxVertices;
 		din.laneSurf = laneSurf;  din.colX = colX;
 		din.glowWhole = sssShare > 0.0f && !m.sssWalk;
+		din.beta = beta;
+		for( int j = 0; j < nS; j++ ) din.betX[j] = betX[j];
 		din.in = beerTop( inside );		// mrt-203
 #ifdef MRT_LAMP_ALL
 		din.lampHere = din.last ? 0.0f : lampHere;		// (the last vertex: no bounce, no lamp path)
@@ -6039,7 +6142,7 @@ static __device__ float3 tracePath( float3 o, float3 d, float camDirLen, float t
 			for( int j = 0; j < nS; j++ ) c = c + mul( betX[j], directX[j] ) * cwX[j];
 			addRadiance( L, c );
 		}
-		if( M.numGrids > 0 && dout.glowPdfB >= 0.0f ){		// mrt-167, `aim_at_glow`
+		if( M.numGrids > 0 && dout.glowPdfB >= 0.0f ){		// mrt-167
 			GpuGlowRay r;
 			r.p = p;  r.o = leave( p, gn, dout.glowWi, off );  r.wi = dout.glowWi;
 			r.f = mul( beta, dout.glowF );
@@ -7294,6 +7397,7 @@ static __forceinline__ __device__ float3 lensSpread( const CamRay& r, float3 pre
 //  GLARE (mrt-92): with the veiling glare
 template<bool STARS, bool GLARE>
 static __device__ __forceinline__ void renderSample(){
+	STEP_PATH;
 	const uint3 idx = optixGetLaunchIndex();
 	const GpuCamera& cam = params.cam;
 	unsigned px = idx.x, py = params.rowStart + idx.y;
@@ -7305,6 +7409,9 @@ static __device__ __forceinline__ void renderSample(){
 	}
 	if( px >= cam.numX || py >= cam.numY ) return;
 	const unsigned long long pixel = (unsigned long long)py * cam.numX + px;
+#ifdef MRT_LAMP_ALL
+	if( params.merge.walk == WALK_TAKES && !lookedHere() ) return;		// mrt-229: its light is in the picture
+#endif
 	// adaptive pass 2: only the pixels pass 1 flagged
 	if( params.adaptive && params.sampleIndex >= ADAPT_BASE && !params.refine[pixel] ) return;
 	// noise-target sampling: only the pixels still sampling
@@ -7316,7 +7423,15 @@ static __device__ __forceinline__ void renderSample(){
 	ps.even = params.stratify == 2;
 	ps.seed = params.seed;  ps.pixel = pixel;
 	ps.k = params.sampleIndex;  ps.count = params.sampleCount;
-	if( params.noise.list ){ ps.k = (int)params.noise.had[pixel]++;  ps.count = params.noise.extras; }		// mrt-202 (a pixel is in a launch once)
+	if( params.noise.list ){		// mrt-202 (a pixel is in a launch once)
+		unsigned& had = params.noise.had[pixel];
+#ifdef MRT_LAMP_ALL
+		if( params.merge.walk == WALK_TAKES ) ps.k = (int)( had + params.merge.sample - params.noise.count[pixel] );		// (the walk before counted all this pass's)
+		else
+#endif
+		ps.k = (int)had++;
+		ps.count = params.noise.extras;
+	}
 	ps.rng.seed( params.seed, pixel, (uint64_t)ps.k + 1 );
 
 #ifndef MRT_LAMP_ALL
@@ -7432,6 +7547,9 @@ static __device__ __forceinline__ void renderSample(){
 			|| r.lanes.hero0
 #endif
 			? &r.lanes : nullptr );
+#ifdef MRT_LAMP_ALL
+	if( params.merge.walk == WALK_ASKS && lookedHere() ) return;		// mrt-229: it walks again after the lamp paths
+#endif
 #ifdef MRT_CAMERA_AIM
 	if constexpr( GLARE ){
 		if( looking ){
@@ -7728,7 +7846,7 @@ extern "C" __global__ void __raygen__photons(){
 static __forceinline__ __device__ void lampAdd( unsigned long long pixel, float3 c ){
 	long long* at = params.lamp.out + 3 * pixel;
 #ifdef MRT_LAMP_ALL
-	if( params.merge.again ) return;		// mrt-193: these paths have added theirs; they are traced again for the store only
+	if( !( params.merge.brings & LAMP_PICTURE ) ) return;		// mrt-193: these paths add theirs in another launch of the pass
 	countBad( c, JOIN_BAD_LAMP, 4.6e18f * params.lamp.unit );
 #endif
 	for( int k = 0; k < 3; k++ ){
@@ -7923,14 +8041,24 @@ static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, f
 #endif
 		){
 	const GpuMerge& M = params.merge;
-	const unsigned i = atomicAdd( M.count, 1u );
+	if( !( M.brings & LAMP_HITS ) ) return;
 #ifdef MRT_FOG_RAYS
-	const bool fogBox = surf < 0 && params.fogRays.on;		// (counted here, lost or not: the host makes room for both by the counts)
-	const unsigned fogAt = fogBox ? atomicAdd( params.fogRays.count, 1u ) : 0u;
+	const bool fogBox = surf < 0 && params.fogRays.on;
+#else
+	const bool fogBox = false;
 #endif
-	if( i >= M.cap ) return;		// lost: the host sees the count, and traces these paths again into a larger store
 	const int level = merge::levelOf( length( p - M.eye ), M.ref );
 	const float inv = merge::levelInv( M.inv0, level );
+	const unsigned cell = merge::bucketOf( merge::cellAt( p.x, inv ), merge::cellAt( p.y, inv ), merge::cellAt( p.z, inv ), level, 0xffffffffu );
+	if( M.asked && !fogBox ){		// no look goes there this pass (a look along a ray marks nothing: the fog's hits are all kept)
+		const unsigned b = cell & M.askedMask;
+		if( !( M.asked[b >> 5] >> ( b & 31u ) & 1u ) ) return;
+	}
+	const unsigned i = atomicAdd( M.count, 1u );
+#ifdef MRT_FOG_RAYS
+	const unsigned fogAt = fogBox ? atomicAdd( params.fogRays.count, 1u ) : 0u;		// (counted here, lost or not: the host makes room for both by the counts)
+#endif
+	if( i >= M.cap ) return;		// lost: the host sees the count, and traces these paths again into a larger store
 	GpuMergeHit& h = M.hits[i];
 	h.p = p;  h.wi = wi;  h.power = power;  h.kF = kF;  h.sX = sX;  h.surf = surf;  h.pts = 4 * pts + ( fogged ? 2 : 0 ) + ( chained ? 1 : 0 );
 #ifdef MRT_LAMP_SPECTRAL
@@ -7949,7 +8077,7 @@ static __device__ void mergeKeep( float3 p, float3 wi, float3 power, float kF, f
 		}
 	}
 #endif
-	h.next = atomicExch( M.head + merge::bucketOf( merge::cellAt( p.x, inv ), merge::cellAt( p.y, inv ), merge::cellAt( p.z, inv ), level, M.mask ), (int)i );
+	h.next = atomicExch( M.head + ( cell & M.mask ), (int)i );
 }
 #endif
 
@@ -8696,7 +8824,7 @@ static __device__ __noinline__ bool lampStrand( LampStrand& S, int& matt, int mo
 	return true;
 }
 #endif
-// Scene::lampPath: path number params.lamp.first + x, its light added to the pixels that
+// Scene::lampPath: path number params.lamp.first + x params.lamp.step, its light added to the pixels that
 //  see the surfaces it lands on
 extern "C" __global__ void __raygen__lamps(){
 	// (mrt-199: the film points no longer run here, as a callable, but in mesh_join.cuh __raygen__images)
@@ -8706,10 +8834,11 @@ extern "C" __global__ void __raygen__lamps(){
 		return;
 	}
 #endif
+	STEP_PATH;
 #ifdef MRT_LAMP_ALL		// (mrt-207: no other program has lamp paths, mrt-193)
 	const GpuLamps& P = params.lamp;
 	Rng rng;
-	rng.seed( params.seed ^ 0x1A3B5C7D9E0F2143ULL, P.first + optixGetLaunchIndex().x, 1 );
+	rng.seed( params.seed ^ 0x1A3B5C7D9E0F2143ULL, P.first + (unsigned long long)optixGetLaunchIndex().x * P.step, 1 );
 	const int maxBounces = params.maxBounces, maxVertices = params.maxVertices;		// tracePath's
 	const float pixels = lampPaths();
 	// a point on a lamp, by power; its radiance; the direction into a glass object's sphere
@@ -8920,9 +9049,9 @@ extern "C" __global__ void __raygen__lamps(){
 	LampWalk walk;			// mrt-203: read and set only where there is fog or a volume
 	walk.owed = walk.med = -1;
 #ifdef MRT_NEAR
-	const unsigned long long number = P.first + optixGetLaunchIndex().x - params.places.first;
+	const unsigned long long number = P.first + (unsigned long long)optixGetLaunchIndex().x * P.step - params.places.first;
 	walk.near.on = false;
-	walk.leaves = params.places.ask > 0.0f && number % params.places.every == 0;
+	walk.leaves = params.places.ask > 0.0f && ( params.merge.brings & LAMP_PLACES ) && number % params.places.every == 0;
 	walk.path = walk.leaves ? (unsigned)( number / params.places.every ) : 0u;
 #endif
 	float F = 1.0f;			// mrt-180: the product of lamp::tilt so far; Fx: with this surface's own

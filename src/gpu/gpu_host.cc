@@ -247,7 +247,7 @@ class GpuSceneBuilder {
 		std::vector<GpuVolume>           volumes;
 		std::vector<float3>              beerBox;		// mrt-203: GpuMedia::beerBox
 		std::vector<float>               blackbody;
-		std::vector<GlowGrid>            glowGrids;		// mrt-167: Scene::glowGrids; pointers set by gpuRender
+		std::vector<GlowGrid>            glowGrids;		// mrt-167: Scene::gasGrids; pointers set by gpuRender
 		std::vector<float>               glowData;		// each one's cdf and rho, one after the other
 		GpuSpectral                      spec{};		// pointers set by gpuRender
 		GpuMedia                         media{};
@@ -342,7 +342,8 @@ int GpuSceneBuilder::addImage( const image_texture* t ){
 	if( it != imageIndex.end() ) return it->second;
 	GpuImage g;
 	memset( &g, 0, sizeof( g ) );
-	g.w = t->width();  g.h = t->heightPx();  g.rgb = nullptr;
+	g.w = t->width();  g.h = t->heightPx();
+	g.form = t->texelForm( 0 );  g.formSmall = t->texelForm( 1 );
 	g.levels = 1;  g.lw[0] = g.w;  g.lh[0] = g.h;  g.off[0] = 0;
 	// texture filtering: the mip pyramid (image_texture::buildPyramid) after level 0
 	if( texfilter::enabled ){
@@ -352,7 +353,7 @@ int GpuSceneBuilder::addImage( const image_texture* t ){
 				<< MIP_MAX << " (the coarsest are dropped)" << endl;
 		for( int l = 1; l < L; l++ ){
 			g.lw[l] = t->levelWidth( l );  g.lh[l] = t->levelHeight( l );
-			g.off[l] = g.off[l - 1] + (size_t)g.lw[l - 1] * g.lh[l - 1] * 3;
+			g.off[l] = ( g.off[l - 1] + (size_t)g.lw[l - 1] * g.lh[l - 1] * 3 * ( l == 1 ? g.form : g.formSmall ) + 3 ) & ~(size_t)3;	// whole floats in
 		}
 		g.levels = L;
 	}
@@ -369,7 +370,7 @@ int GpuSceneBuilder::addLegacyImage( ::material* m ){
 		for( int c = 0; c < 3; c++ ) rgb[3 * i + c] = (float)t[i][c];
 	GpuImage g;
 	memset( &g, 0, sizeof( g ) );
-	g.w = w;  g.h = h;
+	g.w = w;  g.h = h;  g.form = g.formSmall = TEXEL_FLOAT;
 	g.levels = 1;  g.lw[0] = w;  g.lh[0] = h;
 	return addImageEntry( t, g, nullptr, std::move( rgb ) );
 }
@@ -670,22 +671,22 @@ void GpuSceneBuilder::build( Scene& scene ){
 				memset( &x, 0, sizeof( x ) );
 				if( nv == 3 && face->getCornerUVs() ){
 					const double* uv = face->getCornerUVs();
-					x.hasUV = 1;
+					x.has = TRI_UV;
 					x.uv0 = make_float2( (float)uv[0], (float)uv[1] );
 					x.uv1 = make_float2( (float)uv[2], (float)uv[3] );
 					x.uv2 = make_float2( (float)uv[4], (float)uv[5] );
 					if( const gmVector3* ct = face->getCornerTangents() ){
-						x.hasTangent = 1;
+						x.has |= TRI_TANGENT;
 						x.t0 = F3( ct[0] );  x.t1 = F3( ct[1] );  x.t2 = F3( ct[2] );
 						x.tSign = (float)face->getTangentSign();
 					}
 				}
 				if( nv == 4 ){
 					gmVector4 p0 = face->getVertex( 0 ), a = face->getVertex( 1 ) - p0, b = face->getVertex( 3 ) - p0;
-					x.quad = 1;
-					x.q0 = F3( FourToThree( &p0 ) );
-					x.qU = F3( FourToThree( &a ) );
-					x.qV = F3( FourToThree( &b ) );
+					x.has = TRI_QUAD;
+					x.t0 = F3( FourToThree( &p0 ) );
+					x.t1 = F3( FourToThree( &a ) );
+					x.t2 = F3( FourToThree( &b ) );
 				}
 				std::vector<gmVector3> vs( nv );
 				for( int k = 0; k < nv; k++ ){ gmVector4 v = face->getVertex( k );  vs[k] = FourToThree( &v ); }
@@ -1229,11 +1230,11 @@ void GpuSceneBuilder::exportGroupC( Scene& scene ){
 	media.numVolumes = (int)volumes.size();
 	for( const GpuVolume& g : volumes ) if( g.emits && rs.glowAlongRay ) media.glowAlongRay = 1;
 	media.hued = scene.glowHued;
-	for( size_t i = 0; scene.lamp.gasShare > 0.0 && i < scene.gasGrids.size(); i++ ){		// mrt-203: for lamp paths
+	for( size_t i = 0; ( scene.gasAimed || scene.lamp.gasShare > 0.0 ) && i < scene.gasGrids.size(); i++ ){		// mrt-167: aimed at; mrt-203: or for lamp paths
 		glowGrids.push_back( scene.gasGrids[i] );
 		glowData.insert( glowData.end(), scene.glowGridData[i].begin(), scene.glowGridData[i].end() );
 	}
-	media.numGrids = 0;		// (none is aimed at)
+	media.numGrids = scene.gasAimed ? (int)glowGrids.size() : 0;
 	if( fire ){		// spectrum.h blackbodyRGB's table, as the CPU builds it
 		const spectrum::BlackbodyTable& bb = spectrum::blackbodyTable();
 		static_assert( spectrum::BlackbodyTable::N == BLACKBODY_N, "groupc_types.h's table size is spectrum.h's" );
@@ -1310,11 +1311,13 @@ void GpuSceneBuilder::finishCurveKeys( void ){
 
 // a GAS over one build input; out keeps its memory. keys > 1: a motion GAS (a keyed
 //  mesh's triangles, GpuDeform: the build input has a vertex buffer per key, spread
-//  evenly over the shutter, time 0..1)
+//  evenly over the shutter, time 0..1). It is built with room to spare and then packed: the same
+//  tree, in the bytes it takes (not the instances' own, a handful, built anew for every picture)
 static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf& out, OptixTraversableHandle& handle,
 		unsigned keys = 1 ){
 	OptixAccelBuildOptions opt = {};
-	opt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+	const bool pack = in.type != OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+	opt.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | ( pack ? OPTIX_BUILD_FLAG_ALLOW_COMPACTION : OPTIX_BUILD_FLAG_NONE );
 	opt.operation = OPTIX_BUILD_OPERATION_BUILD;
 	if( keys > 1 ){
 		opt.motionOptions.numKeys = (unsigned short)keys;
@@ -1324,16 +1327,30 @@ static bool buildGas( OptixDeviceContext ctx, const OptixBuildInput& in, DevBuf&
 	}
 	OptixAccelBufferSizes sizes;
 	OPTIX_CHECK( optixAccelComputeMemoryUsage( ctx, &opt, &in, 1, &sizes ) );
-	DevBuf temp;
-	if( !temp.alloc( sizes.tempSizeInBytes ) || !out.alloc( sizes.outputSizeInBytes ) ){
+	DevBuf temp, dPacked;
+	if( !temp.alloc( sizes.tempSizeInBytes ) || !out.alloc( sizes.outputSizeInBytes ) || ( pack && !dPacked.alloc( sizeof( size_t ) ) ) ){
 		cerr << "gpu: out of device memory building the acceleration structure" << endl;
 		return false;
 	}
-	OPTIX_CHECK( optixAccelBuild( ctx, 0, &opt, &in, 1, temp.dptr(), temp.bytes, out.dptr(), out.bytes, &handle, nullptr, 0 ) );
+	OptixAccelEmitDesc ask = { dPacked.dptr(), OPTIX_PROPERTY_TYPE_COMPACTED_SIZE };
+	OPTIX_CHECK( optixAccelBuild( ctx, 0, &opt, &in, 1, temp.dptr(), temp.bytes, out.dptr(), out.bytes, &handle, pack ? &ask : nullptr, pack ? 1 : 0 ) );
 	CUDA_CHECK( cudaDeviceSynchronize() );
+	temp.alloc( 0 );
+	size_t bytes = out.bytes;
+	if( pack ) CUDA_CHECK( cudaMemcpy( &bytes, dPacked.p, sizeof( bytes ), cudaMemcpyDeviceToHost ) );
+	if( bytes < out.bytes ){
+		DevBuf packed;
+		if( !packed.alloc( bytes ) ){
+			cerr << "gpu: out of device memory packing the acceleration structure" << endl;
+			return false;
+		}
+		OPTIX_CHECK( optixAccelCompact( ctx, 0, handle, packed.dptr(), packed.bytes, &handle ) );
+		CUDA_CHECK( cudaDeviceSynchronize() );
+		std::swap( out.p, packed.p );  std::swap( out.bytes, packed.bytes );
+	}
 	if( getenv( "MRT_GPU_TRACE" ) )
 		cerr << "gpu: [trace] GAS " << sizes.outputSizeInBytes << " bytes (temp " << sizes.tempSizeInBytes
-		     << "), " << keys << " motion key(s)" << endl;
+		     << "), " << keys << " motion key(s), packed " << out.bytes << endl;
 	return true;
 }
 
@@ -1502,7 +1519,7 @@ struct PipeSet {
 //  the OptiX samples do it: a GAS per geometry, rebuilt only when that geometry changes.
 struct WarmGas {
 	std::vector<unsigned char> key;			// kind, flags, then the build input's bytes
-	std::shared_ptr<DevBuf> input, gas;
+	std::shared_ptr<DevBuf> gas;
 	OptixTraversableHandle h = 0;
 };
 //  The scene's data arrays (triangles, materials, images, ...) are kept by name with a host
@@ -1895,6 +1912,31 @@ static bool makePipeline( OptixDeviceContext ctx, PipeSet& P, bool trace ){
 	return true;
 }
 
+// mrt-223: the box round ONE segment's tube, for the inside query. It used to go round the 4 control points, which lie far outside a uniform
+//  B-spline's segment: in long hair a point was in hundreds of such boxes, each of them a search for the strand's wall.
+// It holds every point the query can find in this segment:
+//  - on [0,1] the segment is the cubic Bezier curve of the points z below (the B-spline's own change of basis); its weights there are none
+//    negative and sum to 1, so the centre line stays between the least and the greatest z, axis by axis;
+//  - the radius goes by the B-spline's weights, also none negative with the sum 1: never above the widest of the 4;
+//  - hair::tubeDistance( x ) < 0 says that x is nearer to a centre c(u), u in [0,1], than the radius there: on every axis within r of it.
+//    (the walk to a neighbour in strandDepth ends in the segment that holds x, whose own box this is; the discs at a strand's ends only take away);
+//  - rounding: z, c(u) and the blend of two shutter keys are sums of products of coordinates no greater than M with weights that sum to 1. The errors
+//    of the weights (15 units), of the sums (6) and of the blend (3) stay under 32 units of 2^-24 M; the radius' own under the 1 %.
+//  Between two shutter keys z, M and the box are blended by the same straight line, so all of it holds there too
+static OptixAabb strandBox( const float4* p ){
+	float r = 0.0f, lo[3], hi[3];
+	for( int k = 0; k < 4; k++ ) r = std::max( r, p[k].w );
+	for( int axis = 0; axis < 3; axis++ ){
+		double q[4], M = 0.0;
+		for( int k = 0; k < 4; k++ ){ q[k] = axis == 0 ? p[k].x : axis == 1 ? p[k].y : p[k].z;  M = std::max( M, std::fabs( q[k] ) ); }
+		const double z[4] = { ( q[0] + 4 * q[1] + q[2] ) / 6, ( 2 * q[1] + q[2] ) / 3, ( q[1] + 2 * q[2] ) / 3, ( q[1] + 4 * q[2] + q[3] ) / 6 };
+		const double grow = 1.01 * r + M / ( 1 << 19 );
+		lo[axis] = std::nextafter( (float)( *std::min_element( z, z + 4 ) - grow ), -INFINITY );
+		hi[axis] = std::nextafter( (float)( *std::max_element( z, z + 4 ) + grow ), INFINITY );
+	}
+	return { lo[0], lo[1], lo[2], hi[0], hi[1], hi[2] };
+}
+
 // mrt-206 (hair_box.h): LaunchParams::hairBoxes, from every shutter key's points
 static void hairBoxesOf( const GpuSceneBuilder& B, LaunchParams& P ){
 	P.numHairBoxes = 0;
@@ -1910,13 +1952,68 @@ static void hairBoxesOf( const GpuSceneBuilder& B, LaunchParams& P ){
 		}
 	}
 	std::vector<HairBox> boxes;
-	float thin = INF;		// the thinnest strand's radius (hair_far.h)
-	for( const auto& s : of ){ boxes.push_back( grownHairBox( s.second.first, s.second.second ) );  if( s.second.second > 0.0f ) thin = std::min( thin, s.second.second ); }
-	P.hairFar = thin < INF ? hairFarFrom( thin ) : INF;
+	for( const auto& s : of ) boxes.push_back( grownHairBox( s.second.first, s.second.second ) );
 	joinHairBoxes( boxes );
 	P.numHairBoxes = (int)boxes.size();
 	std::copy( boxes.begin(), boxes.end(), P.hairBoxes );
-	cerr << "gpu: hair: a ray asks whether it starts inside a strand in " << boxes.size() << " box(es) round " << of.size() << " hair surface(s); one that comes to such a box from over " << P.hairFar << " off looks for strands from there on" << endl;
+	cerr << "gpu: hair: a ray asks whether it starts inside a strand in " << boxes.size() << " box(es) round " << of.size() << " hair surface(s)" << endl;
+}
+
+// mrt-223 (near_set.h): what of the scene a ray from far off is asked for by a new start, one Thing a surface, from the numbers the trees are built of
+static nearset::Set nearSetOf( const GpuSceneBuilder& B ){
+	std::vector<nearset::Thing> things( B.materials.size() );
+	auto moved = [&]( int surf, const float3& lo, const float3& hi ){		// a box, at every key of its surface's motion
+		const int mo = B.materials[surf].motion;
+		nearset::Thing& t = things[surf];
+		if( mo < 0 ){ t.grow( lo.x, lo.y, lo.z );  t.grow( hi.x, hi.y, hi.z );  return; }
+		const GpuMotion& m = B.motions[mo];
+		for( int k = 0; k < m.nKeys; k++ ) for( int c = 0; c < 8; c++ ){
+			const float* M = &B.motionKeys[12 * ( m.first + k )];
+			const double x = c & 1 ? hi.x : lo.x, y = c & 2 ? hi.y : lo.y, z = c & 4 ? hi.z : lo.z;
+			t.grow( M[0] * x + M[1] * y + M[2] * z + M[3], M[4] * x + M[5] * y + M[6] * z + M[7], M[8] * x + M[9] * y + M[10] * z + M[11] );
+		}
+	};
+	auto lowest = []( const float3& a, const float3& b ){ return f3( std::min( a.x, b.x ), std::min( a.y, b.y ), std::min( a.z, b.z ) ); };
+	auto highest = []( const float3& a, const float3& b ){ return f3( std::max( a.x, b.x ), std::max( a.y, b.y ), std::max( a.z, b.z ) ); };
+	const size_t shells = std::min( B.triangles.size(), (size_t)std::max( 0, B.shellBase ) );
+	std::vector<std::pair<float3, float3> > own( things.size(), std::make_pair( f3( 1e30f ), f3( -1e30f ) ) );
+	for( size_t i = 0; i < shells; i++ ){
+		const GpuTriangle& t = B.triangles[i];
+		std::pair<float3, float3>& b = own[t.surface];
+		b.first = lowest( b.first, lowest( t.v0, lowest( t.v1, t.v2 ) ) );  b.second = highest( b.second, highest( t.v0, highest( t.v1, t.v2 ) ) );
+	}
+	for( const GpuDeform& d : B.deforms ) for( size_t i = 0; i < 3 * (size_t)d.triCount * d.nKeys; i++ ){
+		std::pair<float3, float3>& b = own[B.triangles[d.triFirst].surface];
+		b.first = lowest( b.first, B.deformVerts[d.first + i] );  b.second = highest( b.second, B.deformVerts[d.first + i] );
+	}
+	for( const GpuSphere& q : B.spheres ){
+		std::pair<float3, float3>& b = own[q.surface];
+		b.first = lowest( b.first, q.center - f3( q.radius ) );  b.second = highest( b.second, q.center + f3( q.radius ) );
+	}
+	for( size_t i = 0; i < own.size(); i++ ) if( own[i].first.x <= own[i].second.x ) moved( (int)i, own[i].first, own[i].second );
+	std::vector<float> wide( things.size(), 0.0f );
+	for( size_t key = 0; key < (size_t)B.curveKeys; key++ ) for( const GpuCurveSeg& c : B.curveSegs ) for( int k = 0; k < 4; k++ ){
+		const float4& q = B.curvePoints[key * B.curvePointCount + c.first + k];
+		const double r = 1.01 * q.w;
+		things[c.surface].grow( q.x - r, q.y - r, q.z - r );  things[c.surface].grow( q.x + r, q.y + r, q.z + r );
+		wide[c.surface] = std::max( wide[c.surface], q.w );
+	}
+	const double reach = nearset::reachOf( things ), under = nearset::smallUnder( reach );
+	for( size_t i = 0; i < shells; i++ ){
+		const GpuTriangle& t = B.triangles[i];
+		const float3 s = highest( t.v0, highest( t.v1, t.v2 ) ) - lowest( t.v0, lowest( t.v1, t.v2 ) );
+		things[t.surface].smallOne( std::max( s.x, std::max( s.y, s.z ) ), under );
+	}
+	for( size_t i = 0; i < things.size(); i++ ){ if( wide[i] > 0.0f ) things[i].strands( wide[i] );  else things[i].meshDone(); }
+	nearset::Set S = nearset::make( things, reach );
+	// all strands are one tree: all of them or none
+	for( const GpuCurveSeg& c : B.curveSegs ) if( !S.boxes.empty() && !S.in[c.surface] ){ S.off = "a strand lies in no box";  S.boxes.clear();  S.in.assign( S.in.size(), 0 ); }
+	if( S.off ) cerr << "gpu: warning: near set: " << S.off << ": every ray goes whole" << endl;
+	if( !S.boxes.empty() ){
+		cerr << "gpu: near set: the scene reaches " << reach << "; " << S.fine << " fine object(s), all in " << S.boxes.size() << " box(es), " << S.held << " object(s) in them; a ray from over " << S.far << " off asks for those from the box's edge on, for all else by the way there" << endl;
+		for( const nearset::Box& b : S.boxes ) cerr << "gpu: near set: box (" << b.lo[0] << " " << b.lo[1] << " " << b.lo[2] << ") to (" << b.hi[0] << " " << b.hi[1] << " " << b.hi[2] << ")" << endl;
+	}
+	return S;
 }
 
 // mray.cc refineTile's test, between the passes: a pixel takes the rest of its samples
@@ -2112,10 +2209,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  run under an OptixMatrixMotionTransform of its surface's keys (time 0..1)
 	struct Run { size_t first, count; int motion; bool shell, sphere; OptixTraversableHandle h; int deform; };
 	std::vector<Run> runs;
+	const nearset::Set nearSet = nearSetOf( B );		// mrt-223: its objects and the others are never in one tree
 	// a deforming mesh's triangles are a run of their own (WarmGas)
 	auto ownRun = [&]( size_t j ){
 		const int a = B.triangles[j - 1].surface, b = B.triangles[j].surface;
-		return a != b && ( B.surfDeforming[a] || B.surfDeforming[b] );
+		return a != b && ( B.surfDeforming[a] || B.surfDeforming[b] || nearSet.in[a] != nearSet.in[b] );
 	};
 	for( size_t i = 0; i < B.triangles.size(); ){
 		const bool shell = (int)i >= B.shellBase;
@@ -2129,7 +2227,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	for( size_t i = 0; i < B.spheres.size(); ){
 		const int mo = B.materials[B.spheres[i].surface].motion;
 		size_t j = i + 1;
-		while( j < B.spheres.size() && B.materials[B.spheres[j].surface].motion == mo ) j++;
+		while( j < B.spheres.size() && B.materials[B.spheres[j].surface].motion == mo && nearSet.in[B.spheres[j].surface] == nearSet.in[B.spheres[i].surface] ) j++;
 		runs.push_back( Run{ i, j - i, mo, false, true, 0, -1 } );
 		i = j;
 	}
@@ -2144,7 +2242,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		OptixBuildInput in = {};
 		std::vector<float3> v;
 		WarmGas& W = gasNow.emplace_back();
-		W.input = std::make_shared<DevBuf>();
+		DevBuf corners;		// or the spheres' boxes: needed for the build only
 		W.gas = std::make_shared<DevBuf>();
 		// the cache key: what kind of run, its flags, then the bytes the GAS is built from.
 		//  Kept: compared in place and moved over, so a big static run is not copied each frame.
@@ -2179,8 +2277,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			}
 			keyOf( v.data(), v.size() * sizeof( float3 ) );
 			if( reuse() ){ W = std::move( warm.gas[at] );  R.h = W.h;  gasKept++; }	// (a moved-from entry never matches: no key)
-			else if( !W.input->upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
-			vb = W.input->dptr();
+			else if( !corners.upload( v ) ){ cerr << "gpu: out of device memory (triangles)" << endl;  return false; }
+			vb = corners.dptr();
 			for( unsigned k = 0; k < gasKeys; k++ ) vbKeys.push_back( vb + k * R.count * 3 * sizeof( float3 ) );
 			in.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
 			in.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
@@ -2200,8 +2298,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			}
 			keyOf( boxes.data(), boxes.size() * sizeof( OptixAabb ) );
 			if( reuse() ){ W = std::move( warm.gas[at] );  R.h = W.h;  gasKept++; }	// (a moved-from entry never matches: no key)
-			else if( !W.input->upload( boxes ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
-			vb = W.input->dptr();
+			else if( !corners.upload( boxes ) ){ cerr << "gpu: out of device memory (spheres)" << endl;  return false; }
+			vb = corners.dptr();
 			in.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
 			in.customPrimitiveArray.aabbBuffers = &vb;
 			in.customPrimitiveArray.numPrimitives = (unsigned)boxes.size();
@@ -2275,27 +2373,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		if( !buildGas( ctx, in, hair.gas, hair.h, cKeys ) ) return false;
 
 		// the inside query: OptiX's curves never report the strand a ray starts inside,
-		//  Embree's report its far wall (hair.cc). A box per segment (its 4 control points
-		//  grown by their widest radius: the B-spline stays in their hull), and
+		//  Embree's report its far wall (hair.cc). A box per segment (strandBox), and
 		//  __intersection__curveInside finds that wall (programs.cu traceClosestAs)
 		//  (moving strands: the segment's box at every key; between keys its points move in
 		//  straight lines, so the blended boxes hold them)
 		std::vector<OptixAabb> boxes;
 		boxes.reserve( B.curveSegs.size() * cKeys );
 		for( unsigned key = 0; key < cKeys; key++ )
-		for( const GpuCurveSeg& c : B.curveSegs ){
-			OptixAabb b = { 1e30f, 1e30f, 1e30f, -1e30f, -1e30f, -1e30f };
-			float r = 0.0f;
-			for( int k = 0; k < 4; k++ ) r = std::max( r, B.curvePoints[c.first + k].w );
-			r *= 1.01f;
-			for( int k = 0; k < 4; k++ ){
-				const float4& q = B.curvePoints[key * nPts + c.first + k];
-				b.minX = std::min( b.minX, q.x - r );  b.maxX = std::max( b.maxX, q.x + r );
-				b.minY = std::min( b.minY, q.y - r );  b.maxY = std::max( b.maxY, q.y + r );
-				b.minZ = std::min( b.minZ, q.z - r );  b.maxZ = std::max( b.maxZ, q.z + r );
-			}
-			boxes.push_back( b );
-		}
+		for( const GpuCurveSeg& c : B.curveSegs ) boxes.push_back( strandBox( &B.curvePoints[key * nPts + c.first] ) );
 		if( !dCurveBoxes.upload( boxes ) ){
 			cerr << "gpu: out of device memory (hair)" << endl;
 			return false;
@@ -2370,8 +2455,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	//  ray type 1): 0 triangles, 2 spheres, 4 curves, 6 the curves' inside query. The
 	//  instance id indexes instBase (its first primitive). Masks: 1 the scene, 2 the hair's
 	//  inside query alone (its own trace), 4 the edge shells (shadow rays and traceClosest),
-	//  8 the subsurface walk's own surfaces (above); mrt-206: 16 the scene without its hair, 32 the hair alone (programs.cu
-	//  strandPieces)
+	//  8 the subsurface walk's own surfaces (above); mrt-223: 16 the scene without the near set (programs.cu firstPiece), 32 the near set
 	stage( "triangle and sphere runs built" );
 	std::vector<int> instBase;
 	{
@@ -2386,7 +2470,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			inst.push_back( I );
 			instBase.push_back( base );
 		};
-		for( const Run& R : runs ) add( R.h, R.sphere ? 2 : 0, R.shell ? 4 : 1 | 16, (int)R.first );
+		for( const Run& R : runs ) add( R.h, R.sphere ? 2 : 0, R.shell ? 4 : nearSet.in[R.sphere ? B.spheres[R.first].surface : B.triangles[R.first].surface] ? 1 | 32 : 1 | 16, (int)R.first );
 		if( hair.h ) add( hair.h, 4, 1 | 32, 0 );
 		if( hair.hIn ) add( hair.hIn, 6, 2, 0 );
 		for( const auto& w : walk.inst ) add( w.first, 0, 8, w.second );
@@ -2593,12 +2677,12 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	// group A: images, solid textures, the triangles' texture data, spectrum.h's table
 	std::vector<SceneBuf> dImageData( B.images.size() );
-	// an image_texture's levels, as floats in one buffer (GpuImage::off), converted and sent
-	//  a piece at a time
-	std::vector<float> piece;
+	// an image_texture's levels in one buffer (GpuImage::off), as image_texture::packLevel keeps
+	//  them, sent a piece at a time
+	std::vector<unsigned char> piece;
 	auto putImage = [&]( SceneBuf& out, const GpuImage& g, const image_texture* t ) -> bool {
 		const int last = g.levels - 1;
-		const size_t bytes = ( g.off[last] + (size_t)g.lw[last] * g.lh[last] * 3 ) * sizeof( float );
+		const size_t bytes = g.off[last] + (size_t)g.lw[last] * g.lh[last] * 3 * ( last ? g.formSmall : g.form );
 		sceneBytes += bytes;
 		const auto key = std::make_pair( t->id, g.levels );
 		if( opt.warm ){
@@ -2607,13 +2691,14 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		}
 		auto d = std::make_shared<DevBuf>();
 		if( !d->alloc( bytes ) ) return false;
-		piece.resize( (size_t)1 << 20 );
+		const size_t PIECE = (size_t)1 << 20;		// values
+		piece.resize( PIECE * sizeof( float ) );
 		for( int l = 0; l < g.levels; l++ ){
-			const size_t n = (size_t)g.lw[l] * g.lh[l] * 3;
-			for( size_t o = 0; o < n; o += piece.size() ){
-				const size_t m = std::min( piece.size(), n - o );
-				t->copyLevel( l, o, m, piece.data() );
-				if( cudaMemcpy( d->as<float>() + g.off[l] + o, piece.data(), m * sizeof( float ),
+			const size_t n = (size_t)g.lw[l] * g.lh[l] * 3, wide = l ? g.formSmall : g.form;
+			for( size_t o = 0; o < n; o += PIECE ){
+				const size_t m = std::min( PIECE, n - o );
+				t->packLevel( l, o, m, piece.data() );
+				if( cudaMemcpy( d->as<unsigned char>() + g.off[l] + o * wide, piece.data(), m * wide,
 						cudaMemcpyHostToDevice ) != cudaSuccess ) return false;
 			}
 		}
@@ -2634,7 +2719,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		const bool sent = B.imageTex[i] ? putImage( dImageData[i], B.images[i], B.imageTex[i] )
 			: put( dImageData[i], "image " + std::to_string( i ), B.imageData[i] );
 		if( !sent ){ cerr << "gpu: out of device memory (textures)" << endl;  return false; }
-		B.images[i].rgb = dImageData[i].as<float>();
+		B.images[i].px = dImageData[i].as<unsigned char>();
 	}
 	std::vector<float> lambdaW( spectrum::BINS * 3 ), lambdaCdf( spectrum::BINS + 1 );
 	{
@@ -2654,14 +2739,17 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		return false;
 	}
 	const size_t numPix = (size_t)camIn.numX * camIn.numY;
-	if( !dAccum.alloc( numPix * sizeof( float4 ) ) || !dAlb.alloc( numPix * sizeof( float4 ) )
-			|| !dNor.alloc( numPix * sizeof( float4 ) ) || !dParams.alloc( sizeof( LaunchParams ) ) ){
+	const size_t aovPix = opt.wantAov ? numPix : 0;		// albedo, normals and ink: only for who asks (programs.cu writes them with wantAov alone)
+	if( !dAccum.alloc( numPix * sizeof( float4 ) ) || !dAlb.alloc( aovPix * sizeof( float4 ) )
+			|| !dNor.alloc( aovPix * sizeof( float4 ) ) || !dParams.alloc( sizeof( LaunchParams ) ) ){
 		cerr << "gpu: out of device memory (image)" << endl;
 		return false;
 	}
 	CUDA_CHECK( cudaMemset( dAccum.p, 0, dAccum.bytes ) );
-	CUDA_CHECK( cudaMemset( dAlb.p, 0, dAlb.bytes ) );
-	CUDA_CHECK( cudaMemset( dNor.p, 0, dNor.bytes ) );
+	if( aovPix ){
+		CUDA_CHECK( cudaMemset( dAlb.p, 0, dAlb.bytes ) );
+		CUDA_CHECK( cudaMemset( dNor.p, 0, dNor.bytes ) );
+	}
 
 	LaunchParams P;
 	memset( &P, 0, sizeof( P ) );
@@ -2753,6 +2841,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.thinShells = B.thinShells;
 	P.curveInside = hair.hIn ? 1 : 0;
 	hairBoxesOf( B, P );
+	P.numNearBoxes = (int)nearSet.boxes.size();
+	std::copy( nearSet.boxes.begin(), nearSet.boxes.end(), P.nearBoxes );
+	P.nearFar = (float)nearSet.far;  P.nearBack = (float)nearSet.back;
 	P.lights = dLights.as<GpuLight>();  P.numLights = (int)B.lights.size();  P.fireOnce = scene.fireOnce ? 1 : 0;
 	P.emitters = dEmit.as<GpuEmitter>();  P.emitterCdf = dCdf.as<float>();
 	P.numEmitters = (int)B.emitters.size();  P.emitterPower = B.emitterPower;
@@ -2765,6 +2856,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	P.lightSampling = scene.settings.lightSampling;
 	P.maxBounces = RenderSettings::PATH_SAFETY;
 	P.maxVertices = RenderSettings::PATH_SAFETY;
+	P.shadowRays = scene.shadowRays;		// mrt-223 (learnAims, before this)
 	DevBuf dCut;		// the paths the safety limit cut: their number (unsigned), their throughput (float)
 	P.cutPaths = nullptr;  P.cutLeft = nullptr;
 	if( !whitted ){
@@ -2838,11 +2930,11 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	sent = put( dLaminae, "Laminae", B.laminae );
 	const GpuLamina* lam = dLaminae.as<GpuLamina>();
 	for( GpuHatch& g : B.hatches ){ g.laminae = lam;  lam += g.n; }
-	if( !sent || !put( dHatches, "Hatches", B.hatches ) || !put( dStipples, "Stipples", B.stipples ) || !dInk.alloc( numPix * sizeof( float ) ) ){
+	if( !sent || !put( dHatches, "Hatches", B.hatches ) || !put( dStipples, "Stipples", B.stipples ) || !dInk.alloc( aovPix * sizeof( float ) ) ){
 		cerr << "gpu: out of device memory (hatching)" << endl;
 		return false;
 	}
-	CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
+	if( aovPix ) CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
 	P.whitted = whitted;
 	P.bgW = F3( scene.getBGColor() );
 	{
@@ -2924,7 +3016,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// paths from the lamps (mrt-160, programs.cu __raygen__lamps): on as the CPU decided
 	SceneBuf dLampSurf, dLampPA, dLampLights, dLampTargets, dLampAims;
 	DevBuf dLampOut;
-	P.lamp = B.lamps;
+	P.lamp = B.lamps;  P.lamp.step = 1;
+	P.merge.brings = LAMP_HITS | LAMP_PLACES | LAMP_PICTURE;		// (without merging too: lampAdd)
 	P.lamp.reorder = !hasMotion ? 1 : 0;		// mrt-193 (GpuLamps::reorder: the camera's paths read it too); the motion programs do not (traceClosestAs)
 	if( P.lamp.on ){
 		if( !put( dLampSurf, "LampSurf", B.lampSurf ) || !put( dLampPA, "LampPA", B.lampLightPA ) || !put( dLampLights, "LampLights", B.lampLights )
@@ -3174,6 +3267,32 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	std::string launchLongestWork;
 	std::set<std::string> launchWorks;
 	auto lastTrace = clock::now();
+#ifdef MRT_STEP_CLOCK
+	// mrt-223, to measure only: programs.cu stepTook. MRT_STEP_SLOW: the ticks from which a step is listed, MRT_STEP_OUT: the file for the list
+	constexpr unsigned STEP_ROWS = 2 * 8, STEP_THREADS = 1u << 22, STEP_LISTED = 1u << 16;
+	DevBuf dStepSums, dStepMost, dStepTraced, dStepNum, dStepRays;
+	if( !dStepSums.alloc( STEP_ROWS * 2 * 8 ) || !dStepMost.alloc( STEP_ROWS * 8 ) || !dStepTraced.alloc( (size_t)STEP_THREADS * 8 ) || !dStepNum.alloc( 4 ) || !dStepRays.alloc( (size_t)STEP_LISTED * 4 * STEP_NUMBERS ) ){ cerr << "gpu: out of device memory (the step clock)" << endl;  return false; }
+	for( DevBuf* b : { &dStepSums, &dStepMost, &dStepTraced, &dStepNum, &dStepRays } ) CUDA_CHECK( cudaMemset( b->p, 0, b->bytes ) );
+	P.stepClock = GpuStepClock{ dStepSums.as<unsigned long long>(), dStepMost.as<unsigned long long>(), dStepTraced.as<unsigned long long>(), STEP_THREADS,
+		getenv( "MRT_STEP_SLOW" ) ? atoll( getenv( "MRT_STEP_SLOW" ) ) : 1ll << 24, dStepNum.as<unsigned>(), STEP_LISTED, dStepRays.as<float>(), 0, 0u };
+	auto stepSay = [&]( void ) -> bool {
+		static const char* const kinds[8] = { "nearest hit, everything", "nearest hit, the far piece", "is it seen, everything", "is it seen, the far piece", "inside a strand", "edge shells", "walk under the skin", "all but its rays" };
+		unsigned long long sum[STEP_ROWS * 2], most[STEP_ROWS];
+		unsigned n = 0;
+		CUDA_CHECK( cudaMemcpy( sum, dStepSums.p, sizeof( sum ), cudaMemcpyDeviceToHost ) );
+		CUDA_CHECK( cudaMemcpy( most, dStepMost.p, sizeof( most ), cudaMemcpyDeviceToHost ) );
+		CUDA_CHECK( cudaMemcpy( &n, dStepNum.p, 4, cudaMemcpyDeviceToHost ) );
+		for( unsigned i = 0; i < STEP_ROWS; i++ ) if( sum[2 * i + 1] )
+			cerr << "gpu: step clock, " << ( i < 8 ? "camera" : "lamps" ) << ", " << kinds[i % 8] << ": " << sum[2 * i + 1] << " times, " << (double)sum[2 * i] / 1e9 << " G ticks, the mean " << (double)sum[2 * i] / (double)sum[2 * i + 1] << ", the longest " << most[i] << endl;
+		cerr << "gpu: step clock: " << n << " steps over " << P.stepClock.slow << " ticks" << endl;
+		if( const char* out = getenv( "MRT_STEP_OUT" ) ){
+			std::vector<float> r( STEP_NUMBERS * (size_t)std::min( n, STEP_LISTED ) );
+			if( !r.empty() ) CUDA_CHECK( cudaMemcpy( r.data(), dStepRays.p, r.size() * 4, cudaMemcpyDeviceToHost ) );
+			std::ofstream( out, std::ios::binary ).write( (const char*)r.data(), (std::streamsize)( r.size() * 4 ) );
+		}
+		return true;
+	};
+#endif
 	auto timedLaunch = [&]( const LaunchParams& L, OptixPipeline pipe, const OptixShaderBindingTable& table, unsigned lanes, unsigned rows, const char* work, double done, float& launchMs ) -> bool {
 		if( trace && ( launchWorks.insert( work ).second || ms( lastTrace ) >= TRACE_EVERY ) ){
 			lastTrace = clock::now();
@@ -3182,7 +3301,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			cerr << "; now one of " << lanes << " x " << rows << endl;
 		}
 		if( !boundHolds( boundValues, boundTo, L ) ) return false;
+#ifdef MRT_STEP_CLOCK
+		LaunchParams S = L;
+		S.stepClock.launch = (unsigned)launches;  S.stepClock.lamps = strstr( work, "lamp paths" ) ? 1 : 0;
+		CUDA_CHECK( cudaMemcpy( dParams.p, &S, sizeof( S ), cudaMemcpyHostToDevice ) );
+#else
 		CUDA_CHECK( cudaMemcpy( dParams.p, &L, sizeof( L ), cudaMemcpyHostToDevice ) );
+#endif
 		CUDA_CHECK( cudaEventRecord( e0 ) );
 		OPTIX_CHECK( optixLaunch( pipe, 0, dParams.dptr(), paramsSize, &table, lanes, rows, 1 ) );
 		CUDA_CHECK( cudaEventRecord( e1 ) );
@@ -3190,6 +3315,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaEventElapsedTime( &launchMs, e0, e1 ) );
 		launches++;
 		if( launchMs > launchLongest ){ launchLongest = launchMs;  launchLongestWork = work; }
+#ifdef MRT_STEP_CLOCK
+		cerr << "gpu: step clock: launch " << launches - 1 << ", " << work << ", " << lanes << " x " << rows << " from row " << L.rowStart << ": " << launchMs << " ms" << endl;
+#endif
 		return true;
 	};
 	int lastPct = -1;
@@ -3218,10 +3346,13 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	DevBuf dPlaces, dPlacePath, dPlaceOrder, dPlaceCount, dPlaceLanes;		// mrt-212 (near_join.h): merge::Store's places, for the camera's first point
 	unsigned long long placesKept[nearjoin::LISTS] = {};
 	std::vector<unsigned> placePath, placeOrder, placeFirst;
+	DevBuf dMergeAsked, dMergeLooked;		// mrt-229 (GpuMerge::asked, looked): only where the card has no room for all hits
+	bool mergeSized = false;		// the store has its first size (mergePass)
 	int mergeGrown = 0;
 	double mergeMs = 0.0, againMs = 0.0, storeMs = 0.0, placesMs = 0.0;		// (the lamp paths' launches, those of them made twice; the store emptied, asked and enlarged; the places' order)
-	LaunchSize pathSize;
+	LaunchSize pathSize, placeSize;
 	// room for `cap` hits, and a bucket each at least
+	auto mergeBytes = [&]( unsigned long long cap, unsigned size ) -> size_t { return (size_t)cap * ( sizeof( GpuMergeHit ) + ( lampSpec ? sizeof( float4 ) : 0 ) ) + (size_t)size * sizeof( int ); };
 	auto mergeRoom = [&]( unsigned long long cap ) -> bool {
 		cap = std::min<unsigned long long>( std::max<unsigned long long>( cap, 1024 ), 1ull << 30 );
 		unsigned size = 1024;
@@ -3240,6 +3371,28 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.merge.hits = dMergeHits.as<GpuMergeHit>();  P.merge.head = dMergeHead.as<int>();
 		P.merge.cap = (unsigned)cap;  P.merge.mask = size - 1;
 		CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );		// (no lists before the first pass: glare_aimed's camera pass)
+		return true;
+	};
+	// mrt-229: would so many hits leave a sixteenth of the card free, for what the picture still needs? (Past the end of its memory Windows
+	//  moves it out and back, and a picture takes several times as long)
+	auto mergeFits = [&]( unsigned long long cap ) -> bool {
+		size_t room = 0, all = 0;
+		CUDA_CHECK( cudaMemGetInfo( &room, &all ) );
+		if( const char* e = getenv( "MRT_GPU_ROOM" ) ) return mergeBytes( cap, 0 ) <= (size_t)atoll( e ) << 20;		// (to try it out: so many MiB for the hits)
+		return mergeBytes( cap, (unsigned)std::min<unsigned long long>( 2 * cap, 1ull << 30 ) ) + all / 16 <= room + dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes;
+	};
+	// ... if not: the camera walks first and says which cells it looks in (GpuMerge::asked): a byte a pixel and more, so that few cells share
+	//  a bit. The store starts again at a quarter of a hit a pixel
+	auto mergeAsks = [&]( unsigned long long cap ) -> bool {
+		cerr << "gpu merge: the card has no room for " << cap << " lamp hits (" << mergeBytes( cap, 0 ) / ( 1024 * 1024 ) << " MiB): the camera walks first, and those near its looks are kept" << endl;
+		size_t bits = 1024;
+		while( bits < 8 * numPix && bits < ( (size_t)1 << 31 ) ) bits <<= 1;
+		if( !mergeRoom( numPix / 4 ) || !dMergeAsked.alloc( bits / 8 ) || !dMergeLooked.alloc( numPix * sizeof( unsigned ) ) ){
+			cerr << "gpu: out of device memory (--merge: the cells that the camera looks in)" << endl;
+			return false;
+		}
+		P.merge.asked = dMergeAsked.as<unsigned>();  P.merge.askedMask = (unsigned)( bits - 1 );
+		P.merge.looked = dMergeLooked.as<unsigned>();
 		return true;
 	};
 	auto placeRoom = [&]( unsigned long long cap ) -> bool {
@@ -3345,16 +3498,15 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	}
 	if( merging ){
 		const ::merge::Store& S = scene.merges;
-		// the store's first size: a quarter of a hit a lamp path
 		const unsigned long long zero[MERGE_COUNTS] = {};
-		if( !mergeRoom( mergeEach / 4 ) || !dMergeCount.alloc( sizeof( unsigned ) ) || !dMergeCounts.alloc( sizeof( zero ) ) ){
+		if( !mergeRoom( 0 ) || !dMergeCount.alloc( sizeof( unsigned ) ) || !dMergeCounts.alloc( sizeof( zero ) ) ){
 			cerr << "gpu: out of device memory (--merge)" << endl;
 			return false;
 		}
 		CUDA_CHECK( cudaMemcpy( dMergeCounts.p, zero, sizeof( zero ), cudaMemcpyHostToDevice ) );
 		P.merge.count = dMergeCount.as<unsigned>();  P.merge.counts = dMergeCounts.as<unsigned long long>();
 		P.merge.ref = (float)S.ref;  P.merge.eye = make_float3( (float)S.eye[0], (float)S.eye[1], (float)S.eye[2] );
-		P.merge.paths = (float)mergeEach;  P.merge.again = 0;
+		P.merge.paths = (float)mergeEach;
 		P.merge.widest = S.classes() ? 1 : 0;
 		P.merge.passTime = -1.0f;
 		P.merge.passLambda = 0.0f;
@@ -3364,6 +3516,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			P.fogRays.count = dFogCount.as<unsigned>();
 		}
 		pathSize.start( mostMs, 0.0, (size_t)1 << 18, 1024, (size_t)1 << 28 );
+		placeSize.start( mostMs, 0.0, (size_t)1 << 18, 1024, (size_t)1 << 28 );
 		// mrt-212 (mray.cc renderMerged)
 		P.places.every = (unsigned)scene.lampPathsEach() * nearjoin::THIN;
 		P.places.ask = (float)scene.nearAsk();
@@ -3373,21 +3526,25 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			P.places.count = dPlaceCount.as<unsigned>();
 		}
 	}
-	// lamp paths from .. to - 1 of the picture's (again: a second time, for the store only: programs.cu lampAdd)
-	auto mergeLamps = [&]( unsigned long long from, unsigned long long to, int again ) -> bool {
+	// pass k's lamp paths, each or, for its places alone, one in P.places.every. brings: LampBrings
+	auto mergeLamps = [&]( int k, int brings ) -> bool {
+		const bool few = brings == LAMP_PLACES, again = !few && !( brings & LAMP_PICTURE );
+		const unsigned step = few ? P.places.every : 1u;
+		const unsigned long long from = (unsigned long long)k * mergeEach, count = ( mergeEach + step - 1 ) / step;
+		LaunchSize& size = few ? placeSize : pathSize;
 		sbt.raygenRecord = dRgLamps.dptr();
-		pathSize.begin( to - from );
-		for( unsigned long long at = from; pathSize.more(); ){
+		size.begin( count );
+		for( unsigned long long at = 0; size.more(); ){
 			LaunchParams L = P;
-			L.lamp.first = at;  L.merge.again = again;
-			const unsigned long long w = pathSize.next();
+			L.lamp.first = from + at * step;  L.lamp.step = step;  L.merge.brings = brings;
+			const unsigned long long w = size.next();
 			float launchMs = 0.0f;
-			if( !timedLaunch( L, pipeline, sbt, (unsigned)w, 1, again ? "lamp paths again" : "lamp paths", (double)at / ( (double)P.sampleCount * (double)mergeEach ), launchMs ) ) return false;
+			if( !timedLaunch( L, pipeline, sbt, (unsigned)w, 1, few ? "lamp paths, for their places" : again ? "lamp paths again" : "lamp paths", ( k + (double)at / (double)count ) / (double)P.sampleCount, launchMs ) ) return false;
 			at += w;  mergeMs += launchMs;
 			if( again ) againMs += launchMs;
-			pathSize.took( launchMs );
+			size.took( launchMs );
 		}
-		pathSize.end( P.sampleCount - (int)( to / ( to - from ) ) );
+		size.end( P.sampleCount - ( k + 1 ) );
 		sbt.raygenRecord = dRg.dptr();
 		return true;
 	};
@@ -3409,7 +3566,8 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		for( int l = 0; l < nearjoin::LISTS; l++ ) placesKept[l] += P.places.num[l];
 		return true;
 	};
-	auto mergePass = [&]( int k ) -> bool {
+	//  camera: its walk before the lamp paths, where the store asks for one
+	auto mergePass = [&]( int k, auto&& camera ) -> bool {
 		const bool near = P.places.ask > 0.0f;
 		for( int l = 0; l < nearjoin::LISTS; l++ )		// (merge::Store::begin: the pass's before)
 			P.places.K[l] = !near ? 0.0f : k == 0 ? 1.0f / 3.0f : P.places.num[l] ? P.places.paths / (float)P.places.num[l] : 0.0f;
@@ -3429,32 +3587,44 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( scene.camMotion.on() ) P.merge.eye = F3( scene.eyeAt( scene.passTimes[k] ) );		// mrt-209 (mray.cc renderMerged)
 		}
 		P.merge.coef = (float)coef;  P.merge.inv0 = (float)( 1.0 / ( 2.0 * coef * S.ref ) );
-		for( int again = 0; ; again++ ){
+		// the lamp paths, until all that is kept of them has room: `todo` is what they still have to bring
+		int todo = LAMP_HITS | LAMP_PICTURE | ( near ? LAMP_PLACES : 0 );
+		bool asked = false;
+		for( int turn = 0; ; turn++ ){
 			unsigned kept = 0, places = 0, fog = 0;
-			auto t = clock::now();
-			if( P.fogRays.on ) CUDA_CHECK( cudaMemcpy( dFogCount.p, &fog, sizeof( fog ), cudaMemcpyHostToDevice ) );
-			CUDA_CHECK( cudaMemcpy( dMergeCount.p, &kept, sizeof( kept ), cudaMemcpyHostToDevice ) );
-			if( near ) CUDA_CHECK( cudaMemcpy( dPlaceCount.p, &places, sizeof( places ), cudaMemcpyHostToDevice ) );
-			CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );
-			CUDA_CHECK( cudaDeviceSynchronize() );		// (its time is its own)
-			storeMs += ms( t );
-			if( !mergeLamps( (unsigned long long)k * mergeEach, (unsigned long long)( k + 1 ) * mergeEach, again ) ) return false;
-			t = clock::now();
-			CUDA_CHECK( cudaMemcpy( &kept, dMergeCount.p, sizeof( kept ), cudaMemcpyDeviceToHost ) );
-			if( near ) CUDA_CHECK( cudaMemcpy( &places, dPlaceCount.p, sizeof( places ), cudaMemcpyDeviceToHost ) );
-			if( P.fogRays.on ) CUDA_CHECK( cudaMemcpy( &fog, dFogCount.p, sizeof( fog ), cudaMemcpyDeviceToHost ) );
-			storeMs += ms( t );
-			if( kept <= P.merge.cap && places <= P.places.cap && fog <= P.fogRays.cap ){
-				mergeKept += kept;
+			const bool start = !mergeSized;		// (its size: below)
+			const bool first = P.merge.asked && !asked;		// (the camera's walk is still to come, and it needs the places alone)
+			const int brings = start || first ? todo & LAMP_PLACES : todo;
+			if( brings ){
+				auto t = clock::now();
+				if( P.fogRays.on ) CUDA_CHECK( cudaMemcpy( dFogCount.p, &fog, sizeof( fog ), cudaMemcpyHostToDevice ) );
+				CUDA_CHECK( cudaMemcpy( dMergeCount.p, &kept, sizeof( kept ), cudaMemcpyHostToDevice ) );
+				if( near ) CUDA_CHECK( cudaMemcpy( dPlaceCount.p, &places, sizeof( places ), cudaMemcpyHostToDevice ) );
+				CUDA_CHECK( cudaMemset( dMergeHead.p, 0xFF, dMergeHead.bytes ) );
+				CUDA_CHECK( cudaDeviceSynchronize() );		// (its time is its own)
+				storeMs += ms( t );
+				if( !mergeLamps( k, brings ) ) return false;
+				todo &= ~( brings & LAMP_PICTURE );
 				t = clock::now();
-				if( near && !placesInOrder( places ) ) return false;
-				placesMs += ms( t );
-				return !P.fogRays.on || fogTree( fog );
+				CUDA_CHECK( cudaMemcpy( &kept, dMergeCount.p, sizeof( kept ), cudaMemcpyDeviceToHost ) );
+				if( near ) CUDA_CHECK( cudaMemcpy( &places, dPlaceCount.p, sizeof( places ), cudaMemcpyDeviceToHost ) );
+				if( P.fogRays.on ) CUDA_CHECK( cudaMemcpy( &fog, dFogCount.p, sizeof( fog ), cudaMemcpyDeviceToHost ) );
+				storeMs += ms( t );
 			}
-			t = clock::now();
-			// some were lost: the same paths again into a store that holds them all, without their own picture
-			if( again ){ cerr << "gpu: --merge: pass " << k << " kept " << kept << " hits, " << places << " places and " << fog << " hits in the fog the second time, more than the " << P.merge.cap << ", " << P.places.cap << " and " << P.fogRays.cap << " of the first" << endl;  return false; }
-			if( P.fogRays.on && fog > 0 ){		// (before any larger store: over the limit it ends here)
+			// some were lost: the same paths again, with room for them all
+			const bool more = kept > P.merge.cap || places > P.places.cap || fog > P.fogRays.cap;
+			if( more && turn > 4 ){
+				cerr << "gpu: --merge: pass " << k << " kept " << kept << " hits, " << places << " places and " << fog << " hits in the fog, more than the " << P.merge.cap << ", " << P.places.cap << " and " << P.fogRays.cap << " of the store made for them" << endl;
+				return false;
+			}
+			if( ( brings & LAMP_PLACES ) && places <= P.places.cap ){
+				const auto t = clock::now();
+				if( !placesInOrder( places ) ) return false;
+				placesMs += ms( t );
+				todo &= ~LAMP_PLACES;
+			}
+			const auto t = clock::now();
+			if( P.fogRays.on && fog > 0 && more ){		// (before any larger store: over the limit it ends here)
 				const unsigned long long cap = fog > P.fogRays.cap ? (unsigned long long)fog + fog / 4 : P.fogRays.cap;
 				OptixBuildInput in;
 				OptixAccelBuildOptions how;
@@ -3462,9 +3632,23 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				if( !fogFits( fog, cap, in, how, sizes ) || ( fog > P.fogRays.cap && !fogRoom( cap ) ) ) return false;
 			}
 			if( places > P.places.cap && !placeRoom( (unsigned long long)places + places / 4 ) ) return false;
-			if( kept > P.merge.cap && !mergeRoom( (unsigned long long)kept + kept / 4 ) ) return false;
-			mergeGrown++;
-			storeMs += ms( t );
+			// does the store fit? Only now is it known what is free: the places have their room, and OptiX took its stacks with the first launch.
+			//  Its first size: a quarter of a hit a lamp path
+			const unsigned long long cap = start ? mergeEach / 4 : kept > P.merge.cap ? (unsigned long long)kept + kept / 4 : P.merge.cap;
+			const bool fits = P.merge.asked || mergeFits( cap );
+			if( !( !fits ? mergeAsks( cap ) : cap > P.merge.cap ? mergeRoom( cap ) : true ) ) return false;
+			mergeSized = true;
+			if( more ) mergeGrown++;
+			if( start || more || !fits ){ storeMs += ms( t );  continue; }
+			if( first ){
+				CUDA_CHECK( cudaMemset( dMergeAsked.p, 0, dMergeAsked.bytes ) );
+				CUDA_CHECK( cudaMemset( dMergeLooked.p, 0, dMergeLooked.bytes ) );
+				if( !camera( WALK_ASKS ) ) return false;
+				asked = true;
+				continue;
+			}
+			mergeKept += kept;
+			return !P.fogRays.on || fogTree( fog );
 		}
 	};
 	auto traceLamps = [&]( unsigned long long count ) -> bool {
@@ -3636,18 +3820,19 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// one camera sample of every pixel, band by band; after( L ) after each. Or (mrt-209) of the pixels in L.noise.list, by
 	//  rows of the list, whose bands have a height of their own: these are the costly pixels. So have the glare's first
 	//  pass's, which have no lamp paths to look for
-	LaunchSize camSize, listSize, aimSize;
+	LaunchSize camSize, listSize, aimSize, takeSize;
 	unsigned long long listLaunches = 0;
 	bool listLed = false;
 	camSize.start( mostMs, P.adaptive || P.noiseMode ? fewMs : 0.0, rowBand, 8, maxBand );		// (those two finish pixels early: no two passes are alike)
 	listSize.start( mostMs, fewMs, rowBand, 8, maxBand );		// (nor are two lists)
+	takeSize.start( mostMs, fewMs, rowBand, 8, maxBand );		// (the second of two walks: few samples a row)
 	aimSize.start( mostMs, 0.0, rowBand, 8, maxBand );
 	auto launchRows = [&]( LaunchParams& L, auto&& after ) -> bool {
 		const unsigned rows = L.noise.list ? ( L.noise.listed + camIn.numX - 1 ) / camIn.numX : camIn.numY;
-		LaunchSize& size = L.noise.list ? listSize : L.camAim.hits ? aimSize : camSize;
+		LaunchSize& size = L.merge.walk == WALK_TAKES ? takeSize : L.noise.list ? listSize : L.camAim.hits ? aimSize : camSize;
 		const int passes = L.camAim.hits ? optics::aimPassSamples( P.sampleCount ) : L.pilot ? ADAPT_BASE : P.sampleCount;
-		const char* const work = L.camAim.hits ? "the glare's first pass" : L.pilot ? "the pilot's camera paths" : L.noise.list ? "camera paths, the noisy pixels' extra ones" : "camera paths";
-		if( L.noise.list ){		// (where one long path takes the time, a list's launches may be as long as the camera's own)
+		const char* const work = L.merge.walk == WALK_TAKES ? "camera paths, those that looked for lamp hits" : L.camAim.hits ? "the glare's first pass" : L.pilot ? "the pilot's camera paths" : L.noise.list ? "camera paths, the noisy pixels' extra ones" : "camera paths";
+		if( L.noise.list && L.merge.walk != WALK_TAKES ){		// (where one long path takes the time, a list's launches may be as long as the camera's own)
 			size.most = std::max( mostMs, LaunchSize::HARDLY * camSize.usual );
 			size.few = std::max( fewMs, 0.5 * camSize.usual );
 			if( camSize.settled && !listLed ){ listLed = true;  size.now = std::max( size.now, camSize.now / 4 ); }		// (its pixels are the dearer ones)
@@ -3772,7 +3957,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 	// mrt-209 (noise_samples.h): each pass, 1 to rule.most samples a pixel by the noise around it in the passes before
 	noise::Plan more;
 	DevBuf dMoreCount, dMoreList, dMoreFirst, dMoreHad;
-	std::vector<float4> moreFirst;				// each pixel's first sample of the pass
+	std::vector<float4> moreFirst, moreSecond, moreSum, moreNow;	// each pixel's first sample of the pass; its second, where all take two; the sums before that one and after
 	std::vector<unsigned> moreListed;			// [s]: the pixels that take more than s samples, the first so many of the list
 	double moreMs = 0.0;
 	if( opt.noise.most > 1 && !P.noiseMode && !P.adaptive ){
@@ -3785,24 +3970,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		P.noise.had = dMoreHad.as<unsigned>();  P.noise.extras = noise::extrasMost( more.rule, P.sampleCount );
 		moreFirst.resize( numPix );
 	}
-	// the pass is made: its first samples to the plan, new counts and their list to the card
+	// the plan's counts and their list to the card
+	auto moreSend = [&]() -> bool {
+		const int most = more.rule.most;
+		std::vector<unsigned> at( most + 1, 0 ), list( numPix );		// the longest counts first, each kind in the picture's order
+		std::vector<unsigned char> count( numPix );
+		for( size_t i = 0; i < numPix; i++ ) at[count[i] = (unsigned char)more.samples( i )]++;
+		moreListed.assign( most, 0 );
+		for( int s = most - 1; s >= 1; s-- ) moreListed[s] = at[s + 1] + ( s + 1 < most ? moreListed[s + 1] : 0 );
+		for( int c = 1; c <= most; c++ ) at[c] = c < most ? moreListed[c] : 0;
+		for( size_t i = 0; i < numPix; i++ ) list[at[count[i]]++] = (unsigned)i;
+		CUDA_CHECK( cudaMemcpy( dMoreCount.p, count.data(), numPix, cudaMemcpyHostToDevice ) );
+		CUDA_CHECK( cudaMemcpy( dMoreList.p, list.data(), numPix * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
+		cerr << "gpu: noise samples: from pass " << more.done << " on " << more.perPass() << " a pixel on average, " << 100.0 * more.atMost() << "% take " << most << endl;
+		return true;
+	};
+	// the pass is made: its first samples to the plan
 	auto moreCounts = [&]() -> bool {
 		if( !more.asks() ){ more.idle();  return true; }
 		const auto t = clock::now();
 		CUDA_CHECK( cudaMemcpy( moreFirst.data(), dMoreFirst.p, dMoreFirst.bytes, cudaMemcpyDeviceToHost ) );
-		const bool changed = more.add( [&]( size_t i, float* c ){ c[0] = moreFirst[i].x;  c[1] = moreFirst[i].y;  c[2] = moreFirst[i].z; } );
-		if( changed ){
-			const int most = more.rule.most;
-			std::vector<unsigned> at( most + 1, 0 ), list( numPix );		// the longest counts first, each kind in the picture's order
-			for( unsigned char c : more.count ) at[c]++;
-			moreListed.assign( most, 0 );
-			for( int s = most - 1; s >= 1; s-- ) moreListed[s] = at[s + 1] + ( s + 1 < most ? moreListed[s + 1] : 0 );
-			for( int c = 1; c <= most; c++ ) at[c] = c < most ? moreListed[c] : 0;
-			for( size_t i = 0; i < numPix; i++ ) list[at[more.count[i]]++] = (unsigned)i;
-			CUDA_CHECK( cudaMemcpy( dMoreCount.p, more.count.data(), numPix, cudaMemcpyHostToDevice ) );
-			CUDA_CHECK( cudaMemcpy( dMoreList.p, list.data(), numPix * sizeof( unsigned ), cudaMemcpyHostToDevice ) );
-			cerr << "gpu: noise samples: from pass " << more.done << " on " << more.perPass() << " a pixel on average, " << 100.0 * more.atMost() << "% take " << most << endl;
-		}
+		const bool two = more.pair();
+		const bool changed = more.add( [&]( size_t i, float* c ){ c[0] = moreFirst[i].x;  c[1] = moreFirst[i].y;  c[2] = moreFirst[i].z; },
+			[&]( size_t i, float* c ){ c[0] = moreSecond[i].x;  c[1] = moreSecond[i].y;  c[2] = moreSecond[i].z; } );
+		if( ( changed || two != more.pair() ) && !moreSend() ) return false;
 		moreMs += ms( t );
 		return true;
 	};
@@ -3832,14 +4023,30 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( merging ) piece[i] += lampPic[i];
 		}
 		if( !opt.pieces->save( pieceOf, piece ) ) return false;
+		if( more.on() && pieceOf + 1 < opt.pieces->count() ){		// (mrt-223: what the next piece's counts hang on)
+			pieces::Set::Counts had( numPix ), places( P.places.num, P.places.num + nearjoin::LISTS );
+			CUDA_CHECK( cudaMemcpy( had.data(), dMoreHad.p, dMoreHad.bytes, cudaMemcpyDeviceToHost ) );
+			if( !opt.pieces->savePlan( pieceOf + 1, more, had, places ) ) return false;
+		}
 		piecesMs += ms( t );
 		cerr << "pieces: " << opt.pieces->path( pieceOf ) << " saved" << endl;
 		return true;
 	};
-	if( opt.pieces && ( P.adaptive || P.noiseMode || more.on() || P.filmCells || opt.wantAov || ( P.lamp.on && !merging ) ) ){
-		cerr << "gpu: --pieces: not with adaptive or noise-target sampling, noise samples, film grains, AOVs or lamp paths without merging" << endl;
+	if( opt.pieces && ( P.adaptive || P.noiseMode || P.filmCells || opt.wantAov || ( P.lamp.on && !merging ) ) ){
+		cerr << "gpu: --pieces: not with adaptive or noise-target sampling, film grains, AOVs or lamp paths without merging" << endl;
 		return false;
 	}
+	int goOn = 0;		// mrt-223: with noise samples the pieces are made in their order, from this one on (pieces.h)
+	if( opt.pieces && more.on() ){
+		pieces::Set::Counts had( numPix, 0 ), places( nearjoin::LISTS, 0 );
+		goOn = opt.pieces->goOn( more, had, places );
+		if( goOn > 0 && goOn < opt.pieces->count() ){
+			if( !moreSend() ) return false;
+			CUDA_CHECK( cudaMemcpy( dMoreHad.p, had.data(), dMoreHad.bytes, cudaMemcpyHostToDevice ) );
+			for( int l = 0; l < nearjoin::LISTS; l++ ) P.places.num[l] = places[l];
+		}
+	}
+	const double takenBefore = more.taken;
 	size_t active = numPix;
 	double sampled = 0.0;		// noise mode: samples taken, all pixels
 	// adaptive: launches 0 .. ADAPT_BASE-1 are the pilot, then the pixels' own samples 0 ..
@@ -3849,15 +4056,46 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 		CUDA_CHECK( cudaMemset( dLampOut.p, 0, dLampOut.bytes ) );
 		P.lamp.unit = (float)scene.lampUnit( (double)( (unsigned long long)P.sampleCount * mergeEach ) );
 	}
+	// a pass's camera samples: one of every pixel, and the extra ones (mrt-209): a launch for the first of every pixel that takes one, one for
+	//  the second, .. walk: CameraWalk; in the second of two walks only the samples that looked for lamp hits go, each in its launch
+	auto camera = [&]( int walk ) -> bool {
+		LaunchParams L = P;
+		L.merge.walk = walk;  L.merge.sample = 0;
+		if( more.on() && walk != WALK_TAKES ){
+			CUDA_CHECK( cudaMemset( dMoreFirst.p, 0, dMoreFirst.bytes ) );
+			if( more.pair() ) moreSecond.assign( numPix, make_float4( 0.0f, 0.0f, 0.0f, 0.0f ) );
+		}
+		if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( !P.pilot ); } ) ) return false;
+		if( !more.on() ) return true;
+		for( int s = 1; s < (int)moreListed.size() && moreListed[s] > 0; s++ ){
+			L.seed = noise::extraSeed( P.seed );
+			L.noise.list = dMoreList.as<unsigned>();  L.noise.listed = moreListed[s];  L.noise.seed = P.seed;
+			L.merge.sample = s;
+			const bool two = s == 1 && more.pair();		// (what this launch adds to the sums is each pixel's second sample, over its count)
+			if( two ){
+				moreSum.resize( numPix );  moreNow.resize( numPix );
+				CUDA_CHECK( cudaMemcpy( moreSum.data(), dAccum.p, dAccum.bytes, cudaMemcpyDeviceToHost ) );
+			}
+			if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( true ); } ) ) return false;
+			if( two ){
+				CUDA_CHECK( cudaMemcpy( moreNow.data(), dAccum.p, dAccum.bytes, cudaMemcpyDeviceToHost ) );
+				for( size_t i = 0; i < numPix; i++ ){
+					const float m = (float)more.samples( i );
+					moreSecond[i].x += m * ( moreNow[i].x - moreSum[i].x );  moreSecond[i].y += m * ( moreNow[i].y - moreSum[i].y );  moreSecond[i].z += m * ( moreNow[i].z - moreSum[i].z );
+				}
+			}
+		}
+		return true;
+	};
 	for( int j = 0; j < pilotN + P.sampleCount; j++ ){
 		const int k = j < pilotN ? j : j - pilotN;
-		if( opt.pieces && k % opt.pieces->each == 0 ) pieceOf = opt.pieces->have( k / opt.pieces->each ) ? -1 : k / opt.pieces->each;
+		if( opt.pieces && k % opt.pieces->each == 0 ) pieceOf = ( more.on() ? k / opt.pieces->each < goOn : opt.pieces->have( k / opt.pieces->each ) ) ? -1 : k / opt.pieces->each;
 		if( opt.pieces && pieceOf < 0 ) continue;		// (on disk)
 		passesMade++;
 		P.sampleIndex = k;
-		if( merging && !mergePass( k ) ) return false;
 		P.pilot = j < pilotN;
 		P.seed = P.pilot ? opt.pilotSeed : seed;
+		if( merging && !mergePass( k, camera ) ) return false;
 		// noise mode: at 16, 32, 64 ... the error test (mray.cc noiseRound) decides who goes on
 		if( P.noiseMode && k >= 16 && ( k & ( k - 1 ) ) == 0 ){
 			if( !noiseRoundGpu( dDec, dDecA, dRefine, camIn.numX, camIn.numY, opt.noiseTarget, active ) ) return false;
@@ -3869,41 +4107,35 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 				return false;
 			// the pilot only decides: none of it stays in the image
 			CUDA_CHECK( cudaMemset( dAccum.p, 0, dAccum.bytes ) );
-			CUDA_CHECK( cudaMemset( dAlb.p, 0, dAlb.bytes ) );
-			CUDA_CHECK( cudaMemset( dNor.p, 0, dNor.bytes ) );
-			CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
+			if( aovPix ){
+				CUDA_CHECK( cudaMemset( dAlb.p, 0, dAlb.bytes ) );
+				CUDA_CHECK( cudaMemset( dNor.p, 0, dNor.bytes ) );
+				CUDA_CHECK( cudaMemset( dInk.p, 0, dInk.bytes ) );
+			}
 			if( P.filmCells ) CUDA_CHECK( cudaMemset( dFilm.p, 0, dFilm.bytes ) );
 		}
-		if( more.on() ) CUDA_CHECK( cudaMemset( dMoreFirst.p, 0, dMoreFirst.bytes ) );
 		// noise mode: the image's sample k, then the decision buffer's (mray.cc noiseTile):
 		//  same k and active pixels, the pilot seed, its own sums, no AOVs or film cells
-		for( int pass = 0; pass < ( P.noiseMode ? 2 : 1 ); pass++ ){
+		if( P.noiseMode ){
 			LaunchParams L = P;
-			if( pass == 1 ){
-				L.seed = opt.pilotSeed;
-				L.accum = dDec.as<float4>();  L.accumA = dDecA.as<float4>();
-				L.wantAov = 0;  L.filmCells = nullptr;
-			}
-			if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( pass == 0 && !P.pilot ); } ) ) return false;
+			if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( true ); } ) ) return false;
+			L = P;
+			L.seed = opt.pilotSeed;
+			L.accum = dDec.as<float4>();  L.accumA = dDecA.as<float4>();
+			L.wantAov = 0;  L.filmCells = nullptr;
+			if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( false ); } ) ) return false;
 		}
-		if( more.on() ){		// mrt-209: the extra samples of this pass, a launch for the first of every pixel that takes one, one for the second, ..
-			for( int s = 1; s < (int)moreListed.size() && moreListed[s] > 0; s++ ){
-				LaunchParams L = P;
-				L.seed = noise::extraSeed( P.seed );
-				L.noise.list = dMoreList.as<unsigned>();  L.noise.listed = moreListed[s];  L.noise.seed = P.seed;
-				if( !launchRows( L, [&]( const LaunchParams& ){ return thinDrain( true ); } ) ) return false;
-			}
-			if( !moreCounts() ) return false;
-		}
+		else if( !camera( P.merge.asked ? WALK_TAKES : WALK_WHOLE ) ) return false;
+		if( more.on() && !moreCounts() ) return false;
 		if( opt.pieces && k + 1 == opt.pieces->to( pieceOf ) && !savePiece() ) return false;
 		int pct = 100 * ( j + 1 ) / ( pilotN + P.sampleCount );
 		if( pct / 25 != lastPct / 25 ){ cerr << "gpu render: " << pct << "%" << endl;  lastPct = pct; }
 	}
 	P.seed = seed;
 	const double tCamera = ms( tRender );
-	const double perPixel = more.on() ? more.taken / (double)numPix : opt.pieces ? passesMade : P.sampleCount;		// (samples, for the reports)
+	const double perPixel = more.on() ? ( more.taken - takenBefore ) / (double)numPix : opt.pieces ? passesMade : P.sampleCount;		// (samples, for the reports)
 	if( opt.pieces ) cerr << "pieces: " << passesMade << " of " << P.sampleCount << " passes made now, the others were on disk; reading back and saving " << (int)piecesMs << " ms" << endl;
-	if( more.on() ) cerr << "gpu: noise samples: " << perPixel << " a pixel on average in " << P.sampleCount << " passes, at most " << more.rule.most
+	if( more.on() ) cerr << "gpu: noise samples: " << perPixel << " a pixel on average in " << passesMade << " passes, at most " << more.rule.most
 		<< " a pass, for a grain of " << more.rule.goal << "; the counting " << (int)moreMs << " ms" << endl;
 	if( P.lamp.on && !opt.pieces && !( merging ? lampRead( (unsigned long long)P.sampleCount * mergeEach ) : traceLamps( P.sampleCount ) ) ) return false;
 	if( merging && passesMade ){
@@ -3920,7 +4152,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< (double)c[MERGE_LATER_ASKED] / n << " looks a camera sample, " << ( c[MERGE_LATER_ASKED] ? (double)c[MERGE_LATER_TAKEN] / (double)c[MERGE_LATER_ASKED] : 0.0 ) << " hits taken a look" << endl;
 		if( scene.isSpectralOn() ) cerr << "gpu lamp paths: with spectra, met a pass: metal or layers " << (double)c[MERGE_LANES_LAYER] / passesMade << ", wax or skin " << (double)c[MERGE_LANES_BODY] / passesMade
 			<< ", dyes that gave out light " << (double)c[MERGE_LANES_DYE] / passesMade << ", fog or volumes " << (double)c[MERGE_LANES_FOG] / passesMade << ", dispersive glass " << (double)c[MERGE_LANES_RAINBOW] / passesMade << endl;		// (mrt-202, LampLaneCounts)
-		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes ) / ( 1024 * 1024 ) << " MiB, enlarged " << mergeGrown
+		cerr << "gpu merge: the store: " << P.merge.cap << " hits, " << ( dMergeHits.bytes + dMergeHead.bytes + dMergeLanes.bytes ) / ( 1024 * 1024 ) << " MiB" << ( P.merge.asked ? ", of the hits near the camera's looks alone" : "" ) << ", enlarged " << mergeGrown
 			<< " times; the passes' lamp paths " << (long long)mergeMs << " ms" << endl;
 		// (what can be told from here. The looks into the store and the near join's rays are inside the camera's launches)
 		cerr << "gpu merge: times: the lamp paths, their hits put in the store as they go, " << mergeMs << " ms, of it " << againMs << " ms a second time for a larger store; the store emptied and enlarged "
@@ -3984,6 +4216,9 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			<< " rays), counting points " << counting << " (" << c[IMAGE_RAYS] - imageMarkRays << " rays): " << ( imageMarkPoints + counting ) / all << " of the " << (unsigned long long)all
 			<< " points of full cells" << endl;
 	}
+#ifdef MRT_STEP_CLOCK
+	if( !stepSay() ) return false;
+#endif
 	cerr << "gpu: launch size, the camera's: " << camSize.say( camIn.numX, "rows" ) << endl;
 	if( listLaunches ) cerr << "gpu: launch size, the noisy pixels' extra samples: " << listSize.say( camIn.numX, "rows" ) << endl;
 	if( dJoinCounts.p ){
@@ -4029,6 +4264,7 @@ bool gpuRender( Scene& scene, const GpuCameraIn& camIn, const GpuRenderOptions& 
 			if( !opt.pieces->save( -1, still ) ) return false;
 		}
 		if( !opt.pieces->picture( image ) ) return false;
+		if( more.on() ) opt.pieces->dropPlans();
 		cerr << "gpu: traced in " << (int)tTrace << " ms (" << ( (double)numPix * perPixel / ( tTrace * 1e3 ) )
 			<< " M samples/s); total on the GPU " << (int)ms( t0 ) << " ms" << endl;
 		return true;

@@ -8,6 +8,7 @@
 //  the branches kept (T, k) with it: the two agree to a float's rounding
 
 static __forceinline__ __device__ void imageCount( int what, float light = -1.0f ){
+	if( !FIRST_WALK ) return;
 	atomicAdd( params.lampSeen.counts + what, light < 0.0f ? 1ull : (unsigned long long)( fminf_( light, 1e12f ) * 1024.0f + 0.5f ) );
 }
 
@@ -219,18 +220,18 @@ static __device__ __noinline__ float imageWeight( float3 camD, float k, float T,
 		if( seen > params.lampSeen.n * params.lampSeen.limit ) imageCount( IMAGE_STRONG );
 		return 1.0f;
 	}
-	if( of != IMAGE_OF_LAMP ) atomicAdd( params.lampSeen.counts + ( of == IMAGE_OF_SKY ? IMAGE_BY_CAMERA_S : IMAGE_BY_CAMERA_G ), imageFixed( seen / params.lampSeen.n ) );
+	if( of != IMAGE_OF_LAMP ){ if( FIRST_WALK ) atomicAdd( params.lampSeen.counts + ( of == IMAGE_OF_SKY ? IMAGE_BY_CAMERA_S : IMAGE_BY_CAMERA_G ), imageFixed( seen / params.lampSeen.n ) ); }
 	else imageCount( mirror ? IMAGE_BY_CAMERA_M : IMAGE_BY_CAMERA, seen );
 	imageCount( of == IMAGE_OF_SKY ? IMAGE_FINDS_S : of == IMAGE_OF_GLOW ? IMAGE_FINDS_G : mirror ? IMAGE_FINDS_M : IMAGE_FINDS );
 #ifdef MRT_CAMERA_LENS
-	if( camFar ) atomicAdd( params.lampSeen.counts + IMAGE_BY_CAMERA_T, imageFixed( seen / params.lampSeen.n ) );
+	if( camFar && FIRST_WALK ) atomicAdd( params.lampSeen.counts + IMAGE_BY_CAMERA_T, imageFixed( seen / params.lampSeen.n ) );
 #endif
 	const float cam = params.lampSeen.n * k;
 	// mrt-193: against the points of the cell the sample fell into
 	const GpuImages& G = params.lampSeen;
 	const int mark = G.marks[(size_t)( x * G.cells ) + (size_t)( y * G.cells ) * ( (size_t)C.w * G.cells )];
 	const float w = cam / ( cam + (float)( imageInCell( G.open[(int)x + (int)y * C.w], mark ) * G.cells * G.cells ) * imageShare( T ) );
-	if( of != IMAGE_OF_LAMP ) atomicAdd( G.counts + IMAGE_CAM_WEIGHED_F, imageFixed( seen / G.n * w ) );		// (the report's: what is in the picture)
+	if( of != IMAGE_OF_LAMP ){ if( FIRST_WALK ) atomicAdd( G.counts + IMAGE_CAM_WEIGHED_F, imageFixed( seen / G.n * w ) ); }		// (the report's: what is in the picture)
 	else imageCount( IMAGE_CAM_WEIGHED, seen * w * 1024.0f );
 	return w;
 }
@@ -247,7 +248,7 @@ static __device__ __noinline__ float thinWeight( float3 camD, double x, double y
 			listed = l.light == light && ( light >= 0 || ( dot( d, l.at ) > 0.0f && dot( off, off ) <= l.sinR * l.sinR ) );
 		}
 		if( !listed ) return 1.0f;
-		if( !finite3( e ) ) return 0.0f;		// (before it takes a place)
+		if( !finite3( e ) || !FIRST_WALK ) return 0.0f;		// (before it takes a place; a sample's second walk finds what its first one listed)
 		const uint3 idx = optixGetLaunchIndex();
 		const GpuThinRay& r = G.thinRays[(unsigned long long)idx.y * params.cam.numX + idx.x];
 		const unsigned at = atomicAdd( G.thinCount, 1u );

@@ -271,12 +271,38 @@ MRT_HD float3 procBumpNormalF( const GpuProcTex& T, const float* M, float3 n, fl
 
 //////////// images ////////////
 
-MRT_HD float3 imageTexel( const GpuImage& I, int x, int y ){
-	x %= I.w;  if( x < 0 ) x += I.w;
-	y %= I.h;  if( y < 0 ) y += I.h;
-	const float* c = &I.rgb[3 * ( (size_t)y * I.w + x )];
-	return f3( c[0], c[1], c[2] );
+// v / most for a whole v of 0..most, most 255 or 65535, to the last bit as the processor's
+//  division (image_texture.cc `unit`): the product with 1 / most, and one step by what it is
+//  off. (The programs are built with -use_fast_math, whose own division is not exact.)
+MRT_HD float texelUnit( float v, float most, float inv ){
+#if defined( __CUDA_ARCH__ )
+	const float q = __fmul_rn( v, inv );
+	return __fmaf_rn( __fmaf_rn( -q, most, v ), inv, q );
+#else
+	const float q = v * inv;
+	return fmaf( fmaf( -q, most, v ), inv, q );
+#endif
 }
+// texel i of values kept that way
+MRT_HD float3 texelOf( const unsigned char* px, TexelForm form, size_t i ){
+	if( form == TEXEL_FLOAT ){
+		const float* c = (const float*)px + 3 * i;
+		return f3( c[0], c[1], c[2] );
+	}
+	const bool byte = form == TEXEL_BYTE;
+	const unsigned char* b = px + 3 * i;
+	const unsigned short* s = (const unsigned short*)px + 3 * i;
+	const float most = byte ? 255.0f : 65535.0f, inv = byte ? 1.0f / 255.0f : 1.0f / 65535.0f;
+	return f3( texelUnit( byte ? b[0] : s[0], most, inv ), texelUnit( byte ? b[1] : s[1], most, inv ),
+		texelUnit( byte ? b[2] : s[2], most, inv ) );
+}
+MRT_HD float3 imageTexelL( const GpuImage& I, int l, int x, int y ){
+	const int w = I.lw[l], h = I.lh[l];
+	x %= w;  if( x < 0 ) x += w;
+	y %= h;  if( y < 0 ) y += h;
+	return texelOf( I.px + I.off[l], l == 0 ? I.form : I.formSmall, (size_t)y * w + x );
+}
+MRT_HD float3 imageTexel( const GpuImage& I, int x, int y ){ return imageTexelL( I, 0, x, y ); }
 // image_texture::sample: bilinear, wrapping; texel centres at (i + 0.5) / w, v up
 MRT_HD float3 imageSample( const GpuImage& I, float u, float v ){
 	const float x = u * I.w - 0.5f, y = ( 1.0f - v ) * I.h - 0.5f;
@@ -289,13 +315,6 @@ MRT_HD float3 imageSample( const GpuImage& I, float u, float v ){
 	return ( a * ( 1 - tx ) + b * tx ) * ( 1 - ty ) + ( c * ( 1 - tx ) + d * tx ) * ty;
 }
 // image_texture::filter: pbrt-v4's EWA over the mip pyramid (see image_texture.h)
-MRT_HD float3 imageTexelL( const GpuImage& I, int l, int x, int y ){
-	const int w = I.lw[l], h = I.lh[l];
-	x %= w;  if( x < 0 ) x += w;
-	y %= h;  if( y < 0 ) y += h;
-	const float* c = I.rgb + I.off[l] + 3 * ( (size_t)y * w + x );
-	return f3( c[0], c[1], c[2] );
-}
 MRT_HD float3 imageEwa( const GpuImage& I, int level, float s, float t, float ds0, float dt0, float ds1, float dt1 ){
 	if( level >= I.levels ) return imageTexelL( I, I.levels - 1, 0, 0 );
 	const int lw = I.lw[level], lh = I.lh[level];
@@ -359,8 +378,7 @@ MRT_HD float3 legacyTexel( const GpuImage& I, float x, float y ){
 	int mx = (int)floorf( x * I.w ), my = (int)floorf( y * I.h );
 	mx = mx < 0 ? 0 : mx > I.w - 1 ? I.w - 1 : mx;
 	my = my < 0 ? 0 : my > I.h - 1 ? I.h - 1 : my;
-	const float* c = &I.rgb[3 * ( (long long)mx + (long long)my * I.w )];
-	return f3( c[0], c[1], c[2] );
+	return texelOf( I.px, I.form, (size_t)my * I.w + mx );
 }
 
 // what a hit needs for its textures (programs.cu fills it)
@@ -412,7 +430,7 @@ MRT_HD bool tfBaryGradients( const GpuTriangle& T, float3& g1, float3& g2 ){
 }
 // texfilter::uvDerivs
 MRT_HD bool tfUvDerivs( const TexHit& h, float& dudx, float& dvdx, float& dudy, float& dvdy ){
-	if( !h.fpValid || !h.T || h.moved || !h.tri || !h.tri->hasUV ) return false;
+	if( !h.fpValid || !h.T || h.moved || !h.tri || !( h.tri->has & TRI_UV ) ) return false;
 	float3 g1, g2;
 	if( !tfBaryGradients( *h.T, g1, g2 ) ) return false;
 	const GpuTriTex& t = *h.tri;
@@ -505,13 +523,13 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 			if( phi < 0 ) phi += 2 * PI;
 			c = legacyTexel( I, ( phi + PI ) / ( 2 * PI ), ( PI - theta ) / PI );
 		}
-		else if( h.tri && h.tri->quad ){
-			const float3 M = h.p - h.tri->q0, U = h.tri->qU, V = h.tri->qV;
+		else if( h.tri && ( h.tri->has & TRI_QUAD ) ){
+			const float3 M = h.p - h.tri->t0, U = h.tri->t1, V = h.tri->t2;
 			c = legacyTexel( I, dot( M, U ) / dot( U, U ), dot( M, V ) / dot( V, V ) );
 		}
 		// a face that is not a quad keeps its colour, as on the CPU
 	}
-	if( ( T.colorMap >= 0 || T.normalMap >= 0 || T.roughMap >= 0 || T.specMap >= 0 ) && h.tri && h.tri->hasUV ){
+	if( ( T.colorMap >= 0 || T.normalMap >= 0 || T.roughMap >= 0 || T.specMap >= 0 ) && h.tri && ( h.tri->has & TRI_UV ) ){
 		const GpuTriTex& t = *h.tri;
 		const float b0 = 1.0f - h.b1 - h.b2;
 		const float u = ( t.uv0.x * b0 + t.uv1.x * h.b1 + t.uv2.x * h.b2 ) * T.uScale;
@@ -528,12 +546,12 @@ MRT_HD float3 surfaceAlbedo( const GpuMaterial& m, const GpuImage* images, const
 				mo->rough = clampf( imageLook( images[T.roughMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
 			if( T.specMap >= 0 )
 				mo->spec = clampf( imageLook( images[T.specMap], u, v, dudx, dvdx, dudy, dvdy, filt ).x, 0.0f, 1.0f );
-			if( T.slopeMap >= 0 && filt && t.hasTangent ){
+			if( T.slopeMap >= 0 && filt && ( t.has & TRI_TANGENT ) ){
 				const float3 s2 = imageLook( images[T.slopeMap], u, v, dudx, dvdx, dudy, dvdy, true );
 				mo->bumpVar = 0.5f * T.normalStrength * T.normalStrength * fmaxf_( 0.0f, s2.z - s2.x * s2.x - s2.y * s2.y );
 			}
 		}
-		if( T.normalMap >= 0 && t.hasTangent ){
+		if( T.normalMap >= 0 && ( t.has & TRI_TANGENT ) ){
 			float3 nn = n;
 			const float nl = length( nn );
 			float3 tg = t.t0 * b0 + t.t1 * h.b1 + t.t2 * h.b2;

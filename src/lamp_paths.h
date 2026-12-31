@@ -215,7 +215,7 @@ struct LampTracer {
 //  what one side takes for shared. [0]: the lamp lights a surface past the first (three makers),
 //  [1]: by way of glass or a mirror (two), [2] (mrt-203): it lights a point of the fog or a volume, [3]: a light without
 //  a size lights any of them (two: no bounce meets it; by way of glass the lamp paths alone, not counted), [4]: the
-//  glowing gas does (two)
+//  glowing gas does (three)
 struct LampCheck {
 	enum { KINDS = 5 };
 	bool on = false;

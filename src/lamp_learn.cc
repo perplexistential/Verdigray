@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 
 using namespace std;
 
@@ -177,6 +178,63 @@ void mix( vector<LampAim>& to, vector<LampAim> balls, double share ){
 }
 }
 
+void Worth::add( const vector<Part>& parts, size_t size, const vector<float>& bright ){
+	auto value = [&]( double v, uint32_t pixel ) -> double { return pixel < bright.size() && bright[pixel] > 0.0f ? v / bright[pixel] : 0.0; };
+	struct Of { double v2 = 0.0, w = 0.0; };
+	vector<Of> of( starts.size() );		// (a lamp path's finds are one, as in Learner::add)
+	for( const Part& p : parts ){
+		for( const Hit& h : p.hits ) if( h.path < of.size() ){
+			const double v = value( h.v, h.pixel );
+			of[h.path].v2 += v * v;  of[h.path].w += v * v * h.w;
+		}
+		for( const Own& o : p.own ) if( const double v = value( o.v, o.pixel ); v > 0.0 ) finds.push_back( { (float)( v * v * o.count ), o.w } );
+		for( const Shade& h : p.shades ) if( const double v = value( 1.0, (uint32_t)h.pixel ); v > 0.0 ){
+			Shades& s = shades[h.samples];
+			s.n++;  s.v2 += h.v2 * v * v;
+		}
+	}
+	for( const Of& o : of ) if( o.v2 > 0.0 ) finds.push_back( { (float)o.v2, (float)( o.w / o.v2 ) } );
+	samples += (double)size;
+}
+double Worth::noise( double more, int k ) const {
+	double will = 0.0;
+	for( const Find& f : finds ) will += f.v2 / max( 1e-9, 1.0 - f.w + f.w * more );
+	if( k > 0 ) for( const auto& [ R, of ] : shades ) if( k < R ) will += of.v2 * ( 1.0 / k - 1.0 / R );
+	return will;
+}
+double Worth::shadowRays( int k ) const {
+	double n = 0.0;
+	for( const auto& [ R, of ] : shades ) n += of.n * ( k > 0 ? min( k, R ) : R );
+	return samples > 0.0 ? n / samples : 0.0;
+}
+Worth::Best Worth::best( int most, int was, double eyeRays, double lampRays ) const {
+	const int all = shades.empty() ? 1 : shades.rbegin()->first;
+	vector<int> ks = { 0 };		// (0 first: all)
+	for( int k = 1; k < all; k += max( 1, k / 4 ) ) ks.push_back( k );
+	const double eye = eyeRays - shadowRays( 2 );
+	auto time = [&]( int n, int k ){ return EYE_RAY * eye + SHADOW_RAY * shadowRays( k ) + ( k > 0 ? CHOICE * shadowRays( 0 ) : 0.0 ) + n * lampRays; };
+	struct Of { int n, k;  double noise, cost; };
+	vector<Of> of;
+	double least = numeric_limits<double>::infinity();
+	const double shade = noise( 1.0, 0 );
+	vector<double> add;
+	for( int k : ks ) add.push_back( noise( 1.0, k ) - shade );
+	for( int n = most; n > 0; n-- ){
+		const double lamp = noise( (double)n / was, 0 );
+		for( size_t i = 0; i < ks.size(); i++ ){
+			of.push_back( { n, ks[i], lamp + add[i], ( lamp + add[i] ) * time( n, ks[i] ) } );
+			least = min( least, of.back().cost );
+		}
+	}
+	// of all that are nearly the best the one with the least noise
+	const Of* it = &of[0];
+	if( least > 0.0 ){
+		it = nullptr;
+		for( const Of& o : of ) if( o.cost <= ( 1.0 + NEARLY ) * least && ( !it || o.noise < it->noise ) ) it = &o;
+	}
+	return { it->n, it->k, of[0].noise > 0.0 ? it->noise / of[0].noise : 1.0, time( it->n, it->k ) / time( most, 0 ) };
+}
+
 void Learner::add( vector<Part>& parts, const vector<float>& bright ){
 	if( !passes++ ) places.clear();		// (the first look)
 	struct Of { double v2 = 0.0, w = 0.0; };
@@ -235,11 +293,11 @@ void Learner::start( const vector<gmVector3>& looked, const vector<LampAim>& thi
 
 // How the paths that are not learned are shared out, by the lists, where the camera's went, and evenly: give as they are without finds. The finds say which of them bring light
 //  (a spot's paths to a thing outside its cone bring none): shares by which the least of their variance is left, but each keeps a part of what it had, for what is not found yet
-void Learner::share( From of, double* give, const vector<LampAim>& met, double paths, double sceneR, double more ) const {
+void Learner::share( From of, double* give, const vector<LampAim>& things, const vector<LampAim>& met, double paths, double sceneR, double more ) const {
 	const size_t n = items[of].size();
 	if( n < FEWEST || !( paths > 0.0 ) ) return;
 	LampAims only[3];
-	for( int j = 0; j < 2; j++ ){ vector<LampAim> b;  if( give[j] > 0.0 ) mix( b, j ? met : listed, 1.0 );  put( only[j], b ); }
+	for( int j = 0; j < 2; j++ ){ vector<LampAim> b;  if( give[j] > 0.0 ) mix( b, j ? met : things, 1.0 );  put( only[j], b ); }
 	struct Of { double q, a, b[3]; };		// v^2 x how many, 1 - w, and by a share: w x its paths over those that were
 	vector<Of> f;
 	const size_t step = 1 + n / SOME;
@@ -266,6 +324,29 @@ void Learner::share( From of, double* give, const vector<LampAim>& met, double p
 	for( int j = 0; j < 3; j++ ) give[j] = ( 1.0 - sure ) * give[j] + sure * ( KEPT * give[j] + ( 1.0 - KEPT ) * x[j] );
 }
 
+vector<LampAim> Learner::used( double sceneR ) const {
+	vector<LampAim> things = listed;
+	if( places.size() < FEWEST ) return things;
+	const double least = LEAST * sceneR;
+	const size_t step = 1 + places.size() / LOOKS;
+	double was = 0.0, sum = 0.0;
+	vector<double> use;
+	for( const LampAim& b : things ){
+		const double r2 = max( b.r * b.r, least * least );
+		double s = 0.0;
+		for( size_t i = 0; i < places.size(); i += step ){
+			const Seen& q = places[i];
+			const double x = q.at[0] - b.c.x, y = q.at[1] - b.c.y, z = q.at[2] - b.c.z;
+			s += q.v / max( x * x + y * y + z * z, r2 );
+		}
+		use.push_back( b.p * sqrt( r2 * s ) );
+		was += b.p;  sum += use.back();
+	}
+	if( !( was > 0.0 && sum > 0.0 ) ) return things;
+	for( size_t k = 0; k < things.size(); k++ ) things[k].p = KEPT * things[k].p / was + ( 1.0 - KEPT ) * use[k] / sum;
+	return things;
+}
+
 vector<LampAim> Learner::meets( double sceneR ) const {
 	const double least = LEAST * sceneR;
 	vector<LampAim> met;
@@ -288,9 +369,9 @@ LampAims Learner::settle( From of, double paths, double sceneR, double more ) co
 	double give[3] = { listed.empty() ? 0.0 : LISTED, places.size() < FEWEST ? 0.0 : MET, EVEN };
 	const double some = 1.0 / ( give[0] + give[1] + give[2] );
 	for( double& g : give ) g *= some;
-	const vector<LampAim> met = meets( sceneR );
-	share( of, give, met, paths, sceneR, more );
-	if( !listed.empty() ) mix( balls, listed, give[0] );
+	const vector<LampAim> met = meets( sceneR ), things = used( sceneR );
+	share( of, give, things, met, paths, sceneR, more );
+	if( !things.empty() ) mix( balls, things, give[0] );
 	a.listed = (int)balls.size();
 	if( !met.empty() ) mix( balls, met, give[1] );
 	a.seen = (int)balls.size() - a.listed;
@@ -377,7 +458,7 @@ LampAims Learner::again( const LampAims& taught, double sceneR ) const {
 	for( int j = 0; j < 3; j++ ) a.give[j] = !here[j] ? 0.0 : taught.give[j] > 0.0 ? taught.give[j] / known * ( 1.0 - fresh ) : usual[j] / all;
 	vector<LampAim> balls;
 	const double rest = 1.0 - a.learned;
-	if( here[0] ) mix( balls, listed, a.give[0] * rest );
+	if( here[0] ) mix( balls, used( sceneR ), a.give[0] * rest );
 	a.listed = (int)balls.size();
 	if( here[1] ) mix( balls, meets( sceneR ), a.give[1] * rest );
 	a.seen = (int)balls.size() - a.listed;

@@ -438,7 +438,7 @@ def main():
                     help="also keep each frame's linear light, before the tone map: frame_NNNN.pfm (--gpu)")
     ap.add_argument("--pieces", type=int, metavar="N",
                     help="keep a frame on disk N passes at a time, as linear files with its seed in their names "
-                         "(src/pieces.h): a stopped run loses at most one (--gpu; implies --linear, needs --noise-samples off)")
+                         "(src/pieces.h): a stopped run loses at most one (--gpu; implies --linear)")
     ap.add_argument("--keep-pieces", action="store_true", help="keep a frame's pieces once the frame is finished")
     ap.add_argument("--noise-samples", metavar="V", help="mray --noise-samples: on, off or M[,GRAIN] (default: the scene's)")
     ap.add_argument("--texture-filter", choices=["on", "off"],
@@ -608,7 +608,8 @@ def main():
             say_once(i, "".join(err))
             progress(k, png)
             if a.pieces and not a.keep_pieces:    # the frame is whole and has its name: its pieces have done their work
-                for old in glob.glob(glob.escape(linear_of(i)[:-4]) + ".s*.of*.pfm"):
+                stem = glob.escape(linear_of(i)[:-4])
+                for old in glob.glob(stem + ".s*.of*.pfm") + glob.glob(stem + ".s*.of*.plan*"):
                     os.remove(old)
 
         # all that mray says, a run after the other: its clock lines tell where the time went

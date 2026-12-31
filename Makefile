@@ -68,6 +68,11 @@ ifeq ($(GPU),1)
   #  checkout. Rewritten on each build (WSL empties /tmp when the distro stops).
   NVCC_FIXED_DIR ?= /tmp/verdigray-nvcc-$(shell id -u)
   override CXXFLAGS += -DMRAY_HAVE_GPU -I$(OPTIX_DIR)/include -I$(CUDA_DIR)/include
+  # STEP_CLOCK=1 (mrt-223, to measure only): the card's programs time each step (gpu/programs.cu stepTook)
+  ifeq ($(STEP_CLOCK),1)
+    override CXXFLAGS += -DMRT_STEP_CLOCK
+    override NVCCFLAGS += -DMRT_STEP_CLOCK
+  endif
   LDLIBS   += -L$(CUDA_DIR)/lib64 -L$(CUDA_DIR)/lib -lcudart_static -ldl -lrt
   SRCS     += src/gpu/gpu_host.cc
   $(info mray: GPU=1: building mray --gpu (CUDA $(CUDA_DIR), OptiX $(OPTIX_DIR)))

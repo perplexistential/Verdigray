@@ -685,6 +685,7 @@ class Scene{
 		void lampThinReport( void );
 		// one step of the integer picture of that many lamp paths (LampTracer::start)
 		int lampPathsEach( void ) const { return lamp.each; }
+		int shadowRays = 0;		// mrt-223 (gpu/shared/one_shadow.h): for all lamps with a size and glowing surfaces, at a path's first surface; 0: one for each light sample. (learnAims)
 		void lampPathsEach( int n ){ lamp.each = n; }		// (learnAims: before the picture's first path; every weight reads it)
 		double eyeFogReach( void ) const;	// mrt-212 (gpu/shared/eye_fog.h), for LampTracer::eyeFog; 0: none
 		double eyeFogGain( const LampCam& cam, const gmVector3& x, const gmVector3& d ) const;		// the lamp paths' extra point at x of the fog, over their own
@@ -933,13 +934,16 @@ class Scene{
 		};
 		bool   glowHued = false;		// a spectral scene with gas that glows by a spectrum of its own (Volume::bySpectrum): by is used
 		gmVector3 volumeGlow( const gmVector3& o, const gmVector3& d, double tMax, bool proxied, surface_t* in, double lambda, GlowLanes* by = nullptr );
-		std::vector<mrt::GlowGrid> gasGrids;		// mrt-203: the same for the lamp paths that start in the gas, aimed at or not
+		// the glowing volumes' grids (gpu/shared/glow_grid.h): lamp paths start in them, and, gasAimed, surfaces and smoke send rays at them (mrt-167)
+		std::vector<mrt::GlowGrid> gasGrids;
+		bool gasAimed = false;
 		double gasTop = 0.0;						// the brightest gas seen in making them (per unit of sigma_t)
 		std::vector<std::vector<float>> glowGridData;		// what they point to
 		// lamp::ratio for the glow that comes to p along w (a unit vector away from p), `seen` as there; 0: no lamp path brings it
 		double gasRatio( const gmVector3& p, const gmVector3& w, double seen );
 		// all the glow a ray from p along wi brings, as a bounce that way would find it
 		//  (first: times this, up to a sheet that lamp paths end at, or past `room` of the others; in, lambda, by: volumeGlow's, at p)
+		gmVector3 glowToward( const gmVector3& p, const gmVector3& wi, double time, double first, int room, surface_t* in, double lambda, GlowLanes* by = nullptr );
 		double mediaTr( const gmVector3& o, const gmVector3& d, double tMax ){
 			double tr = fogOn ? fogTr( o, d, tMax ) : 1.0;
 			if( !volumes.empty() && tr > 0.0 ) tr *= volumesTr( o, d, tMax );

@@ -63,6 +63,7 @@ using namespace std;
 #include "displace.h"
 #include "finds.h"
 #include "lamp_learn.h"
+#include "near_check.h"
 #include "options.h"
 #include "lamp_table.h"
 #include <random>
@@ -196,8 +197,8 @@ static int        noiseMax = 1024;
 static bool       noiseMode = false;
 
 // mrt-202, `noise_samples` / --noise-samples (gpu/shared/noise_samples.h): more camera samples where the picture is noisy,
-//  counted pass by pass (renderMerged; the card: gpu_host.cc). On unless the scene or the command line says off
-static mrt::noise::Rule sceneNoiseSamples;
+//  counted pass by pass (renderMerged; the card: gpu_host.cc). Off unless the scene or the command line asks for it (mrt-223)
+static mrt::noise::Rule sceneNoiseSamples = { 0 };	// most 0: the scene says nothing
 static bool readNoiseSamples( const std::string& v, mrt::noise::Rule& rule ){		// on, off, or the most samples a pixel and pass[,the grain]
 	mrt::noise::Rule r;
 	char end = 0;
@@ -211,6 +212,7 @@ static bool readNoiseSamples( const std::string& v, mrt::noise::Rule& rule ){		/
 }
 static mrt::noise::Rule noiseRule = { 1 };	// this picture's; most 1: off
 static mrt::noise::Plan noisePlan;
+static std::vector<gmVector3> noiseSecond;	// the same of its second, where it takes one
 static std::vector<gmVector3> noiseFirst;	// for the counts: the light of each pixel's first sample of a pass, by the pixel its ray left FROM, though
 										//  the lens may send wavelengths to other pixels (lensWide)
 static std::vector<uint32_t> noiseHad;	// a pixel's extra samples so far: the next one's place in their sequence
@@ -785,7 +787,6 @@ static uint64_t learnBlockSeed( long long block ){
 	k.add( block );
 	return k.h;
 }
-#ifdef MRAY_HAVE_GPU
 // --pieces: a number for all that makes a picture's light: the scene's text, the size and times of every file read for
 //  it, this program and its options. The seed, the passes and the size stand in the pieces' own names and heads
 static uint64_t pictureKey( int argc, char* argv[], const std::string& text ){
@@ -801,7 +802,6 @@ static uint64_t pictureKey( int argc, char* argv[], const std::string& text ){
 	if( learnBlockOf.on() ) key.add( LampTable::sum( learnBlockOf.table.text() ) );		// (the places a block's frames share)
 	return key.h;
 }
-#endif
 
 // mray --sequence: the last picture's surfaces, out of the scene while the next one is
 //  read, with what tells whether that one has the same: their part of the scene file
@@ -1699,14 +1699,14 @@ static void mergeTile( int tile ){
 			int cell, slice;
 			samplePlan( px, py, mergePass, cell, slice );
 			if( noisePlan.on() ){		// mrt-202: as many as the pixels around it ask for, and their mean
-				const int m = noisePlan.count[i];
+				const int m = noisePlan.samples( i );
 				pixSamp.share = 1.0 / m;
 				for( int j = 0; j < m; j++ ){
 					sampleFar = gmVector3();
 					const gmVector3 c = j == 0 ? samplePixel( px, py, cell, slice, mergePass )
 						: samplePixel( px, py, cell, slice, (int)noiseHad[i]++, mrt::noise::extraSeed( seed ), mrt::noise::extrasMost( noiseRule, nSqrd ) );
 					finalImage[i] += c * pixSamp.share;
-					if( j == 0 ) noiseFirst[i] = c + sampleFar;
+					if( j < 2 ) ( j ? noiseSecond : noiseFirst )[i] = c + sampleFar;
 					if( wantAov ){ aovAlbedo[i] += pixSamp.albedo * pixSamp.share;  aovNormal[i] += pixSamp.normal * pixSamp.share;  aovInk[i] += (float)( pixSamp.ink * pixSamp.share ); }
 				}
 				pixSamp.share = 1.0;
@@ -1750,17 +1750,18 @@ static void learnTile( int tile ){
 static int learnStride = 1;
 static void learnCost( int k ){ mergeLampChunk( k * learnStride + learnStride / 2 ); }
 //  taught (mrt-212, lamp_table.h): nothing is learned: this picture has these places, and one pass says how many lamp paths it wants with them
+//  mrt-223: they say how many lamp paths are worth their time as well (learn::Worth); where no lamp path starts from what they teach, one pass of fewer pixels for that alone
 static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 	const size_t pixels = finalImage.size();
-	learnBlock = (unsigned)std::ceil( std::sqrt( (double)pixels / learn::PIXELS ) );
+	const bool places = scene.lampPathsFrom( learn::SKY ) + scene.lampPathsFrom( learn::SUN ) + scene.lampPathsFrom( learn::NEAR ) > 0.0;
+	if( !places && ( scene.settings.lampPathsEach > 0 || scene.lampPathsEach() < 2 ) ){ cerr << "lamp learn: off (no lamp path here starts from what it teaches)" << endl;  return; }
+	learnBlock = (unsigned)std::ceil( std::sqrt( (double)pixels / ( places ? learn::PIXELS : learn::PIXELS / 4.0 ) ) );
 	learnX = ( cam.numX + learnBlock - 1 ) / learnBlock;   learnY = ( cam.numY + learnBlock - 1 ) / learnBlock;
 	const size_t size = (size_t)learnX * learnY;
 	const int numTiles = (int)( ( learnX + TILE - 1 ) / TILE ) * (int)( ( learnY + TILE - 1 ) / TILE );
-	const double all = scene.lampPathsFrom( learn::SKY ) + scene.lampPathsFrom( learn::SUN ) + scene.lampPathsFrom( learn::NEAR );
-	if( !( all > 0.0 ) ){ cerr << "lamp learn: off (no lamp path here starts from what it teaches)" << endl;  return; }
 	scene.needAccel();
 	const auto t0 = std::chrono::steady_clock::now();
-	const int passes = taught ? 1 : std::min( 8, std::max( 1, nSqrd / 8 ) );		// (an eighth of the picture's, of a part of its pixels: with two, a small bright place that few paths find is met by luck, and dots stay. With a table from an earlier picture: one)
+	const int passes = taught || !places ? 1 : std::min( 8, std::max( 1, nSqrd / 8 ) );		// (an eighth of the picture's, of a part of its pixels: with two, a small bright place that few paths find is met by luck, and dots stay. With a table from an earlier picture: one)
 	const bool check = lampCheck.on, heavy = finds::on;
 	lampCheck.on = finds::on = false;
 	std::vector<unsigned char> marks = scene.lampMarksAll();
@@ -1780,8 +1781,10 @@ static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
 	}
 	learn::Learner learner;
+	learn::Worth worth;
+	const bool teach = places && !taught;
 	scene.lampLearnFrom( learner );
-	if( taught ) scene.lampAims( taught ); else scene.lampAims( learner );
+	if( taught ) scene.lampAims( taught ); else if( teach ) scene.lampAims( learner );
 	double thinking = 0.0, eyeRays = 0.0;
 	tilesQuiet = true;
 	for( mergePass = 0; mergePass < passes; mergePass++ ){
@@ -1824,7 +1827,8 @@ static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 		eyeRays = 0.0;
 		for( int k = 0; k < numTiles; k++ ) eyeRays += (double)learnParts[chunks + k].rays / (double)size;		// (a camera sample's, by the last table but one)
 		const auto t1 = std::chrono::steady_clock::now();
-		if( !taught ){ learner.add( learnParts, bright );  scene.lampAims( learner ); }
+		worth.add( learnParts, size, bright );
+		if( teach ){ learner.add( learnParts, bright );  scene.lampAims( learner ); }
 		thinking += std::chrono::duration<double>( std::chrono::steady_clock::now() - t1 ).count();
 	}
 	const int probes = std::min( chunks, std::max( 16, chunks / 16 ) ), eachWas = scene.lampPathsEach();
@@ -1840,8 +1844,13 @@ static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 	}
 	lampRays /= paths;
 	if( !( scene.settings.lampPathsEach > 0 ) && lampRays > 0.0 ){
-		scene.lampPathsEach( std::min( eachWas, std::max( learn::FEW, (int)std::lround( learn::WORK * eyeRays / lampRays ) ) ) );
-		if( !taught ) scene.lampAims( learner, scene.lampPathsEach() / (double)eachWas );
+		const int most = !places ? eachWas : std::min( eachWas, std::max( learn::FEW, (int)std::lround( learn::WORK * eyeRays / lampRays ) ) );
+		const learn::Worth::Best best = worth.best( most, eachWas, eyeRays, lampRays );
+		scene.lampPathsEach( best.each );
+		scene.shadowRays = best.shadows;
+		if( teach ) scene.lampAims( learner, best.each / (double)eachWas );
+		cerr << "lamp learn: of at most " << most << " lamp paths a camera sample " << best.each << " are worth their time, and of " << worth.shadowRays( 0 ) << " shadow rays for the lamps and glowing surfaces at its first surface "
+			<< worth.shadowRays( best.shadows ) << " (" << best.shadows << " a point; 0: all), by " << worth.count() << " finds: the variance that hangs on them is then " << best.noise << " times as large, the time " << best.time << endl;
 	}
 	tilesQuiet = false;
 	std::vector<learn::Part>().swap( learnParts );
@@ -1857,9 +1866,9 @@ static void learnAims( int numThreads, const LampAims* taught = nullptr ){
 	lampCheck.on = check;
 	finds::on = heavy;
 	finds::lampPart( 1.0 / ( (double)pixels * nSqrd * scene.lampPathsEach() ) );
-	if( !taught ) cerr << "lamp learn: " << passes << " passes thrown away, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s (" << thinking << " of them for the places); ";
-	if( !taught ) for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) if( scene.lampPathsFrom( of ) > 0.0 ) cerr << ( of == learn::SKY ? "the sky's: " : of == learn::SUN ? "the suns': " : "the lamps': " ) << scene.lampAimsSay( of ) << " by " << learner.finds( of ) << " finds; ";
-	if( !taught ) cerr << "then fixed" << endl;
+	if( teach ) cerr << "lamp learn: " << passes << " passes thrown away, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s (" << thinking << " of them for the places); ";
+	if( teach ) for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) if( scene.lampPathsFrom( of ) > 0.0 ) cerr << ( of == learn::SKY ? "the sky's: " : of == learn::SUN ? "the suns': " : "the lamps': " ) << scene.lampAimsSay( of ) << " by " << learner.finds( of ) << " finds; ";
+	if( teach ) cerr << "then fixed" << endl;
 	cerr << "lamp learn: " << eyeRays << " rays a camera sample, " << lampRays << " a lamp path: " << scene.lampPathsEach() << " lamp paths a camera sample (" << eachWas << " in the passes thrown away)" << endl;
 }
 // mrt-212 (lamp_table.h): what the learning of this picture hangs on beside its lamps
@@ -1884,14 +1893,15 @@ static void learnOrRead( int numThreads ){
 		const char* what = T.settings != settings ? "settings" : T.lamps != lamps ? "lamps" : nullptr;
 		if( !what && !dark ){
 			if( B.last ){		// (its last frame: how many lamp paths does that one want?)
-				if( scene.lampPathsOn() && scene.merges.on && scene.lampPathsFrom( learn::SKY ) + scene.lampPathsFrom( learn::SUN ) + scene.lampPathsFrom( learn::NEAR ) > 0.0 ){
+				if( scene.lampPathsOn() && scene.merges.on ){
 					learnAims( numThreads, T.aims );
-					T.each = std::max( T.each, scene.lampPathsEach() );
+					T.more( scene.lampPathsEach(), scene.shadowRays );
 				}
 				return;
 			}
 			scene.lampAims( T.aims );
 			if( T.each > 0 ) scene.lampPathsEach( std::min( T.each, scene.lampPathsEach() ) );
+			scene.shadowRays = T.shadows;
 			finds::lampPart( 1.0 / ( (double)finalImage.size() * nSqrd * scene.lampPathsEach() ) );
 			cerr << "lamp learn: block " << B.block << ": its table is read, " << scene.lampPathsEach() << " lamp paths a camera sample, " << std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() << " s" << endl;
 			if( T.where != where ) cerr << "lamp learn: block " << B.block << ": the lamps stand or shine otherwise than in its first frame: the table stays (more noise at most)" << endl;
@@ -1907,12 +1917,14 @@ static void learnOrRead( int numThreads ){
 	if( !B.only ) return;
 	LampTable& T = B.table;
 	T = LampTable();
-	T.made = B.made;  T.where = where;  T.settings = settings;  T.lamps = lamps;  T.each = any ? scene.lampPathsEach() : 0;
+	T.made = B.made;  T.where = where;  T.settings = settings;  T.lamps = lamps;  T.each = any ? scene.lampPathsEach() : 0;  T.shadows = scene.shadowRays;
 	for( const learn::From of : { learn::SKY, learn::SUN, learn::NEAR } ) T.aims[of] = scene.lampAims( of );
 }
+static gmVector3 lampPixel( size_t i );
 // the camera's samples and the lamp paths of a picture of nSqrd samples a pixel; lampPixel() is added after.
 //  lamps false (mrt-202, `noise_samples` where no lamp paths are): the camera's passes alone
-static void renderMerged( int numThreads, int numTiles, bool lamps ){
+//  set (mrt-223, --pieces): the passes are kept on disk, those that are there are not made again, and finalImage is read back from them. false: a file failed
+static bool renderMerged( int numThreads, int numTiles, bool lamps, const pieces::Set* set = nullptr ){
 	const uint64_t size = finalImage.size();
 	scene.lampLists();
 	if( lamps ) learnOrRead( numThreads );
@@ -1921,8 +1933,13 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 		noisePlan.begin( (int)cam.numX, (int)cam.numY, nSqrd, noiseRule );
 		sum.assign( size, gmVector3() );
 		noiseFirst.assign( size, gmVector3() );
+		noiseSecond.assign( size, gmVector3() );
 		noiseHad.assign( size, 0 );
 	}
+	pieces::Set::Counts places( mrt::nearjoin::LISTS, 0 );
+	const int goOn = set && noisePlan.on() ? set->goOn( noisePlan, noiseHad, places ) : 0;
+	const double takenBefore = noisePlan.taken;
+	int made = 0;
 	double tPlan = 0.0;
 	lampPicture.reset( size );
 	mergeEach = size * scene.lampPathsEach();
@@ -1941,12 +1958,15 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 		scene.merges.ask = lamps ? scene.nearAsk() : 0.0;
 		scene.merges.placePaths = (double)( ( mergeEach + every - 1 ) / every );
 		scene.merges.joined = scene.merges.joinedLit = 0;
-		for( int l = 0; l < mrt::nearjoin::LISTS; l++ ){ scene.merges.placesKept[l] = 0;  scene.merges.lit[l].clear(); }
+		for( int l = 0; l < mrt::nearjoin::LISTS; l++ ){ scene.merges.placesKept[l] = 0;  scene.merges.lit[l].clear();  scene.merges.lit[l].resize( places[l] ); }		// (their number is all that is read)
 	}
 	tilesQuiet = true;
 	const auto t0 = std::chrono::steady_clock::now();
 	double tLamp = 0.0, tGrid = 0.0;
 	for( mergePass = 0; mergePass < nSqrd; mergePass++ ){
+		const int piece = set ? mergePass / set->each : 0;
+		if( set && ( noisePlan.on() ? piece < goOn : set->have( piece ) ) ){ mergePass = set->to( piece ) - 1;  continue; }		// (on disk)
+		made++;
 		const auto a = std::chrono::steady_clock::now();
 		if( !scene.passUs.empty() ) scene.setPassU( scene.passUs[mergePass] );
 		if( !scene.passTimes.empty() ){
@@ -1970,52 +1990,77 @@ static void renderMerged( int numThreads, int numTiles, bool lamps ){
 			lensGather();
 			const auto d = std::chrono::steady_clock::now();
 			if( !noisePlan.asks() ) noisePlan.idle();
-			else noisePlan.add( []( size_t i, float* v ){ for( int k = 0; k < 3; k++ ) v[k] = (float)noiseFirst[i][k]; } );
+			else noisePlan.add( []( size_t i, float* v ){ for( int k = 0; k < 3; k++ ) v[k] = (float)noiseFirst[i][k]; },
+				[]( size_t i, float* v ){ for( int k = 0; k < 3; k++ ) v[k] = (float)noiseSecond[i][k]; } );
 			for( size_t i = 0; i < size; i++ ){ sum[i] += finalImage[i];  finalImage[i] = gmVector3(); }
 			tPlan += std::chrono::duration<double>( std::chrono::steady_clock::now() - d ).count();
 			if( quarter ) cerr << "noise samples: " << noisePlan.taken / size / noisePlan.done << " a pixel and pass so far; next "
 				<< 100.0 * noisePlan.atMost() << "% of the pixels at " << noiseRule.most << endl;
 		}
+		if( set && mergePass + 1 == set->to( piece ) ){
+			lensGather();
+			std::vector<gmVector3>& light = noisePlan.on() ? sum : finalImage;
+			const double n = set->to( piece ) - set->from( piece );
+			for( size_t i = 0; i < size; i++ ) light[i] = light[i] / n + lampPixel( i ) * ( nSqrd / n );
+			if( !set->save( piece, light ) ) return false;
+			light.assign( size, gmVector3() );
+			lampPicture.reset( size );
+			for( int l = 0; l < mrt::nearjoin::LISTS; l++ ) places[l] = (unsigned)scene.merges.lit[l].size();
+			if( noisePlan.on() && piece + 1 < set->count() && !set->savePlan( piece + 1, noisePlan, noiseHad, places ) ) return false;
+			cerr << "pieces: " << set->path( piece ) << " saved" << endl;
+		}
 	}
-	if( noisePlan.on() ) finalImage.swap( sum );
+	if( set ){
+		if( !set->picture( finalImage, false ) ) return false;		// (what is made once a picture is added after, anew)
+		if( noisePlan.on() ) set->dropPlans();
+		cerr << "pieces: " << made << " of " << nSqrd << " passes made now, the others were on disk" << endl;
+	}
+	else if( noisePlan.on() ) finalImage.swap( sum );
 	tilesQuiet = false;
 	scene.setPassU( -1.0 );
 	scene.passTime = -1.0;
 	lensGather();
 	for( size_t i = 0; i < size; i++ ){
-		finalImage[i] = finalImage[i] / (double)nSqrd;
+		if( !set ) finalImage[i] = finalImage[i] / (double)nSqrd;
 		if( wantAov ){ aovAlbedo[i] = aovAlbedo[i] / (double)nSqrd;  aovNormal[i] = aovNormal[i] / (double)nSqrd;  aovInk[i] = aovInk[i] / nSqrd; }
 	}
+	if( !made ){		// (all was on disk)
+		noisePlan = mrt::noise::Plan();
+		scene.merges.on = false;
+		return true;
+	}
 	const merge::Store& m = scene.merges;
-	const double all = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count(), n = noisePlan.on() ? noisePlan.taken : (double)size * nSqrd;
+	const double all = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count(), n = noisePlan.on() ? noisePlan.taken - takenBefore : (double)size * made;		// (of the passes made now)
 	if( noisePlan.on() ){
-		cerr << "noise samples: grain " << noiseRule.goal << ", 1 to " << noiseRule.most << " samples a pixel and pass: " << n / size << " a pixel in " << nSqrd << " passes; "
+		cerr << "noise samples: grain " << noiseRule.goal << ", 1 to " << noiseRule.most << " samples a pixel and pass: " << n / size << " a pixel in " << made << " passes; "
 			<< all << " s, the counts " << tPlan << " of it" << endl;
 		noisePlan = mrt::noise::Plan();
 		std::vector<gmVector3>().swap( noiseFirst );
+		std::vector<gmVector3>().swap( noiseSecond );
 		std::vector<uint32_t>().swap( noiseHad );
 	}
-	if( !lamps ) return;
+	if( !lamps ) return true;
 	cerr << "merge: rad " << mergeStart << " pixel widths at the first pass, " << mergeStart * std::pow( (double)nSqrd, -1.0 / 6.0 ) << " at the last; "
-		<< (double)m.kept / nSqrd << " lamp hits kept a pass, " << (double)m.asked / n << " of the camera's samples looked, "
+		<< (double)m.kept / made << " lamp hits kept a pass, " << (double)m.asked / n << " of the camera's samples looked, "
 		<< ( m.asked ? (double)m.taken / (double)m.asked : 0.0 ) << " hits taken a look, of "
 		<< ( m.asked ? (double)m.tried / (double)m.asked : 0.0 ) << " in " << ( m.asked ? (double)m.cells / (double)m.asked : 0.0 ) << " cells; "
 		<< ( m.asked ? (double)m.limited / (double)m.asked : 0.0 ) << " of the looks with the radius at its limit" << endl;
-	if( n != (double)size * nSqrd ) cerr << "merge: (noise samples: the means below are of a camera sample, so a noisy pixel counts more than once)" << endl;
-	if( m.ask > 0.0 ) cerr << "merge: first points close to the eye: " << (double)m.placesKept[mrt::nearjoin::EVEN] / nSqrd << " lit places on matt surfaces and in fog and "
-		<< (double)m.placesKept[mrt::nearjoin::OTHER] / nSqrd << " on others kept a pass, " << (double)m.joined / n << " joins tried a camera sample, " << ( m.joined ? (double)m.joinedLit / (double)m.joined : 0.0 ) << " of those brought light" << endl;
+	if( n != (double)size * made ) cerr << "merge: (noise samples: the means below are of a camera sample, so a noisy pixel counts more than once)" << endl;
+	if( m.ask > 0.0 ) cerr << "merge: first points close to the eye: " << (double)m.placesKept[mrt::nearjoin::EVEN] / made << " lit places on matt surfaces and in fog and "
+		<< (double)m.placesKept[mrt::nearjoin::OTHER] / made << " on others kept a pass, " << (double)m.joined / n << " joins tried a camera sample, " << ( m.joined ? (double)m.joinedLit / (double)m.joined : 0.0 ) << " of those brought light" << endl;
 	else cerr << "merge: first points close to the eye are not joined to lit places (it needs lamp paths)" << endl;
 	cerr << "merge: " << all << " s: lamp paths " << tLamp << ", grid " << tGrid << ", camera " << all - tLamp - tGrid << endl;
 	cerr << "merge: eye, glass, first surface, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounce / n << " (" << m.byBounceW / n << " of it with a weight under 1), merged " << m.byMerge / n << endl;
 	cerr << "merge: the same with a sharp mirror share before the first surface: by the camera's bounce " << m.byBounceM / n << " (" << m.byBounceWM / n << " of it with a weight under 1), merged " << m.byMergeM / n << endl;
 	cerr << "merge: eye, glass or mirror, wax, its walk's exit, glass, lamp, unweighted, mean of a pixel: by the camera's bounce " << m.byBounceX / n << " (" << m.byBounceWX / n << " of it with a weight under 1), merged at the exit " << m.byMergeX / n << endl;
-	if( scene.isSpectralOn() ) cerr << "lamp paths: with spectra, met a pass: metal or layers " << lampLaneCounts.layer.exchange( 0 ) / nSqrd << ", wax or skin " << lampLaneCounts.body.exchange( 0 ) / nSqrd
-		<< ", dyes that gave out light " << lampLaneCounts.dye.exchange( 0 ) / nSqrd << ", fog or volumes " << lampLaneCounts.fog.exchange( 0 ) / nSqrd << ", dispersive glass " << lampLaneCounts.rainbow.exchange( 0 ) / nSqrd << endl;		// (mrt-202)
+	if( scene.isSpectralOn() ) cerr << "lamp paths: with spectra, met a pass: metal or layers " << lampLaneCounts.layer.exchange( 0 ) / made << ", wax or skin " << lampLaneCounts.body.exchange( 0 ) / made
+		<< ", dyes that gave out light " << lampLaneCounts.dye.exchange( 0 ) / made << ", fog or volumes " << lampLaneCounts.fog.exchange( 0 ) / made << ", dispersive glass " << lampLaneCounts.rainbow.exchange( 0 ) / made << endl;		// (mrt-202)
 	cerr << "merge: past narrow surfaces, at the path's widest" << ": " << (double)m.looksN / n
 		<< " looks a camera sample; unweighted, mean of a pixel: by the camera's bounce " << m.byBounceN / n << ", merged " << m.byMergeN / n << endl;
 	if( m.rays ) cerr << "merge: in the fog and the volumes, along whole rays behind highlights" << ": " << (double)m.raysN / n << " looks a camera sample, "
 		<< ( m.raysN ? (double)m.raysTook / (double)m.raysN : 0.0 ) << " hits taken a look, of " << (double)m.fogTree.at.size() << " kept in the last pass" << endl;
 	scene.merges.on = false;
+	return true;
 }
 static gmVector3 lampPixel( size_t i ){
 	return gmVector3( lampPicture.at( i, 0 ), lampPicture.at( i, 1 ), lampPicture.at( i, 2 ) )
@@ -2342,12 +2387,12 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //                  data the same as the last frame's are not built or sent again, a
 //                  `deforming` mesh (mesh.h) is rebuilt alone. OBJ files are parsed
 //                  once (CPU and GPU). movie.py --gpu uses it
-//   --pieces N     --gpu (mrt-195, pieces.h): the picture is kept on disk N passes at a time,
+//   --pieces N     (mrt-195, pieces.h) the picture is kept on disk N passes at a time,
 //                  each piece a linear file beside --linear-out's (or the line's linear=), with
 //                  the seed and the passes in its name. The pieces are passes of the one picture,
 //                  so their mean is that picture. A run that was stopped goes on with the first
 //                  piece that is missing. The files stay; movie.py removes them. Needs
-//                  noise_samples off, fixed sampling, and lamp paths merged or off
+//                  fixed sampling, and lamp paths merged or off; noise_samples may be on
 //   --pack-mesh SHAPE IN.obj POINTS [IN.obj POINTS ..]  no render: OBJ files of one mesh (its
 //                  shutter keys, its frames) as raw numbers, for mesh.h's `shape` (raw_mesh.h)
 //   --texture-filter on|off  filter textures over each pixel's footprint (default
@@ -2358,11 +2403,12 @@ static void developPicture( RenderSettings& rs, FILE* frameOut, int numThreads, 
 //   --noise-target T  (`integrator whitted`) sample each pixel until its noise estimate is under T (e.g.
 //                  0.01; 0 = off), up to --max-samples M (default 1024); overrides
 //                  the frame's `noise_target` / `max_samples` (renderNoiseTarget)
-//   --noise-samples on|off|M[,GRAIN]  (default on: 8,0.03) 1 to M camera samples a pixel in
+//   --noise-samples on|off|M[,GRAIN]  (default off; on: 8,0.03) 1 to M camera samples a pixel in
 //                  each of the n x n passes, more where the passes before are noisy around it,
 //                  until a pixel's grain in the finished picture is about GRAIN of its light;
 //                  overrides the frame's `noise_samples` (gpu/shared/noise_samples.h). Not
-//                  with film grains or the check --lamp-check
+//                  with film grains or the check --lamp-check. It was on by default before:
+//                  8,0.03 gives that back; without it the same n is grainier and faster
 //   --relief-check  for each displaced surface that was one flat plane: cast 10000
 //                  rays straight down onto it and compare the hit's height with the
 //                  height field (max and RMS error), then exit (no image)
@@ -2376,6 +2422,7 @@ int main( int argc, char* argv[] )
 	int cliLampEach = 0;
 	int cliIntegrator = -1, cliTonemap = -1, cliCaustics = -1, cliLampPaths = -1, cliLampLens = -1, cliGlareLampPaths = -1, cliLensLamps = -1, cliGlowAlongRay = -1, cliGlossLightSamples = -1, cliGlareAimed = -1, cliLampImages = -1;
 	bool reliefCheck = false;	// --relief-check
+	long nearRays = 0;			// --near-check
 	double cliExposure = NAN;
 	double cliBloom = NAN, cliGlare = NAN;
 	bool cliBloomEye = false;
@@ -2439,7 +2486,7 @@ int main( int argc, char* argv[] )
 		options::gone( "--guiding-train", "T", "" ),
 		options::gone( "--guiding-spatial", "C", "" ),
 		options::gone( "--even-light-samples", "on|off", "off" ),
-		options::gone( "--aim-at-glow", "on|off", "off" ),
+		options::gone( "--aim-at-glow", "on|off", "on" ),
 		options::gone( "--lamp-wavelengths", "on|off", "off" ),
 		options::gone( "--relief-points", "on|off", "off" ),
 		options::gone( "--hair-lamps", "on|off", "off" ),
@@ -2512,6 +2559,7 @@ int main( int argc, char* argv[] )
 		flag( "--print-mean", printMean ),
 		value( "--mean-rect", "X0 Y0 X1 Y1", []( Values v ){ for( int k = 0; k < 4; k++ ) meanRects.push_back( atoi( v[k] ) ); } ),
 		flag( "--relief-check", reliefCheck ),
+		value( "--near-check", "N", [&]( Values v ){ nearRays = std::max( 0L, atol( v[0] ) ); } ),		// (processor) near_check.h
 		flag( "--heavy-check", heavyCheck ),		// (processor) the heaviest finds by path kind (finds.h)
 		flag( "--lamp-check", lampCheck.on ),		// (processor) the shared light by each of its makers alone
 		// sound instead of a picture (acoustics.h)
@@ -2546,7 +2594,6 @@ int main( int argc, char* argv[] )
 		filestamp::on = true;
 	}
 	if( cliPieces ){
-		if( !useGpu ){ cerr << "error: --pieces: only with --gpu" << endl;  return 1; }
 		filestamp::on = true;		// (the files' sizes and times are in the pieces' key)
 	}
 	const bool cliAdaptive = adaptive;		// initBaseCount turns it off for a small n
@@ -2643,7 +2690,7 @@ int main( int argc, char* argv[] )
 				scene.~Scene();  std::memset( (void*)&scene, 0, sizeof( scene ) );  new( &scene ) Scene();
 				view.~view_t();  std::memset( (void*)&view, 0, sizeof( view ) );  new( &view ) view_t();
 				sceneDenoise = false;
-				sceneNoiseTarget = 0.0;  sceneNoiseMax = 0;  sceneNoiseSamples = mrt::noise::Rule();
+				sceneNoiseTarget = 0.0;  sceneNoiseMax = 0;  sceneNoiseSamples = { 0 };
 				refinedPixels = 0;
 				adaptive = cliAdaptive;
 			};
@@ -2797,6 +2844,11 @@ int main( int argc, char* argv[] )
 		}
 		if( !gpuImage ){ scene.needAccel();  clocklog::mark( "the processor's tree" ); }
 
+		if( nearRays ){
+			if( gpuImage ){ cerr << "--near-check: runs on the CPU (drop --gpu)" << endl;  return 1; }
+			return nearCheck( scene, nearRays, seed ) ? 0 : 1;
+		}
+
 		// --relief-check: the displaced planes' heights against the height field
 		if( reliefCheck ){
 			if( gpuImage ){ cerr << "--relief-check: runs on the CPU (drop --gpu)" << endl;  return 1; }
@@ -2883,7 +2935,7 @@ int main( int argc, char* argv[] )
 			n = 1;
 		// noise-target sampling (mrt-76) does not use the scene's n
 		noiseTarget = cliNoiseTarget >= 0.0 ? cliNoiseTarget : sceneNoiseTarget;
-		// both are Whitted's: a path traced picture puts its samples where the noise is by itself (--noise-samples)
+		// both are Whitted's: a path traced picture has --noise-samples for that
 		if( rs.integrator == INTEGRATOR_PATH && ( adaptive || noiseTarget > 0.0 ) ){
 			cerr << "warning: " << ( adaptive ? "adaptive sampling" : "a noise target" ) << " is only for `integrator whitted` now; ignored" << endl;
 			adaptive = false;
@@ -2956,7 +3008,7 @@ int main( int argc, char* argv[] )
 		{
 			const bool asked = cliNoiseSamples.most > 1;
 			noiseRule = cliNoiseSamples.most > 0 ? cliNoiseSamples : sceneNoiseSamples;
-			const char* why = noiseRule.most < 2 ? "asked for" : rs.integrator != INTEGRATOR_PATH ? "only with `integrator path`" : view.getFilmGrains().on() ? "film grains take every pixel's samples alike"
+			const char* why = noiseRule.most < 1 ? "the default" : noiseRule.most < 2 ? "asked for" : rs.integrator != INTEGRATOR_PATH ? "only with `integrator path`" : view.getFilmGrains().on() ? "film grains take every pixel's samples alike"
 				: lampCheck.on ? "--lamp-check" : nullptr;
 			if( why ){
 				noiseRule.most = 1;
@@ -3085,6 +3137,14 @@ int main( int argc, char* argv[] )
 			kept.accel = scene.getAccel();
 			continue;
 		}
+		pieces::Set pieceSet;
+		if( cliPieces ){		// (all that makes the light is in the key: a piece of another picture is never taken for one of this)
+			const char* why = linearOut.empty() ? "it needs --linear-out (a --sequence line's linear=)" : !gpuImage && scene.settings.integrator != INTEGRATOR_PATH ? "it needs `integrator path`"
+				: adaptive ? "adaptive sampling" : noiseMode ? "a noise target" : filmSamples.on() ? "film grains" : wantAov ? "the denoiser" : lampCheck.on || heavyCheck ? "--lamp-check, --heavy-check"
+				: scene.lampPathsOn() && !merged ? "lamp paths without merging" : nullptr;
+			if( why ){ cerr << "error: --pieces: " << why << endl;  return 1; }
+			pieceSet = pieces::setOf( linearOut, seed, pictureKey( argc, argv, pictureText ), nSqrd, cliPieces, cam.numX, cam.numY );
+		}
 	#ifdef MRAY_HAVE_GPU
 		if( gpuImage ){
 			clocklog::mark( "caustics, lamp paths and lamp images made ready" );
@@ -3111,15 +3171,7 @@ int main( int argc, char* argv[] )
 			go.noiseTarget = noiseMode ? noiseTarget : 0.0;  go.noiseMax = noiseMax;
 			go.noise = noiseRule;
 			go.filmSamples = filmSamples.on() ? &filmSamples : nullptr;
-			pieces::Set pieceSet;
-			if( cliPieces ){		// (all that makes the light is in the key: a piece of another picture is never taken for one of this)
-				const char* why = linearOut.empty() ? "it needs --linear-out (a --sequence line's linear=)" : noiseRule.most > 1 ? "noise_samples are on (--noise-samples off)"
-					: adaptive ? "adaptive sampling" : noiseMode ? "a noise target" : filmSamples.on() ? "film grains" : wantAov ? "the denoiser"
-					: scene.lampPathsOn() && !merged ? "lamp paths without merging" : nullptr;
-				if( why ){ cerr << "error: --pieces: " << why << endl;  return 1; }
-				pieceSet = pieces::setOf( linearOut, seed, pictureKey( argc, argv, pictureText ), nSqrd, cliPieces, cam.numX, cam.numY );
-				go.pieces = &pieceSet;
-			}
+			if( cliPieces ) go.pieces = &pieceSet;
 			if( !seqList.is_open() && !scene.lampThinTable().views ) scene.dropAccel();		// (the next picture may have the same surfaces)
 			const bool drawn = gpuRender( scene, gc, go, finalImage, aovAlbedo, aovNormal, aovInk );
 			scene.merges.on = false;
@@ -3140,7 +3192,9 @@ int main( int argc, char* argv[] )
 			finds::start( (double)finalImage.size() * nSqrd, nSqrd, 1.0 / ( (double)finalImage.size() * nSqrd * std::max( 1, scene.lampPathsEach() ) ) );
 			finds::on = true;
 		}
-		if( merged || noiseRule.most > 1 ) renderMerged( numThreads, numTiles, merged );
+		if( merged || noiseRule.most > 1 || cliPieces ){
+			if( !renderMerged( numThreads, numTiles, merged, cliPieces ? &pieceSet : nullptr ) ) return 1;
+		}
 		else
 		if( noiseMode )
 			renderNoiseTarget( numThreads, numTiles );

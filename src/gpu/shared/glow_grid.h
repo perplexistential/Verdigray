@@ -1,6 +1,6 @@
 // *****************************************************************************
 //    file: gpu/shared/glow_grid.h
-// purpose: where the glowing gas is, for rays aimed at it (`aim_at_glow`, mrt-167).
+// purpose: where the glowing gas is, for rays aimed at it (mrt-167; Scene::gasAimed).
 //          Each glowing volume has a
 //          grid of cells, each with its share of the volume's glow. A point is drawn by
 //          that share, but only its DIRECTION from x is kept, and all the glow along

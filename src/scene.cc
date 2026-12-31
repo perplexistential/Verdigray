@@ -478,11 +478,12 @@ Light* Scene::nearestLight( const gmVector3& o, const gmVector3& d, double t0, d
 static const std::map<std::string, const char*> goneWords = {
 	// always on now
 	{ "wax_lamp_paths", "on" }, { "gloss_lamp_paths", "on" }, { "lamp_paths_everywhere", "on" }, { "glass_split", "on" }, { "glare_wavelengths", "on" },
+	{ "aim_at_glow", "on" },
 	// ways of before, beside what took their place
 	{ "gloss_cone", "off" }, { "layers", "traced" }, { "relief", "displace" }, { "spectral_lanes", "4" }, { "max_bounces", "-1" }, { "clamp_indirect", "0" },
 	{ "bloom_image", "off" }, { "glare_image", "off" }, { "bloom_radius", "" }, { "bloom_threshold", "" }, { "glare_streaks", "" },
 	// never turned on
-	{ "aim_at_glow", "off" }, { "even_light_samples", "off" }, { "lamp_wavelengths", "off" },
+	{ "even_light_samples", "off" }, { "lamp_wavelengths", "off" },
 	{ "guiding", "off" }, { "guiding_train", "" }, { "guiding_spatial", "" },
 	{ "lamp_aim", "" }, { "glass_join", "" }, { "mesh_join", "" }, { "mesh_join_fill", "" } };
 

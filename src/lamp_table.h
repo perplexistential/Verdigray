@@ -38,15 +38,17 @@ struct LampTable {
 	filestamp::Stamps files;
 	std::string settings, lamps;
 	int each = 0;					// lamp paths a camera sample; 0: the first frame had none
+	int shadows = 0;				// mrt-223: Scene::shadowRays
+	void more( int n, int k ){ each = each > n ? each : n;  shadows = !shadows || !k ? 0 : shadows > k ? shadows : k; }		// (another frame's: the larger; 0 shadow rays: all)
 	LampAims aims[learn::KINDS];
 
 	std::string text( void ) const {
 		std::ostringstream o;
 		char b[320];
 		auto line = [&]( auto... v ){ snprintf( b, sizeof b, v... );  o << b; };
-		o << "verdigray lamp table 2\n";
+		o << "verdigray lamp table 3\n";
 		line( "made %016llx\nwhere %016llx\n", (unsigned long long)made, (unsigned long long)where );
-		o << "settings " << settings << "\nlamps " << lamps << "\neach " << each << "\nfiles " << files.size() << "\n";
+		o << "settings " << settings << "\nlamps " << lamps << "\neach " << each << " " << shadows << "\nfiles " << files.size() << "\n";
 		for( const auto& f : files ) o << f.second.size << " " << f.second.mtime << " " << f.second.ctime << " " << f.first << "\n";
 		for( const LampAims& a : aims ){
 			line( "kind %d %a %a %a %a %zu\n", a.on ? 1 : 0, a.learned, a.give[0], a.give[1], a.give[2], a.places.size() );
@@ -87,7 +89,7 @@ struct LampTable {
 			l.erase( 0, n.size() );
 			return true;
 		};
-		if( !std::getline( in, l ) || l != "verdigray lamp table 2" ) return "it is of another version";
+		if( !std::getline( in, l ) || l != "verdigray lamp table 3" ) return "it is of another version";
 		if( !after( "made" ) ) return "it is damaged";
 		made = strtoull( l.c_str(), nullptr, 16 );
 		if( made != asked ) return "it was made for another scene, with other options or by another program";
@@ -98,7 +100,7 @@ struct LampTable {
 		if( !after( "lamps" ) ) return "it is damaged";
 		lamps = l;
 		if( !after( "each" ) ) return "it is damaged";
-		each = atoi( l.c_str() );
+		if( sscanf( l.c_str(), "%d %d", &each, &shadows ) != 2 || shadows < 0 ) return "it is damaged";
 		if( !after( "files" ) || each < 0 ) return "it is damaged";
 		for( size_t n = strtoull( l.c_str(), nullptr, 10 ); n > 0; n-- ){
 			filestamp::Stamp s;

@@ -14,6 +14,7 @@
 
 #include "hd.h"
 #include "groupc_types.h"	// feature group C: spectra and media
+#include "texel.h"		// how a picture's values are kept
 #include "../../camera_optics.h"	// mrt-76: the traced lens, shared with the CPU
 // a program whose LaunchParams has a late member has all before it too, so that they stand where the host puts them
 // (mrt-209: the motion programs have every member, for camMotion at the end)
@@ -36,6 +37,7 @@
 #include "lamp.h"			// mrt-160: paths from the lamps
 #include "lens_lamps.h"		// mrt-181: a lamp the camera sees through its lens
 #include "hair_box.h"		// mrt-206: where a ray can start inside a strand
+#include "near_set.h"		// mrt-223: from where a ray from far off is asked for what is small
 #include "lamp_lens.h"		// mrt-171: ... through the traced lens
 #include "lamp_glare.h"		// mrt-189: ... and spread by the camera's glare
 #if !defined( __CUDACC__ ) || defined( MRT_MESH_KEYS )
@@ -68,13 +70,15 @@ struct GpuGlass {
 	float3 ext;				// refract_extinct, per unit length
 };
 
-// an image on the device (image_texture.h, or a legacy `texture` PPM): w x h RGB, row 0 at v = 1
-// an image: level 0 at rgb, and (texture filtering: image_texture::buildPyramid) its
-//  mip levels in the same buffer, level l at rgb + off[l], lw[l] x lh[l] texels
+// an image on the device (image_texture.h, or a legacy `texture` PPM): w x h RGB, row 0 at v = 1.
+//  Level 0 at px, and (texture filtering: image_texture::buildPyramid) its mip levels in the
+//  same buffer, level l at px + off[l] (bytes), lw[l] x lh[l] texels. Level 0's values are kept
+//  as `form` says, all the others' as `formSmall` (image_texture::texelForm)
 enum { MIP_MAX = 16 };
 struct GpuImage {
 	int w, h;
-	const float* rgb;
+	const unsigned char* px;
+	TexelForm form, formSmall;
 	int levels;					// 1: no pyramid (texture_filter off, or a legacy PPM)
 	int lw[MIP_MAX], lh[MIP_MAX];
 	unsigned long long off[MIP_MAX];
@@ -102,13 +106,13 @@ struct GpuSurfTex {
 };
 
 // a triangle's texture data (parallel to the triangles; only when a texture needs it)
+enum { TRI_UV = 1, TRI_TANGENT = 2, TRI_QUAD = 4 };		// GpuTriTex::has
 struct GpuTriTex {
-	float2 uv0, uv1, uv2;
-	float3 t0, t1, t2;			// corner tangents (normal maps)
+	float2 uv0, uv1, uv2;		// TRI_UV
+	float3 t0, t1, t2;			// TRI_TANGENT: corner tangents (normal maps); or TRI_QUAD: a legacy `texture`
+								//  on a 4-corner face, which has no UV: its p0, U, V
 	float  tSign;
-	int    hasUV, hasTangent;
-	int    quad;				// a legacy `texture` on a 4-corner face: its p0, U, V
-	float3 q0, qU, qV;
+	int    has;
 };
 
 // photon.h's Photon, the same layout (the host's CausticMap balances them)
@@ -403,7 +407,8 @@ struct GpuLamps {
 	float emitShare;			// the emitters' part of all the lamps' power
 	float unit;					// one step of the integer picture
 	long long* out;				// the picture: 3 sums a pixel
-	unsigned long long first;	// this launch: paths first .. first + launch size
+	unsigned long long first;	// this launch: paths first, first + step, first + 2 step, .. , one for each of its lanes
+	unsigned step;
 	// mrt-193, the card kept full (programs.cu traceClosestAs): 1: the threads are put in order by what
 	//  their path's next surface is (optixReorder); 0: not (MRT_REORDER=0, to time one against the
 	//  other: the picture is the same). The camera's paths read it too. Here, last in the last
@@ -445,6 +450,8 @@ struct GpuMergeHit {			// merge::Hit
 	int    pts;					// merge::Hit::pts x 4, 2 more for merge::Hit::fogged (mrt-212) and 1 more for merge::Hit::chained; MERGE_DYE for pts: merge::Hit::dye
 };
 enum { MERGE_DYE = -2 };
+enum LampBrings { LAMP_HITS = 1, LAMP_PLACES = 2, LAMP_PICTURE = 4 };	// GpuMerge::brings: hits for the store, places for the near join, light for the picture
+enum CameraWalk { WALK_WHOLE, WALK_ASKS, WALK_TAKES };		// GpuMerge::walk: the only one; the one before the lamp paths; the one after them
 enum { MERGE_V = 2047, MERGE_PAST_AT = 11, MERGE_LEVEL_AT = 16, MERGE_LEVEL = 127, MERGE_COLOURED = 1 << 23, MERGE_MORE_AT = 24 };		// GpuMergeHit::bits
 static_assert( MERGE_V + ( 31u << MERGE_PAST_AT ) + ( (unsigned)MERGE_LEVEL << MERGE_LEVEL_AT ) + MERGE_COLOURED + ( 255u << MERGE_MORE_AT ) == 0xffffffffu, "each bit has one owner" );
 enum { MERGE_ASKED, MERGE_TAKEN, MERGE_CELLS, MERGE_TRIED,		// merge::Store's, for the report
@@ -493,7 +500,7 @@ struct GpuPlaces {
 struct GpuMerge {
 	GpuMergeHit* hits;			// null: nothing is merged
 	unsigned* count;			// kept so far this pass. Over cap: those are lost, and the host traces the pass's
-								//  lamp paths again into a larger store (again: without their own picture)
+								//  lamp paths again into a larger store
 	int*   head;				// a bucket's first hit (-1: none), mask + 1 of them
 	unsigned long long* counts;	// MERGE_COUNTS
 	unsigned cap, mask;
@@ -502,7 +509,14 @@ struct GpuMerge {
 	float  ref;					// merge::Store::ref
 	float3 eye;
 	float  paths;				// lamp paths whose hits are kept this pass
-	int    again;
+	int    brings;				// LampBrings: what this launch of the lamp paths is for
+	// mrt-229: where the card has no room for all hits, the camera walks before the lamp paths. A sample that looks into the store
+	//  marks the cells it looks in and adds no light yet; then a lamp path keeps a hit only in a marked cell; then those samples
+	//  walk again, by the same numbers, and find what they would have found among all hits: the same picture
+	unsigned* asked;			// a bit for each cell's hash & askedMask; null: every hit is kept
+	unsigned askedMask;
+	unsigned* looked;			// by place in the launch: the samples that looked, a bit for each launch of the pass (sample: this one's)
+	int    walk, sample;		// CameraWalk
 	int    widest;				// mrt-212: merge::Store::classes()
 	float  passTime;			// mrt-206 (Scene's): this pass's time in the shutter, the camera's samples' and the lamp paths'; < 0:
 								//  every path draws its own (nothing moves)
@@ -735,6 +749,23 @@ struct GpuNoiseSamples {
 };
 
 // everything a launch reads
+#ifdef MRT_STEP_CLOCK
+// mrt-223, to measure only (make STEP_CLOCK=1): programs.cu stepTook
+constexpr int STEP_NUMBERS = 5;		// of a listed step: kind (the lamps' after the camera's), ticks, launch index x and y, launch
+struct GpuStepClock {
+	unsigned long long* sums;	// for each kind of step, the camera's paths' and then the lamps': ticks, number
+	unsigned long long* most;	//  and the longest
+	unsigned long long* traced;	// a thread's ticks in its rays
+	unsigned  threads;			//  so many threads have one
+	long long slow;				// a step of more ticks is listed
+	unsigned* numSlow;
+	unsigned  maxSlow;
+	float*    rays;				// STEP_NUMBERS each
+	int       lamps;			// the launch is one of lamp paths
+	unsigned  launch;
+};
+#endif
+
 struct LaunchParams {
 	// output: per-pixel sums over the samples so far (host divides)
 	float4*  accum;			// rgb sum, w = samples
@@ -778,6 +809,7 @@ struct LaunchParams {
 	// render settings (scene.h RenderSettings)
 	int    maxBounces;		// RenderSettings::bounceLimit, vertexLimit
 	int    maxVertices;
+	int    shadowRays;		// mrt-223: Scene::shadowRays (one_shadow.h); 0: one for each light sample
 	unsigned* cutPaths;		// not NULL: no max_bounces; the paths the safety limit cut, and the
 	float*    cutLeft;		//  throughput they still had (gpu_host.cc reports it)
 	int    linear;			// tone mapped: colours are decoded from sRGB
@@ -786,7 +818,13 @@ struct LaunchParams {
 	int    curveInside;		// hair: the strand-inside query is built (programs.cu maybeInsideStrand)
 	int    numHairBoxes;	// mrt-206: and is asked only for a ray that starts in one of these (hair_box.h)
 	HairBox hairBoxes[HAIR_BOXES];
-	float  hairFar;			// and a ray that comes to one from farther off is asked for strands from there on (hair_far.h)
+	int    numNearBoxes;	// mrt-223 (near_set.h): round hair and fine meshes, in a scene that reaches far (0: every ray goes whole)
+	nearset::Box nearBoxes[nearset::BOXES];
+	float  nearFar;			//  a ray that comes to one from farther off than this asks for what is in them from its edge on,
+	float  nearBack;		//  from a start so far before it
+#ifdef MRT_STEP_CLOCK
+	GpuStepClock stepClock;	// (to measure only)
+#endif
 	const int* perm;		// procedural_texture.cc's Perlin permutation table (512)
 
 	// group A

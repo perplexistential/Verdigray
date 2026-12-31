@@ -60,7 +60,7 @@ struct GpuRenderOptions {
 	FilmSamples* filmSamples = nullptr;	// film_grains (mrt-96): filled with the samples by film position
 	const pieces::Set* pieces = nullptr;	// mrt-195 (pieces.h): each piece is saved as it is made, those on disk are not made
 							//  again, and `image` is read back from all of them. Not with adaptive or noise-target
-							//  sampling, noise_samples, film grains or AOVs; lamp paths only merged (mray.cc sees to it)
+							//  sampling, film grains or AOVs; lamp paths only merged (mray.cc sees to it)
 	bool     warm = false;		// keep the CUDA/OptiX context and pipelines for the next call
 							//  (mray --sequence: one process renders a movie's frames)
 };

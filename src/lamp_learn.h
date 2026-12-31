@@ -23,12 +23,24 @@
 //  bounces; then, from below, a cut is taken back where one ball costs less: the variance + L^2 x the paths, half of the finds with the paths that the other
 //  half would give them, and the other way round, so that chance alone cuts nothing; and it must be worth the time that one ball more takes. A sparse place shares a wider ball. A ball about n finds is
 //  1 + 1 / sqrt( n ) wider than they are: the place goes on a little past them (mrt-206: at 8 finds 24 % of it).
-// Not learned: the rest of the paths, at each thing in the scene that is not large ( its disc at most half of the scene's ), whatever its surface, with the same chance, at the places that the camera's paths have met (balls the same way, by their throughput) and
+// Not learned: the rest of the paths, at each thing in the scene that is not large ( its disc at most half of the scene's ), whatever its surface, by its use to the picture ( Learner::used() ), at the places that the camera's paths have met (balls the same way, by their throughput) and
 //  evenly over the scene's disc, as 2 : 1 : 2. The first pass has these alone. So nothing has
 //  chance 0, and what the passes do not happen to find is still found by the lists or by the even paths (mrt-206's dice: a tiny strong spot).
+// A thing's use (mrt-225): light that it throws on a place at the distance d falls with ( r / d )^2, so by meets()'s rule, r x sqrt( what it is worth ), its chance is
+//  r x sqrt( the mean of 1 / max( d^2, r^2 ) over the places that the camera's paths have met ), a KEPT of it as it was in the list. With the same chance for each of 1575 things over 50 km a window
+//  pane 3 m beside what the camera sees got 2e-5 paths a square metre, and the one light sample that met the sun in it weighed 1535 (MEASURED)
 //
-// How many paths there are: as many as do WORK times the camera's work, counted in rays (not in seconds: a picture must not hang on the machine's load).
+// How many paths there are: at most as many as do WORK times the camera's work, counted in rays (not in seconds: a picture must not hang on the machine's load).
 //  A path that falls past everything costs one ray and one that lands five or ten, so a fixed number of them would make a table that aims well a slow one.
+//  Of those only as many as are worth it (mrt-223, Worth below): with s times the paths, a find of value v = f / T, of which the lamp paths' share is w,
+//  adds v^2 / ( 1 - w + w s ) to the picture's variance: 1 - w + w s is what T will be over what it was.
+//  With k shadow rays for the R light samples of a camera path's first surface (gpu/shared/one_shadow.h) in the place of all, it has U ( 1 / k - 1 / R )
+//  more, U what one ray alone leaves. n paths a sample and k are chosen together, each at most what it was without this rule, where N( n, k ) x C( n, k ) is least:
+//  N the sum of these two, C the time, in rays of a lamp path: EYE_RAY for one of the camera's, SHADOW_RAY for one of the k, and where k is not all, CHOICE for each of the R, which are worked out twice then.
+//  What else the picture scatters by, A, is not in N. ( A + N ) C is no more than it was wherever N C is not and C is not: so what A is need not be known. It was
+//  taken from neighbouring pixels at first, and had their edges and patterns in it and what the many samples even out: it hid what fewer paths cost
+//  (MEASURED, the glass of caustics_wine: foretold 1.2 times the variance with 3 paths for 8, found 2.2; by N alone 2.1). Light that
+//  only lamp paths find has w = 1 and doubles its variance with half of them; light that light samples and bounces find as well has a small w and does not mind.
 //
 // After Vorba, Karlik, Sik, Ritschel and Krivanek 2014, "On-line Learning of Parametric Mixture Models for Light Transport Simulation", and Grittmann et al. 2018,
 //  "Efficient Caustic Rendering with Lightweight Photon Mapping" (5.1, 5.2: lamp paths by their weighted contribution): theirs is that lamp paths learn;
@@ -40,6 +52,7 @@
 
 #include <cstdint>
 #include <gm.h>
+#include <map>
 #include <vector>
 #include "gpu/shared/lamp.h"
 #include "gpu/shared/mnee.h"
@@ -71,10 +84,13 @@ namespace learn {
 enum From { SKY, SUN, NEAR, KINDS };		// three tables: the suns' paths are all parallel, and those of everything that is in the scene (lamps, spots, points, glowing gas) leave from a point
 const double LEARNED = 0.5, FEWEST = 8;
 const double LISTED = 2.0, MET = 1.0, EVEN = 2.0;	// of the rest, against each other
-const double KEPT = 0.25;		// what each of the three keeps of that, whatever the finds say (Learner::share)
+const double KEPT = 0.25;		// what each of the three keeps of that, whatever the finds say (Learner::share), and each listed thing of its chance (Learner::used)
+const size_t LOOKS = 4096;		// places that a listed thing's use is asked of, about
 const size_t SOME = 1 << 15;	// finds that are asked for it, about
 const double WORK = 2.0;		// the lamp paths' rays against the camera's
-const int FEW = 2;				// and never fewer paths a camera sample, nor more than without a table
+const int FEW = 2;				// by that rule never fewer paths a camera sample, nor more than without a table
+const double EYE_RAY = 2.0, SHADOW_RAY = 0.25, CHOICE = 0.1;		// what a ray costs, a lamp path's 1 (MEASURED, with all that is done for it: 1 to 3 and .1 to .6 by the processor in four scenes, 2.1 and .7 by the card in a large one; and what each light sample costs that a choice is made among, .1: the glass)
+const double NEARLY = 0.03;		// as many more as cost no more than this of noise x time: what the few passes did not meet is mostly the lamp paths' to find
 const double PIXELS = 262144;	// the passes that teach have at most about so many camera samples each
 const double WEAK = 0.1;		// a find of the camera's own of which the lamp paths' share is under this is kept by chance, and counts for as many
 const size_t MOST = 1 << 18;	// and of all of one kind about so many are kept, the strong ones surely
@@ -86,7 +102,8 @@ struct Start { float at[3], along[3];  float pw = 0.0f, away = 0.0f, base = 0.0f
 struct Hit { uint32_t path, pixel;  float v, w; };		// a lamp path's find: its light in that pixel, the lamp paths' share of the weight
 struct Own { Start at;  uint32_t pixel;  float v, w, count; };	// a find of the camera's own, and how many it stands for
 struct Seen { float at[3];  float v; };					// a place that a camera path has met, and its throughput
-struct Part { std::vector<Hit> hits;  std::vector<Own> own;  std::vector<Seen> seen;  uint64_t rays = 0; };
+struct Shade { uint64_t pixel;  int samples;  float v2; };	// a camera path's first surface: its light samples, and the variance that a shadow ray for one of them alone leaves
+struct Part { std::vector<Shade> shades;  std::vector<Hit> hits;  std::vector<Own> own;  std::vector<Seen> seen;  uint64_t rays = 0; };
 
 extern bool near;						// `--lamp-learn all`: NEAR's table too, still under proof
 extern thread_local Part* here;			// this thread's part of a pass that teaches; null: none is running
@@ -107,9 +124,29 @@ inline Start startAt( const gmVector3& p, const gmVector3& along, double pw, Fro
 	return s;
 }
 inline void own( const Start& at, uint64_t pixel, double v, double w, double count ){
-	if( v > 0.0 && w > 0.0 && at.pw > 0.0f ) here->own.push_back( { at, (uint32_t)pixel, (float)v, (float)w, (float)count } );
+	if( v > 0.0 && w > 0.0 ) here->own.push_back( { at, (uint32_t)pixel, (float)v, (float)w, (float)count } );
 }
 inline void seen( const gmVector3& p, double v ){ if( v > 0.0 ) here->seen.push_back( { { (float)p[0], (float)p[1], (float)p[2] }, (float)v } ); }
+
+// what the lamp paths are worth to the picture, by the passes that teach
+class Worth {
+	struct Find { float v2, w; };		// v^2 x how many it stands for
+	std::vector<Find> finds;
+	struct Shades { double n = 0.0, v2 = 0.0; };
+	std::map<int, Shades> shades;		// by R
+	double samples = 0.0;		// the camera's
+public:
+	// a pass is over (before Learner::add, which empties the parts). size: the camera samples; bright: as there
+	void add( const std::vector<Part>& parts, size_t size, const std::vector<float>& bright );
+	// the variance that hangs on them, with `more` times the lamp paths and k shadow rays (0: one for each light sample)
+	double noise( double more, int k ) const;
+	// the shadow rays of a camera sample's first surfaces, with k (0: all) for them
+	double shadowRays( int k ) const;
+	// the best numbers: of lamp paths from 1 to `most`, now `was`, and of shadow rays. rays: a camera sample's (with two shadow rays at its first surface) and a lamp path's
+	struct Best { int each, shadows;  double noise, time; };		// noise, time: over those with `most` and all
+	Best best( int most, int was, double eyeRays, double lampRays ) const;
+	size_t count( void ) const { return finds.size(); }
+};
 
 class Learner {
 	struct Item { Start at;  float v, w, count; };		// a find, or a lamp path's finds together; how many it stands for
@@ -118,7 +155,8 @@ class Learner {
 	std::vector<LampAim> listed;
 	int passes = 0;
 	std::vector<LampAim> meets( double sceneR ) const;		// the balls about `places`
-	void share( From of, double* give, const std::vector<LampAim>& met, double paths, double sceneR, double more ) const;
+	std::vector<LampAim> used( double sceneR ) const;		// `listed`, each by its use to the picture
+	void share( From of, double* give, const std::vector<LampAim>& things, const std::vector<LampAim>& met, double paths, double sceneR, double more ) const;
 public:
 	// before the first pass: what a look through the camera has met, and the things there are, with their chances against each other
 	void start( const std::vector<gmVector3>& looked, const std::vector<LampAim>& things );
